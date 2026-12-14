@@ -68,7 +68,8 @@ struct Running {
                 "Synthetic identity rejected");
         return joined;
     }
-    std::string command(const EcNativePlayerIdentity &who, std::string_view text) {
+    std::string command(const EcNativePlayerIdentity &who, std::string_view text,
+                        bool expectSuccess = true, EcId128 requestId = {}) {
         EcNativeCommandRequest request{};
         request.struct_size = sizeof(request);
         request.struct_version = EC_NATIVE_INGRESS_STRUCT_VERSION;
@@ -76,6 +77,8 @@ struct Running {
                               static_cast<uint64_t>(
                                   std::chrono::steady_clock::now().time_since_epoch().count())};
         request.origin = EC_NATIVE_ORIGIN_PLAYER;
+        if (requestId.high || requestId.low)
+            request.request_id = requestId;
         request.player = who;
         request.command_text = view(text);
         std::array<char, 16384> output{};
@@ -85,8 +88,8 @@ struct Running {
         require(static_cast<bool>(guard), "Controller dispatch guard missing");
         const auto status =
             native->native_command(native->bridge_nonce, &request, &reply, &buffer);
-        require(status == EC_OK && reply.result == EC_OK,
-                "Command failed: " + std::string(output.data()));
+        require((status == EC_OK && reply.result == EC_OK) == expectSuccess,
+                "Unexpected command result: " + std::string(output.data()));
         return std::string(output.data());
     }
     void notice() {
@@ -143,21 +146,70 @@ void pass(const char *label) {
     ++groups;
     std::cout << "PASS " << label << '\n';
 }
-std::int64_t deliveryCount(const std::filesystem::path &root) {
-    const auto filename = (root / "data/commerce/commerce.sqlite3").u8string();
+std::int64_t scalar(const std::filesystem::path &path, const char *sql) {
+    const auto filename = path.u8string();
     sqlite3 *database{};
     require(sqlite3_open_v2(reinterpret_cast<const char *>(filename.c_str()), &database,
                             SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK,
-            "Commerce delivery database not durable");
+            "Test database not readable");
     sqlite3_stmt *statement{};
-    const auto code = sqlite3_prepare_v2(database, "SELECT count(*) FROM delivery_requests", -1,
-                                         &statement, nullptr);
-    const bool good = code == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW;
+    const auto code = sqlite3_prepare_v2(database, sql, -1, &statement, nullptr);
+    const bool good = code == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW &&
+                      sqlite3_column_type(statement, 0) == SQLITE_INTEGER;
     const auto result = good ? sqlite3_column_int64(statement, 0) : -1;
     sqlite3_finalize(statement);
     sqlite3_close(database);
-    require(good && result >= 0, "Delivery count query failed");
+    require(good, std::string("Query failed: ") + sql);
     return result;
+}
+void settlementTests(const std::filesystem::path &core, const std::filesystem::path &commerce) {
+    Scratch scratch;
+    prepare(scratch.path, core, commerce);
+    Running run(scratch.path);
+    const auto db = scratch.path / "data/commerce/commerce.sqlite3";
+    const auto accounts = scratch.path / "data/core/core.sqlite3";
+    const auto transfer = "invoke commerce transfer " + hex128(run.recipientId) + " 100000";
+    const auto buy = "invoke commerce buy " + run.command(run.owner, "invoke commerce list diamond 5000");
+    run.command(run.recipient, buy, false);
+    const bool listed = scalar(db, "SELECT count(*) FROM consignments WHERE status='listed'") == 1 &&
+                        scalar(db, "SELECT count(*) FROM delivery_requests") == 0;
+    run.command(run.owner, "invoke commerce gift 1000 3", false);
+    const bool closed = scalar(db, "SELECT count(*) FROM gifts WHERE status='open'") == 0;
+    run.command(run.owner, transfer, false);
+    const bool exempt = scalar(db, "SELECT coalesce(sum(exemptUsedMinor),0) FROM transfer_allowance") == 0 &&
+                        scalar(db, "SELECT count(*) FROM transfers") == 0;
+    run.command(run.owner, "asset self money 200000 settlement-seed settlement-seed");
+    const EcId128 first{101, 901};
+    run.command(run.owner, transfer, true, first);
+    const bool firstFree = scalar(db, "SELECT taxMinor FROM transfers ORDER BY id DESC LIMIT 1") == 0;
+    run.command(run.owner, transfer, true, first);
+    run.command(run.owner, transfer);
+    const bool taxed = scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 0 &&
+                       scalar(accounts, "SELECT max(balance) FROM accounts WHERE asset='coin'") == 198000 &&
+                       scalar(db, "SELECT count(*) FROM transfers") == 2 &&
+                       scalar(db, "SELECT sum(taxMinor) FROM transfers") == 2000;
+    std::cout << "Settlement checks: listed=" << listed << " giftClosed=" << closed
+              << " allowanceIntact=" << exempt << " firstFree=" << firstFree << " taxed=" << taxed << '\n';
+    require(listed, "Unpaid consignment sold or delivery created");
+    require(closed, "Unpaid gift left open");
+    require(exempt && firstFree, "Unpaid transfer consumed allowance");
+    require(taxed, "Gross debit, net credit, tax or replay mismatch");
+    pass("REAL_DLL Failed transfer preserves allowance; successful replay uses it once");
+    pass("REAL_DLL Taxed transfer debits gross and credits net");
+    run.command(run.recipient, buy);
+    run.command(run.recipient, buy, false);
+    require(scalar(db, "SELECT count(*) FROM consignments WHERE status='sold'") == 1 &&
+            scalar(db, "SELECT count(*) FROM delivery_requests WHERE source='consignment'") == 1 &&
+            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 5000,
+            "Funded retry did not settle exactly once");
+    pass("REAL_DLL Failed purchase remains listed and can be bought once after funding");
+    const EcId128 gift{102, 902};
+    run.command(run.owner, "invoke commerce gift 1000 3", true, gift);
+    run.command(run.owner, "invoke commerce gift 1000 3", true, gift);
+    require(scalar(db, "SELECT count(*) FROM gifts WHERE status='open'") == 1 &&
+            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 1940,
+            "Gift must open once after payment including fee");
+    pass("REAL_DLL Failed gift stays closed; paid gift replay does not duplicate");
 }
 } // namespace
 
@@ -165,6 +217,7 @@ int main(int argc, char **argv) {
     try {
         require(argc == 4,
                 "Usage: CommerceModuleTests <Eternal root> <Validation Core DLL> <Commerce DLL>");
+        settlementTests(std::filesystem::absolute(argv[2]), std::filesystem::absolute(argv[3]));
         Scratch scratch;
         prepare(scratch.path, std::filesystem::absolute(argv[2]),
                 std::filesystem::absolute(argv[3]));
@@ -177,7 +230,9 @@ int main(int argc, char **argv) {
                 "Transfer route did not accept");
         pass("REAL_DLL Commerce transfer authorize and Core submit closed loop");
         run.notice();
-        require(deliveryCount(scratch.path) >= 1, "Delivery consumer did not record the event");
+        require(scalar(scratch.path / "data/commerce/commerce.sqlite3",
+                       "SELECT count(*) FROM delivery_requests") >= 1,
+                "Delivery consumer did not record the event");
         pass("REAL_DLL Commerce delivery consumer registers, dedups and ACKs");
         const auto giftReply = run.command(run.owner, "invoke commerce gift 1000 3");
         require(giftReply.find("Commerce gift accepted") != std::string::npos,

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -34,6 +35,8 @@ enum class Status {
     Expired,
     StorageError
 };
+
+enum class Payment { Committed, Rejected, Unknown };
 
 struct Gift {
     std::int64_t id{};
@@ -142,6 +145,10 @@ class Commerce {
     ~Commerce();
     Commerce(const Commerce &) = delete;
     Commerce &operator=(const Commerce &) = delete;
+
+    Status settle(std::string_view actor, std::string_view requestId, std::string_view resource,
+                  std::string_view payload, std::int64_t nowMs,
+                  const std::function<Payment(std::int64_t)> &apply);
 
     GiftResult createGift(std::string_view creatorUuid, std::int64_t shareMinor,
                           std::int64_t recipients, std::int64_t nowMs);

@@ -118,11 +118,68 @@ EcStatus pollDelivery() noexcept {
 
 void EM_CALL onOutboxNotice(void *, const EmEvent *) noexcept { (void)pollDelivery(); }
 
+using eternal::commerce::Payment;
+using eternal::commerce::Status;
+
+struct Charge {
+    const EcPhase2Invocation &invocation;
+    EcStatus status{EC_DENIED};
+
+    Payment submit(uint32_t operation, EcPlayerId recipient, std::int64_t amount,
+                   std::string_view reason, std::int64_t tax = 0) {
+        EcPhase2InvocationAuthorization auth{};
+        auth.invocation = invocation.invocation;
+        auth.target = invocation.subject;
+        auth.recipient = recipient;
+        auth.operation = operation;
+        auth.asset = EC_P2_ASSET_MONEY;
+        auth.minor_units = amount;
+        if (tax) {
+            auth.reserved[0] = static_cast<uint64_t>(tax);
+            auth.reserved[1] = EC_P2_TRANSFER_WITHHOLD_V1;
+        }
+        EcPhase2InvocationGrant grant{};
+        status = client.authorize(auth, grant);
+        if (status != EC_OK)
+            return Payment::Rejected;
+        EcPhase2MutationRequest mutation{};
+        mutation.meta.capability = grant.capability;
+        mutation.meta.request_id = invocation.request_id;
+        mutation.meta.idempotency_key = invocation.request_id;
+        mutation.target = auth.target;
+        mutation.recipient = auth.recipient;
+        mutation.operation = auth.operation;
+        mutation.asset = auth.asset;
+        mutation.minor_units = auth.minor_units;
+        mutation.reserved[0] = auth.reserved[0];
+        mutation.reserved[1] = auth.reserved[1];
+        mutation.reason = ecView(reason);
+        EcPhase2Submission submission{};
+        status = client.submit(mutation, submission);
+        if (status == EC_OK && submission.state == EC_RECEIPT_COMMITTED)
+            return Payment::Committed;
+        if (status == EC_PENDING || status == EC_STORAGE_FAILURE || status == EC_INTERNAL_ERROR ||
+            status == EC_OK)
+            return Payment::Unknown;
+        return Payment::Rejected;
+    }
+
+    EcStatus result(EcUtf8Buffer *reply, Status outcome, std::string_view accepted) const {
+        if (outcome == Status::Ok)
+            return replyText(reply, accepted, EC_OK);
+        if (outcome == Status::Busy)
+            return replyText(reply, "Settlement pending reconciliation", EC_PENDING);
+        if (outcome == Status::StorageError)
+            return replyText(reply, "Settlement storage failure", EC_STORAGE_FAILURE);
+        return replyText(reply, "Settlement rejected", status == EC_OK ? EC_DENIED : status);
+    }
+};
+
 EcStatus EM_CALL onTransfer(void *, const EcPhase2Invocation *invocation,
                             EcUtf8Buffer *reply) noexcept {
     try {
-    if (!invocation || !reply || !reply->data || !reply->capacity)
-        return EC_INVALID_ARGUMENT;
+        if (!invocation || !reply || !reply->data || !reply->capacity)
+            return EC_INVALID_ARGUMENT;
         if (!commerce)
             return replyText(reply, "Commerce not ready", EC_NOT_READY);
         const std::string_view args(invocation->arguments.data, invocation->arguments.length);
@@ -139,36 +196,17 @@ EcStatus EM_CALL onTransfer(void *, const EcPhase2Invocation *invocation,
             parsed.ptr != amountText.data() + amountText.size() || amount <= 0)
             return replyText(reply, "invalid recipient or amount", EC_INVALID_ARGUMENT);
         const auto senderUuid = hex128(invocation->subject);
-        const auto transfer = commerce->recordTransfer(senderUuid, amount,
-                                                       hex128(invocation->request_id), wall());
-        if (transfer.status != eternal::commerce::Status::Ok)
-            return replyText(reply, "Commerce transfer rejected", EC_DENIED);
-        EcPhase2InvocationAuthorization auth{};
-        auth.invocation = invocation->invocation;
-        auth.target = invocation->subject;
-        auth.recipient = recipient;
-        auth.operation = EC_P2_OP_TRANSFER;
-        auth.asset = EC_P2_ASSET_MONEY;
-        auth.minor_units = transfer.netMinor;
-        EcPhase2InvocationGrant grant{};
-        auto status = client.authorize(auth, grant);
-        if (status != EC_OK)
-            return replyText(reply, "Commerce authorize denied", status);
-        EcPhase2MutationRequest mutation{};
-        mutation.meta.capability = grant.capability;
-        mutation.meta.request_id = invocation->request_id;
-        mutation.meta.idempotency_key = invocation->request_id;
-        mutation.target = invocation->subject;
-        mutation.recipient = recipient;
-        mutation.operation = EC_P2_OP_TRANSFER;
-        mutation.asset = EC_P2_ASSET_MONEY;
-        mutation.minor_units = transfer.netMinor;
-        mutation.reason = ecView("Commerce transfer");
-        EcPhase2Submission submission{};
-        status = client.submit(mutation, submission);
-        if (status != EC_OK)
-            return replyText(reply, "Commerce submit denied", status);
-        return replyText(reply, "Commerce transfer accepted", EC_OK);
+        const auto key = hex128(invocation->request_id);
+        Charge charge{*invocation};
+        const auto outcome = commerce->settle(senderUuid, key, "transfer:" + senderUuid, args, wall(),
+            [&](std::int64_t time) {
+                const auto transfer = commerce->recordTransfer(senderUuid, amount, key, time);
+                if (transfer.status != Status::Ok)
+                    return Payment::Rejected;
+                return charge.submit(EC_P2_OP_TRANSFER, recipient, amount, "Commerce transfer",
+                                     transfer.taxMinor);
+            });
+        return charge.result(reply, outcome, "Commerce transfer accepted");
     } catch (...) {
         return EC_INTERNAL_ERROR;
     }
@@ -194,34 +232,17 @@ EcStatus EM_CALL onGift(void *, const EcPhase2Invocation *invocation,
             second.ptr != rest.data() + rest.size())
             return replyText(reply, "invalid gift parameters", EC_INVALID_ARGUMENT);
         const auto senderUuid = hex128(invocation->subject);
-        const auto gift = commerce->createGift(senderUuid, shareMinor, recipients, wall());
-        if (gift.status != eternal::commerce::Status::Ok)
-            return replyText(reply, "Gift creation rejected", EC_DENIED);
-        const auto deduct = gift.gift->totalMinor + gift.gift->feeMinor;
-        EcPhase2InvocationAuthorization auth{};
-        auth.invocation = invocation->invocation;
-        auth.target = invocation->subject;
-        auth.operation = EC_P2_OP_ASSET_DEDUCT;
-        auth.asset = EC_P2_ASSET_MONEY;
-        auth.minor_units = deduct;
-        EcPhase2InvocationGrant grant{};
-        auto status = client.authorize(auth, grant);
-        if (status != EC_OK)
-            return replyText(reply, "Gift authorize denied", status);
-        EcPhase2MutationRequest mutation{};
-        mutation.meta.capability = grant.capability;
-        mutation.meta.request_id = invocation->request_id;
-        mutation.meta.idempotency_key = invocation->request_id;
-        mutation.target = invocation->subject;
-        mutation.operation = EC_P2_OP_ASSET_DEDUCT;
-        mutation.asset = EC_P2_ASSET_MONEY;
-        mutation.minor_units = deduct;
-        mutation.reason = ecView("Commerce gift");
-        EcPhase2Submission submission{};
-        status = client.submit(mutation, submission);
-        if (status != EC_OK)
-            return replyText(reply, "Gift submit denied", status);
-        return replyText(reply, "Commerce gift accepted", EC_OK);
+        const auto key = hex128(invocation->request_id);
+        Charge charge{*invocation};
+        const auto outcome = commerce->settle(senderUuid, key, "gift:" + senderUuid + ":" + key,
+            args, wall(), [&](std::int64_t time) {
+                const auto gift = commerce->createGift(senderUuid, shareMinor, recipients, time);
+                if (gift.status != Status::Ok)
+                    return Payment::Rejected;
+                return charge.submit(EC_P2_OP_ASSET_DEDUCT, {}, gift.gift->totalMinor + gift.gift->feeMinor,
+                                     "Commerce gift");
+            });
+        return charge.result(reply, outcome, "Commerce gift accepted");
     } catch (...) {
         return EC_INTERNAL_ERROR;
     }
@@ -269,42 +290,19 @@ EcStatus EM_CALL onBuy(void *, const EcPhase2Invocation *invocation,
         if (parsed.ec != std::errc{} || parsed.ptr != args.data() + args.size() || id <= 0)
             return replyText(reply, "usage: buy <consignmentId>", EC_INVALID_ARGUMENT);
         const auto buyerUuid = hex128(invocation->subject);
-        if (commerce->buyConsignment(id, buyerUuid, wall()) != eternal::commerce::Status::Ok)
-            return replyText(reply, "Buy rejected", EC_DENIED);
-        const auto consignment = commerce->consignment(id).consignment;
-        if (!consignment)
-            return replyText(reply, "Consignment missing", EC_NOT_FOUND);
-        const auto seller = parse128(consignment->sellerUuid);
-        EcPhase2InvocationAuthorization auth{};
-        auth.invocation = invocation->invocation;
-        auth.target = invocation->subject;
-        auth.recipient = seller;
-        auth.operation = EC_P2_OP_TRANSFER;
-        auth.asset = EC_P2_ASSET_MONEY;
-        auth.minor_units = consignment->priceMinor;
-        EcPhase2InvocationGrant grant{};
-        auto status = client.authorize(auth, grant);
-        if (status != EC_OK)
-            return replyText(reply, "Buy authorize denied", status);
-        EcPhase2MutationRequest mutation{};
-        mutation.meta.capability = grant.capability;
-        mutation.meta.request_id = invocation->request_id;
-        mutation.meta.idempotency_key = invocation->request_id;
-        mutation.target = invocation->subject;
-        mutation.recipient = seller;
-        mutation.operation = EC_P2_OP_TRANSFER;
-        mutation.asset = EC_P2_ASSET_MONEY;
-        mutation.minor_units = consignment->priceMinor;
-        mutation.reason = ecView("Commerce buy");
-        EcPhase2Submission submission{};
-        status = client.submit(mutation, submission);
-        if (status != EC_OK)
-            return replyText(reply, "Buy submit denied", status);
-        const auto delivery = commerce->createDelivery(buyerUuid, consignment->item,
-                                                       consignment->nbt, "consignment", wall());
-        if (delivery.status != eternal::commerce::Status::Ok)
-            return replyText(reply, "Delivery creation failed", EC_INTERNAL_ERROR);
-        return replyText(reply, "Commerce buy accepted", EC_OK);
+        Charge charge{*invocation};
+        const auto outcome = commerce->settle(buyerUuid, hex128(invocation->request_id),
+            "buy:" + std::to_string(id), args, wall(), [&](std::int64_t time) {
+                if (commerce->buyConsignment(id, buyerUuid, time) != Status::Ok)
+                    return Payment::Rejected;
+                const auto sale = commerce->consignment(id).consignment;
+                if (!sale || commerce->createDelivery(buyerUuid, sale->item, sale->nbt,
+                                                      "consignment", time).status != Status::Ok)
+                    return Payment::Rejected;
+                return charge.submit(EC_P2_OP_TRANSFER, parse128(sale->sellerUuid),
+                                     sale->priceMinor, "Commerce buy");
+            });
+        return charge.result(reply, outcome, "Commerce buy accepted");
     } catch (...) {
         return EC_INTERNAL_ERROR;
     }

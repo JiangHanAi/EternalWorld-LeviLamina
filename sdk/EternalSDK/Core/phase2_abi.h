@@ -21,6 +21,11 @@
 #define EC_PHASE2_API_V1_3_SIZE UINT32_C(296)
 #define EC_PHASE2_PRODUCTION_FEATURES UINT64_C(0)
 #define EC_PHASE2_OUTBOX_TOPIC "core.outbox.changed"
+/* Optional Commerce money transfer withholding. Both invocation authorization and
+ * mutation carry reserved[0]=positive tax, reserved[1]=this tag. minor_units is
+ * the gross debit. Zero both words for ordinary transfers. Older Core rejects
+ * nonzero reserved words; never fall back to an untaxed submission. */
+#define EC_P2_TRANSFER_WITHHOLD_V1 UINT64_C(0x4557544158000001)
 #define EC_PHASE2_MAX_NAME_UTF8_BYTES UINT32_C(128)
 #define EC_PHASE2_MAX_OUTBOX_PAGE UINT32_C(100)
 

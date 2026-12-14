@@ -52,14 +52,19 @@ struct Statement {
 };
 struct Transaction {
     sqlite3 *db;
-    bool active{true};
-    explicit Transaction(sqlite3 *d) : db(d) { execute(db, "BEGIN IMMEDIATE"); }
+    bool active;
+    // Operations inside settle() participate in its single write transaction.
+    explicit Transaction(sqlite3 *d) : db(d), active(sqlite3_get_autocommit(d) != 0) {
+        if (active)
+            execute(db, "BEGIN IMMEDIATE");
+    }
     ~Transaction() {
         if (active)
             sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
     }
     void commit() {
-        execute(db, "COMMIT");
+        if (active)
+            execute(db, "COMMIT");
         active = false;
     }
 };
@@ -114,7 +119,7 @@ std::int64_t computeTieredTax(std::int64_t taxableMinor, std::span<const TaxTier
             continue;
         }
         const auto bracket = std::min(remaining, upper - lower);
-        tax += bracket * tier.ratePermille / 1000;
+        tax += bracket / 1000 * tier.ratePermille + bracket % 1000 * tier.ratePermille / 1000;
         remaining -= bracket;
         lower = upper;
     }
@@ -123,7 +128,7 @@ std::int64_t computeTieredTax(std::int64_t taxableMinor, std::span<const TaxTier
 
 struct Commerce::Impl {
     sqlite3 *db{};
-    std::mutex mutex;
+    std::recursive_mutex mutex;
 
     explicit Impl(std::string path) {
         if (path.empty())
@@ -148,7 +153,10 @@ struct Commerce::Impl {
                 q.row();
                 version = static_cast<int>(q.integer(0));
             }
-            if (version > detail::schemaVersion)
+            constexpr std::array migrations{detail::schemaV1, detail::schemaV2, detail::schemaV3,
+                                            detail::schemaV4, detail::schemaV5, detail::schemaV6};
+            static_assert(migrations.size() == detail::schemaVersion);
+            if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
             if (version == 0) {
                 Statement q(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND "
@@ -158,27 +166,10 @@ struct Commerce::Impl {
                     throw std::runtime_error(
                         "Refusing unrecognized database; only Commerce schema may be migrated");
             } else {
-                Statement q(db, "SELECT checksum FROM schema_migration WHERE version=1");
-                if (!q.row() || q.string(0) != detail::sha256(detail::schemaV1))
-                    throw std::runtime_error("Commerce schema migration checksum mismatch");
-                if (version >= 2) {
-                    Statement v2(db, "SELECT checksum FROM schema_migration WHERE version=2");
-                    if (!v2.row() || v2.string(0) != detail::sha256(detail::schemaV2))
-                        throw std::runtime_error("Commerce schema migration checksum mismatch");
-                }
-                if (version >= 3) {
-                    Statement v3(db, "SELECT checksum FROM schema_migration WHERE version=3");
-                    if (!v3.row() || v3.string(0) != detail::sha256(detail::schemaV3))
-                        throw std::runtime_error("Commerce schema migration checksum mismatch");
-                }
-                if (version >= 4) {
-                    Statement v4(db, "SELECT checksum FROM schema_migration WHERE version=4");
-                    if (!v4.row() || v4.string(0) != detail::sha256(detail::schemaV4))
-                        throw std::runtime_error("Commerce schema migration checksum mismatch");
-                }
-                if (version >= 5) {
-                    Statement v5(db, "SELECT checksum FROM schema_migration WHERE version=5");
-                    if (!v5.row() || v5.string(0) != detail::sha256(detail::schemaV5))
+                for (int i = 0; i < version; ++i) {
+                    Statement q(db, "SELECT checksum FROM schema_migration WHERE version=?");
+                    q.number(1, i + 1);
+                    if (!q.row() || q.string(0) != detail::sha256(migrations[i]))
                         throw std::runtime_error("Commerce schema migration checksum mismatch");
                 }
                 verifyDatabase(db);
@@ -192,43 +183,15 @@ struct Commerce::Impl {
             if (version < detail::schemaVersion) {
                 execute(db, "PRAGMA foreign_keys=OFF");
                 Transaction tx(db);
-                if (version == 0) {
-                    execute(db, std::string(detail::schemaV1).c_str());
-                    Statement migration(
-                        db, "INSERT INTO schema_migration(version,checksum,appliedAt) "
-                            "VALUES(1,?,?)");
-                    migration.text(1, detail::sha256(detail::schemaV1));
-                    migration.number(2, now());
+                for (int i = version; i < detail::schemaVersion; ++i) {
+                    execute(db, migrations[i].data());
+                    Statement migration(db, "INSERT INTO schema_migration(version,checksum,appliedAt) "
+                                            "VALUES(?,?,?)");
+                    migration.number(1, i + 1);
+                    migration.text(2, detail::sha256(migrations[i]));
+                    migration.number(3, now());
                     migration.done();
                 }
-                execute(db, std::string(detail::schemaV2).c_str());
-                Statement migration2(
-                    db, "INSERT INTO schema_migration(version,checksum,appliedAt) "
-                        "VALUES(2,?,?)");
-                migration2.text(1, detail::sha256(detail::schemaV2));
-                migration2.number(2, now());
-                migration2.done();
-                execute(db, std::string(detail::schemaV3).c_str());
-                Statement migration3(
-                    db, "INSERT INTO schema_migration(version,checksum,appliedAt) "
-                        "VALUES(3,?,?)");
-                migration3.text(1, detail::sha256(detail::schemaV3));
-                migration3.number(2, now());
-                migration3.done();
-                execute(db, std::string(detail::schemaV4).c_str());
-                Statement migration4(
-                    db, "INSERT INTO schema_migration(version,checksum,appliedAt) "
-                        "VALUES(4,?,?)");
-                migration4.text(1, detail::sha256(detail::schemaV4));
-                migration4.number(2, now());
-                migration4.done();
-                execute(db, std::string(detail::schemaV5).c_str());
-                Statement migration5(
-                    db, "INSERT INTO schema_migration(version,checksum,appliedAt) "
-                        "VALUES(5,?,?)");
-                migration5.text(1, detail::sha256(detail::schemaV5));
-                migration5.number(2, now());
-                migration5.done();
                 tx.commit();
                 execute(db, "PRAGMA foreign_keys=ON");
                 verifyDatabase(db);
@@ -247,6 +210,58 @@ struct Commerce::Impl {
 
 Commerce::Commerce(std::string dbPath) : impl_(std::make_unique<Impl>(std::move(dbPath))) {}
 Commerce::~Commerce() = default;
+
+Status Commerce::settle(std::string_view actor, std::string_view requestId,
+                        std::string_view resource, std::string_view payload, std::int64_t nowMs,
+                        const std::function<Payment(std::int64_t)> &apply) {
+    std::lock_guard lock(impl_->mutex);
+    auto *db = impl_->db;
+    try {
+        if (!sqlite3_get_autocommit(db))
+            return Status::Busy;
+        const auto hash = detail::sha256(payload);
+        // Persist the key before Core can commit. Only the same request may resume an
+        // uncertain payment, using its original business day and expiry checks.
+        Statement add(db, "INSERT INTO settlements(actor,requestId,resource,payloadHash,createdAtMs) "
+                          "VALUES(?,?,?,?,?) ON CONFLICT(actor,requestId) DO NOTHING");
+        add.text(1, actor);
+        add.text(2, requestId);
+        add.text(3, resource);
+        add.text(4, hash);
+        add.number(5, nowMs);
+        add.done();
+        const bool retry = sqlite3_changes(db) == 0;
+        Transaction tx(db);
+        {
+            Statement prior(db, "SELECT resource,payloadHash,createdAtMs,committed FROM settlements "
+                                "WHERE actor=? AND requestId=?");
+            prior.text(1, actor);
+            prior.text(2, requestId);
+            if (!prior.row() || prior.string(0) != resource || prior.string(1) != hash)
+                return Status::Conflict;
+            if (prior.integer(3))
+                return Status::Ok;
+            nowMs = prior.integer(2);
+        }
+        execute(db, "SAVEPOINT business");
+        const auto payment = apply(nowMs);
+        if (payment == Payment::Unknown || (retry && payment == Payment::Rejected))
+            return Status::Busy;
+        if (payment == Payment::Rejected)
+            execute(db, "ROLLBACK TO business");
+        execute(db, "RELEASE business");
+        Statement finish(db, payment == Payment::Committed
+                                 ? "UPDATE settlements SET committed=1 WHERE actor=? AND requestId=?"
+                                 : "DELETE FROM settlements WHERE actor=? AND requestId=?");
+        finish.text(1, actor);
+        finish.text(2, requestId);
+        finish.done();
+        tx.commit();
+        return payment == Payment::Committed ? Status::Ok : Status::Conflict;
+    } catch (const SqlError &e) {
+        return sqlStatus(e);
+    }
+}
 
 GiftResult Commerce::createGift(std::string_view creatorUuid, std::int64_t shareMinor,
                                 std::int64_t recipients, std::int64_t nowMs) {

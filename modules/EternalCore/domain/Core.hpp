@@ -194,7 +194,7 @@ class Core {
     // Coin transfer works for registered offline targets. Reputation is not transferable.
     Result transfer(const Actor &caller, std::string_view targetUuid, std::int64_t amount,
                     std::string_view reason, std::string_view idempotencyKey,
-                    const DomainRequestMetadata &metadata = {});
+                    const DomainRequestMetadata &metadata = {}, std::int64_t taxMinor = 0);
     Result receipt(const Actor &actor, std::string_view idempotencyKey,
                    const DomainRequestMetadata &metadata = {}) const;
     Result receiptById(const Actor &actor, std::string_view transactionId,

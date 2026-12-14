@@ -130,6 +130,35 @@ template<class F> void test(const char* name,F run,unsigned& groups){run();++gro
 }
 
 int main(){try{unsigned groups=0;
+    test("withholding requires a matching grant and valid transfer scope",[]{
+        Fixture f;
+        auto binding=f.bind();
+        f.publicFeatures();
+        auto out=dto<EcPhase2Submission>();
+        auto request=f.mutation(binding.caller_context,f.ownerJoin.player_id,f.owner,
+                                EC_P2_OP_TRANSFER,100,{21,22},EC_P2_ASSET_MONEY,f.aliceJoin.player_id);
+        request.reserved[0]=2;
+        require(binding.scoped_api->submit_mutation(&request,&out)==EC_INVALID_ARGUMENT,"Untagged tax");
+        request.reserved[1]=EC_P2_TRANSFER_WITHHOLD_V1;
+        request.reserved[0]=100;
+        require(binding.scoped_api->submit_mutation(&request,&out)==EC_INVALID_ARGUMENT,"Empty credit");
+        request.reserved[0]=2;
+        require(binding.scoped_api->submit_mutation(&request,&out)==EC_DENIED,"Tax added after grant");
+        RouteHarness h(f);
+        h.action=[&](RouteHarness& route){
+            auto auth=dto<EcPhase2InvocationAuthorization>();
+            auth.invocation=route.last.invocation;
+            auth.target=route.last.subject;
+            auth.recipient=f.aliceJoin.player_id;
+            auth.operation=EC_P2_OP_TRANSFER;
+            auth.asset=EC_P2_ASSET_MONEY;
+            auth.minor_units=100;
+            auth.reserved[0]=2;
+            auth.reserved[1]=EC_P2_TRANSFER_WITHHOLD_V1;
+            return route.client.authorize(auth,route.grant);
+        };
+        require(h.invoke().status==EC_DENIED,"Foreign module requested withholding");
+    },groups);
     test("health-only boot and console isolation",[]{Fixture f(false);require(Json::parse(f.send("status",nullptr).text).at("healthOnly")==true,"Health-only");auto output=dto<EcNativeJoinResult>();require(f.api()->authenticated_player(f.api()->bridge_nonce,&f.owner,&output)==EC_UNSUPPORTED,"No identity bootstrap without config");require(f.send("asset self money 100 key reason",nullptr).status==EC_UNSUPPORTED,"No console assets");},groups);
     test("configuration fails closed",[]{Fixture f(true,true,false);std::ofstream(f.root/"config"/"core.json")<<"{\"ownerXuid\":\"1000\",\"validatedAssets\":true}";require(f.runtime->load(),"Validation artifact accepts its explicit configuration");Fixture duplicate(true,true,false);std::ofstream(duplicate.root/"config"/"core.json")<<"{\"ownerXuid\":\"1000\",\"ownerXuid\":\"1001\"}";require(!duplicate.runtime->load(),"Duplicate config field");},groups);
     test("strict trusted identity and spoofed bridge",[]{Fixture f;auto out=dto<EcNativeJoinResult>();require(f.api()->authenticated_player({1,2},&f.owner,&out)==EC_DENIED,"Bridge nonce spoof");auto bad=f.alice;bad.is_fully_authenticated=0;require(f.api()->authenticated_player(f.api()->bridge_nonce,&bad,&out)==EC_DENIED,"Unauthenticated");bad=f.alice;bad.is_simulated=1;require(f.api()->authenticated_player(f.api()->bridge_nonce,&bad,&out)==EC_DENIED,"Simulated");bad=f.alice;bad.client_uuid=f.bob.client_uuid;require(f.api()->authenticated_player(f.api()->bridge_nonce,&bad,&out)==EC_DENIED,"UUID mismatch");require(f.send("identity self",&f.alice).status==EC_OK,"Registered player");},groups);

@@ -241,6 +241,28 @@ int main(int argc, char **argv) {
             require(db.query("SELECT count(*) FROM entries") == "3", "Duplicate ledger entry");
             require(db.query("SELECT count(*) FROM audit") == "2", "Duplicate committed audit");
         });
+        test("withholding is atomic, covered by the receipt and bound to the transfer key", [&] {
+            Core core((root / "withholding.sqlite").string(), ownerXuid);
+            auto owner = actor(core, ownerIdentity), alice = actor(core, aliceIdentity),
+                 bob = actor(core, bobIdentity);
+            equal(core.ownerGrant(owner, alice.uuid(), Asset::Coin, 1000, "grant", "seed").status,
+                  Status::Ok);
+            auto send = [&](std::int64_t gross, std::int64_t tax, std::string_view key) {
+                return core.transfer(alice, bob.uuid(), gross, "transfer", key, {}, tax);
+            };
+            equal(send(1000, -1, "negative").status, Status::Invalid);
+            equal(send(1000, 1000, "empty").status, Status::Invalid);
+            equal(send(1001, 20, "short").status, Status::InsufficientFunds);
+            require(cash(core, alice) == 1000 && cash(core, bob) == 0, "Partial transfer");
+            const auto result = send(1000, 20, "taxed");
+            equal(result.status, Status::Ok);
+            require(result.receipt.find("\"taxMinor\":20") != std::string::npos &&
+                    result.receipt.find("\"netMinor\":980") != std::string::npos,
+                    "Missing withholding breakdown");
+            require(send(1000, 20, "taxed").replayed, "Missing replay");
+            equal(send(1000, 21, "taxed").status, Status::Conflict);
+            require(cash(core, alice) == 0 && cash(core, bob) == 980, "Wrong transfer balances");
+        });
         test("trusted actors independently use the same key and replay only their own receipt",
              [&] {
                  const auto file = root / "actor-scopes.sqlite";

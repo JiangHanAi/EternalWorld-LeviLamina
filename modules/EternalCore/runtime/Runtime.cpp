@@ -60,9 +60,16 @@ std::string operationName(std::uint32_t op){switch(op){case EC_P2_OP_ASSET_ADD:r
 }
 
 struct Runtime::Impl {
+    template<class T> static bool validWithholding(const T& request) {
+        const auto tax = request.reserved[0];
+        if (!tax) return request.reserved[1] == 0;
+        return request.reserved[1] == EC_P2_TRANSFER_WITHHOLD_V1 &&
+               request.operation == EC_P2_OP_TRANSFER && request.asset == EC_P2_ASSET_MONEY &&
+               request.minor_units > 0 && tax < static_cast<uint64_t>(request.minor_units);
+    }
     struct Session{Actor actor;std::uint64_t generation;bool online;};
     struct Binding{EternalCorePhase2Api table{};std::string module;std::uint64_t caps{},permissions{},generation{},period{60000},window{},issuedAt{};std::int64_t moneyLimit{},repLimit{},moneyBudget{},repBudget{},moneySpent{},repSpent{};bool active{true};};
-    struct Capability{EcCapability token;std::string binding,actorUuid,target,recipient;std::uint64_t identityRevision{},roleRevision{},session{},issuedAt{},expires{};std::uint32_t operation{},asset{};std::int64_t amount{};std::uint64_t roleMask{},expectedRevision{};bool developmentOnly{};};
+    struct Capability{EcCapability token;std::string binding,actorUuid,target,recipient;std::uint64_t identityRevision{},roleRevision{},session{},issuedAt{},expires{};std::uint32_t operation{},asset{};std::int64_t amount{};std::uint64_t roleMask{},expectedRevision{};bool developmentOnly{};std::uint64_t taxMinor{};};
     struct Route{std::string binding,name;std::uint64_t operations{};EcPhase2CommandCallback callback{};void* user{};unsigned active{};};
     struct Invocation{std::string binding,actorUuid;std::uint64_t identityRevision{},roleRevision{},session{},generation{},issuedAt{},expires{},operations{};bool developmentOnly{};std::string requestId;};
     struct Consumer{EcConsumerHandle handle;std::string binding,localKey,persistentName;};
@@ -185,14 +192,18 @@ struct Runtime::Impl {
         if(op==EC_P2_OP_ASSET_ADD||op==EC_P2_OP_ASSET_DEDUCT||op==EC_P2_OP_TRANSFER){auto limit=which==EC_P2_ASSET_REPUTATION?binding->repLimit:binding->moneyLimit;if(amount<=0||amount>limit)return EC_BUDGET_EXCEEDED;}
         return EC_OK;
     }
-    Json canonical(const EcPhase2MutationRequest& request,std::string_view reason){return Json{{"asset",request.asset},{"expectedRevision",request.meta.expected_revision},{"minorUnits",request.minor_units},{"operation",request.operation},{"reason",reason},{"recipient",id(request.recipient)},{"roleMask",request.role_mask},{"target",id(request.target)}};}
+    Json canonical(const EcPhase2MutationRequest& request,std::string_view reason){
+        Json payload{{"asset",request.asset},{"expectedRevision",request.meta.expected_revision},{"minorUnits",request.minor_units},{"operation",request.operation},{"reason",reason},{"recipient",id(request.recipient)},{"roleMask",request.role_mask},{"target",id(request.target)}};
+        if(request.reserved[0])payload["taxMinor"]=request.reserved[0];
+        return payload;
+    }
     DomainRequestMetadata metadata(const EcPhase2MutationRequest& request,const Capability& cap,const Binding& b,std::string_view reason){return {b.module,operationName(request.operation),id(request.meta.request_id),cap.roleRevision,canonical(request,reason).dump()};}
     void audit(EcStatus result,const Session* actor,std::string_view module,std::string_view action,std::string_view target){if(core)core->auditDenied({actor?std::optional<std::string>{actor->actor.uuid()}:std::nullopt,std::string(module),std::string(action),std::string(target),"Runtime authorization rejected",{}, {},denialStatus(result),actor?core->permissionRevision(actor->actor.uuid()).value_or(0):0});}
     Result mutate(const EcPhase2MutationRequest& request,bool trustedDevelopment,EcStatus& code){
         Result failed{Status::Invalid,{},false,{}};code=EC_INVALID_ARGUMENT;auto reason=text(request.reason,256);
         bool roleChange=request.operation==EC_P2_OP_ROLE_GRANT||request.operation==EC_P2_OP_ROLE_REVOKE;
         bool moneyChange=request.operation==EC_P2_OP_ASSET_ADD||request.operation==EC_P2_OP_ASSET_DEDUCT||request.operation==EC_P2_OP_TRANSFER;
-        if(request.reserved[0]||request.reserved[1]||!reason||zero(request.meta.request_id)||zero(request.meta.idempotency_key)||(!roleChange&&!moneyChange))return failed;
+        if(!validWithholding(request)||!reason||zero(request.meta.request_id)||zero(request.meta.idempotency_key)||(!roleChange&&!moneyChange))return failed;
         if(roleChange&&(request.asset||request.minor_units||!zero(request.recipient)||!std::has_single_bit(request.role_mask)||(request.role_mask&~EC_P2_ROLE_ALL)))return failed;
         if(moneyChange&&((request.asset!=EC_P2_ASSET_MONEY&&request.asset!=EC_P2_ASSET_REPUTATION)||request.role_mask||request.minor_units<=0||(request.operation!=EC_P2_OP_TRANSFER&&!zero(request.recipient))||(request.operation==EC_P2_OP_TRANSFER&&(request.asset!=EC_P2_ASSET_MONEY||zero(request.recipient)))))return failed;
         auto target=core->player(playerKey(request.target));auto recipient=zero(request.recipient)?PlayerResult{}:core->player(playerKey(request.recipient));
@@ -208,6 +219,7 @@ struct Runtime::Impl {
             audit(rejected,session,b?b->module:"unknown",operationName(request.operation),target.player->uuid);return Result{denialStatus(rejected),{},false,{}};
         };
         if(code!=EC_OK)return saveRejected(code);
+        if(cap->taxMinor!=request.reserved[0]){code=EC_DENIED;return saveRejected(code);}
         auto feature=roleChange?EC_P2_FEATURE_ROLES:EC_P2_FEATURE_ASSET_MUTATION;
         if(!(productionFeatures()&feature)&&!(developmentAvailable()&&(trustedDevelopment||cap->developmentOnly))){code=EC_UNSUPPORTED;return saveRejected(code);}
         if(roleChange&&(request.role_mask&~EC_P2_ROLE_MUTABLE_ALL)){code=EC_DENIED;return saveRejected(code);}
@@ -221,7 +233,7 @@ struct Runtime::Impl {
         }
         Result result;
         if(roleChange)result=core->setRole(session->actor,target.player->uuid,static_cast<Role>(std::countr_zero(request.role_mask)),request.operation==EC_P2_OP_ROLE_GRANT,*reason,id(request.meta.idempotency_key),meta);
-        else if(request.operation==EC_P2_OP_TRANSFER)result=core->transfer(session->actor,recipient.player->uuid,request.minor_units,*reason,id(request.meta.idempotency_key),meta);
+        else if(request.operation==EC_P2_OP_TRANSFER)result=core->transfer(session->actor,recipient.player->uuid,request.minor_units,*reason,id(request.meta.idempotency_key),meta,static_cast<std::int64_t>(cap->taxMinor));
         else result=core->adjustAsset(session->actor,target.player->uuid,asset(request.asset),request.operation==EC_P2_OP_ASSET_DEDUCT?-request.minor_units:request.minor_units,*reason,id(request.meta.idempotency_key),meta);
         code=status(result.status);if(result.status==Status::Conflict)result=core->recordRejectedRequest(session->actor,target.player->uuid,operationName(request.operation),meta.canonicalRequestPayload,*reason,id(request.meta.idempotency_key),Status::Conflict,meta);
         if(result.status==Status::Ok&&!result.replayed&&moneyChange){auto& spent=request.asset==EC_P2_ASSET_REPUTATION?b->repSpent:b->moneySpent;spent+=request.minor_units;}
@@ -323,9 +335,10 @@ struct Runtime::Impl {
     static EcStatus EC_CALL authorizeInvocation(const EcPhase2InvocationAuthorization* request,EcPhase2InvocationGrant* out)noexcept{return call([&](Impl& self)->EcStatus{
         auto run=[&]()->EcStatus{
         auto code=self.gate();if(code!=EC_OK)return code;if(!self.core)return EC_UNSUPPORTED;
-        if(!valid(request)||!valid(out)||request->reserved[0]||request->reserved[1]||!permissionBit(request->operation))return EC_INVALID_ARGUMENT;
+        if(!valid(request)||!valid(out)||!validWithholding(*request)||!permissionBit(request->operation))return EC_INVALID_ARGUMENT;
         auto inv=self.invocations.find(id(request->invocation));if(inv==self.invocations.end())return EC_REVOKED;
         auto b=self.bindings.find(id(request->caller_context));if(b==self.bindings.end()||!b->second->active||inv->second.binding!=b->first)return EC_DENIED;
+        if(request->reserved[0]&&b->second->module!="commerce")return EC_DENIED;
         auto& ticket=inv->second;if(ticket.expires<=self.now())return EC_EXPIRED;
         auto s=self.sessions.find(ticket.actorUuid);if(s==self.sessions.end()||!s->second.online||s->second.generation!=ticket.session)return EC_REVOKED;
         auto actor=self.core->player(s->second.actor.playerId());if(!actor.player||actor.player->identityVersion!=ticket.identityRevision||actor.player->permissionRevision!=ticket.roleRevision||b->second->generation!=ticket.generation)return EC_REVOKED;
@@ -345,6 +358,7 @@ struct Runtime::Impl {
         auto recipient=zero(request->recipient)?PlayerResult{}:self.core->player(playerKey(request->recipient));if(!zero(request->recipient)&&!recipient.player)return EC_NOT_FOUND;
         auto key=self.issue(s->second,b->first,op,request->asset,target.player->uuid,recipient.player?recipient.player->uuid:"",request->minor_units,request->role_mask);
         auto& grant=self.capabilities.at(key);grant.expectedRevision=request->expected_revision;grant.developmentOnly=ticket.developmentOnly&&self.developmentAvailable();
+        grant.taxMinor=request->reserved[0];
         EcPhase2RequestMeta meta{sizeof(meta),1,b->second->table.caller_context,grant.token,{},{},request->expected_revision,0};Capability* cap=nullptr;Binding* approved=nullptr;Session* subject=nullptr;
         code=self.authorize(meta,sizeof(meta),op,request->asset,target.player->uuid,recipient.player?recipient.player->uuid:"",request->minor_units,request->role_mask,cap,approved,subject);
         if(code!=EC_OK){self.capabilities.erase(key);return code;}

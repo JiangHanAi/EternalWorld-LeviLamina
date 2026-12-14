@@ -1093,15 +1093,18 @@ Result Core::adjustAsset(const Actor &actor, std::string_view target, Asset asse
 }
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,
                       std::string_view reason, std::string_view key,
-                      const DomainRequestMetadata &metadata) {
+                      const DomainRequestMetadata &metadata, std::int64_t taxMinor) {
     const auto target = uuid(targetValue);
-    if (!target || value <= 0 || *target == actor.uuid() || !reasonValid(reason) ||
+    if (!target || value <= 0 || taxMinor < 0 || taxMinor >= value ||
+        *target == actor.uuid() || !reasonValid(reason) ||
         !textValid(key, 160) || !metadataValid(metadata))
         return {Status::Invalid, {}, false, "Invalid transfer request"};
-    const auto payload =
-        requestPayload(fields({"transfer", executorScope, actor.uuid(), actor.xuid(), *target,
-                               "coin", std::to_string(value), reason}),
-                       metadata);
+    const auto net = value - taxMinor;
+    auto legacy = fields({"transfer", executorScope, actor.uuid(), actor.xuid(), *target,
+                          "coin", std::to_string(value), reason});
+    if (taxMinor)
+        legacy += fields({"taxMinor", std::to_string(taxMinor)});
+    const auto payload = requestPayload(std::move(legacy), metadata);
     const auto hash = detail::sha256(payload);
     std::lock_guard lock(impl_->mutex);
     try {
@@ -1133,23 +1136,25 @@ Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int
             return deny(Status::Overflow);
         if (before < value)
             return deny(Status::InsufficientFunds);
-        if (value > std::numeric_limits<std::int64_t>::max() - targetBefore)
+        if (net > std::numeric_limits<std::int64_t>::max() - targetBefore)
             return deny(Status::Overflow);
-        const auto after = before - value, targetAfter = targetBefore + value, time = now();
+        const auto after = before - value, targetAfter = targetBefore + net, time = now();
         const auto id = randomId(impl_->db);
         impl_->record(id, key, hash, payload, "transfer", actor, reason, time, metadata, *target);
         writeBalance(impl_->db, actor.uuid(), Asset::Coin, after);
         impl_->entry(id, actor.uuid(), Asset::Coin, -value, after, time);
         impl_->inject(FaultPoint::AfterDebit);
         writeBalance(impl_->db, *target, Asset::Coin, targetAfter);
-        impl_->entry(id, *target, Asset::Coin, value, targetAfter, time);
+        impl_->entry(id, *target, Asset::Coin, net, targetAfter, time);
         return impl_->complete(
             tx, id, hash,
             "{\"transactionId\":" + quote(id) + ",\"idempotencyKey\":" + quote(key) +
                 ",\"requestHash\":" + quote(hash) +
                 ",\"operation\":\"transfer\",\"status\":\"committed\",\"sourceUuid\":" +
                 quote(actor.uuid()) + ",\"targetUuid\":" + quote(*target) + ",\"amount\":" +
-                std::to_string(value) + ",\"sourceBalance\":" + std::to_string(after) +
+                std::to_string(value) + (taxMinor ? ",\"taxMinor\":" + std::to_string(taxMinor) +
+                                                       ",\"netMinor\":" + std::to_string(net) : "") +
+                ",\"sourceBalance\":" + std::to_string(after) +
                 ",\"targetBalance\":" + std::to_string(targetAfter) + "}",
             time, Status::Ok, metadata);
     } catch (const SqlError &e) {

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <sqlite3.h>
 #include <stdexcept>
 #include <thread>
 
@@ -76,6 +77,52 @@ int main() {
         const auto sql5 = fs::path(__FILE__).parent_path().parent_path().parent_path() /
                           "migrations/EternalCommerce/005_delivery.sql";
         require(read(sql5) == detail::schemaV5, "SQL and compiled schema v5 differ");
+        require(read(sql5.parent_path() / "006_settlements.sql") == detail::schemaV6,
+                "SQL and compiled schema v6 differ");
+    });
+
+    test("upgrade a populated v5 database without replaying prior migrations", [&] {
+        const auto file = (root / "upgrade.sqlite").string();
+        {
+            Commerce commerce(file);
+            equal(commerce.createGift("seller", 1000, 3, 100).status, Status::Ok);
+        }
+        sqlite3 *db{};
+        require(sqlite3_open(file.c_str(), &db) == SQLITE_OK, "Open upgrade fixture");
+        const auto code = sqlite3_exec(db, "DROP TABLE settlements;"
+                                           "DELETE FROM schema_migration WHERE version=6;"
+                                           "PRAGMA user_version=5", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        require(code == SQLITE_OK, "Prepare v5 fixture");
+        Commerce upgraded(file);
+        equal(upgraded.gift(1).status, Status::Ok);
+        equal(upgraded.settle("seller", "key", "gift", "order", 100,
+                              [](auto) { return Payment::Committed; }), Status::Ok);
+    });
+
+    test("unknown purchase blocks other buyers and only the original key can resume", [&] {
+        const auto file = (root / "pending-sale.sqlite").string();
+        {
+            Commerce commerce(file);
+            equal(commerce.listConsignment("seller", "diamond", "{}", "diamond", 5000, 100).status,
+                  Status::Ok);
+            equal(commerce.settle("buyer", "key", "buy:1", "1", 200, [&](auto time) {
+                equal(commerce.buyConsignment(1, "buyer", time), Status::Ok);
+                return Payment::Unknown;
+            }), Status::Busy);
+            require(commerce.consignment(1).consignment->status == "listed", "Unconfirmed sale");
+        }
+        Commerce commerce(file);
+        const auto unexpected = [](auto) -> Payment { throw std::runtime_error("Duplicate charge"); };
+        equal(commerce.settle("other", "another", "buy:1", "1", 300, unexpected), Status::Conflict);
+        equal(commerce.settle("buyer", "key", "buy:1", "2", 300, unexpected), Status::Conflict);
+        equal(commerce.settle("buyer", "key", "buy:1", "1", 300, [&](auto time) {
+            require(time == 200, "Original request time lost");
+            equal(commerce.buyConsignment(1, "buyer", time), Status::Ok);
+            return Payment::Committed;
+        }), Status::Ok);
+        equal(commerce.settle("buyer", "key", "buy:1", "1", 400, unexpected), Status::Ok);
+        require(commerce.consignment(1).consignment->status == "sold", "Missing committed sale");
     });
 
     test("gift validation and 2% fee", [&] {

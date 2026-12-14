@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 5;
+inline constexpr int schemaVersion = 6;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -30,5 +30,10 @@ inline constexpr std::string_view schemaV5 = R"SQL(
 CREATE TABLE delivery_requests(id INTEGER PRIMARY KEY,playerUuid TEXT NOT NULL,item TEXT NOT NULL,nbt TEXT NOT NULL,source TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivering','delivered','reconciling')),attemptCount INTEGER NOT NULL DEFAULT 0 CHECK(attemptCount>=0),createdAtMs INTEGER NOT NULL,updatedAtMs INTEGER NOT NULL,lastError TEXT NOT NULL DEFAULT '') STRICT;
 CREATE INDEX delivery_pending ON delivery_requests(status,updatedAtMs);
 PRAGMA user_version=5;
+)SQL";
+inline constexpr std::string_view schemaV6 = R"SQL(
+CREATE TABLE settlements(actor TEXT NOT NULL,requestId TEXT NOT NULL,resource TEXT NOT NULL,payloadHash TEXT NOT NULL,createdAtMs INTEGER NOT NULL,committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0,1)),PRIMARY KEY(actor,requestId)) STRICT;
+CREATE UNIQUE INDEX settlement_pending ON settlements(resource) WHERE committed=0;
+PRAGMA user_version=6;
 )SQL";
 } // namespace eternal::commerce::detail
