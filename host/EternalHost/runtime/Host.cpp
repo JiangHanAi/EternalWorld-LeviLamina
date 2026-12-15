@@ -219,7 +219,8 @@ struct Host::Impl {
         if(service==services.end() || service->second.owner->report.id!=EM_CORE_MODULE_ID ||
            provider.api_major!=EC_PHASE2_API_MAJOR || provider.api_minor<1 ||
            provider.api_minor<request->minimum_minor)return EM_ABI_MISMATCH;
-        const auto minimumSize=request->minimum_minor>=3?EC_PHASE2_API_V1_3_SIZE:
+        const auto minimumSize=request->minimum_minor>=4?EC_PHASE2_API_V1_4_SIZE:
+            request->minimum_minor>=3?EC_PHASE2_API_V1_3_SIZE:
             request->minimum_minor>=2?EC_PHASE2_API_V1_2_SIZE:EC_PHASE2_API_V1_1_SIZE;
         const auto requested=request->required_capabilities&declared->caps;
         if(n.binding && n.binding->provider_generation==provider.generation &&
@@ -261,6 +262,8 @@ struct Host::Impl {
                 api->register_command_route && api->unregister_command_route && api->authorize_invocation;
             if(good && api->api_minor>=3)good=api->struct_size>=EC_PHASE2_API_V1_3_SIZE &&
                 api->register_consumer && api->query_consumer && api->ack_consumer_event && api->retry_consumer_event;
+            if(good && api->api_minor>=4)good=api->struct_size>=EC_PHASE2_API_V1_4_SIZE &&
+                api->read_coin_leaders && api->read_coin_ledger;
             if(!good) {
                 if(nonzero(result.caller_context) && result.caller_generation) {
                     constexpr char reason[]="Host refused malformed scoped API";
@@ -279,6 +282,7 @@ struct Host::Impl {
            !api->unregister_command_route || !api->authorize_invocation))return EM_ABI_MISMATCH;
         if(request->minimum_minor>=3 && (!api->register_consumer || !api->query_consumer ||
            !api->ack_consumer_event || !api->retry_consumer_event))return EM_ABI_MISMATCH;
+        if(request->minimum_minor>=4 && (!api->read_coin_leaders || !api->read_coin_ledger))return EM_ABI_MISMATCH;
         *out={sizeof(*out),EM_STRUCT_VERSION,cached.result.scoped_api,cached.result.table_size,
               api->api_major,api->api_minor,0,cached.capabilities,provider.generation};
         return EM_OK;

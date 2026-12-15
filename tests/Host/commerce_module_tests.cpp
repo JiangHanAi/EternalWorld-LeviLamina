@@ -9,8 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <sqlite3.h>
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include <vector>
 
 // REAL_DLL: actual validation Core and Commerce DLLs + actual Host; identities are SYNTHETIC.
 namespace {
@@ -48,7 +47,7 @@ struct Running {
     uint64_t serial{};
     EcNativePlayerIdentity owner{};
     EcNativePlayerIdentity recipient{};
-    EcPlayerId recipientId{};
+    EcPlayerId ownerId{}, recipientId{};
 
     EcNativePlayerIdentity identity(unsigned char marker, uint64_t xuid, const char *name) {
         EcNativePlayerIdentity value{};
@@ -120,7 +119,7 @@ struct Running {
         native = static_cast<const EcNativeIngressApi *>(reference.table);
         owner = identity(0xaa, 1000, "SyntheticOwner");
         recipient = identity(0xbb, 1001, "SyntheticRecipient");
-        (void)authenticate(owner);
+        ownerId = authenticate(owner).player_id;
         recipientId = authenticate(recipient).player_id;
     }
     ~Running() {
@@ -162,6 +161,74 @@ std::int64_t scalar(const std::filesystem::path &path, const char *sql) {
     require(good, std::string("Query failed: ") + sql);
     return result;
 }
+void marketQuoteTests(const std::filesystem::path &core, const std::filesystem::path &commerce) {
+    Scratch scratch;
+    prepare(scratch.path, core, commerce);
+    const auto directory = scratch.path / "data/commerce";
+    std::filesystem::create_directories(directory);
+    {
+        std::ofstream config(directory / "market-prices.txt");
+        config << "minecraft:bread 120 100 0\n";
+        require(static_cast<bool>(config), "Synthetic market data could not be written");
+    }
+    Running run(scratch.path);
+    const auto accounts = scratch.path / "data/core/core.sqlite3";
+    const auto before = scalar(accounts, "SELECT coalesce(sum(balance),0) FROM accounts");
+    const auto transferPreview = run.command(run.recipient, "invoke commerce transfer-quote 110000");
+    require(transferPreview.find("手续费 500") != std::string::npos &&
+            transferPreview.find("到账 109500") != std::string::npos,
+            "Transfer preview did not include the verified fee and net");
+    const auto catalog = run.command(run.recipient, "invoke commerce market");
+    require(catalog.find("minecraft:bread 120") != std::string::npos &&
+            catalog.find("minecraft:iron_ingot") == std::string::npos,
+            "Only audited catalog items should appear");
+    const auto quote = run.command(run.recipient, "invoke commerce market minecraft:bread 8");
+    require(quote.find("960") != std::string::npos && quote.find("未扣款") != std::string::npos,
+            "Quotation mismatch or incomplete read-only status");
+    run.command(run.recipient,"invoke commerce market minecraft:bread 65",false);
+    run.command(run.recipient,"invoke commerce market minecraft:diamond 1",false);
+    require(scalar(accounts, "SELECT coalesce(sum(balance),0) FROM accounts") == before,
+            "A quotation modified a Core balance");
+    const auto db = scratch.path / "data/commerce/commerce.sqlite3";
+    require(scalar(db,"SELECT count(*) FROM transfers") == 0 &&
+            scalar(db,"SELECT count(*) FROM transfer_allowance") == 0,
+            "Transfer preview modified tax quota or created a payment");
+    require(scalar(db, "SELECT count(*) FROM delivery_requests") == 0,
+            "A quotation created an item delivery");
+    pass("REAL_DLL Market and transfer previews do not debit, consume quota or create deliveries");
+}
+// Synthetic test database only. This simulates the trusted inventory adapter;
+// no player command can manufacture a custody receipt in the shipping module.
+void writeCommerceFixture(const std::filesystem::path &path, const std::string &sql) {
+    const auto filename = path.u8string();
+    sqlite3 *database{};
+    require(sqlite3_open_v2(reinterpret_cast<const char *>(filename.c_str()), &database,
+                            SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+            "Could not open synthetic Commerce fixture");
+    const auto result = sqlite3_exec(database, sql.c_str(), nullptr, nullptr, nullptr);
+    sqlite3_close(database);
+    require(result == SQLITE_OK, "Could not prepare synthetic Commerce fixture");
+}
+std::string custodyListing(Running &run, const std::filesystem::path &db) {
+    run.command(run.owner, "invoke commerce list diamond 5000", false);
+    writeCommerceFixture(db,
+        "INSERT INTO consignment_custody(reference,sellerUuid,item,nbt,displayName,receivedAtMs) "
+        "VALUES('gem-1','" + hex128(run.ownerId) + "','minecraft:diamond','{tag:2}','钻石',1)");
+    run.command(run.recipient, "invoke commerce list gem-1 5000", false);
+    const EcId128 request{111, 911};
+    const auto listing = run.command(run.owner, "invoke commerce list gem-1 5000", true, request);
+    require(run.command(run.owner, "invoke commerce list gem-1 5000", true, request) == listing,
+            "Custody replay produced a new listing");
+    run.command(run.owner, "invoke commerce list gem-1 5001", false, request);
+    const auto shelf = run.command(run.recipient, "invoke commerce stalls search 钻");
+    require(shelf.find("钻石") != std::string::npos &&
+            shelf.find("gem-1") == std::string::npos && shelf.find("{tag:2}") == std::string::npos,
+            "Public shelf must show the item but never its custody reference or NBT");
+    const auto privateShelf = run.command(run.recipient, "invoke commerce stalls mine");
+    require(privateShelf.find("钻石") == std::string::npos,
+            "Buyer received another seller's private listing history");
+    return listing;
+}
 void settlementTests(const std::filesystem::path &core, const std::filesystem::path &commerce) {
     Scratch scratch;
     prepare(scratch.path, core, commerce);
@@ -169,7 +236,7 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
     const auto db = scratch.path / "data/commerce/commerce.sqlite3";
     const auto accounts = scratch.path / "data/core/core.sqlite3";
     const auto transfer = "invoke commerce transfer " + hex128(run.recipientId) + " 100000";
-    const auto buy = "invoke commerce buy " + run.command(run.owner, "invoke commerce list diamond 5000");
+    const auto buy = "invoke commerce buy " + custodyListing(run, db);
     run.command(run.recipient, buy, false);
     const bool listed = scalar(db, "SELECT count(*) FROM consignments WHERE status='listed'") == 1 &&
                         scalar(db, "SELECT count(*) FROM delivery_requests") == 0;
@@ -188,6 +255,19 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
                        scalar(accounts, "SELECT max(balance) FROM accounts WHERE asset='coin'") == 198000 &&
                        scalar(db, "SELECT count(*) FROM transfers") == 2 &&
                        scalar(db, "SELECT sum(taxMinor) FROM transfers") == 2000;
+    const auto leaders=run.command(run.recipient,"invoke commerce rich-list");
+    require(leaders.find("1. SyntheticRecipient")!=std::string::npos &&
+            leaders.find("2. SyntheticOwner")!=std::string::npos &&
+            leaders.find("1980")==std::string::npos && leaders.find(hex128(run.recipientId))==std::string::npos,
+            "Public names only, ordered by coin");
+    const auto entries=run.command(run.recipient,"invoke commerce ledger");
+    require(entries.find("+980.00")<entries.find("+1000.00") &&
+            entries.find("+1000.00")!=std::string::npos && entries.find("1980.00")!=std::string::npos &&
+            entries.find("SyntheticOwner")==std::string::npos && entries.find("settlement-seed")==std::string::npos,
+            "Personal ledger must contain only recipient credits in reverse order");
+    run.command(run.owner,"invoke commerce ledger "+hex128(run.recipientId),false);
+    run.command(run.owner,"invoke commerce rich-list 100",false);
+    pass("REAL_DLL Public name ranking and owner-isolated private coin entries");
     std::cout << "Settlement checks: listed=" << listed << " giftClosed=" << closed
               << " allowanceIntact=" << exempt << " firstFree=" << firstFree << " taxed=" << taxed << '\n';
     require(listed, "Unpaid consignment sold or delivery created");
@@ -199,7 +279,7 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
     run.command(run.recipient, buy);
     run.command(run.recipient, buy, false);
     require(scalar(db, "SELECT count(*) FROM consignments WHERE status='sold'") == 1 &&
-            scalar(db, "SELECT count(*) FROM delivery_requests WHERE source='consignment'") == 1 &&
+            scalar(db, "SELECT count(*) FROM delivery_requests WHERE source='consignment:1' AND nbt='{tag:2}'") == 1 &&
             scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 4750,
             "Funded retry did not settle exactly once");
     pass("REAL_DLL Failed purchase remains listed and can be bought once after funding");
@@ -210,6 +290,25 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
             scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 1690,
             "Gift must open once after payment including fee");
     pass("REAL_DLL Failed gift stays closed; paid gift replay does not duplicate");
+    const auto ticketText = run.command(run.recipient, "invoke commerce gift-claim 1");
+    const auto ticket = std::to_string(scalar(db, "SELECT id FROM gift_receipts WHERE kind='claim'"));
+    require(ticketText.ends_with("Ticket " + ticket), "Missing gift reservation ticket");
+    run.command(run.recipient, "invoke commerce gift-claim 1", false);
+    run.command(run.owner, "invoke commerce gift-settle 1 refund", false);
+    const auto credit = "invoke commerce gift-settle 1 " + ticket;
+    run.command(run.recipient, credit, false);
+    require(run.command(run.owner, "invoke commerce gift-settle").ends_with(credit),
+            "Gift queue lost reservation");
+    const auto prior = scalar(accounts, "SELECT sum(balance) FROM accounts WHERE asset='coin'");
+    const EcId128 payout{104, 904};
+    run.command(run.owner, credit, true, payout);
+    run.command(run.owner, credit, true, payout);
+    run.command(run.owner, credit, false);
+    require(scalar(accounts, "SELECT sum(balance) FROM accounts WHERE asset='coin'") == prior + 1000 &&
+            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 1690 &&
+            scalar(db, "SELECT count(*) FROM gift_receipts WHERE kind='pay'") == 1,
+            "Wrong gift beneficiary or duplicate credit");
+    pass("REAL_DLL Gift ticket requires Owner and credits claimant exactly once");
     auto quote=run.command(run.recipient,"invoke commerce acquire minecraft:iron_ingot 8");
     const auto sep=quote.find(' ');
     require(sep!=std::string::npos && quote.substr(sep+1)=="3500 open","Wrong server quote");
@@ -233,6 +332,7 @@ int main(int argc, char **argv) {
         require(argc == 4,
                 "Usage: CommerceModuleTests <Eternal root> <Validation Core DLL> <Commerce DLL>");
         settlementTests(std::filesystem::absolute(argv[2]), std::filesystem::absolute(argv[3]));
+        marketQuoteTests(std::filesystem::absolute(argv[2]), std::filesystem::absolute(argv[3]));
         Scratch scratch;
         prepare(scratch.path, std::filesystem::absolute(argv[2]),
                 std::filesystem::absolute(argv[3]));
@@ -245,21 +345,41 @@ int main(int argc, char **argv) {
                 "Transfer route did not accept");
         pass("REAL_DLL Commerce transfer authorize and Core submit closed loop");
         run.notice();
-        require(scalar(scratch.path / "data/commerce/commerce.sqlite3",
-                       "SELECT count(*) FROM delivery_requests") >= 1,
-                "Delivery consumer did not record the event");
-        pass("REAL_DLL Commerce delivery consumer registers, dedups and ACKs");
+        const auto commerceDb = scratch.path / "data/commerce/commerce.sqlite3";
+        const auto count = scalar(commerceDb, "SELECT count(*) FROM commerce_events");
+        run.notice();
+        require(count >= 1 && count == scalar(commerceDb, "SELECT count(*) FROM commerce_events") &&
+                scalar(commerceDb, "SELECT count(*) FROM delivery_requests") == 0,
+                "Receipt event was lost, duplicated, or manufactured an inventory grant");
+        pass("REAL_DLL Commerce deduplicates Core receipts without granting items");
         const auto giftReply = run.command(run.owner, "invoke commerce gift 1000 3");
         require(giftReply.find("Commerce gift accepted") != std::string::npos,
                 "Gift route did not accept");
         pass("REAL_DLL Commerce gift authorize and Core deduct closed loop");
         run.command(run.owner, "asset SyntheticRecipient money 10000 buy-fund buy-fund-reason");
-        const auto listReply = run.command(run.owner, "invoke commerce list diamond 5000");
+        const auto listReply = custodyListing(run, commerceDb);
         const auto buyReply =
             run.command(run.recipient, "invoke commerce buy " + listReply);
         require(buyReply.find("Commerce buy accepted") != std::string::npos,
                 "Buy route did not accept");
-        pass("REAL_DLL Commerce consignment buy transfer and delivery closed loop");
+        require(scalar(commerceDb, "SELECT count(*) FROM delivery_requests WHERE "
+                                  "source='consignment:1' AND status='pending' AND nbt='{tag:2}'") == 1,
+                "Custody metadata lost or queued twice");
+        pass("REAL_DLL Verified listing queues a single pending inventory handoff");
+        writeCommerceFixture(commerceDb, "UPDATE delivery_requests SET status='reconciling',"
+                                         "attemptCount=1 WHERE source='consignment:1'");
+        run.command(run.recipient, "invoke commerce delivery queue", false);
+        run.command(run.recipient, "invoke commerce delivery 1 1 delivered", false);
+        require(run.command(run.owner, "invoke commerce delivery queue").find("1:1 reconciling")
+                    != std::string::npos, "Recovery queue missing");
+        const EcId128 decision{112, 912};
+        run.command(run.owner, "invoke commerce delivery 1 1 delivered", true, decision);
+        run.command(run.owner, "invoke commerce delivery 1 1 delivered", true, decision);
+        run.command(run.owner, "invoke commerce delivery 1 1 not-delivered", false, decision);
+        require(scalar(commerceDb, "SELECT count(*) FROM delivery_reviews") == 1 &&
+                scalar(commerceDb, "SELECT count(*) FROM delivery_requests WHERE status='delivered'") == 1,
+                "Manual review was not authoritative or replay-safe");
+        pass("REAL_DLL Only an authenticated Owner can resolve an uncertain handoff");
         std::cout << "PASS CommerceModuleTests: " << groups
                   << " groups (REAL_DLL; synthetic identities; REAL_CLIENT NOT RUN)\n";
         return 0;

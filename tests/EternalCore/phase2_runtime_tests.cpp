@@ -189,6 +189,32 @@ int main(){try{unsigned groups=0;
     test("restart retains identity balances and receipts",[]{Fixture f;auto first=f.send("asset Alice money 200 restart-key reason");require(first.status==EC_OK,"Initial credit");auto originalId=f.aliceJoin.player_id;f.runtime.reset();f.runtime=std::make_unique<Runtime>(f.root/"config",f.root/"data",[&]{return f.clock;});require(f.runtime->load()&&f.runtime->enable(f.host)==EM_OK,"Restart");f.joinAll();require(same(originalId,f.aliceJoin.player_id)&&f.balance(f.alice)==200,"Stable identity state");require(f.send("receipt restart-key").text==first.text,"Durable receipt after restart");require(f.send("asset Alice money 200 restart-key reason").status==EC_OK&&f.balance(f.alice)==200,"Retry after restart no double credit");},groups);
     test("game-thread gate while owner remains alive",[]{Fixture f;auto binding=f.bind();auto revoke=dto<EcNativeModuleRevokeRequest>();revoke.caller_context=binding.caller_context;revoke.caller_generation=binding.caller_generation;revoke.reason={"offthread revoke",16,0};EcStatus offthread=EC_OK,offthreadRevoke=EC_OK;std::thread worker([&]{offthread=f.api()->tick(f.api()->bridge_nonce,0);offthreadRevoke=f.api()->revoke_module(f.api()->bridge_nonce,&revoke);});worker.join();require(offthread==EC_WRONG_THREAD&&offthreadRevoke==EC_WRONG_THREAD,"Live owner has no terminal exception");},groups);
     test("terminal revoke requires OS proof of exited owner thread",[]{Fixture f(true,true,false);require(f.runtime->load(),"Terminal fixture load");EcNativeModuleBindingResult binding{};std::thread server([&]{require(f.runtime->enable(f.host)==EM_OK,"Server thread enable");f.joinAll();binding=f.bind();});server.join();auto request=dto<EcNativeModuleRevokeRequest>();request.caller_context=binding.caller_context;request.caller_generation=binding.caller_generation;request.reason={"terminal stop",13,0};require(f.api()->revoke_module(f.api()->bridge_nonce,&request)==EC_OK,"OS proof allows terminal revoke");require(f.api()->tick(f.api()->bridge_nonce,0)==EC_WRONG_THREAD,"Terminal proof never grants asset/event commands");require(f.runtime->disable()==EM_OK,"Terminal memory cleanup");},groups);
+    test("bank reads require live self money grants even for Owner",[]{
+        Fixture f;RouteHarness h(f);
+        h.action=[](RouteHarness& route){
+            require(route.authorize(EC_P2_OP_ASSET_READ,EC_P2_ASSET_MONEY)==EC_OK,"Self money grant");
+            EcPhase2AssetRequest read{};read.asset=EC_P2_ASSET_MONEY;
+            read.meta.capability=route.grant.capability;read.target=route.last.subject;
+            EcPhase2CoinLeaders names{};EcPhase2CoinLedger ledger{};
+            require(route.client.coinLeaders(read,names)==EC_UNSUPPORTED&&
+                    route.client.coinLedger(read,ledger)==EC_UNSUPPORTED,"Production feature gate");
+            route.client.setDevelopmentValidation(true);
+            require(route.client.coinLeaders(read,names)==EC_OK&&names.count==3&&
+                    std::string(names.rows[0].name,names.rows[0].name_length)=="Owner","Only public name projection");
+            require(route.client.coinLedger(read,ledger)==EC_OK&&ledger.count==0,"Fresh personal ledger");
+            read.asset=EC_P2_ASSET_REPUTATION;
+            require(route.client.coinLedger(read,ledger)==EC_INVALID_ARGUMENT,"Only money allowed");
+            read.asset=EC_P2_ASSET_MONEY;
+            read.target=route.fixture.aliceJoin.player_id;
+            require(route.client.coinLedger(read,ledger)==EC_DENIED,"No target substitution");
+            require(route.authorize(EC_P2_OP_ASSET_READ,EC_P2_ASSET_MONEY,0,read.target)==EC_OK,"Owner balance grant");
+            read.meta.capability=route.grant.capability;
+            require(route.client.coinLedger(read,ledger)==EC_DENIED&&route.client.coinLeaders(read,names)==EC_DENIED,
+                    "Even a valid privileged balance grant cannot enumerate another ledger");
+            return EC_OK;
+        };
+        require(h.invoke().status==EC_OK,"Bank invocation");
+    },groups);
     test("public native route closes development capability receipt chain",[]{Fixture f;RouteHarness h(f);h.action=[](RouteHarness& route){
         require(route.authorize(EC_P2_OP_ASSET_ADD,EC_P2_ASSET_MONEY,100)==EC_OK,"Public Core-issued grant");
         require((route.grant.flags&EC_P2_CAPABILITY_DEVELOPMENT_ONLY)&&same(route.grant.subject,route.last.subject),"Actual dev scoped subject");

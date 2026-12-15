@@ -3,7 +3,7 @@
 
 #include "core_abi.h"
 
-/* Independent 1.3 service; the complete 1.1/1.2 prefixes are unchanged. Never replace or extend the stored 1.0 table in
+/* Independent 1.4 service; the complete 1.1/1.2/1.3 prefixes are unchanged. Never replace or extend the stored 1.0 table in
  * place. Its complete 96-byte prefix and all original DTO layouts remain fixed.
  * Caller/context/capability values are Core-issued opaque, unpredictable IDs.
  * No public function issues trusted player identity, module scope or Owner.
@@ -14,11 +14,14 @@
  */
 #define EC_PHASE2_SERVICE_ID "EternalCore.Phase2Api"
 #define EC_PHASE2_API_MAJOR UINT32_C(1)
-#define EC_PHASE2_API_MINOR UINT32_C(3)
+#define EC_PHASE2_API_MINOR UINT32_C(4)
+#define EC_PHASE2_CLIENT_MIN_MINOR UINT32_C(3)
 #define EC_PHASE2_STRUCT_VERSION UINT32_C(1)
 #define EC_PHASE2_API_V1_1_SIZE UINT32_C(240)
 #define EC_PHASE2_API_V1_2_SIZE UINT32_C(264)
 #define EC_PHASE2_API_V1_3_SIZE UINT32_C(296)
+#define EC_PHASE2_API_V1_4_SIZE UINT32_C(312)
+#define EC_PHASE2_BANK_PAGE_SIZE UINT32_C(10)
 #define EC_PHASE2_PRODUCTION_FEATURES UINT64_C(0)
 #define EC_PHASE2_OUTBOX_TOPIC "core.outbox.changed"
 /* Optional Commerce money transfer withholding. Both invocation authorization and
@@ -497,6 +500,55 @@ typedef struct EternalCorePhase2ApiV1_2 {
     EcAuthorizeInvocationFn authorize_invocation;
 } EternalCorePhase2ApiV1_2;
 
+typedef struct EternalCorePhase2ApiV1_3 {
+    EternalCoreApi v1_0; /* Unmodified 96-byte legacy table, including features=0. */
+    uint32_t struct_size;
+    uint32_t struct_version;
+    uint32_t api_major;
+    uint32_t api_minor;
+    EcCallerContext caller_context; /* Zero on unbound discovery/diagnostic table. */
+    uint64_t caller_generation;
+    uint64_t instance_epoch;
+    EcGetPhase2FeaturesFn get_phase2_features;
+    EcReadPhase2IdentityFn read_identity_v2;
+    EcReadPhase2RolesFn read_roles;
+    EcCheckPhase2PermissionFn check_permission;
+    EcReadPhase2AssetFn read_asset;
+    EcSubmitPhase2MutationFn submit_mutation;
+    EcPollPhase2ReceiptFn poll_receipt_v2;
+    EcReadPhase2OutboxFn read_outbox;
+    uint64_t reserved[4];
+    EcRegisterCommandRouteFn register_command_route;
+    EcUnregisterCommandRouteFn unregister_command_route;
+    EcAuthorizeInvocationFn authorize_invocation;
+    EcRegisterConsumerFn register_consumer;
+    EcQueryConsumerFn query_consumer;
+    EcAckConsumerEventFn ack_consumer_event;
+    EcRetryConsumerEventFn retry_consumer_event;
+} EternalCorePhase2ApiV1_3;
+
+/* 1.4 read-only bank projections. Both use an ASSET_READ grant for the
+ * authenticated subject's own MONEY account. No arbitrary account lookup,
+ * balances of other players, UUIDs, peer data, transaction IDs or reasons.
+ * Leader names require player-read scope as well. Count is at most 10.
+ * Caller owns the complete fixed-size output, including the UTF-8 bytes. */
+typedef struct EcPhase2CoinLeader {
+    uint32_t name_length; /* 1..128 bytes, not NUL terminated. */
+    char name[EC_PHASE2_MAX_NAME_UTF8_BYTES];
+} EcPhase2CoinLeader;
+typedef struct EcPhase2CoinLeaders {
+    uint32_t struct_size,struct_version,count,reserved;
+    EcPhase2CoinLeader rows[EC_PHASE2_BANK_PAGE_SIZE]; /* Coin DESC; names can repeat. */
+} EcPhase2CoinLeaders;
+typedef struct EcPhase2CoinEntry {
+    int64_t created_at_unix_ms,delta,balance_after; /* Signed minor units. */
+} EcPhase2CoinEntry;
+typedef struct EcPhase2CoinLedger {
+    uint32_t struct_size,struct_version,count,reserved;
+    EcPhase2CoinEntry rows[EC_PHASE2_BANK_PAGE_SIZE]; /* Most recent committed entries first. */
+} EcPhase2CoinLedger;
+typedef EcStatus (EC_CALL *EcReadPhase2CoinLeadersFn)(const EcPhase2AssetRequest*,EcPhase2CoinLeaders*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EcReadPhase2CoinLedgerFn)(const EcPhase2AssetRequest*,EcPhase2CoinLedger*) EC_NOEXCEPT;
 typedef struct EternalCorePhase2Api {
     EternalCoreApi v1_0; /* Unmodified 96-byte legacy table, including features=0. */
     uint32_t struct_size;
@@ -522,6 +574,8 @@ typedef struct EternalCorePhase2Api {
     EcQueryConsumerFn query_consumer;
     EcAckConsumerEventFn ack_consumer_event;
     EcRetryConsumerEventFn retry_consumer_event;
+    EcReadPhase2CoinLeadersFn read_coin_leaders;
+    EcReadPhase2CoinLedgerFn read_coin_ledger;
 } EternalCorePhase2Api;
 
 /* Core owns a scoped table until that module binding is revoked/disabled or Core
@@ -550,7 +604,11 @@ EC_STATIC_ASSERT(sizeof(EcPhase2OutboxBuffer)==48, "Phase2 outbox buffer layout"
 EC_STATIC_ASSERT(sizeof(EcPhase2OutboxNotice)==32, "Phase2 outbox notice layout");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_1)==240, "Phase2 1.1 prefix layout");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_2)==264, "Phase2 1.2 prefix layout");
-EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==296, "Phase2 1.3 independent table layout");
+EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_3)==296, "Phase2 1.3 prefix layout");
+EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==312, "Phase2 1.4 independent table layout");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_coin_leaders)==296, "Phase2 1.4 appends after full 1.3 prefix");
+EC_STATIC_ASSERT(sizeof(EcPhase2CoinLeaders)==1336, "Bank leader names layout");
+EC_STATIC_ASSERT(sizeof(EcPhase2CoinLedger)==256, "Bank self ledger layout");
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,register_consumer)==264, "Phase2 1.3 appends after full 1.2 prefix");
 EC_STATIC_ASSERT(sizeof(EcPhase2ConsumerRegistrationRequest)==48, "Consumer registration request");
 EC_STATIC_ASSERT(sizeof(EcPhase2ConsumerRegistration)==56, "Consumer registration result");

@@ -1040,6 +1040,49 @@ DiagnosticResult Core::selfcheck() const {
         return {sqlStatus(e), {}, e.what()};
     }
 }
+CoinLeaders Core::coinLeaders() const {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        // Display names are not unique. Use UUID only as a stable tie-breaker
+        // inside Core; migrated players without an authenticated name stay hidden.
+        Statement q(impl_->db, "SELECT p.displayName FROM accounts a JOIN players p ON p.uuid=a.uuid "
+                               "WHERE a.asset='coin' AND trim(p.displayName)<>'' "
+                               "ORDER BY a.balance DESC,a.uuid ASC LIMIT ?");
+        q.number(1, bankPageSize);
+        CoinLeaders page{Status::Ok, {}};
+        while (q.row()) {
+            auto name = q.string(0);
+            if (!textValid(name, 128))
+                return {Status::StorageError, {}};
+            page.names.push_back(std::move(name));
+        }
+        return page;
+    } catch (const SqlError &e) {
+        return {sqlStatus(e), {}};
+    }
+}
+CoinLedger Core::coinLedger(const Actor &actor) const {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if (!impl_->permits(actor, Permission::MoneyRead))
+            return {Status::PermissionDenied, {}};
+        Statement q(impl_->db, "SELECT t.createdAt,e.delta,e.balanceAfter FROM entries e "
+                               "JOIN transactions t ON e.transactionId=t.transactionId "
+                               "WHERE e.uuid=? AND e.asset='coin' AND t.status='committed' "
+                               "ORDER BY e.id DESC LIMIT ?");
+        q.text(1, actor.uuid());
+        q.number(2, bankPageSize);
+        CoinLedger page{Status::Ok, {}};
+        while (q.row()) {
+            if (q.integer(0) < 0 || q.integer(2) < 0)
+                return {Status::StorageError, {}};
+            page.rows.push_back({q.integer(0), q.integer(1), q.integer(2)});
+        }
+        return page;
+    } catch (const SqlError &e) {
+        return {sqlStatus(e), {}};
+    }
+}
 BalanceResult Core::balance(std::string_view value, Asset asset) const {
     const auto id = uuid(value);
     if (!id || !assetValid(asset))

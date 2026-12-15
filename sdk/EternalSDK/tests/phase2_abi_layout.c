@@ -9,7 +9,10 @@ EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,caller_context)==112, "Caller con
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_outbox)==200, "Last Phase2 method offset");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_1)==EC_PHASE2_API_V1_1_SIZE, "1.1 prefix preserved");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_2)==EC_PHASE2_API_V1_2_SIZE, "1.2 table preserved");
-EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==EC_PHASE2_API_V1_3_SIZE, "1.3 table size");
+EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_3)==EC_PHASE2_API_V1_3_SIZE, "1.3 table size");
+EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==EC_PHASE2_API_V1_4_SIZE, "1.4 table size");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_coin_leaders)==296, "1.4 bank names offset");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_coin_ledger)==304, "1.4 bank ledger offset");
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,register_command_route)==240, "1.2 append-only route");
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,unregister_command_route)==248, "1.2 removal offset");
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,authorize_invocation)==256, "1.2 authorization offset");

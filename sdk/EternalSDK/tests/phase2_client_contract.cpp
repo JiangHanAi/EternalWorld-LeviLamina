@@ -49,6 +49,7 @@ struct Provider {
         api.poll_receipt_v2=receipt;api.read_outbox=outbox;
         api.register_command_route=registerRoute;api.unregister_command_route=unregisterRoute;api.authorize_invocation=invocation;
         api.register_consumer=registerConsumer;api.query_consumer=queryConsumer;api.ack_consumer_event=ackConsumer;api.retry_consumer_event=retryConsumer;
+        api.read_coin_leaders=leaders;api.read_coin_ledger=ledger;
         host=output<EmHostContext>();host.abi_major=EM_ABI_MAJOR;host.abi_minor=EM_ABI_MINOR;
         host.instance=this;host.query_service=query;
     }
@@ -123,6 +124,14 @@ struct Provider {
     }
     static EcStatus EC_CALL retryConsumer(const EcPhase2ConsumerRetryRequest* request)noexcept {
         return request->struct_size==sizeof(*request)&&same(request->caller_context,active->api.caller_context)&&same(request->consumer,{901,902})&&same(request->delivery,{903,904})&&request->event_id==10?EC_OK:EC_DENIED;
+    }
+    static EcStatus EC_CALL leaders(const EcPhase2AssetRequest* request,EcPhase2CoinLeaders* out)noexcept {
+        auto status=active->authorize(request->meta,sizeof(*request));if(status!=EC_OK)return status;
+        out->count=1;out->rows[0].name_length=4;std::memcpy(out->rows[0].name,"Name",4);return EC_OK;
+    }
+    static EcStatus EC_CALL ledger(const EcPhase2AssetRequest* request,EcPhase2CoinLedger* out)noexcept {
+        auto status=active->authorize(request->meta,sizeof(*request));if(status!=EC_OK)return status;
+        out->count=1;out->rows[0]={123,-10,90};return EC_OK;
     }
     static EcStatus EC_CALL identity(const EcPhase2QueryRequest* request,EcPhase2IdentitySnapshot* out,EcUtf8Buffer* name)noexcept {
         auto& p=*active;auto status=p.authorize(request->meta,sizeof(*request));if(status!=EC_OK)return status;
@@ -306,6 +315,35 @@ int main() {
             EcPhase2PermissionDecision decision{};require(c.permission(permission,decision)==EC_OK&&decision.allowed,"permission forwarding");
             EcPhase2AssetRequest a{};a.meta.capability=p.issued;a.target=p.target;a.asset=EC_P2_ASSET_MONEY;
             EcPhase2AssetSnapshot asset{};require(c.asset(a,asset)==EC_OK&&asset.minor_units==10000&&asset.struct_size==56,"minor units snapshot");
+        },count);
+        test("bank 1.4 projection storage, feature gate and 1.3 fallback",[]{
+            Provider p;auto c=p.client();
+            EcPhase2AssetRequest r{};r.meta.capability=p.issued;r.target=p.target;r.asset=EC_P2_ASSET_MONEY;
+            EcPhase2CoinLeaders names{};EcPhase2CoinLedger entries{};
+            require(c.coinLeaders(r,names)==EC_OK&&names.count==1&&names.rows[0].name_length==4,"Name row");
+            require(c.coinLedger(r,entries)==EC_OK&&entries.count==1&&entries.rows[0].delta==-10,"Ledger row");
+            p.enabled=EC_P2_FEATURE_ASSET_READ;
+            require(c.coinLeaders(r,names)==EC_UNSUPPORTED&&names.count==0,"Identity disabled");
+            p.enabled=0;
+            require(c.coinLedger(r,entries)==EC_UNSUPPORTED&&entries.count==0,"Money read disabled");
+            p.enabled=EC_P2_FEATURE_ALL;
+            p.api.read_coin_ledger=nullptr;
+            require(Phase2Client::discover(p.host,EC_MODULE_CAP_ALL,c)==EM_ABI_MISMATCH,"1.4 missing ledger");
+            p.api.api_minor=3;p.api.struct_size=p.tableSize=EC_PHASE2_API_V1_3_SIZE;
+            p.api.read_coin_leaders=nullptr;
+            c=p.client();
+            require(c.coinLedger(r,entries)==EC_UNSUPPORTED&&c.coinLeaders(r,names)==EC_UNSUPPORTED,"No 1.3 tail access");
+            EcPhase2AssetSnapshot snapshot{};require(c.asset(r,snapshot)==EC_OK,"1.3 still supports balances");
+        },count);
+        test("bank rejects malformed row counts and name lengths",[]{
+            Provider p;
+            p.api.read_coin_leaders=[](const EcPhase2AssetRequest*,EcPhase2CoinLeaders* out)noexcept->EcStatus{
+                out->count=1;out->rows[0].name_length=EC_PHASE2_MAX_NAME_UTF8_BYTES+1;return EC_OK;};
+            p.api.read_coin_ledger=[](const EcPhase2AssetRequest*,EcPhase2CoinLedger* out)noexcept->EcStatus{
+                out->count=EC_PHASE2_BANK_PAGE_SIZE+1;return EC_OK;};
+            auto c=p.client();EcPhase2AssetRequest r{};r.meta.capability=p.issued;r.target=p.target;r.asset=EC_P2_ASSET_MONEY;
+            EcPhase2CoinLeaders names{};EcPhase2CoinLedger entries{};
+            require(c.coinLeaders(r,names)==EC_ABI_MISMATCH&&c.coinLedger(r,entries)==EC_ABI_MISMATCH,"Malformed bank output");
         },count);
         test("outbox keeps caller storage and initializes metadata",[]{
             Provider p;auto c=p.client();EcPhase2OutboxRequest r{};r.meta.capability=p.issued;r.limit=1;

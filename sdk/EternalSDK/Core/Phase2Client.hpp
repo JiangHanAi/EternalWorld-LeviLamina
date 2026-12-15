@@ -39,14 +39,17 @@ public:
     static EmStatus discover(const EmHostContext& host,uint64_t requestedCaps,Phase2Client& out)noexcept {
         out.reset();if(!requestedCaps||(requestedCaps&~EC_MODULE_CAP_ALL))return EM_INVALID_ARGUMENT;
         if(!accepts(host)||!host.instance||!host.query_service)return EM_ABI_MISMATCH;
-        const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,view(EC_PHASE2_SERVICE_ID),EC_PHASE2_API_MAJOR,EC_PHASE2_API_MINOR,requestedCaps,0};
+        const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,view(EC_PHASE2_SERVICE_ID),EC_PHASE2_API_MAJOR,EC_PHASE2_CLIENT_MIN_MINOR,requestedCaps,0};
         auto reference=output<EmServiceReference>();auto status=host.query_service(host.instance,&request,&reference);if(status!=EM_OK)return status;
-        if(reference.struct_size!=sizeof(reference)||reference.struct_version!=EM_STRUCT_VERSION||reference.reserved||!reference.table||reference.table_size<sizeof(EternalCorePhase2Api)||reference.api_major!=EC_PHASE2_API_MAJOR||reference.api_minor<EC_PHASE2_API_MINOR)return EM_ABI_MISMATCH;
+        if(reference.struct_size!=sizeof(reference)||reference.struct_version!=EM_STRUCT_VERSION||reference.reserved||!reference.table||reference.table_size<EC_PHASE2_API_V1_3_SIZE||reference.api_major!=EC_PHASE2_API_MAJOR||reference.api_minor<EC_PHASE2_CLIENT_MIN_MINOR)return EM_ABI_MISMATCH;
         const auto* api=static_cast<const EternalCorePhase2Api*>(reference.table);
-        if(api->struct_size<EC_PHASE2_API_V1_3_SIZE||api->struct_size>reference.table_size||api->struct_version!=EC_PHASE2_STRUCT_VERSION||api->api_major!=EC_PHASE2_API_MAJOR||api->api_minor<EC_PHASE2_API_MINOR||
+        if(api->struct_size<EC_PHASE2_API_V1_3_SIZE||api->struct_size>reference.table_size||api->struct_version!=EC_PHASE2_STRUCT_VERSION||api->api_major!=EC_PHASE2_API_MAJOR||api->api_minor<EC_PHASE2_CLIENT_MIN_MINOR||
            api->v1_0.struct_size!=sizeof(EternalCoreApi)||api->v1_0.api_major!=EC_API_MAJOR||api->v1_0.api_minor!=EC_API_MINOR||api->v1_0.reserved0||
            !api->v1_0.get_version||!api->v1_0.get_features||!api->v1_0.read_identity||!api->v1_0.read_coin||!api->v1_0.submit_transfer||!api->v1_0.poll_receipt||
            !api->get_phase2_features||!api->read_identity_v2||!api->read_roles||!api->check_permission||!api->read_asset||!api->submit_mutation||!api->poll_receipt_v2||!api->read_outbox||!api->register_command_route||!api->unregister_command_route||!api->authorize_invocation||!api->register_consumer||!api->query_consumer||!api->ack_consumer_event||!api->retry_consumer_event)return EM_ABI_MISMATCH;
+        // 1.3 remains the discovery floor. Never inspect the 1.4 tail of a 1.3 binding.
+        if(api->api_minor>=4&&(reference.api_minor<4||api->struct_size<EC_PHASE2_API_V1_4_SIZE||
+           !api->read_coin_leaders||!api->read_coin_ledger))return EM_ABI_MISMATCH;
         for(auto reserved:api->reserved)if(reserved)return EM_ABI_MISMATCH;
         for(auto reserved:api->v1_0.reserved)if(reserved)return EM_ABI_MISMATCH;
         out.api_=api;return EM_OK;
@@ -104,6 +107,30 @@ public:
     EcStatus asset(EcPhase2AssetRequest request,EcPhase2AssetSnapshot& out)const noexcept {
         auto status=prepare(request,EC_P2_FEATURE_ASSET_READ);if(status!=EC_OK)return status;
         out=output<EcPhase2AssetSnapshot>();return api_->read_asset(&request,&out);
+    }
+    EcStatus coinLeaders(EcPhase2AssetRequest request,EcPhase2CoinLeaders& out)const noexcept {
+        out=output<EcPhase2CoinLeaders>();
+        auto status=prepare(request,EC_P2_FEATURE_ASSET_READ|EC_P2_FEATURE_IDENTITY);
+        if(status!=EC_OK)return status;
+        if(api_->api_minor<4)return EC_UNSUPPORTED;
+        status=api_->read_coin_leaders(&request,&out);
+        if(status!=EC_OK)return status;
+        if(out.struct_size!=sizeof(out)||out.struct_version!=EC_PHASE2_STRUCT_VERSION||
+           out.reserved||out.count>EC_PHASE2_BANK_PAGE_SIZE)return EC_ABI_MISMATCH;
+        for(uint32_t i=0;i<out.count;++i)
+            if(!out.rows[i].name_length||out.rows[i].name_length>EC_PHASE2_MAX_NAME_UTF8_BYTES)return EC_ABI_MISMATCH;
+        return EC_OK;
+    }
+    EcStatus coinLedger(EcPhase2AssetRequest request,EcPhase2CoinLedger& out)const noexcept {
+        out=output<EcPhase2CoinLedger>();
+        auto status=prepare(request,EC_P2_FEATURE_ASSET_READ);
+        if(status!=EC_OK)return status;
+        if(api_->api_minor<4)return EC_UNSUPPORTED;
+        status=api_->read_coin_ledger(&request,&out);
+        if(status!=EC_OK)return status;
+        if(out.struct_size!=sizeof(out)||out.struct_version!=EC_PHASE2_STRUCT_VERSION||
+           out.reserved||out.count>EC_PHASE2_BANK_PAGE_SIZE)return EC_ABI_MISMATCH;
+        return EC_OK;
     }
     EcStatus submit(EcPhase2MutationRequest request,EcPhase2Submission& out)const noexcept {
         const auto feature=(request.operation==EC_P2_OP_ROLE_GRANT||request.operation==EC_P2_OP_ROLE_REVOKE)?EC_P2_FEATURE_ROLES:EC_P2_FEATURE_ASSET_MUTATION;

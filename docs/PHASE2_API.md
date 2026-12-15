@@ -1,6 +1,6 @@
 # Core Phase 2 服务契约
 
-本页描述当前实现，不代表生产或真实客户端验收已完成。验收记录见 `PHASE2_TEST_REPORT.md`。旧 API 1.0 的 96 字节函数表和 Module ABI 1.0 布局不变，旧资产 feature bits 保持 0。独立 `EternalCore.Phase2Api` 扩展至 1.3：保留完整 240 字节 1.1 与 264 字节 1.2 前缀，尾部追加四个消费者函数，完整表 296 字节；底层依然是稳定 C ABI。
+本页描述当前实现，不代表生产或真实客户端验收已完成。验收记录见 `PHASE2_TEST_REPORT.md`。旧 API 1.0 的 96 字节函数表和 Module ABI 1.0 布局不变，旧资产 feature bits 保持 0。独立 `EternalCore.Phase2Api` 扩展至 1.4：保留完整的 240 字节 1.1、264 字节 1.2 与 296 字节 1.3 前缀，尾部追加两个钱庄只读函数，完整表 312 字节；底层依然是稳定 C ABI。
 
 ## 公开服务
 
@@ -12,6 +12,7 @@
 | read_identity_v2 / read_roles | 已授权范围内的身份和角色快照 |
 | check_permission | 当前主体、目标、动作的服务端权限判断 |
 | read_asset | Money 整数分或 Reputation 整数点 |
+| read_coin_leaders / read_coin_ledger（1.4） | 金额降序的公开角色名榜 / 本人已提交银两收支 |
 | submit_mutation | 经 TransactionService 执行增减、转账、角色变更 |
 | poll_receipt_v2 | 从持久记录还原结果，不能依赖进程内缓存 |
 | read_outbox | 带权限和持久 cursor 的事件读取，不等同消费确认 |
@@ -55,3 +56,11 @@ Pending/Reconciliation 仅为后续实物交付契约草案。BDS 背包不在 S
 活动配置位于 `Eternal/config/core/core.json`，公开模板是 `core.example.json`。Owner 为私人稳定 XUID，禁止上传；新测试库从零开始，不导入旧玩家经济数据。没有 Core 配置时只提供健康诊断，不推断首位玩家是服主。配置错误、Owner 不一致或未知数据库版本拒绝启动。
 
 Disable 先关闭适配入口、撤销上下文/票据/路由/待处理表单，再回收服务和订阅。重新 Enable 必须重新发现服务和绑定代次。可信引擎调用持有 Host 的回调保护；回调尚在执行时拒绝重入停用或卸载。原 Phase 1.5 的服务器线程与终止清理限制保持不变。
+
+## 1.4 钱庄只读投影
+
+- 1.3 服务继续支持原功能。SDK 最低发现版本仍为 1.3，旧表调用新增入口返回 `EC_UNSUPPORTED`。声明 1.4 的表必须提供完整的 312 字节及两个函数指针。两个接口都使用已有 `EcPhase2AssetRequest` 和调用者持有的定长输出，不跨 DLL 分配内存。输出不足、版本不符或返回计数越界时不得使用结果。
+- 两个入口都要求当前登录玩家针对本人申请的 Money / ASSET_READ 票据，Core 校验身份、代次、权限和特性门。即使 Owner 获得了他人的余额查看票据，也不能读取他人流水。富甲榜还要求 PlayerRead、身份读取权限和 Identity 特性。生产特性位仍为零。
+- `invoke commerce rich-list`：最多 10 位，按 Core 中的 coin 余额降序，同额以内部 UUID 稳定排序。仅输出已登记的公开显示名，不返回余额、UUID、XUID 或其他标识。旧档未登记有效显示名的玩家暂不入榜；同名玩家不合并。显示名以长度指定 UTF-8 字节数，不依赖 NUL。
+- `invoke commerce ledger`：本人最近 10 条已提交的 coin 分录，按记账次序从新到旧。只返回时间戳、增减额及该笔之后的余额；不返回交易对手、原始业务原因、回执或全服流水编号。Commerce 按 UTC+8 和两位小数展示。拒绝回执、幂等重放及声望变化不产生额外银两分录。
+- 两条命令均不接受玩家参数，不查询 Commerce 缓存。本批是只读命令，不代表客户端钱庄菜单、存取或兑换协议已完成。

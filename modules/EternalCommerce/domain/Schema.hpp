@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 7;
+inline constexpr int schemaVersion = 9;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -39,5 +39,59 @@ PRAGMA user_version=6;
 inline constexpr std::string_view schemaV7 = R"SQL(
 CREATE TABLE acquisition_details(acquisitionId INTEGER PRIMARY KEY REFERENCES acquisitions(id),category TEXT NOT NULL CHECK(category IN ('crop','wood_stone','iron_ingot','mob_drops')),quantity INTEGER NOT NULL CHECK(quantity>0 AND quantity<=320)) STRICT;
 PRAGMA user_version=7;
+)SQL";
+inline constexpr std::string_view schemaV8 = R"SQL(
+CREATE TABLE gift_receipts(
+    id INTEGER PRIMARY KEY,
+    giftId INTEGER NOT NULL REFERENCES gifts(id),
+    kind TEXT NOT NULL CHECK(kind IN ('fund','claim','pay','refund')),
+    actor TEXT NOT NULL,
+    requestId TEXT NOT NULL,
+    target TEXT NOT NULL,
+    amountMinor INTEGER NOT NULL CHECK(amountMinor>0),
+    CHECK(kind IN ('pay','refund') OR actor=target),
+    UNIQUE(actor,requestId),
+    UNIQUE(giftId,kind,target),
+    FOREIGN KEY(actor,requestId) REFERENCES settlements(actor,requestId)
+) STRICT;
+CREATE UNIQUE INDEX gift_once ON gift_receipts(giftId,kind) WHERE kind IN ('fund','refund');
+PRAGMA user_version=8;
+)SQL";
+inline constexpr std::string_view schemaV9 = R"SQL(
+CREATE TABLE commerce_events(
+    eventId INTEGER PRIMARY KEY CHECK(eventId>0),
+    receiptId TEXT NOT NULL CHECK(length(receiptId)=32),
+    recordedAtMs INTEGER NOT NULL CHECK(recordedAtMs>=0)
+) STRICT;
+CREATE TABLE consignment_custody(
+    reference TEXT PRIMARY KEY,
+    sellerUuid TEXT NOT NULL,
+    item TEXT NOT NULL,
+    nbt TEXT NOT NULL,
+    displayName TEXT NOT NULL,
+    receivedAtMs INTEGER NOT NULL CHECK(receivedAtMs>=0),
+    listingRequest TEXT,
+    consignmentId INTEGER UNIQUE REFERENCES consignments(id),
+    UNIQUE(sellerUuid,listingRequest),
+    CHECK((listingRequest IS NULL)=(consignmentId IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX delivery_consignment ON delivery_requests(source)
+    WHERE source GLOB 'consignment:*';
+CREATE TABLE delivery_reviews(
+    deliveryId INTEGER NOT NULL REFERENCES delivery_requests(id),
+    attempt INTEGER NOT NULL CHECK(attempt>0),
+    reviewer TEXT NOT NULL,
+    requestId TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('delivered','not-delivered')),
+    reviewedAtMs INTEGER NOT NULL CHECK(reviewedAtMs>=0),
+    PRIMARY KEY(deliveryId,attempt),
+    UNIQUE(reviewer,requestId)
+) STRICT;
+-- Pre-009 entries from asset notifications or unverified listings are evidence,
+-- not proof of inventory custody. Never put them on an automatic issue queue.
+UPDATE delivery_requests SET status='reconciling',lastError='Unverified pre-009 origin'
+    WHERE (source IN ('consignment','outbox') OR source GLOB 'outbox:*')
+    AND status IN ('pending','delivering');
+PRAGMA user_version=9;
 )SQL";
 } // namespace eternal::commerce::detail

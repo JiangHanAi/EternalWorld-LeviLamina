@@ -21,7 +21,7 @@ inline constexpr std::int64_t giftMaxRecipients = 20;
 inline constexpr std::int64_t giftFeePermille = 20;
 inline constexpr std::int64_t giftLifetimeMs = 300000;
 inline constexpr std::int64_t transferDailyExemptMinor = 1000 * minorUnitsPerLiang;
-inline constexpr std::int64_t transferMinSplitMinor = 5 * minorUnitsPerLiang;
+inline constexpr std::int64_t transferMinimumFeeMinor = 5 * minorUnitsPerLiang;
 inline constexpr std::int64_t consignmentLifetimeMs = 7ll * 24 * 3600 * 1000;
 inline constexpr std::int64_t acquisitionDailyQuotaMinor = 500 * minorUnitsPerLiang;
 
@@ -56,19 +56,21 @@ struct GiftResult {
     std::string error;
 };
 
+// A claim is a durable reservation, not a credit. Only a confirmed Core payment
+// creates a pay/refund receipt; the amount and beneficiary are server-derived.
+struct GiftReceipt {
+    Status status{Status::Invalid};
+    std::int64_t giftId{};
+    std::int64_t ticket{};
+    std::int64_t amountMinor{};
+};
+using GiftDebit = std::function<Payment(std::int64_t)>;
+using GiftCredit = std::function<Payment(std::string_view, std::int64_t)>;
+
 struct TaxTier {
     std::int64_t upToMinor{};   // Cumulative exclusive upper bound; <=0 means remainder.
     std::int32_t ratePermille{}; // 20 == 2%, 30 == 3%, 50 == 5%.
 };
-
-// Placeholder tier boundaries pending the v3.3.3 product spec. The 2/2/3/5% rates are
-// recorded; the exact bracket edges are not yet authoritative and must be revisited.
-inline constexpr std::array<TaxTier, 4> transferDefaultTiers{{
-    {1000 * minorUnitsPerLiang, 20},
-    {3000 * minorUnitsPerLiang, 20},
-    {10000 * minorUnitsPerLiang, 30},
-    {0, 50},
-}};
 
 struct TransferResult {
     Status status{Status::Invalid};
@@ -99,6 +101,16 @@ struct ConsignmentResult {
     Status status{Status::Invalid};
     std::optional<Consignment> consignment;
     std::string error;
+};
+
+struct MarketListing {
+    std::int64_t id{}, priceMinor{}, expiresAtMs{};
+    std::string item, displayName, state;
+};
+
+struct MarketListingsResult {
+    Status status{Status::Invalid};
+    std::vector<MarketListing> rows;
 };
 
 struct Acquisition {
@@ -133,6 +145,8 @@ struct QuotedAcquisitionResult {
     std::optional<QuotedAcquisition> order;
 };
 
+enum class DeliveryReview { Delivered, NotDelivered };
+
 struct Delivery {
     std::int64_t id{};
     std::string playerUuid;
@@ -165,6 +179,17 @@ class Commerce {
                   std::string_view payload, std::int64_t nowMs,
                   const std::function<Payment(std::int64_t)> &apply);
 
+    GiftReceipt fundGift(std::string_view creator, std::string_view key, std::int64_t shareMinor,
+                         std::int64_t recipients, std::int64_t nowMs, const GiftDebit &debit);
+    GiftReceipt reserveGiftShare(std::int64_t id, std::string_view player, std::string_view key,
+                                 std::int64_t nowMs);
+    // A positive ticket pays that reservation. Zero refunds all unclaimed shares
+    // at the deadline; pending reservations remain payable after expiry.
+    GiftReceipt settleGift(std::int64_t id, std::int64_t ticket, std::string_view owner,
+                           std::string_view key, std::int64_t nowMs, const GiftCredit &credit);
+    GiftReceipt nextGiftDue(std::int64_t nowMs) const;
+
+    // Legacy unlinked gifts have no proof of debit and never enter payout paths.
     GiftResult createGift(std::string_view creatorUuid, std::int64_t shareMinor,
                           std::int64_t recipients, std::int64_t nowMs);
     GiftResult gift(std::int64_t id) const;
@@ -174,11 +199,19 @@ class Commerce {
                                   std::string_view idempotencyKey, std::int64_t nowMs);
     TransferResult previewTransfer(std::string_view senderUuid, std::int64_t amountMinor,
                                    std::int64_t nowMs) const;
-    ConsignmentResult listConsignment(std::string_view sellerUuid, std::string_view item,
-                                      std::string_view nbt, std::string_view displayName,
-                                      std::int64_t priceMinor, std::int64_t nowMs);
+    // Trusted inventory adapter only. Commands may only reference an existing custody receipt.
+    Status recordCustody(std::string_view reference, std::string_view sellerUuid,
+                         std::string_view item, std::string_view nbt, std::string_view displayName,
+                         std::int64_t receivedAtMs);
+    ConsignmentResult listCustody(std::string_view sellerUuid, std::string_view reference,
+                                  std::int64_t priceMinor, std::string_view requestId,
+                                  std::int64_t nowMs);
     ConsignmentResult consignment(std::int64_t id) const;
+    // An empty seller means public shelf; personal rows must use a Core-derived seller ID.
+    MarketListingsResult marketListings(std::string_view filter, std::string_view seller,
+                                        std::int64_t nowMs) const;
     Status buyConsignment(std::int64_t id, std::string_view buyerUuid, std::int64_t nowMs);
+    Status returnDueConsignments(std::int64_t nowMs, std::size_t limit = 100);
     Status cancelConsignment(std::int64_t id, std::string_view sellerUuid, std::int64_t nowMs);
     Status returnExpiredConsignment(std::int64_t id, std::int64_t nowMs);
     AcquisitionResult requestAcquisition(std::string_view requesterUuid, std::string_view item,
@@ -202,11 +235,21 @@ class Commerce {
     Status beginDelivery(std::int64_t id, std::int64_t nowMs);
     Status completeDelivery(std::int64_t id, std::int64_t nowMs);
     Status failDelivery(std::int64_t id, std::string_view error, std::int64_t nowMs);
-    Status reconcileDelivery(std::int64_t id, std::int64_t nowMs);
+    Status recordCoreEvent(std::uint64_t eventId, std::string_view receiptId, std::int64_t nowMs);
+    // Run only on exclusive service startup, before accepting Host work.
+    Status recoverInterruptedDeliveries(std::int64_t nowMs);
+    Status reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryReview decision,
+                          std::string_view reviewer, std::string_view requestId, std::int64_t nowMs);
     std::vector<Delivery> pendingDeliveries(std::size_t limit = 100) const;
-    std::vector<Delivery> reconcilingDeliveries(std::size_t limit = 100) const;
+    // Exclude quarantined legacy rows from bounded, actionable review queues.
+    std::vector<Delivery> reconcilingDeliveries(std::size_t limit = 100,
+                                               bool includeQuarantine = false) const;
 
   private:
+    Status addParticipant(std::int64_t id, std::string_view player, std::int64_t nowMs, bool funded);
+    ConsignmentResult listConsignment(std::string_view sellerUuid, std::string_view item,
+                                      std::string_view nbt, std::string_view displayName,
+                                      std::int64_t priceMinor, std::int64_t nowMs);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

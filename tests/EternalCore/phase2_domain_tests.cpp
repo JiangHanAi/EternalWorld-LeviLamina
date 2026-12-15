@@ -799,6 +799,42 @@ int main(int argc, char **argv) {
                         final.ledgerRevision == after.ledgerRevision,
                     "Replay or denial changed revisions");
         });
+        test("bank names and private ledger use authoritative committed coin only", [&] {
+            const auto path = (root / "bank.sqlite").string();
+            {
+                Core core(path, "1000");
+                const auto owner = actor(core, ownerIdentity);
+                const auto a = actor(core, {aliceIdentity.uuid, aliceIdentity.xuid, "行者"});
+                const auto b = actor(core, {bobIdentity.uuid, bobIdentity.xuid, "Merchant"});
+                const auto hidden = actor(core, {"dddddddd-dddd-dddd-dddd-dddddddddddd", "1003", ""});
+                require(core.coinLedger(a).rows.empty(), "New account ledger must be empty");
+                equal(core.ownerGrant(owner, hidden.uuid(), Asset::Coin, 9999, "hidden", "hidden").status, Status::Ok);
+                equal(core.ownerGrant(owner, b.uuid(), Asset::Reputation, 9999, "rep", "rep").status, Status::Ok);
+                equal(core.ownerGrant(owner, a.uuid(), Asset::Coin, 110, "grant", "grant").status, Status::Ok);
+                require(core.ownerGrant(owner, a.uuid(), Asset::Coin, 110, "grant", "grant").replayed, "Replay");
+                equal(core.adjustAsset(owner, a.uuid(), Asset::Coin, -200, "denied", "denied").status, Status::InsufficientFunds);
+                equal(core.adjustAsset(owner, a.uuid(), Asset::Coin, -5, "debit", "debit").status, Status::Ok);
+                equal(core.ownerGrant(owner, b.uuid(), Asset::Coin, 105, "other", "other").status, Status::Ok);
+                auto before = core.balance(a.uuid());
+                auto list = core.coinLeaders();
+                equal(list.status, Status::Ok);
+                require(list.names == std::vector<std::string>{"行者", "Merchant", "Owner"}, "Coin rank or tie order");
+                auto mine = core.coinLedger(a);
+                equal(mine.status, Status::Ok);
+                require(mine.rows.size() == 2 && mine.rows[0].delta == -5 && mine.rows[0].balanceAfter == 105 &&
+                        mine.rows[1].delta == 110 && mine.rows[1].timeMs > 0, "Newest-first personal entries");
+                require(core.coinLedger(b).rows.size() == 1 && core.coinLedger(owner).rows.empty(), "No cross-account entries");
+                require(core.balance(a.uuid()).ledgerRevision == before.ledgerRevision, "Read cannot mutate ledger");
+                for (unsigned i = 0; i < bankPageSize + 2; ++i)
+                    equal(core.ownerGrant(owner, b.uuid(), Asset::Coin, 1, "increment", "inc" + std::to_string(i)).status, Status::Ok);
+            }
+            Core reopened(path, "1000");
+            const auto b = actor(reopened, {bobIdentity.uuid, bobIdentity.xuid, "商人"});
+            auto latest = reopened.coinLedger(b);
+            require(latest.rows.size() == bankPageSize && latest.rows.back().balanceAfter == 108,
+                    "Bounded chronological slice after restart");
+            require(reopened.coinLeaders().names.front() == "商人", "Current name and coin order after restart");
+        });
         test("001 upgrade preserves identities roles ledger receipts and idempotent replay", [&] {
             const auto path = root / "upgrade.sqlite";
             makeV1(path);

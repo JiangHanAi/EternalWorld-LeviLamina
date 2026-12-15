@@ -96,6 +96,21 @@ struct BalanceResult {
     std::uint64_t ledgerRevision{};
 };
 
+// Bank read models remain internal to Core. Never project the account key,
+// raw journal IDs, peer information, reasons or receipt payloads into Commerce.
+inline constexpr unsigned bankPageSize = 10;
+struct CoinLeaders {
+    Status status{Status::Invalid};
+    std::vector<std::string> names;
+};
+struct CoinEntry {
+    std::int64_t timeMs{}, delta{}, balanceAfter{};
+};
+struct CoinLedger {
+    Status status{Status::Invalid};
+    std::vector<CoinEntry> rows;
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -174,6 +189,8 @@ class Core {
     PlayerResult findPlayerByDisplayName(std::string_view displayName) const;
     DiagnosticResult selfcheck() const;
     std::optional<std::uint64_t> permissionRevision(std::string_view uuid) const;
+    CoinLeaders coinLeaders() const;
+    CoinLedger coinLedger(const Actor &actor) const;
     BalanceResult balance(std::string_view uuid, Asset asset = Asset::Coin) const;
     bool hasRole(const Actor &actor, Role role) const;
     // Action capability only. Runtime must additionally enforce self/target scopes.

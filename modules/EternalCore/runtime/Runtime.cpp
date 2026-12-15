@@ -156,6 +156,7 @@ struct Runtime::Impl {
         shared.read_asset=readAsset;shared.submit_mutation=submitMutation;shared.poll_receipt_v2=pollReceipt;shared.read_outbox=readOutbox;
         shared.register_command_route=registerRoute;shared.unregister_command_route=unregisterRoute;shared.authorize_invocation=authorizeInvocation;
         shared.register_consumer=registerConsumer;shared.query_consumer=queryConsumer;shared.ack_consumer_event=ackConsumer;shared.retry_consumer_event=retryConsumer;
+        shared.read_coin_leaders=readCoinLeaders;shared.read_coin_ledger=readCoinLedger;
         ingress={sizeof(ingress),1,EC_NATIVE_INGRESS_MAJOR,EC_NATIVE_INGRESS_MINOR,randomId(),epoch,bindModule,revokeModule,authenticate,disconnect,command,complete,tick,{}};
     }
     EmStatus enable(const EmHostContext& value){
@@ -383,6 +384,63 @@ struct Runtime::Impl {
     static EcStatus EC_CALL readRoles(const EcPhase2QueryRequest* request,EcPhase2RoleSnapshot* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out)||request->reserved)return EC_INVALID_ARGUMENT;auto code=self.production(request->meta,EC_P2_FEATURE_ROLES);if(code!=EC_OK)return code;auto target=self.core->restoreActor(playerKey(request->target));if(!target.actor)return EC_NOT_FOUND;Capability* cap=nullptr;Binding* b=nullptr;Session* s=nullptr;code=self.authorize(request->meta,sizeof(*request),EC_P2_OP_ROLE_READ,0,target.actor->uuid(),"",0,0,cap,b,s);if(code!=EC_OK)return code;*out=dto<EcPhase2RoleSnapshot>();out->player_id=request->target;out->role_revision=self.core->permissionRevision(target.actor->uuid()).value_or(0);for(unsigned i=0;i<13;++i)if(self.core->hasRole(*target.actor,static_cast<Role>(i)))out->role_mask|=UINT64_C(1)<<i;for(unsigned operation=1;operation<=11;++operation)if(self.core->hasPermission(*target.actor,permission(operation,0)))out->permission_mask|=permissionBit(operation);return EC_OK;});}
     static EcStatus EC_CALL checkPermission(const EcPhase2PermissionRequest* request,EcPhase2PermissionDecision* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out)||request->reserved||!permissionBit(request->operation))return EC_INVALID_ARGUMENT;auto code=self.production(request->meta,EC_P2_FEATURE_PERMISSIONS);if(code!=EC_OK)return code;auto target=self.core->player(playerKey(request->target));if(!target.player)return EC_NOT_FOUND;Capability* cap=nullptr;Binding* b=nullptr;Session* s=nullptr;code=self.authorize(request->meta,sizeof(*request),EC_P2_OP_PERMISSION_CHECK,request->asset,target.player->uuid,"",request->minor_units,request->role_mask,cap,b,s);if(code!=EC_OK)return code;if(!equal(request->subject,playerId(s->actor.playerId())))return EC_DENIED;*out=dto<EcPhase2PermissionDecision>();out->subject=request->subject;out->allowed=self.core->hasPermission(s->actor,permission(request->operation,request->asset));out->result=out->allowed?EC_OK:EC_DENIED;out->role_revision=cap->roleRevision;out->identity_revision=cap->identityRevision;out->session_generation=cap->session;return EC_OK;});}
     static EcStatus EC_CALL readAsset(const EcPhase2AssetRequest* request,EcPhase2AssetSnapshot* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out)||request->reserved0||request->reserved1||(request->asset!=1&&request->asset!=2))return EC_INVALID_ARGUMENT;auto code=self.production(request->meta,EC_P2_FEATURE_ASSET_READ);if(code!=EC_OK)return code;auto target=self.core->player(playerKey(request->target));if(!target.player)return EC_NOT_FOUND;Capability* cap=nullptr;Binding* b=nullptr;Session* s=nullptr;code=self.authorize(request->meta,sizeof(*request),EC_P2_OP_ASSET_READ,request->asset,target.player->uuid,"",0,0,cap,b,s);if(code!=EC_OK)return code;auto balance=self.core->balance(target.player->uuid,asset(request->asset));if(balance.status!=Status::Ok)return status(balance.status);*out=dto<EcPhase2AssetSnapshot>();out->player_id=request->target;out->asset=request->asset;out->minor_units=balance.amount;out->account_revision=balance.revision;return EC_OK;});}
+    EcStatus bankSubject(const EcPhase2AssetRequest& request,bool leaders,Session*& session) {
+        if(request.reserved0||request.reserved1||request.asset!=EC_P2_ASSET_MONEY)
+            return EC_INVALID_ARGUMENT;
+        const auto features=EC_P2_FEATURE_ASSET_READ|(leaders?EC_P2_FEATURE_IDENTITY:0);
+        auto code=production(request.meta,features);
+        if(code!=EC_OK)return code;
+        // Even an owner/admin grant for another player is not a bank grant.
+        // Resolve only the existing capability subject, never a user-specified ID.
+        const auto& scope=capabilities.at(id(request.meta.capability));
+        Capability* grant=nullptr;
+        Binding* binding=nullptr;
+        code=authorize(request.meta,sizeof(request),EC_P2_OP_ASSET_READ,EC_P2_ASSET_MONEY,
+                       scope.actorUuid,"",0,0,grant,binding,session);
+        if(code!=EC_OK)return code;
+        if(!equal(request.target,playerId(session->actor.playerId())))return EC_DENIED;
+        if(leaders&&(!(binding->caps&EC_MODULE_CAP_PLAYER_READ)||
+                     !(binding->permissions&permissionBit(EC_P2_OP_IDENTITY_READ))||
+                     !core->hasPermission(session->actor,Permission::IdentityRead)))return EC_DENIED;
+        return EC_OK;
+    }
+    static EcStatus EC_CALL readCoinLeaders(const EcPhase2AssetRequest* request,EcPhase2CoinLeaders* out)noexcept {
+        return call([&](Impl& self)->EcStatus{
+            if(!request||!valid(out))return EC_INVALID_ARGUMENT;
+            *out=dto<EcPhase2CoinLeaders>();
+            Session* session=nullptr;
+            auto code=self.bankSubject(*request,true,session);
+            if(code!=EC_OK)return code;
+            const auto page=self.core->coinLeaders();
+            if(page.status!=Status::Ok)return status(page.status);
+            static_assert(bankPageSize==EC_PHASE2_BANK_PAGE_SIZE);
+            if(page.names.size()>EC_PHASE2_BANK_PAGE_SIZE)return EC_STORAGE_FAILURE;
+            auto result=dto<EcPhase2CoinLeaders>();
+            for(const auto& name:page.names){
+                if(name.empty()||name.size()>EC_PHASE2_MAX_NAME_UTF8_BYTES)return EC_STORAGE_FAILURE;
+                auto& row=result.rows[result.count++];
+                row.name_length=static_cast<uint32_t>(name.size());
+                std::memcpy(row.name,name.data(),name.size());
+            }
+            *out=result;
+            return EC_OK;
+        });
+    }
+    static EcStatus EC_CALL readCoinLedger(const EcPhase2AssetRequest* request,EcPhase2CoinLedger* out)noexcept {
+        return call([&](Impl& self)->EcStatus{
+            if(!request||!valid(out))return EC_INVALID_ARGUMENT;
+            *out=dto<EcPhase2CoinLedger>();
+            Session* session=nullptr;
+            auto code=self.bankSubject(*request,false,session);
+            if(code!=EC_OK)return code;
+            const auto page=self.core->coinLedger(session->actor);
+            if(page.status!=Status::Ok)return status(page.status);
+            if(page.rows.size()>EC_PHASE2_BANK_PAGE_SIZE)return EC_STORAGE_FAILURE;
+            for(const auto& entry:page.rows)
+                out->rows[out->count++]={entry.timeMs,entry.delta,entry.balanceAfter};
+            return EC_OK;
+        });
+    }
     void submission(const Result& result,EcStatus code,const EcPhase2MutationRequest& request,EcPhase2Submission& out){out=dto<EcPhase2Submission>();out.request_id=request.meta.request_id;out.result=code;out.state=code==EC_OK?EC_RECEIPT_COMMITTED:EC_RECEIPT_REJECTED;out.accepted_at_unix_ms=wall();if(result.replayed)out.flags|=EC_P2_SUBMISSION_REPLAYED;if(!result.receipt.empty()){auto json=Json::parse(result.receipt);auto tx=json.value("transactionId","");if(tx.starts_with("tx_"))out.receipt_id=parseId(std::string_view(tx).substr(3));}}
     static EcStatus EC_CALL submitMutation(const EcPhase2MutationRequest* request,EcPhase2Submission* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out))return EC_INVALID_ARGUMENT;auto code=self.gate();if(code!=EC_OK)return code;if(!self.core)return EC_UNSUPPORTED;auto result=self.mutate(*request,false,code);self.submission(result,code,*request,*out);return code;});}
     EcStatus receiptValue(const Result& receipt,EcPhase2Receipt& out){

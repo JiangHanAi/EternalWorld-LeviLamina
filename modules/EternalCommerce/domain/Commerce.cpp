@@ -101,10 +101,76 @@ std::int64_t dayOf(std::int64_t nowMs) {
     constexpr std::int64_t utc8OffsetMs = 8ll * 3600 * 1000;
     return (nowMs + utc8OffsetMs) / dayMs;
 }
+// The banking day starts at 04:00 UTC+8; acquisition keeps its own midnight window.
+constexpr std::int64_t transferDayMs = 24ll * 3600 * 1000;
+constexpr std::int64_t transferDayOffsetMs = 4ll * 3600 * 1000;
+std::int64_t transferDayOf(std::int64_t atMs) {
+    return (atMs + transferDayOffsetMs) / transferDayMs;
+}
+std::int64_t transferAllowanceUsed(sqlite3 *db, std::string_view actor, std::int64_t day) {
+    const auto first = day * transferDayMs - transferDayOffsetMs;
+    // Use committed timestamps, not a legacy midnight bucket. The two policies can
+    // overlap for four hours after an upgrade; prior receipts are not repriced.
+    Statement usage(db,"SELECT coalesce(sum(taxFreeMinor),0) FROM transfers "
+                       "WHERE senderUuid=? AND createdAtMs>=? AND createdAtMs<?");
+    usage.text(1,actor); usage.number(2,first); usage.number(3,first+transferDayMs);
+    if (!usage.row()) throw SqlError(SQLITE_ERROR,"Missing transfer allowance total");
+    return usage.integer(0);
+}
+std::int64_t transferFee(std::int64_t taxable) {
+    if (taxable <= 0) return 0;
+    // Rate applies to the whole taxable remainder (not progressive marginal
+    // brackets): the published 8,000 liang example charges 240 liang.
+    const int percent = taxable < 5000 * minorUnitsPerLiang ? 2
+                      : taxable < 20000 * minorUnitsPerLiang ? 3 : 5;
+    return std::max(transferMinimumFeeMinor, taxable / 100 * percent
+                                            + taxable % 100 * percent / 100);
+}
 bool settlementPending(sqlite3 *db, std::string_view resource) {
     Statement pending(db, "SELECT 1 FROM settlements WHERE resource=? AND committed=0");
     pending.text(1, resource);
     return pending.row();
+}
+bool hasFunding(sqlite3 *db, std::int64_t id) {
+    Statement q(db, "SELECT 1 FROM gift_receipts WHERE giftId=? AND kind='fund'");
+    q.number(1, id);
+    return q.row();
+}
+bool funded(sqlite3 *db, std::int64_t id) {
+    Statement q(db, "SELECT 1 FROM gifts g JOIN gift_receipts r ON g.id=r.giftId "
+                    "JOIN settlements s ON r.actor=s.actor AND r.requestId=s.requestId "
+                    "WHERE g.id=? AND r.kind='fund' AND s.committed=1 "
+                    "AND g.creatorUuid=r.actor AND r.amountMinor=g.totalMinor+g.feeMinor "
+                    "AND g.totalMinor=g.shareMinor*g.recipients AND g.totalMinor<=?");
+    q.number(1, id);
+    q.number(2, giftMaxTotalMinor);
+    return q.row();
+}
+void recordGift(sqlite3 *db, std::int64_t id, std::string_view kind, std::string_view actor,
+                std::string_view key, std::string_view target, std::int64_t amount) {
+    Statement q(db, "INSERT INTO gift_receipts(giftId,kind,actor,requestId,target,amountMinor) "
+                    "VALUES(?,?,?,?,?,?)");
+    q.number(1, id);
+    q.text(2, kind);
+    q.text(3, actor);
+    q.text(4, key);
+    q.text(5, target);
+    q.number(6, amount);
+    q.done();
+}
+GiftReceipt giftReceipt(sqlite3 *db, Status status, std::string_view actor, std::string_view key,
+                        std::string_view kind) {
+    if (status != Status::Ok)
+        return {status};
+    Statement q(db, "SELECT giftId,id,amountMinor FROM gift_receipts "
+                    "WHERE actor=? AND requestId=? AND kind=?");
+    q.text(1, actor);
+    q.text(2, key);
+    q.text(3, kind);
+    // Old committed orders have no reliable link. Never infer it from amounts or timestamps.
+    if (!q.row())
+        return {Status::Conflict};
+    return {Status::Ok, q.integer(0), q.integer(1), q.integer(2)};
 }
 struct RecyclePrice {
     std::string_view item, category;
@@ -183,7 +249,8 @@ struct Commerce::Impl {
                 version = static_cast<int>(q.integer(0));
             }
             constexpr std::array migrations{detail::schemaV1, detail::schemaV2, detail::schemaV3,
-                                            detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7};
+                                            detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7,
+                                            detail::schemaV8, detail::schemaV9};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -292,6 +359,154 @@ Status Commerce::settle(std::string_view actor, std::string_view requestId,
     }
 }
 
+GiftReceipt Commerce::fundGift(std::string_view creator, std::string_view key,
+                               std::int64_t shareMinor, std::int64_t recipients,
+                               std::int64_t nowMs, const GiftDebit &debit) {
+    if (!textValid(creator, 64) || !textValid(key, 64) || nowMs < 0 || !debit)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        // Keep the pre-v8 wire payload and resource for same-key debit recovery.
+        const auto resource = "gift:" + std::string(creator) + ":" + std::string(key);
+        const auto payload = std::to_string(shareMinor) + " " + std::to_string(recipients);
+        const auto status = settle(creator, key, resource, payload, nowMs, [&](auto time) {
+            const auto result = createGift(creator, shareMinor, recipients, time);
+            if (result.status != Status::Ok)
+                return Payment::Rejected;
+            const auto amount = result.gift->totalMinor + result.gift->feeMinor;
+            recordGift(impl_->db, result.gift->id, "fund", creator, key, creator, amount);
+            return debit(amount);
+        });
+        return giftReceipt(impl_->db, status, creator, key, "fund");
+    } catch (const SqlError &e) {
+        return {sqlStatus(e)};
+    }
+}
+
+GiftReceipt Commerce::reserveGiftShare(std::int64_t id, std::string_view player,
+                                      std::string_view key, std::int64_t nowMs) {
+    if (id <= 0 || !textValid(player, 64) || !textValid(key, 64) || nowMs < 0)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto *db = impl_->db;
+    try {
+        // Registration has no remote side effect. Commit key, roster and ticket in
+        // one local transaction so an interrupted registration cannot strand a lock.
+        Transaction tx(db);
+        const auto resource = "gift:" + std::to_string(id);
+        const auto hash = detail::sha256("claim");
+        Statement prior(db, "SELECT resource,payloadHash,committed FROM settlements "
+                            "WHERE actor=? AND requestId=?");
+        prior.text(1, player);
+        prior.text(2, key);
+        if (prior.row()) {
+            if (prior.string(0) != resource || prior.string(1) != hash || !prior.integer(2))
+                return {Status::Conflict};
+            return giftReceipt(db, Status::Ok, player, key, "claim");
+        }
+        if (!funded(db, id) || settlementPending(db, resource))
+            return {Status::Conflict};
+        const auto result = gift(id);
+        if (result.status != Status::Ok || nowMs < result.gift->createdAtMs)
+            return {Status::Conflict};
+        const auto status = addParticipant(id, player, nowMs, true);
+        if (status != Status::Ok)
+            return {status};
+        Statement local(db, "INSERT INTO settlements(actor,requestId,resource,payloadHash,"
+                            "createdAtMs,committed) VALUES(?,?,?,?,?,1)");
+        local.text(1, player);
+        local.text(2, key);
+        local.text(3, resource);
+        local.text(4, hash);
+        local.number(5, nowMs);
+        local.done();
+        recordGift(db, id, "claim", player, key, player, result.gift->shareMinor);
+        tx.commit();
+        return giftReceipt(db, Status::Ok, player, key, "claim");
+    } catch (const SqlError &e) {
+        return {sqlStatus(e)};
+    }
+}
+
+GiftReceipt Commerce::settleGift(std::int64_t id, std::int64_t ticket, std::string_view owner,
+                                std::string_view key, std::int64_t nowMs,
+                                const GiftCredit &credit) {
+    if (id <= 0 || ticket < 0 || !textValid(owner, 64) || !textValid(key, 64) || nowMs < 0 || !credit)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto *db = impl_->db;
+    try {
+        const auto resource = "gift:" + std::to_string(id);
+        const auto payload = ticket ? "pay:" + std::to_string(ticket) : std::string("refund");
+        const auto status = settle(owner, key, resource, payload, nowMs, [&](auto time) {
+            if (!funded(db, id))
+                return Payment::Rejected;
+            if (ticket) {
+                Statement q(db, "SELECT c.target,c.amountMinor FROM gift_receipts c "
+                                "JOIN gift_participants p ON p.giftId=c.giftId AND p.playerUuid=c.target "
+                                "JOIN gifts g ON g.id=c.giftId WHERE c.id=? AND c.giftId=? "
+                                "AND c.kind='claim' AND c.amountMinor=p.shareMinor "
+                                "AND p.shareMinor=g.shareMinor AND p.claimedAtMs<g.expiresAtMs "
+                                "AND NOT EXISTS(SELECT 1 FROM gift_receipts r WHERE r.giftId=c.giftId "
+                                "AND r.kind='pay' AND r.target=c.target)");
+                q.number(1, ticket);
+                q.number(2, id);
+                if (!q.row())
+                    return Payment::Rejected;
+                const auto target = q.string(0);
+                recordGift(db, id, "pay", owner, key, target, q.integer(1));
+                return credit(target, q.integer(1));
+            }
+
+            // The 2% fee is a sink. Never refund a reserved (even if not yet credited) share.
+            Statement q(db, "SELECT creatorUuid,shareMinor,recipients-"
+                            "(SELECT count(*) FROM gift_participants WHERE giftId=gifts.id) "
+                            "FROM gifts WHERE id=? AND status='open' AND expiresAtMs<=?");
+            q.number(1, id);
+            q.number(2, time);
+            if (!q.row() || q.integer(2) <= 0)
+                return Payment::Rejected;
+            const auto target = q.string(0);
+            const auto amount = q.integer(1) * q.integer(2);
+            Statement close(db, "UPDATE gifts SET status='expired' WHERE id=?");
+            close.number(1, id);
+            close.done();
+            recordGift(db, id, "refund", owner, key, target, amount);
+            return credit(target, amount);
+        });
+        return giftReceipt(db, status, owner, key, ticket ? "pay" : "refund");
+    } catch (const SqlError &e) {
+        return {sqlStatus(e)};
+    }
+}
+
+GiftReceipt Commerce::nextGiftDue(std::int64_t nowMs) const {
+    if (nowMs < 0)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        // This is an advisory queue only. Always revalidate under the settlement lock.
+        Statement q(impl_->db,
+            "WITH due AS ("
+            "SELECT g.id AS gid,0 AS ticket,g.shareMinor*(g.recipients-"
+            "(SELECT count(*) FROM gift_participants WHERE giftId=g.id)) AS amount "
+            "FROM gifts g JOIN gift_receipts r ON r.giftId=g.id AND r.kind='fund' "
+            "WHERE g.status='open' AND g.expiresAtMs<=? "
+            "UNION ALL SELECT c.giftId,c.id,c.amountMinor FROM gift_receipts c "
+            "WHERE c.kind='claim' AND NOT EXISTS(SELECT 1 FROM gift_receipts p "
+            "WHERE p.giftId=c.giftId AND p.kind='pay' AND p.target=c.target)) "
+            "SELECT gid,ticket,amount FROM due WHERE amount>0 AND NOT EXISTS("
+            "SELECT 1 FROM settlements WHERE committed=0 AND resource='gift:'||gid) "
+            "ORDER BY gid,ticket LIMIT 1");
+        q.number(1, nowMs);
+        if (!q.row())
+            return {Status::NotFound};
+        return {Status::Ok, q.integer(0), q.integer(1), q.integer(2)};
+    } catch (const SqlError &e) {
+        return {sqlStatus(e)};
+    }
+}
+
 GiftResult Commerce::createGift(std::string_view creatorUuid, std::int64_t shareMinor,
                                 std::int64_t recipients, std::int64_t nowMs) {
     std::lock_guard lock(impl_->mutex);
@@ -299,6 +514,8 @@ GiftResult Commerce::createGift(std::string_view creatorUuid, std::int64_t share
         if (!textValid(creatorUuid, 64) || shareMinor < giftMinShareMinor ||
             recipients < giftMinRecipients || recipients > giftMaxRecipients || nowMs < 0)
             return {Status::Invalid, std::nullopt, "Invalid gift parameters"};
+        if (nowMs > std::numeric_limits<std::int64_t>::max() - giftLifetimeMs)
+            return {Status::Overflow, std::nullopt, "Gift expiry out of range"};
         if (shareMinor > giftMaxTotalMinor / recipients)
             return {Status::Overflow, std::nullopt, "Gift total exceeds maximum"};
         const auto totalMinor = shareMinor * recipients;
@@ -350,11 +567,18 @@ GiftResult Commerce::gift(std::int64_t id) const {
 }
 
 Status Commerce::claimGift(std::int64_t id, std::string_view playerUuid, std::int64_t nowMs) {
+    return addParticipant(id, playerUuid, nowMs, false);
+}
+
+Status Commerce::addParticipant(std::int64_t id, std::string_view playerUuid, std::int64_t nowMs,
+                                bool funded) {
     std::lock_guard lock(impl_->mutex);
     try {
         if (id <= 0 || !textValid(playerUuid, 64) || nowMs < 0)
             return Status::Invalid;
         Transaction tx(impl_->db);
+        if (hasFunding(impl_->db, id) != funded)
+            return Status::Conflict;
         Statement q(impl_->db,
                     "SELECT shareMinor,recipients,expiresAtMs,status FROM gifts WHERE id=?");
         q.number(1, id);
@@ -402,6 +626,8 @@ Status Commerce::expireGift(std::int64_t id, std::int64_t nowMs) {
         if (id <= 0 || nowMs < 0)
             return Status::Invalid;
         Transaction tx(impl_->db);
+        if (hasFunding(impl_->db, id))
+            return Status::Conflict; // A funded gift must refund its remaining principal.
         Statement q(impl_->db, "SELECT expiresAtMs,status FROM gifts WHERE id=?");
         q.number(1, id);
         if (!q.row())
@@ -425,42 +651,39 @@ TransferResult Commerce::recordTransfer(std::string_view senderUuid, std::int64_
     std::lock_guard lock(impl_->mutex);
     try {
         if (!textValid(senderUuid, 64) || amountMinor <= 0 || !textValid(idempotencyKey, 160) ||
-            nowMs < 0)
+            nowMs < 0 || nowMs > std::numeric_limits<std::int64_t>::max() - transferDayMs)
             return {Status::Invalid, 0, 0, 0, 0, 0, false, "Invalid transfer parameters"};
-        const auto day = dayOf(nowMs);
+        const auto day = transferDayOf(nowMs);
         Transaction tx(impl_->db);
         Statement existing(impl_->db,
-                           "SELECT id,taxFreeMinor,taxableMinor,taxMinor,netMinor FROM transfers "
+                           "SELECT id,taxFreeMinor,taxableMinor,taxMinor,netMinor,amountMinor FROM transfers "
                            "WHERE senderUuid=? AND idempotencyKey=?");
         existing.text(1, senderUuid);
         existing.text(2, idempotencyKey);
         if (existing.row()) {
+            if (existing.integer(5) != amountMinor)
+                return {Status::Conflict, 0, 0, 0, 0, 0, false, "Transfer key changed amount"};
             TransferResult replayed{Status::Ok, existing.integer(0), existing.integer(1),
                                     existing.integer(2), existing.integer(3), existing.integer(4),
                                     true, ""};
             tx.commit();
             return replayed;
         }
-        std::int64_t used = 0;
-        Statement allowance(impl_->db,
-                            "SELECT exemptUsedMinor FROM transfer_allowance WHERE playerUuid=? "
-                            "AND day=?");
-        allowance.text(1, senderUuid);
-        allowance.number(2, day);
-        if (allowance.row())
-            used = allowance.integer(0);
+        const auto used = transferAllowanceUsed(impl_->db, senderUuid, day);
         const auto remaining = std::max<std::int64_t>(0, transferDailyExemptMinor - used);
         const auto taxFree = std::min(amountMinor, remaining);
         const auto taxable = amountMinor - taxFree;
-        const auto tax = computeTieredTax(taxable, transferDefaultTiers);
+        const auto tax = transferFee(taxable);
+        if (tax >= amountMinor)
+            return {Status::Invalid, 0, 0, 0, 0, 0, false, "Gross transfer must leave positive net"};
         const auto net = amountMinor - tax;
         Statement upsert(impl_->db,
                          "INSERT INTO transfer_allowance(playerUuid,day,exemptUsedMinor) "
                          "VALUES(?,?,?) ON CONFLICT(playerUuid,day) DO UPDATE SET "
-                         "exemptUsedMinor=exemptUsedMinor+excluded.exemptUsedMinor");
+                         "exemptUsedMinor=excluded.exemptUsedMinor");
         upsert.text(1, senderUuid);
         upsert.number(2, day);
-        upsert.number(3, taxFree);
+        upsert.number(3, used + taxFree);
         upsert.done();
         Statement insert(impl_->db,
                          "INSERT INTO transfers(senderUuid,amountMinor,taxFreeMinor,taxableMinor,"
@@ -488,25 +711,99 @@ TransferResult Commerce::previewTransfer(std::string_view senderUuid, std::int64
                                          std::int64_t nowMs) const {
     std::lock_guard lock(impl_->mutex);
     try {
-        if (!textValid(senderUuid, 64) || amountMinor <= 0 || nowMs < 0)
+        if (!textValid(senderUuid, 64) || amountMinor <= 0 || nowMs < 0 || nowMs > std::numeric_limits<std::int64_t>::max() - transferDayMs)
             return {Status::Invalid, 0, 0, 0, 0, 0, false, "Invalid transfer parameters"};
-        const auto day = dayOf(nowMs);
-        std::int64_t used = 0;
-        Statement allowance(impl_->db,
-                            "SELECT exemptUsedMinor FROM transfer_allowance WHERE playerUuid=? "
-                            "AND day=?");
-        allowance.text(1, senderUuid);
-        allowance.number(2, day);
-        if (allowance.row())
-            used = allowance.integer(0);
+        const auto day = transferDayOf(nowMs);
+        const auto used = transferAllowanceUsed(impl_->db, senderUuid, day);
         const auto remaining = std::max<std::int64_t>(0, transferDailyExemptMinor - used);
         const auto taxFree = std::min(amountMinor, remaining);
         const auto taxable = amountMinor - taxFree;
-        const auto tax = computeTieredTax(taxable, transferDefaultTiers);
+        const auto tax = transferFee(taxable);
+        if (tax >= amountMinor)
+            return {Status::Invalid, 0, 0, 0, 0, 0, false, "Gross transfer must leave positive net"};
         const auto net = amountMinor - tax;
         return {Status::Ok, 0, taxFree, taxable, tax, net, false, ""};
     } catch (const SqlError &e) {
         return {sqlStatus(e), 0, 0, 0, 0, 0, false, e.what()};
+    }
+}
+
+Status Commerce::recordCustody(std::string_view reference, std::string_view sellerUuid,
+                               std::string_view item, std::string_view nbt,
+                               std::string_view displayName, std::int64_t receivedAtMs) {
+    std::lock_guard lock(impl_->mutex);
+    if (!textValid(reference, 64) || reference == "cancel" || reference.find(' ') != std::string_view::npos ||
+        !textValid(sellerUuid, 64) || !textValid(item, 256) || !textValid(nbt, 1048576) ||
+        !textValid(displayName, 256) || receivedAtMs < 0)
+        return Status::Invalid;
+    try {
+        Transaction tx(impl_->db);
+        Statement add(impl_->db, "INSERT INTO consignment_custody(reference,sellerUuid,item,nbt,"
+                                 "displayName,receivedAtMs) VALUES(?,?,?,?,?,?) "
+                                 "ON CONFLICT(reference) DO NOTHING");
+        add.text(1, reference);
+        add.text(2, sellerUuid);
+        add.text(3, item);
+        add.text(4, nbt);
+        add.text(5, displayName);
+        add.number(6, receivedAtMs);
+        add.done();
+        if (sqlite3_changes(impl_->db) == 0) {
+            Statement old(impl_->db, "SELECT sellerUuid,item,nbt,displayName FROM "
+                                     "consignment_custody WHERE reference=?");
+            old.text(1, reference);
+            if (!old.row() || old.string(0) != sellerUuid || old.string(1) != item ||
+                old.string(2) != nbt || old.string(3) != displayName)
+                return Status::Conflict;
+        }
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError &e) {
+        return sqlStatus(e);
+    }
+}
+
+ConsignmentResult Commerce::listCustody(std::string_view sellerUuid, std::string_view reference,
+                                       std::int64_t priceMinor, std::string_view requestId,
+                                       std::int64_t nowMs) {
+    std::lock_guard lock(impl_->mutex);
+    if (!textValid(reference, 64) || !textValid(sellerUuid, 64) || !textValid(requestId, 64) ||
+        priceMinor <= 0 || nowMs < 0)
+        return {Status::Invalid, std::nullopt, "Invalid listing request"};
+    try {
+        Transaction tx(impl_->db);
+        Statement q(impl_->db, "SELECT item,nbt,displayName,coalesce(consignmentId,0),"
+                               "coalesce(listingRequest,''),receivedAtMs FROM consignment_custody "
+                               "WHERE reference=? AND sellerUuid=?");
+        q.text(1, reference);
+        q.text(2, sellerUuid);
+        if (!q.row())
+            return {Status::NotFound, std::nullopt, "Missing custody receipt"};
+        if (q.integer(3)) {
+            auto prior = consignment(q.integer(3));
+            if (!prior.consignment || prior.consignment->priceMinor != priceMinor ||
+                q.string(4) != requestId)
+                return {Status::Conflict, std::nullopt, "Custody already listed"};
+            return prior;
+        }
+        if (q.integer(5) > nowMs)
+            return {Status::Invalid, std::nullopt, "Listing predates custody"};
+        auto sale = listConsignment(sellerUuid, q.string(0), q.string(1), q.string(2), priceMinor,
+                                    nowMs);
+        if (!sale.consignment)
+            return sale;
+        Statement bind(impl_->db, "UPDATE consignment_custody SET consignmentId=?,listingRequest=? "
+                                  "WHERE reference=? AND consignmentId IS NULL");
+        bind.number(1, sale.consignment->id);
+        bind.text(2, requestId);
+        bind.text(3, reference);
+        bind.done();
+        if (sqlite3_changes(impl_->db) != 1)
+            return {Status::Conflict, std::nullopt, "Custody already consumed"};
+        tx.commit();
+        return sale;
+    } catch (const SqlError &e) {
+        return {sqlStatus(e), std::nullopt, e.what()};
     }
 }
 
@@ -518,6 +815,8 @@ ConsignmentResult Commerce::listConsignment(std::string_view sellerUuid, std::st
         if (!textValid(sellerUuid, 64) || !textValid(item, 256) || !textValid(nbt, 1048576) ||
             !textValid(displayName, 256) || priceMinor <= 0 || nowMs < 0)
             return {Status::Invalid, std::nullopt, "Invalid consignment parameters"};
+        if (nowMs > std::numeric_limits<std::int64_t>::max() - consignmentLifetimeMs)
+            return {Status::Overflow, std::nullopt, "Listing expiry overflow"};
         const auto expiresAtMs = nowMs + consignmentLifetimeMs;
         Transaction tx(impl_->db);
         Statement insert(impl_->db,
@@ -565,6 +864,86 @@ ConsignmentResult Commerce::consignment(std::int64_t id) const {
     }
 }
 
+namespace {
+// A sale or a return owns exactly one source. Missing pre-009 custody or
+// mismatched item data must roll the order back rather than invent an item.
+bool queueConsignment(sqlite3 *db, std::int64_t id, std::int64_t nowMs) {
+    Statement add(db,
+        "INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
+        "SELECT CASE WHEN c.status='sold' THEN c.buyerUuid ELSE c.sellerUuid END,"
+        "k.item,k.nbt,'consignment:'||c.id,?,? FROM consignments c "
+        "JOIN consignment_custody k ON k.consignmentId=c.id AND k.sellerUuid=c.sellerUuid "
+        "AND k.item=c.item AND k.nbt=c.nbt WHERE c.id=? AND "
+        "c.status IN ('sold','returned','cancelled')");
+    add.number(1, nowMs);
+    add.number(2, nowMs);
+    add.number(3, id);
+    add.done();
+    return sqlite3_changes(db) == 1;
+}
+} // namespace
+
+Status Commerce::returnDueConsignments(std::int64_t nowMs, std::size_t limit) {
+    std::lock_guard lock(impl_->mutex);
+    if (nowMs < 0 || !limit || limit > 1000)
+        return Status::Invalid;
+    try {
+        Transaction tx(impl_->db);
+        std::vector<std::int64_t> ids;
+        Statement q(impl_->db,
+            "SELECT c.id FROM consignments c JOIN consignment_custody k ON k.consignmentId=c.id "
+            "WHERE c.status='listed' AND c.expiresAtMs<=? AND NOT EXISTS "
+            "(SELECT 1 FROM settlements WHERE resource='buy:'||c.id AND committed=0) "
+            "ORDER BY c.expiresAtMs,c.id LIMIT ?");
+        q.number(1, nowMs);
+        q.number(2, static_cast<std::int64_t>(limit));
+        while (q.row())
+            ids.push_back(q.integer(0));
+        for (auto id : ids) {
+            const auto result = returnExpiredConsignment(id, nowMs);
+            if (result != Status::Ok)
+                return result;
+        }
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError &e) {
+        return sqlStatus(e);
+    }
+}
+
+MarketListingsResult Commerce::marketListings(std::string_view filter,
+                                                   std::string_view seller,
+                                                   std::int64_t nowMs) const {
+    std::lock_guard lock(impl_->mutex);
+    if (nowMs < 0 || (!filter.empty() && !textValid(filter,64)) ||
+        (!seller.empty() && !textValid(seller,64)))
+        return {Status::Invalid,{}};
+    try {
+        // The shelf never includes old command placeholders, stock whose trusted
+        // custody record doesn't match, or a purchase being reconciled.
+        Statement q(impl_->db,R"SQL(
+SELECT c.id,c.priceMinor,c.expiresAtMs,c.item,c.displayName,
+       CASE WHEN EXISTS(SELECT 1 FROM settlements
+         WHERE resource='buy:'||c.id AND committed=0) THEN 'reconciling'
+            WHEN c.status='listed' AND c.expiresAtMs<=?2 THEN 'return-due' ELSE c.status END
+  FROM consignments c
+  JOIN consignment_custody k ON k.consignmentId=c.id AND k.sellerUuid=c.sellerUuid
+                            AND k.item=c.item AND k.nbt=c.nbt
+ WHERE ((?1='' AND c.status='listed' AND c.expiresAtMs>?2
+         AND NOT EXISTS(SELECT 1 FROM settlements WHERE resource='buy:'||c.id AND committed=0))
+        OR (?1<>'' AND c.sellerUuid=?1))
+   AND (?3='' OR instr(lower(c.item),lower(?3))>0 OR instr(c.displayName,?3)>0)
+ ORDER BY c.id DESC LIMIT 12
+)SQL");
+        q.text(1,seller);q.number(2,nowMs);q.text(3,filter);
+        MarketListingsResult result{Status::Ok,{}};
+        while (q.row())
+            result.rows.push_back({q.integer(0),q.integer(1),q.integer(2),
+                                   q.string(3),q.string(4),q.string(5)});
+        return result;
+    } catch (const SqlError& e) { return {sqlStatus(e),{}}; }
+}
+
 Status Commerce::buyConsignment(std::int64_t id, std::string_view buyerUuid, std::int64_t nowMs) {
     std::lock_guard lock(impl_->mutex);
     try {
@@ -589,7 +968,7 @@ Status Commerce::buyConsignment(std::int64_t id, std::string_view buyerUuid, std
         buy.number(2, nowMs);
         buy.number(3, id);
         buy.done();
-        if (sqlite3_changes(impl_->db) != 1)
+        if (sqlite3_changes(impl_->db) != 1 || !queueConsignment(impl_->db, id, nowMs))
             return Status::Conflict;
         tx.commit();
         return Status::Ok;
@@ -621,6 +1000,8 @@ Status Commerce::cancelConsignment(std::int64_t id, std::string_view sellerUuid,
                          "status='listed'");
         update.number(1, id);
         update.done();
+        if (sqlite3_changes(impl_->db) != 1 || !queueConsignment(impl_->db, id, nowMs))
+            return Status::Conflict;
         tx.commit();
         return Status::Ok;
     } catch (const SqlError &e) {
@@ -649,6 +1030,8 @@ Status Commerce::returnExpiredConsignment(std::int64_t id, std::int64_t nowMs) {
                          "status='listed'");
         update.number(1, id);
         update.done();
+        if (sqlite3_changes(impl_->db) != 1 || !queueConsignment(impl_->db, id, nowMs))
+            return Status::Conflict;
         tx.commit();
         return Status::Ok;
     } catch (const SqlError &e) {
@@ -868,8 +1251,9 @@ DeliveryResult Commerce::createDelivery(std::string_view playerUuid, std::string
     std::lock_guard lock(impl_->mutex);
     try {
         if (!textValid(playerUuid, 64) || !textValid(item, 256) || !textValid(nbt, 1048576) ||
-            !textValid(source, 64) || nowMs < 0)
-            return {Status::Invalid, std::nullopt, "Invalid delivery parameters"};
+            !textValid(source, 64) || source == "consignment" || source.starts_with("consignment:") ||
+            source == "outbox" || source.starts_with("outbox:") || nowMs < 0)
+            return {Status::Invalid, std::nullopt, "Invalid or reserved delivery source"};
         Transaction tx(impl_->db);
         Statement insert(impl_->db,
                          "INSERT INTO delivery_requests(playerUuid,item,nbt,source,status,"
@@ -997,20 +1381,93 @@ Status Commerce::failDelivery(std::int64_t id, std::string_view error, std::int6
     }
 }
 
-Status Commerce::reconcileDelivery(std::int64_t id, std::int64_t nowMs) {
+Status Commerce::recordCoreEvent(std::uint64_t eventId, std::string_view receiptId,
+                                 std::int64_t nowMs) {
     std::lock_guard lock(impl_->mutex);
+    if (!eventId || eventId > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        receiptId.size() != 32 || receiptId.find_first_not_of("0123456789abcdef") != std::string_view::npos ||
+        receiptId.find_first_not_of('0') == std::string_view::npos || nowMs < 0)
+        return Status::Invalid;
+    // Never acknowledge an event whose effect is still in an outer settlement transaction.
+    if (!sqlite3_get_autocommit(impl_->db))
+        return Status::Busy;
     try {
-        if (id <= 0 || nowMs < 0)
-            return Status::Invalid;
         Transaction tx(impl_->db);
-        Statement update(impl_->db,
-                         "UPDATE delivery_requests SET status='pending',updatedAtMs=? WHERE "
-                         "id=? AND status='reconciling'");
+        Statement add(impl_->db, "INSERT INTO commerce_events(eventId,receiptId,recordedAtMs) "
+                                 "VALUES(?,?,?) ON CONFLICT(eventId) DO NOTHING");
+        add.number(1, static_cast<std::int64_t>(eventId));
+        add.text(2, receiptId);
+        add.number(3, nowMs);
+        add.done();
+        if (sqlite3_changes(impl_->db) == 0) {
+            Statement old(impl_->db, "SELECT receiptId FROM commerce_events WHERE eventId=?");
+            old.number(1, static_cast<std::int64_t>(eventId));
+            if (!old.row() || old.string(0) != receiptId)
+                return Status::Conflict;
+        }
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError &e) {
+        return sqlStatus(e);
+    }
+}
+
+Status Commerce::recoverInterruptedDeliveries(std::int64_t nowMs) {
+    std::lock_guard lock(impl_->mutex);
+    if (nowMs < 0)
+        return Status::Invalid;
+    try {
+        Statement update(impl_->db, "UPDATE delivery_requests SET status='reconciling',"
+                                    "lastError='Interrupted inventory handoff; check before retry',"
+                                    "updatedAtMs=? WHERE status='delivering'");
         update.number(1, nowMs);
-        update.number(2, id);
+        update.done();
+        return Status::Ok;
+    } catch (const SqlError &e) {
+        return sqlStatus(e);
+    }
+}
+
+Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryReview decision,
+                                std::string_view reviewer, std::string_view requestId,
+                                std::int64_t nowMs) {
+    std::lock_guard lock(impl_->mutex);
+    if (id <= 0 || attempt <= 0 || nowMs < 0 || !textValid(reviewer, 64) ||
+        !textValid(requestId, 64) ||
+        (decision != DeliveryReview::Delivered && decision != DeliveryReview::NotDelivered))
+        return Status::Invalid;
+    const bool received = decision == DeliveryReview::Delivered;
+    const auto *label = received ? "delivered" : "not-delivered";
+    try {
+        Transaction tx(impl_->db);
+        Statement prior(impl_->db, "SELECT deliveryId,attempt,decision FROM delivery_reviews "
+                                   "WHERE reviewer=? AND requestId=?");
+        prior.text(1, reviewer);
+        prior.text(2, requestId);
+        if (prior.row())
+            return prior.integer(0) == id && prior.integer(1) == attempt && prior.string(2) == label
+                       ? Status::Ok : Status::Conflict;
+        // Compare attempt as well as state. An old review must never requeue a later handoff.
+        Statement update(impl_->db, "UPDATE delivery_requests SET status=?,updatedAtMs=? "
+                                    "WHERE id=? AND attemptCount=? AND status='reconciling' "
+                                    "AND source NOT IN ('consignment','outbox') "
+                                    "AND source NOT GLOB 'outbox:*'");
+        update.text(1, received ? "delivered" : "pending");
+        update.number(2, nowMs);
+        update.number(3, id);
+        update.number(4, attempt);
         update.done();
         if (sqlite3_changes(impl_->db) != 1)
             return Status::Conflict;
+        Statement log(impl_->db, "INSERT INTO delivery_reviews(deliveryId,attempt,reviewer,"
+                                 "requestId,decision,reviewedAtMs) VALUES(?,?,?,?,?,?)");
+        log.number(1, id);
+        log.number(2, attempt);
+        log.text(3, reviewer);
+        log.text(4, requestId);
+        log.text(5, label);
+        log.number(6, nowMs);
+        log.done();
         tx.commit();
         return Status::Ok;
     } catch (const SqlError &e) {
@@ -1035,16 +1492,19 @@ std::vector<Delivery> Commerce::pendingDeliveries(std::size_t limit) const {
     return result;
 }
 
-std::vector<Delivery> Commerce::reconcilingDeliveries(std::size_t limit) const {
+std::vector<Delivery> Commerce::reconcilingDeliveries(std::size_t limit,
+                                                     bool includeQuarantine) const {
     std::lock_guard lock(impl_->mutex);
     if (limit == 0 || limit > 1000)
         throw std::invalid_argument("Delivery limit must be 1..1000");
     std::vector<Delivery> result;
     Statement q(impl_->db,
                 "SELECT id,playerUuid,item,nbt,source,status,attemptCount,createdAtMs,"
-                "updatedAtMs,lastError FROM delivery_requests WHERE status='reconciling' ORDER "
-                "BY id LIMIT ?");
-    q.number(1, static_cast<std::int64_t>(limit));
+                "updatedAtMs,lastError FROM delivery_requests WHERE status='reconciling' "
+                "AND (? OR (attemptCount>0 AND source NOT IN ('consignment','outbox') "
+                "AND source NOT GLOB 'outbox:*')) ORDER BY id LIMIT ?");
+    q.number(1, includeQuarantine ? 1 : 0);
+    q.number(2, static_cast<std::int64_t>(limit));
     while (q.row())
         result.push_back(Delivery{q.integer(0), q.string(1), q.string(2), q.string(3), q.string(4),
                                   q.string(5), q.integer(6), q.integer(7), q.integer(8),
