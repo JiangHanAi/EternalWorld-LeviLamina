@@ -1,4 +1,5 @@
 #include "HostMod.hpp"
+#include "native/ContentHandbook.hpp"
 #include "runtime/Config.hpp"
 #include "EternalSDK/abi.h"
 
@@ -11,6 +12,7 @@
 #include "ll/api/service/GamingStatus.h"
 #include "mc/server/ServerInstance.h"
 #include "mc/server/commands/CommandOrigin.h"
+#include "mc/server/commands/CommandOriginType.h"
 #include "mc/server/commands/CommandOutput.h"
 
 namespace {
@@ -128,6 +130,19 @@ bool HostMod::enable() {
             }
             output.success(summary);
         });
+        if (!handbookCommandRegistered_) {
+            hostCommand.overload().text("handbook").execute([this](CommandOrigin const& origin, CommandOutput& output) {
+                if (origin.getOriginType()!=CommandOriginType::Player) {
+                    output.error("江湖告示仅可在游戏内打开"); return;
+                }
+                auto* entity=origin.getEntity();
+                if (!entity || !entity->isPlayer() || !handbook::home(host_,*static_cast<Player*>(entity))) {
+                    output.error("江湖告示未开放"); return;
+                }
+                output.success("已打开江湖告示");
+            });
+            handbookCommandRegistered_ = true;
+        }
         self_.getLogger().info("EternalHost enabled | ecore status / ecore selfcheck / eternal status");
         return true;
     } catch (const std::exception& error) {

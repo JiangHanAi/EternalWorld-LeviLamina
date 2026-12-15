@@ -141,7 +141,8 @@ struct Charge {
     EcStatus status{EC_DENIED};
 
     Payment submit(uint32_t operation, EcPlayerId recipient, std::int64_t amount,
-                   std::string_view reason, std::int64_t tax = 0, EcPlayerId target = {}) {
+                   std::string_view reason, std::int64_t tax = 0, EcPlayerId target = {},
+                   EcId128 settlementKey = {}) {
         EcPhase2InvocationAuthorization auth{};
         auth.invocation = invocation.invocation;
         auth.target = zero(target) ? invocation.subject : target;
@@ -160,7 +161,7 @@ struct Charge {
         EcPhase2MutationRequest mutation{};
         mutation.meta.capability = grant.capability;
         mutation.meta.request_id = invocation.request_id;
-        mutation.meta.idempotency_key = invocation.request_id;
+        mutation.meta.idempotency_key = zero(settlementKey) ? invocation.request_id : settlementKey;
         mutation.target = auth.target;
         mutation.recipient = auth.recipient;
         mutation.operation = auth.operation;
@@ -868,11 +869,19 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         const auto target=parse128(order.order->requesterUuid);
         if(zero(target)) return EC_INVALID_ARGUMENT;
         Charge charge{*invocation};
-        const auto outcome=commerce->settle(hex128(invocation->subject),hex128(invocation->request_id),
-            "acquisition:"+std::to_string(id),args,wall(),[&](std::int64_t) {
+        // Bedrock allocates a new native request ID on each command. Use a
+        // durable order-scoped key for settlement and Core; retain request_id
+        // for the current authorization and audit. The actor and approval mode
+        // remain bound in Commerce. Existing uncertain legacy rows keep their lock.
+        constexpr uint64_t acquisitionKeyDomain=UINT64_C(0x4557414351563101);
+        const EcId128 settlementKey{static_cast<uint64_t>(id),acquisitionKeyDomain};
+        const auto outcome=commerce->settle(hex128(invocation->subject),hex128(settlementKey),
+            "acquisition:"+std::to_string(id),
+            std::to_string(id)+(requireCustody ? " custody" : " items-received"),
+            wall(),[&](std::int64_t) {
                 if(commerce->fulfillQuotedAcquisition(id,requireCustody)!=Status::Ok) return Payment::Rejected;
                 return charge.submit(EC_P2_OP_ASSET_ADD,{},order.order->amountMinor,
-                    "Commerce acquisition approved",0,target);
+                    "Commerce acquisition approved",0,target,settlementKey);
             });
         return charge.result(reply,outcome,"Acquisition paid");
     }catch(...){return EC_INTERNAL_ERROR;}

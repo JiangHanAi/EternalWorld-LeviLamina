@@ -86,3 +86,5 @@ Commerce 未启用或停用时不得写 Core 资产。停服后使用已验收�
 - Collection orders can attach privately owned native custody from the same requested item until the exact issued count is covered. An attached stack cannot be repurposed for consignment while the order is open or paid. Cancelling an unpaid order releases the reservation, so the owner can withdraw it. Owner approval remains required for acquisition payout. The old manual physical-receipt approval does not make incomplete attached stacks payable.
 - The authoritative banking surface describes personal balance, transfer, gifts, ranking and ledger. A separate wallet or coin/item deposit and exchange protocol is intentionally not invented.
 - Final acceptance still needs joint regression for all transitions, audited actual server recipes, and isolated real BDS/client verification before enabling the feature.
+
+收货审批重试：同一 Owner 使用同一订单和审批模式再次调用时复用固定的订单结算键；原生请求号仍用于追踪本次操作。旧版本已留下但未完成的钱款请求仍保留原锁，不自动替换或由另一位审批者接管。需要核对旧单据时保留两边账本和原始回执。
