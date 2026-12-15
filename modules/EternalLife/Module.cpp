@@ -82,21 +82,115 @@ std::string_view checkinLabel(CheckinState state) {
     return "今日签到已登记，奖励尚未结算";
 }
 
-enum class Action { Profile, Welcome, Checkin, Makeup, Progress, Titles };
+
+EcStatus friendStatus(FriendStatus status) {
+    switch(status) {
+    case FriendStatus::Ok:return EC_OK;
+    case FriendStatus::Invalid:return EC_INVALID_ARGUMENT;
+    case FriendStatus::Unavailable:return EC_DENIED;
+    case FriendStatus::Conflict:return EC_CONFLICT;
+    case FriendStatus::Limit:return EC_LIMIT_EXCEEDED;
+    default:return EC_STORAGE_FAILURE;
+    }
+}
+struct FriendVerb {std::string_view name;FriendAction action;};
+constexpr FriendVerb socialVerbs[]{
+    {"code",FriendAction::Code},{"rotate",FriendAction::Rotate},{"request",FriendAction::Request},
+    {"accept",FriendAction::Accept},{"reject",FriendAction::Reject},{"withdraw",FriendAction::Withdraw},
+    {"unfriend",FriendAction::Remove},{"block",FriendAction::Block},{"unblock",FriendAction::Unblock},
+    {"hide",FriendAction::Hide},
+};
+EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::int64_t now,EcUtf8Buffer* output) {
+    const auto args=in.arguments.length?std::string_view(in.arguments.data,in.arguments.length):std::string_view{};
+    if(args.empty()) {
+        const auto page=life->friends(player);
+        if(page.status!=FriendStatus::Ok)return replyText(output,"暂无法打开知己名录",friendStatus(page.status));
+        std::string text="知己名录 · 隐世模式"+std::string(page.hidden?"已开启":"未开启");
+        const auto append=[&](std::string_view label,const auto& rows) {
+            text+=" ｜ ";text+=label;text+="：";
+            if(rows.empty()){text+="暂无";return;}
+            for(std::size_t i=0;i<rows.size();++i) {
+                if(i)text+="、";
+                text+=" #"+std::to_string(rows[i]);
+            }
+        };
+        append("知己",page.connected);append("收到的结交书帖",page.incoming);
+        append("发出的结交书帖",page.outgoing);append("避世名单",page.blocked);
+        text+=" ｜ 使用 friends code 获取自己的知己码；编号操作不加 #。";
+        return replyText(output,text);
+    }
+    const auto split=args.find(' ');
+    const auto verb=args.substr(0,split);
+    const auto operand=split==args.npos?std::string_view{}:args.substr(split+1);
+    for(const auto& command:socialVerbs) {
+        if(command.name!=verb)continue;
+        unsigned capacity=friendCapacity(0);
+        if(command.action==FriendAction::Request||command.action==FriendAction::Accept) {
+            // Never query the other party's reputation. The proposer reserved an
+            // eligible slot in their own fresh, authenticated request.
+            EcPhase2InvocationGrant grant{};
+            const auto permission=authorizeSelf(in,EC_P2_OP_ASSET_READ,grant);
+            if(permission!=EC_OK && permission!=EC_UNSUPPORTED)
+                return replyText(output,"暂无法验证本人的知己资格",permission);
+            if(permission==EC_OK) {
+                EcPhase2AssetRequest request{};
+                request.meta.capability=grant.capability;request.target=in.subject;request.asset=EC_P2_ASSET_REPUTATION;
+                EcPhase2AssetSnapshot snapshot{};
+                const auto read=client.asset(request,snapshot);
+                if(read!=EC_OK&&read!=EC_UNSUPPORTED)
+                    return replyText(output,"暂无法验证本人的知己资格",read);
+                if(read==EC_OK) {
+                    if(snapshot.minor_units<0||snapshot.player_id.low!=in.subject.low||snapshot.player_id.high!=in.subject.high||
+                       snapshot.asset!=EC_P2_ASSET_REPUTATION)return EC_STORAGE_FAILURE;
+                    capacity=friendCapacity(snapshot.minor_units);
+                }
+            }
+        }
+        const auto result=life->friendsAct(player,playerKey(in.request_id),command.action,operand,capacity,now);
+        if(result.status!=FriendStatus::Ok) {
+            const char* msg="知己操作未保存";
+            switch(result.status) {
+                case FriendStatus::Invalid: msg="参数不正确；请使用对应知己码或编号。";break;
+                case FriendStatus::Unavailable: msg="该知己操作当前不可用。";break;
+                case FriendStatus::Conflict: msg="已有待处理书帖或已有关系，请先查看知己名录。";break;
+                case FriendStatus::Limit: msg="名额、收件箱或近一小时书帖数已达上限。";break;
+                default:break;
+            }
+            return replyText(output,msg,friendStatus(result.status));
+        }
+        switch(command.action) {
+        case FriendAction::Code: case FriendAction::Rotate:
+            return replyText(output,"你的知己码："+result.code+"；仅分享给想结交的侠士。");
+        case FriendAction::Request:return replyText(output,"结交书帖 #"+std::to_string(result.id)+" 已登记，请在知己名录查看当前状态。");
+        case FriendAction::Accept:return replyText(output,"知己名录操作已保存，书帖 #"+std::to_string(result.id)+"。");
+        case FriendAction::Reject:return replyText(output,"谢绝书帖操作已保存。");
+        case FriendAction::Withdraw:return replyText(output,"撤回书帖操作已保存。");
+        case FriendAction::Remove:return replyText(output,"割袍断义操作已保存；未改动宅地权限。");
+        case FriendAction::Block:return replyText(output,"避世名单操作已保存，条目 #"+std::to_string(result.id)+"。");
+        case FriendAction::Unblock:return replyText(output,"避世名单解除操作已保存；不会恢复旧关系。");
+        case FriendAction::Hide:return replyText(output,"隐世偏好已保存；故友上线提醒尚未接入。");
+        }
+    }
+    return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide。",EC_INVALID_ARGUMENT);
+}
+
+enum class Action { Profile, Welcome, Checkin, Makeup, Progress, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
         if (!input || !output || !enabled || !life) return EC_NOT_READY;
         if (input->struct_size!=sizeof(*input) || input->struct_version!=EC_PHASE2_STRUCT_VERSION ||
             (input->arguments.length && !input->arguments.data)) return EC_INVALID_ARGUMENT;
-        if constexpr(action!=Action::Makeup) if (input->arguments.length) return EC_INVALID_ARGUMENT;
+        if constexpr(action!=Action::Makeup && action!=Action::Friends) if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
         if (status!=EC_OK) return status;
         const auto player=playerKey(self.subject);
         const auto now=wall();
 
-        if constexpr(action==Action::Welcome) {
+        if constexpr(action==Action::Friends) {
+            return friendRoute(*input,player,now,output);
+        } else if constexpr(action==Action::Welcome) {
             // Acknowledge onboarding, never infer authenticated first-seen or starter eligibility.
             status=ec(life->acknowledgeWelcome(player,now));
             return replyText(output,status==EC_OK?"欢迎来到永恒世界。江湖引导已确认；未发放新手行囊。":"暂无法保存江湖引导记录",status);
@@ -165,6 +259,7 @@ constexpr Route routes[]{
     {"profile",identity,run<Action::Profile>}, {"welcome",identity,run<Action::Welcome>},
     {"check-in",identity,run<Action::Checkin>}, {"makeup-window",identity,run<Action::Makeup>},
     {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
+    {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},
 };
 void removeRoutes(size_t count) noexcept {
     while (count) {

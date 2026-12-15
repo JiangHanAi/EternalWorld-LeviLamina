@@ -1,4 +1,5 @@
 #include "LLAdapter.hpp"
+#include "WorldValidation.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_life_abi.h"
@@ -170,12 +171,26 @@ struct LLAdapter::Impl {
     std::atomic_bool active{false};
     bool registered{};
     uint64_t sequence{};
-    struct Session { EcUuid client; uint64_t generation; EcPlayerId player; };
+    struct Session { EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid; };
     // Associate the accepted generation with this actual engine connection.
     // A late disconnect from an earlier connection must not revoke a new one.
     std::unordered_map<Player*, Session> sessions;
     ll::event::ListenerPtr joins, disconnects, ticks;
-    Impl(eternal::host::Host& h, eternal::host::LogSink sink) : host(h), log(std::move(sink)) {}
+    std::filesystem::path modDirectory;
+    WorldValidation worldValidation;
+    Impl(eternal::host::Host& h, eternal::host::LogSink sink, std::filesystem::path directory)
+        : host(h), log(std::move(sink)), modDirectory(std::move(directory)),
+          worldValidation(host,log,[this](Player& player) { return liveActor(player); }) {}
+    std::optional<EcPlayerId> liveActor(Player& player) {
+        if (!active || !host.onBoundThread()) return {};
+        const auto identity=authenticated(player);
+        const auto session=sessions.find(&player);
+        if (!identity || session==sessions.end() || !session->second.generation ||
+            session->second.xuid!=identity->value.trusted_xuid ||
+            std::memcmp(&session->second.client,&identity->value.client_uuid,sizeof(EcUuid)) ||
+            (!session->second.player.low && !session->second.player.high)) return {};
+        return session->second.player;
+    }
     const EcNativeIngressApi* ingress() {
         if (!active || !host.onBoundThread()) return nullptr;
         const EmServiceRequest request{sizeof(EmServiceRequest), EM_STRUCT_VERSION,
@@ -234,7 +249,8 @@ struct LLAdapter::Impl {
                 std::erase_if(sessions, [&](const auto& entry) {
                     return std::memcmp(&entry.second.client,&identity->value.client_uuid,sizeof(EcUuid)) == 0;
                 });
-                sessions[&player] = {identity->value.client_uuid, result.session_generation, result.player_id};
+                sessions[&player] = {identity->value.client_uuid, result.session_generation, result.player_id,
+                                     identity->value.trusted_xuid};
                 log(EM_LOG_INFO, "Core authenticated online player accepted");
                 lifeJoin(result);
                 worldJoin(result);
@@ -431,11 +447,19 @@ struct LLAdapter::Impl {
         }
         sessions.clear();
         if (auto level = ll::service::getLevel()) level->forEachPlayer([this](Player& player) { join(player); return true; });
+        if (!worldValidation.enable(modDirectory)) {
+            active=false;
+            return false;
+        }
         return true;
     }
 };
-LLAdapter::LLAdapter(eternal::host::Host& h, eternal::host::LogSink log) : impl_(std::make_unique<Impl>(h,std::move(log))) {}
+LLAdapter::LLAdapter(eternal::host::Host& h, eternal::host::LogSink log, std::filesystem::path modDirectory)
+    : impl_(std::make_unique<Impl>(h,std::move(log),std::move(modDirectory))) {}
 LLAdapter::~LLAdapter() = default;
 bool LLAdapter::enable() { return impl_->enable(); }
-void LLAdapter::disable() noexcept { impl_->active = false; }
+void LLAdapter::disable() noexcept {
+    impl_->worldValidation.disable();
+    impl_->active = false;
+}
 }

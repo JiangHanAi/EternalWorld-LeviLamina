@@ -25,3 +25,15 @@
 ## 仍待实施或验证
 
 未接入的游戏事件、第二块与扩建付费、公开居所选择器、地标及随机/死亡返回、NPC 交互、清扫与整修调度及观景权限仍不能标记交付。私有 `world.sqlite3` 首次创建版本 001，WAL/FULL/外键，拒绝旧空库、未知库或不匹配版本。升级须另行实现在线备份及迁移验证。待集中验收时覆盖重放、跨世界与负坐标边界、权限提升、异常断开、伤害归因、遗物过期与清扫交界，以及真实引擎可取消事件。
+
+## 隔离存档：实际接入玩家破坏和放置检查
+
+此适配默认不生效，不会生成配置或标记文件，也不对默认生产启动注册玩法监听。只用操作者明确指定的隔离存档：
+
+1. 在私有 Host 配置中启用 World 并批准其 Core 身份读取能力。隔离测试单独使用模块数据目录，不复用生产数据库。
+2. 新增私有 `config/world-validation.json`，使用三个字符串键：`mode` 固定为 `isolated-test`，`storage_path` 是 BDS `LevelStorage::getFullPath()` 指向的绝对存储目录，`world_instance_id` 是操作者为该存档分配的非零、小写 32 位十六进制值。不要使用存档名、种子、进程或会话 ID。该配置不进发布包。
+3. 在同一实际存储目录放置私有 `.eternalworld-validation-id`，仅一行同一 ID（无额外内容）。保留同一存档的标记；复制出不同用途的存档时另行分配 ID、配置和模块数据。没有隔离配置或路径不匹配时不会拦截其他世界。路径明确匹配但标记不匹配时，该隔离世界的已覆盖方块操作拒绝，修复后需重启或重新启用 Host。策略未就绪、身份不可信、查询错误或策略拒绝时也不会放行。
+
+通过锁定版 LeviLamina 的 `PlayerDestroyBlockEvent` 和 `PlayerPlacingBlockEvent` 使用游戏线程上的已认证玩家、实际维度及引擎给出的操作坐标，按当次 World API 决策取消。没有滞留玩家引用，没有跨停启缓存模块表，停用时撤销接入。这里覆盖上述两个可取消事件，不代表已验证所有原版多方块连带效果、命令或其他插件的直接改图路径。此提交未增加领地创建指令；初始领地必须经可信 `EW_OBS_FIRST_LAND` 接入，不能跳过全足迹边界及禁区校验。未运行构建、BDS、客户端或自动测试。
+
+锁定版事件来源：[破坏](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerDestroyBlockEvent.cpp)、[放置](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerPlaceBlockEvent.cpp)。

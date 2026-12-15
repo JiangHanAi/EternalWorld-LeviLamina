@@ -1,11 +1,14 @@
 #include "Life.hpp"
 #include "Schema.hpp"
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <limits>
 #include <mutex>
 #include <random>
 #include <sqlite3.h>
 #include <stdexcept>
+#include <utility>
 
 namespace eternal::life {
 namespace {
@@ -114,9 +117,10 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if (version != 1 || owner != appId) {
+            } else if ((version != 1 && version != 2) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
+            if (version < 2) execute(db,detail::friendsSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -266,4 +270,216 @@ Status Life::applyVerifiedBatch(std::string_view key, std::span<const VerifiedPr
         return Status::Ok;
     } catch (const std::runtime_error&) { return Status::StorageError; }
 }
+// Private social state shares Life’s database and transaction lock.
+namespace {
+constexpr I maxPending=80; // Technical queue bounds, independent of partner eligibility.
+constexpr I maxBlocks=128;
+constexpr I maxInvitesPerHour=24;
+constexpr I hourMs=3600000;
+struct FriendCase {
+    I id{},state{};
+    std::string sender,recipient;
+};
+bool friendCase(sqlite3* db,I id,FriendCase& out) {
+    Statement q(db,"SELECT id,state,sender,recipient FROM friendCases WHERE id=?");
+    q.bind(1,id);
+    if(!q.row())return false;
+    out={q.integer(0),q.integer(1),q.string(2),q.string(3)};
+    return true;
+}
+I caseNumber(std::string_view value) {
+    if(value.empty()||value[0]<'1'||value[0]>'9')return 0;
+    I result{};
+    const auto parsed=std::from_chars(value.data(),value.data()+value.size(),result);
+    return parsed.ec==std::errc{}&&parsed.ptr==value.data()+value.size()?result:0;
+}
+bool capacityValid(unsigned c){return c==30||c==50||c==80;}
+std::pair<std::string_view,std::string_view> ordered(std::string_view a,std::string_view b) {
+    return a<b?std::pair{a,b}:std::pair{b,a};
+}
+I usedSlots(sqlite3* db,std::string_view player) {
+    // Outgoing proposals reserve the sender's slot. Consuming a reservation
+    // at acceptance cannot increase the original sender's occupied slots.
+    Statement q(db,"SELECT (SELECT count(*) FROM friendCases WHERE sender=? AND state IN (1,2))"
+                   "+(SELECT count(*) FROM friendCases WHERE recipient=? AND state=2)");
+    q.bind(1,player);q.bind(2,player);
+    if(!q.row())throw std::runtime_error("Friend slot read failed");
+    return q.integer(0);
+}
+std::string peerCode(sqlite3* db,std::string_view code) {
+    Statement q(db,"SELECT player FROM friendCodes WHERE code=?");
+    q.bind(1,code);
+    return q.row()?q.string(0):std::string{};
+}
+std::string ownCode(sqlite3* db,std::string_view player) {
+    Statement q(db,"SELECT code FROM friendCodes WHERE player=?");
+    q.bind(1,player);
+    return q.row()?q.string(0):std::string{};
+}
+std::string newCode(sqlite3* db) {
+    std::random_device random;
+    std::uniform_int_distribution<unsigned> nibble(0,15);
+    constexpr char hex[]="0123456789abcdef";
+    for(unsigned i=0;i<8;++i) {
+        std::string code(32,'0');
+        for(char& c:code)c=hex[nibble(random)];
+        if(hexKey(code)&&peerCode(db,code).empty())return code;
+    }
+    throw std::runtime_error("Cannot issue a unique friend code");
+}
+bool blockedPair(sqlite3* db,std::string_view first,std::string_view second) {
+    Statement q(db,"SELECT 1 FROM friendBlocks WHERE (blocker=? AND blocked=?) OR (blocker=? AND blocked=?) LIMIT 1");
+    q.bind(1,first);q.bind(2,second);q.bind(3,second);q.bind(4,first);
+    return q.row();
+}
+FriendResult applyFriend(sqlite3* db,std::string_view player,FriendAction action,
+                         std::string_view operand,unsigned capacity,I now) {
+    constexpr auto ok=FriendStatus::Ok, unavailable=FriendStatus::Unavailable,
+                   conflict=FriendStatus::Conflict, limit=FriendStatus::Limit;
+    if(action==FriendAction::Code||action==FriendAction::Rotate) {
+        if(action==FriendAction::Code) {
+            auto code=ownCode(db,player);
+            if(!code.empty())return {ok,0,std::move(code)};
+        }
+        auto code=newCode(db);
+        Statement q(db,"INSERT INTO friendCodes VALUES(?,?) ON CONFLICT(player) DO UPDATE SET code=excluded.code");
+        q.bind(1,player);q.bind(2,code);q.done();return {ok,0,std::move(code)};
+    }
+    if(action==FriendAction::Hide) {
+        Statement q(db,"INSERT INTO friendPrivacy VALUES(?,?) ON CONFLICT(player) DO UPDATE SET hidden=excluded.hidden");
+        q.bind(1,player);q.bind(2,operand=="on"?1:0);q.done();return {ok,0,{}};
+    }
+    if(action==FriendAction::Unblock) {
+        Statement q(db,"DELETE FROM friendBlocks WHERE id=? AND blocker=?");
+        q.bind(1,caseNumber(operand));q.bind(2,player);q.done();
+        return sqlite3_changes(db)==1?FriendResult{ok,0,{}}:FriendResult{unavailable,0,{}};
+    }
+    if(action==FriendAction::Request) {
+        const auto target=peerCode(db,operand);
+        if(target.empty()||target==player||blockedPair(db,player,target))return {unavailable,0,{}};
+        const auto [low,high]=ordered(player,target);
+        Statement active(db,"SELECT id,state,sender FROM friendCases WHERE low=? AND high=? AND state IN (1,2)");
+        active.bind(1,low);active.bind(2,high);
+        if(active.row()) {
+            // Crossing invitations are not implicit acceptance: the recipient
+            // still must use the explicit accept action from their private Inbox.
+            if(active.integer(1)==1&&active.string(2)==player)return {ok,active.integer(0),{}};
+            return {conflict,0,{}};
+        }
+        Statement volume(db,"SELECT (SELECT count(*) FROM friendCases WHERE sender=? AND createdAt>?),"
+                            "(SELECT count(*) FROM friendCases WHERE recipient=? AND state=1)");
+        volume.bind(1,player);volume.bind(2,now-hourMs);volume.bind(3,target);
+        if(!volume.row())throw std::runtime_error("Friend invitation counting failed");
+        if(volume.integer(0)>=maxInvitesPerHour||volume.integer(1)>=maxPending||usedSlots(db,player)>=capacity)
+            return {limit,0,{}};
+        Statement add(db,"INSERT INTO friendCases(low,high,sender,recipient,createdAt,updatedAt,state) "
+                         "VALUES(?,?,?,?,?,?,1)");
+        add.bind(1,low);add.bind(2,high);add.bind(3,player);add.bind(4,target);add.bind(5,now);add.bind(6,now);
+        add.done();return {ok,sqlite3_last_insert_rowid(db),{}};
+    }
+
+    FriendCase row;
+    std::string target;
+    if(action==FriendAction::Block&&hexKey(operand)) {
+        target=peerCode(db,operand);
+        if(target.empty()||target==player)return {unavailable,0,{}};
+    } else {
+        if(!friendCase(db,caseNumber(operand),row)||(row.sender!=player&&row.recipient!=player))
+            return {unavailable,0,{}};
+        target=row.sender==player?row.recipient:row.sender;
+    }
+    if(action==FriendAction::Block) {
+        Statement existing(db,"SELECT id FROM friendBlocks WHERE blocker=? AND blocked=?");
+        existing.bind(1,player);existing.bind(2,target);
+        if(existing.row())return {ok,existing.integer(0),{}};
+        Statement count(db,"SELECT count(*) FROM friendBlocks WHERE blocker=?");
+        count.bind(1,player);
+        if(!count.row())throw std::runtime_error("Friend block counting failed");
+        if(count.integer(0)>=maxBlocks)return {limit,0,{}};
+        Statement add(db,"INSERT INTO friendBlocks(blocker,blocked,createdAt) VALUES(?,?,?)");
+        add.bind(1,player);add.bind(2,target);add.bind(3,now);add.done();
+        const auto blockId=sqlite3_last_insert_rowid(db);
+        const auto [low,high]=ordered(player,target);
+        Statement close(db,"UPDATE friendCases SET state=3,updatedAt=? WHERE low=? AND high=? AND state IN (1,2)");
+        close.bind(1,now);close.bind(2,low);close.bind(3,high);close.done();
+        return {ok,blockId,{}};
+    }
+    if(action==FriendAction::Accept||action==FriendAction::Reject) {
+        if(row.recipient!=player||row.state!=1)return {unavailable,0,{}};
+        if(action==FriendAction::Accept) {
+            if(blockedPair(db,player,target))return {unavailable,0,{}};
+            if(usedSlots(db,player)>=capacity)return {limit,0,{}};
+        }
+    } else if(action==FriendAction::Withdraw) {
+        if(row.sender!=player||row.state!=1)return {unavailable,0,{}};
+    } else if(action==FriendAction::Remove) {
+        if(row.state!=2)return {unavailable,0,{}};
+    } else return {FriendStatus::Invalid,0,{}};
+    Statement change(db,"UPDATE friendCases SET state=?,updatedAt=? WHERE id=?");
+    change.bind(1,action==FriendAction::Accept?2:3);change.bind(2,now);change.bind(3,row.id);
+    change.done();return {ok,row.id,{}};
+}
+bool operandValid(FriendAction action,std::string_view operand) {
+    switch(action) {
+    case FriendAction::Code: case FriendAction::Rotate: return operand.empty();
+    case FriendAction::Request: return hexKey(operand);
+    case FriendAction::Hide: return operand=="on"||operand=="off";
+    case FriendAction::Block: return hexKey(operand)||caseNumber(operand)>0;
+    case FriendAction::Accept: case FriendAction::Reject: case FriendAction::Withdraw:
+    case FriendAction::Remove: case FriendAction::Unblock: return caseNumber(operand)>0;
+    }
+    return false;
+}
+} // namespace
+
+FriendResult Life::friendsAct(std::string_view player,std::string_view requestKey,FriendAction action,
+                              std::string_view operand,unsigned capacity,I now) {
+    if(!hexKey(player)||!hexKey(requestKey)||!operandValid(action,operand)||!capacityValid(capacity)||!validTime(now))
+        return {FriendStatus::Invalid,0,{}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Transaction tx(db);ensurePlayer(db,player);
+        const auto code=static_cast<I>(action);
+        {
+            Statement old(db,"SELECT action,operand,result,caseId FROM friendOperations WHERE player=? AND requestKey=?");
+            old.bind(1,player);old.bind(2,requestKey);
+            if(old.row()) {
+                if(old.integer(0)!=code||old.string(1)!=operand)return {FriendStatus::Conflict,0,{}};
+                const auto status=static_cast<FriendStatus>(old.integer(2));const auto id=old.integer(3);
+                // Do not re-expose a revoked code from an old command result.
+                if(status==FriendStatus::Ok&&(action==FriendAction::Code||action==FriendAction::Rotate))
+                    return {status,id,ownCode(db,player)};
+                return {status,id,{}};
+            }
+        }
+        auto result=applyFriend(db,player,action,operand,capacity,now);
+        Statement remember(db,"INSERT INTO friendOperations VALUES(?,?,?,?,?,?)");
+        remember.bind(1,player);remember.bind(2,requestKey);remember.bind(3,code);remember.bind(4,operand);
+        remember.bind(5,static_cast<I>(result.status));remember.bind(6,result.id);remember.done();
+        tx.commit();return result;
+    } catch(const std::runtime_error&) {return {};}
+}
+FriendPage Life::friends(std::string_view player) const {
+    if(!hexKey(player))return {FriendStatus::Invalid,false,{},{},{},{}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        FriendPage out{FriendStatus::Ok,false,{},{},{},{}};
+        auto* db=impl_->db;
+        Statement active(db,"SELECT id, state,sender FROM friendCases WHERE (sender=? OR recipient=?) "
+                            "AND state IN (1,2) ORDER BY id");
+        active.bind(1,player);active.bind(2,player);
+        while(active.row()) {
+            auto& section=active.integer(1)==2?out.connected:active.string(2)==player?out.outgoing:out.incoming;
+            section.push_back(active.integer(0));
+        }
+        Statement blocked(db,"SELECT id FROM friendBlocks WHERE blocker=? ORDER BY id");
+        blocked.bind(1,player);
+        while(blocked.row())out.blocked.push_back(blocked.integer(0));
+        Statement setting(db,"SELECT hidden FROM friendPrivacy WHERE player=?");
+        setting.bind(1,player);
+        if(setting.row())out.hidden=setting.integer(0)!=0;
+        return out;
+    } catch(const std::runtime_error&) {return {};}
+}
+
 } // namespace eternal::life

@@ -11,6 +11,18 @@ constexpr std::int64_t msPerDay = 86400000;
 enum class Status { Ok, Invalid, Conflict, StorageError };
 enum class Period { Daily = 1, Weekly = 2, Event = 3 };
 enum class CheckinState { Unrequested, AwaitingSettlement, Settled };
+enum class FriendAction { Code=1, Rotate, Request, Accept, Reject, Withdraw, Remove, Block, Unblock, Hide };
+enum class FriendStatus { Ok, Invalid, Unavailable, Conflict, Limit, StorageError };
+struct FriendResult {
+    FriendStatus status{FriendStatus::StorageError};
+    std::int64_t id{};
+    std::string code; // Only returned for the caller's own Code / Rotate.
+};
+struct FriendPage {
+    FriendStatus status{FriendStatus::StorageError};
+    bool hidden{};
+    std::vector<std::int64_t> incoming, outgoing, connected, blocked;
+};
 
 struct Cycle {
     std::int64_t day{}, week{};
@@ -67,6 +79,11 @@ public:
     Checkin requestCheckin(std::string_view player, std::int64_t now);
     // Uses days in the server's current UTC+8/04:00 cycle; no deduction or reward.
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
+    // Only the Core-authenticated route supplies the actor and current, independently
+    // derived capacity. Operand never supplies actor identity or reputation.
+    FriendResult friendsAct(std::string_view player, std::string_view requestKey, FriendAction action,
+                            std::string_view operand, unsigned capacity, std::int64_t now);
+    FriendPage friends(std::string_view player) const;
     ProgressPage currentTasks(std::string_view player, std::int64_t now) const;
     // Worker commits a bounded verified batch, not one write per game action.
     // The same key + bytes replays; a changed payload is a permanent conflict.

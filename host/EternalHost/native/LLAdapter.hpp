@@ -3,11 +3,11 @@
 #include <memory>
 
 namespace eternal::adapter {
-// The engine-facing boundary only copies authenticated engine identity and
-// renders Core-owned diagnostics/forms. All authorization stays inside Core.
+// Engine hooks consume scoped policy services using live authenticated identity;
+// player and asset authority stays inside Core.
 class LLAdapter final {
 public:
-    LLAdapter(eternal::host::Host&, eternal::host::LogSink);
+    LLAdapter(eternal::host::Host&, eternal::host::LogSink, std::filesystem::path modDirectory);
     ~LLAdapter();
     LLAdapter(const LLAdapter&) = delete;
     LLAdapter& operator=(const LLAdapter&) = delete;

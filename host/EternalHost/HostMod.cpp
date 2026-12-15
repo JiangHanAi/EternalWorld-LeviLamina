@@ -103,7 +103,7 @@ bool HostMod::enable() {
             if (level == EM_LOG_ERROR) self_.getLogger().error("{}", message);
             else if (level == EM_LOG_WARNING) self_.getLogger().warn("{}", message);
             else self_.getLogger().info("{}", message);
-        });
+        }, self_.getModDir());
         if (!native_->enable()) {
             host_.disable(error);
             self_.getLogger().error("EternalHost authenticated native ingress registration failed");
