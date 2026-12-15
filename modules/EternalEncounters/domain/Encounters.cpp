@@ -136,8 +136,9 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if ((version!=1&&version!=2) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version<1||version>3) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
             if(version<2)exec(db,detail::isolatedSpawnSchema.data());
+            if(version<3)exec(db,detail::operatorAbortSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -255,18 +256,26 @@ Result Encounters::hits(std::string_view roundKey,std::span<const Hit> events) {
         tx.commit();return Result::Ok;
     } catch (const std::runtime_error&) {return Result::StorageError;}
 }
-Result Encounters::finish(std::string_view roundKey,const Terminal& event) {
+Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::string_view operatorSpawn) {
     if (!id(roundKey)||!id(event.eventKey)||!timeValid(event.observedAt)) return Result::Invalid;
     const auto killed=event.state==TerminalState::Killed;
+    const bool byOperator=!operatorSpawn.empty();
+    if(byOperator&&(killed||!id(operatorSpawn)))return Result::Invalid;
     if ((killed&&!id(event.fatalHit))||(!killed&&(event.state!=TerminalState::Aborted||!event.fatalHit.empty())))
         return Result::Invalid;
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;Tx tx(db);Round round;
         if (!find(db,roundKey,round)) return Result::NotFound;
-        if (event.observedAt<round.start) return Result::Conflict;
+        if (event.observedAt<round.start||(byOperator&&round.spawn!=operatorSpawn))return Result::Conflict;
         if (round.total<0 || round.total>safeDamage) return Result::StorageError;
         if (round.state) {
+            Query cause(db,"SELECT spawnKey,terminalKey,observedAt FROM operatorAborts WHERE roundKey=?");
+            cause.bind(1,roundKey);
+            const bool recordedOperator=cause.row();
+            if(recordedOperator!=byOperator||
+               (recordedOperator&&(cause.text(0)!=operatorSpawn||cause.text(1)!=event.eventKey||
+                                    cause.integer(2)!=event.observedAt)))return Result::Conflict;
             return round.state==static_cast<I>(event.state)&&round.terminal==event.eventKey&&
                    round.end==event.observedAt&&round.fatalHit==event.fatalHit ? Result::Ok:Result::Conflict;
         }
@@ -301,9 +310,56 @@ Result Encounters::finish(std::string_view roundKey,const Terminal& event) {
         } else {
             Query terminal(db,"UPDATE rounds SET terminalKey=?,endedAt=?,state=2 WHERE roundKey=?");
             terminal.bind(1,event.eventKey);terminal.bind(2,event.observedAt);terminal.bind(3,roundKey);terminal.done();
+            if(byOperator) {
+                Query disposition(db,"INSERT INTO operatorAborts VALUES(?,?,?,?)");
+                disposition.bind(1,roundKey);disposition.bind(2,operatorSpawn);disposition.bind(3,event.eventKey);
+                disposition.bind(4,event.observedAt);disposition.done();
+            }
         }
         tx.commit();return Result::Ok;
     } catch (const std::runtime_error&) {return Result::StorageError;}
+}
+EncounterAudit Encounters::audit(std::string_view roundKey) const {
+    if(!id(roundKey))return {Result::Invalid,{},0,0,0,0,{}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Query lease(db,"SELECT spawnKey,templateKey,revision,entityType,reservedAt FROM isolatedSpawnAttempts WHERE roundKey=?");
+        lease.bind(1,roundKey);
+        const bool reserved=lease.row();
+        Round round;
+        const bool bound=find(db,roundKey,round);
+        if(!reserved&&!bound)return {Result::NotFound,{},0,0,0,0,{}};
+        const auto key=bound?round.key:lease.text(1);
+        const auto revision=bound?round.rev:lease.integer(2);
+        const auto policy=loadTemplate(db,key,revision);
+        const auto reservedAt=reserved?lease.integer(4):0;
+        if(reserved&&(!timeValid(reservedAt)||!id(lease.text(0))||lease.text(3)!=policy.entityType||
+           (bound&&(round.spawn!=lease.text(0)||round.key!=lease.text(1)||round.rev!=lease.integer(2)||
+                    round.start<reservedAt))))return {};
+        if(!bound)return {Result::Ok,AuditState::ReservedUnbound,reservedAt,0,0,revision,policy.entityType};
+        if(!id(round.spawn)||!timeValid(round.start))return {};
+        Query disposition(db,"SELECT spawnKey,terminalKey,observedAt FROM operatorAborts WHERE roundKey=?");
+        disposition.bind(1,roundKey);
+        const bool explicitAbort=disposition.row();
+        if(explicitAbort&&(round.state!=static_cast<I>(TerminalState::Aborted)||disposition.text(0)!=round.spawn||
+           disposition.text(1)!=round.terminal||disposition.integer(2)!=round.end))return {};
+        if(!round.state) {
+            if(round.end||!round.terminal.empty()||!round.fatalHit.empty())return {};
+            return {Result::Ok,AuditState::Active,reservedAt,round.start,0,revision,policy.entityType};
+        }
+        if(!id(round.terminal)||!timeValid(round.end)||round.end<round.start)return {};
+        auto state=AuditState::Aborted;
+        if(round.state==static_cast<I>(TerminalState::Killed)) {
+            Query fatal(db,"SELECT 1 FROM hits WHERE eventKey=? AND roundKey=? AND observedAt BETWEEN ? AND ?");
+            fatal.bind(1,round.fatalHit);fatal.bind(2,roundKey);fatal.bind(3,round.start);fatal.bind(4,round.end);
+            if(!id(round.fatalHit)||!fatal.row())return {};
+            state=AuditState::Killed;
+        } else if(round.state==static_cast<I>(TerminalState::Aborted)&&round.fatalHit.empty()) {
+            if(explicitAbort)state=AuditState::OperatorAborted;
+        } else return {};
+        return {Result::Ok,state,reservedAt,round.start,round.end,revision,policy.entityType};
+    } catch(const std::runtime_error&) {return {};}
 }
 PendingRewards Encounters::pending(std::string_view player) const {
     if(!id(player))return {Result::Invalid,0,{}};

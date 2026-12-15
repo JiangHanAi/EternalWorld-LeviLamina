@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace eternal::world {
@@ -476,10 +477,65 @@ Result World::land(EcPlayerId player,EcRequestId request,Text args,Time now) {
     return {EC_OK,"宅地信任名册已更新。"};
 }
 
+namespace {
+Result homePanel(sqlite3* db,Text owner,Text args) {
+    const auto world=next(args);
+    if (!playerKey(world)) return {EC_INVALID_ARGUMENT,"居所范围不明。"};
+    if (args.empty()) {
+        Query rows(db,"SELECT slot,main,shared,revision FROM homes WHERE owner=? AND world=? ORDER BY slot");
+        rows.put(1,owner); rows.put(2,world);
+        std::string output=R"({"v":1,"view":"homes","slots":[)";
+        bool first=true;
+        while (rows.row()) {
+            const auto revision=rows.str(3);
+            if (!playerKey(revision)) return {EC_STORAGE_FAILURE,"居所版本不可读。"};
+            if (!first) output+=',';
+            first=false;
+            output+="["+std::to_string(rows.num(0))+','+std::to_string(rows.num(1)+2*rows.num(2))+
+                ",\""+revision+"\"]";
+        }
+        output+="]}";
+        return {EC_OK,std::move(output)};
+    }
+
+    const auto operation=next(args);
+    Time slot{};
+    if ((operation!="main" && operation!="private" && operation!="remove") ||
+        !positive(next(args),slot) || slot>4) return {EC_INVALID_ARGUMENT,"居所操作无效。"};
+    const auto revision=next(args);
+    if (!playerKey(revision) || args.size()!=1 || args.front()<'0' || args.front()>'3')
+        return {EC_INVALID_ARGUMENT,"居所确认版本无效。"};
+    const int flags=args.front()-'0';
+    Tx tx(db);
+    {
+        Query expected(db,"SELECT main,shared,revision FROM homes WHERE owner=? AND world=? AND slot=?");
+        expected.put(1,owner); expected.put(2,world); expected.put(3,slot);
+        if (!expected.row() || expected.str(2)!=revision || expected.num(0)+2*expected.num(1)!=flags)
+            return {EC_CONFLICT,"居所已变更，请重新确认。"};
+    }
+    if (operation=="main") {
+        Query elsewhere(db,"SELECT 1 FROM homes WHERE owner=? AND main=1 AND world<>? LIMIT 1");
+        elsewhere.put(1,owner); elsewhere.put(2,world);
+        if (elsewhere.row()) return {EC_CONFLICT,"不能从此处变更其他存档的主居所。"};
+        Query clear(db,"UPDATE homes SET main=0 WHERE owner=? AND world=? AND main=1");
+        clear.put(1,owner); clear.put(2,world); clear.done();
+    }
+    Query update(db,operation=="main" ? "UPDATE homes SET main=1 WHERE owner=? AND world=? AND slot=? AND revision=?" :
+        operation=="private" ? "UPDATE homes SET shared=0 WHERE owner=? AND world=? AND slot=? AND revision=?" :
+                              "DELETE FROM homes WHERE owner=? AND world=? AND slot=? AND revision=?");
+    update.put(1,owner); update.put(2,world); update.put(3,slot); update.put(4,revision);
+    update.done();
+    if (sqlite3_changes(db)!=1) return {EC_CONFLICT,"居所已变更，请重新确认。"};
+    tx.commit();
+    return {EC_OK,"居所已更新。"};
+}
+} // namespace
+
 Result World::homes(EcPlayerId player,Text args) {
     if (!nonzero(player)) return {EC_DENIED,"未确认身份"};
     auto* db=state->db;
     const auto who=key(player);
+    if (args.starts_with("panel ")) return homePanel(db,who,args.substr(6));
     if (args.empty()) {
         Query q(db,"SELECT slot,dimension,x,y,z,main,shared FROM homes WHERE owner=? ORDER BY slot");
         q.put(1,who);

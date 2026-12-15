@@ -215,6 +215,16 @@ std::string_view checkinLabel(CheckinState state) {
 }
 
 
+std::string starterLabel(const StarterClaim& row) {
+    switch (row.state) {
+    case StarterState::Unverified:return "当前没有已核验的新手行囊资格。";
+    case StarterState::GuideRequired:return "已核验资格；请先阅读并确认入门引导。";
+    case StarterState::Ready:return "已核验资格；尚未登记行囊申请。";
+    case StarterState::AwaitingSettlement:
+        return "新手行囊申请已登记 ｜ 私密回执 "+row.receipt+" ｜ 尚未发放银两、物品或手册。";
+    }
+    return "新手行囊状态暂不可用。";
+}
 EcStatus friendStatus(FriendStatus status) {
     switch(status) {
     case FriendStatus::Ok:return EC_OK;
@@ -394,7 +404,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide、presence。",EC_INVALID_ARGUMENT);
 }
 
-enum class Action { Profile, PanelStatus, Welcome, Checkin, Makeup, Progress, Titles, Friends };
+enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, Checkin, Makeup, Progress, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
@@ -402,7 +412,8 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
         if (input->struct_size!=sizeof(*input) || input->struct_version!=EC_PHASE2_STRUCT_VERSION ||
             input->arguments.reserved || (input->arguments.length && !input->arguments.data))
             return EC_INVALID_ARGUMENT;
-        if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin)
+        if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin &&
+                     action!=Action::StarterView && action!=Action::ClaimStarter)
             if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
@@ -422,11 +433,33 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             return replyText(output,"{\"v\":1,\"day\":"+std::to_string(day)+
                 ",\"checkin\":"+std::to_string(state)+",\"welcomed\":"+
                 (row.welcomeAcknowledged?"true":"false")+",\"starter_pending\":"+
-                (row.starterPending?"true":"false")+"}");
+                (row.starter.state==StarterState::Unverified?"false":"true")+"}");
         } else if constexpr(action==Action::Welcome) {
             // Acknowledge onboarding, never infer authenticated first-seen or starter eligibility.
             status=ec(life->acknowledgeWelcome(player,now));
             return replyText(output,status==EC_OK?"欢迎来到永恒世界。江湖引导已确认；未发放新手行囊。":"暂无法保存江湖引导记录",status);
+        } else if constexpr(action==Action::StarterView || action==Action::ClaimStarter) {
+            const auto args=input->arguments.length?
+                std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
+            if constexpr(action==Action::StarterView) {
+                if (!args.empty() && args!="panel") return EC_INVALID_ARGUMENT;
+                const auto result=life->starterStatus(player,now);
+                if (result.status!=Status::Ok)
+                    return replyText(output,"新手行囊暂不可用；请稍后查询。",ec(result.status));
+                if (args=="panel") {
+                    return replyText(output,"{\"v\":1,\"state\":"+std::to_string(static_cast<int>(result.state))+
+                        ",\"receipt\":\""+result.receipt+"\"}");
+                }
+                return replyText(output,starterLabel(result));
+            } else {
+                if (args!="confirm")
+                    return replyText(output,"先用 starter-status 查看；申请请明确输入 starter-claim confirm。",EC_INVALID_ARGUMENT);
+                const auto result=life->requestStarterClaim(player,now);
+                if (result.status!=Status::Ok)
+                    return replyText(output,"暂未确认此次登记；请查询本人的申请回执。",ec(result.status));
+                return replyText(output,starterLabel(result),
+                    result.state==StarterState::AwaitingSettlement?EC_OK:EC_CONFLICT);
+            }
         } else if constexpr(action==Action::Checkin) {
             // The existing direct command can omit a day. The native UI always
             // pins its confirmation to the date it displayed, checked against
@@ -504,7 +537,9 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             std::string text=row.welcomeAcknowledged?"江湖档案":"初入江湖：欢迎来到永恒世界";
             text+=" ｜ 累计已记录经验 "+std::to_string(row.xpEarned)+" ｜ "+std::string(checkinLabel(row.checkin))+
                 " ｜ 已结算签到 "+std::to_string(row.lifetimeCheckins)+" 日，连续 "+std::to_string(row.streak)+" 日";
-            if (row.starterPending) text+=" ｜ 新手行囊已登记，尚未发放";
+            if (row.starter.state==StarterState::AwaitingSettlement)
+                text+=" ｜ 新手行囊已登记、尚未发放；可在新手行囊页查看本人回执。";
+            else if (row.starter.state!=StarterState::Unverified) text+=" ｜ "+starterLabel(row.starter);
             if (row.streak>=30) text+=" ｜ 风雨无阻";
             if (row.lifetimeCheckins>=100) text+=" ｜ 百日故人";
             return replyText(output,text);
@@ -516,7 +551,8 @@ struct Route { const char* name; uint64_t operations; EcPhase2CommandCallback ca
 constexpr auto identity=op(EC_P2_OP_IDENTITY_READ);
 constexpr Route routes[]{
     {"profile",identity,run<Action::Profile>}, {"panel-status",identity,run<Action::PanelStatus>},
-    {"welcome",identity,run<Action::Welcome>},
+    {"welcome",identity,run<Action::Welcome>}, {"starter-status",identity,run<Action::StarterView>},
+    {"starter-claim",identity,run<Action::ClaimStarter>},
     {"check-in",identity,run<Action::Checkin>}, {"makeup-window",identity,run<Action::Makeup>},
     {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
     {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},

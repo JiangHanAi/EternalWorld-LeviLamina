@@ -2,6 +2,7 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/UI/content_editor.hpp"
 #include "domain/Content.hpp"
+#include <sqlite3.h>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -208,6 +209,57 @@ EcStatus EM_CALL readCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
 namespace editor = eternal::content::editor_wire;
 static_assert(editor::titleMax==maxTitle && editor::bodyMax==maxBody && editor::reasonMax==maxReason);
 
+// The stored actor/request key stays inside the module. Clients only receive a
+// random, expiring ticket bound to the same current Core editorial session.
+struct AuditTicket {
+    std::string code;
+    NoticeAuditEvent event;
+    EcPlayerId viewer;
+    uint64_t session, identity, permission, module;
+    std::chrono::steady_clock::time_point expiration;
+};
+std::vector<AuditTicket> auditTickets;
+
+void expireAuditTickets() {
+    const auto now=std::chrono::steady_clock::now();
+    std::erase_if(auditTickets,[&](const auto& ticket){ return ticket.expiration<=now; });
+}
+
+std::string issueAuditTicket(const NoticeAuditEvent& row,const EcPhase2Invocation& call) {
+    constexpr std::size_t cap=128;
+    if (auditTickets.size()>=cap) auditTickets.erase(auditTickets.begin());
+    for (unsigned attempt=0;attempt<4;++attempt) {
+        EcId128 nonce{};
+        sqlite3_randomness(static_cast<int>(sizeof(nonce)),&nonce);
+        if (!nonce.high && !nonce.low) continue;
+        auto code=hex(nonce);
+        if (std::any_of(auditTickets.begin(),auditTickets.end(),
+            [&](const auto& ticket){return ticket.code==code;})) continue;
+        auditTickets.push_back({code,row,call.subject,call.session_generation,call.identity_revision,
+            call.permission_revision,call.module_generation,
+            std::chrono::steady_clock::now()+std::chrono::minutes(2)});
+        return code;
+    }
+    return {};
+}
+
+const AuditTicket* findAuditTicket(std::string_view code,const EcPhase2Invocation& call) {
+    expireAuditTickets();
+    const auto ticket=std::find_if(auditTickets.begin(),auditTickets.end(),[&](const auto& value) {
+        return value.code==code && value.viewer.low==call.subject.low && value.viewer.high==call.subject.high &&
+            value.session==call.session_generation && value.identity==call.identity_revision &&
+            value.permission==call.permission_revision && value.module==call.module_generation;
+    });
+    return ticket!=auditTickets.end()?&*ticket:nullptr;
+}
+
+editor::AuditEvent auditSummary(const NoticeAuditEvent& row,std::string_view ticket) {
+    static_assert(static_cast<uint32_t>(Action::Draft)==static_cast<uint32_t>(editor::AuditOperation::Draft) &&
+                  static_cast<uint32_t>(Action::Publish)==static_cast<uint32_t>(editor::AuditOperation::Publish) &&
+                  static_cast<uint32_t>(Action::Withdraw)==static_cast<uint32_t>(editor::AuditOperation::Withdraw));
+    return {row.sequence,row.version,row.before,row.atMs,static_cast<editor::AuditOperation>(row.action),
+            std::string(ticket)};
+}
 EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUtf8Buffer& out) {
     // Caller MUST have completed authorizeEditor; the only target here is the
     // same canonical notice/current record read by the public handbook.
@@ -226,15 +278,40 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
         const auto encoded=editor::encodeSnapshot(snapshot);
         return encoded.empty()?EC_STORAGE_FAILURE:reply(out,encoded);
     }
+    if(input->action==editor::Action::History) {
+        static_assert(editor::historyPageSize==noticeAuditPageSize);
+        const auto page=store->noticeAuditPage(input->historyBefore);
+        editor::AuditPage result{page.next,{}};
+        expireAuditTickets();
+        for (const auto& row:page.events) {
+            const auto issued=issueAuditTicket(row,call);
+            if (issued.empty()) return EC_STORAGE_FAILURE;
+            result.events.push_back(auditSummary(row,issued));
+        }
+        const auto encoded=editor::encodeAuditPage(result);
+        return encoded.empty()?EC_STORAGE_FAILURE:reply(out,encoded);
+    }
+    if(input->action==editor::Action::AuditDetail) {
+        const auto* ticket=findAuditTicket(input->auditTicket,call);
+        if (!ticket) return reply(out,"审计详情会话已过期，请重新打开历史",EC_EXPIRED);
+        const auto row=store->noticeAuditDetail(ticket->event.actor,ticket->event.request);
+        if (!row || row->event.version!=ticket->event.version || row->event.action!=ticket->event.action ||
+            row->event.atMs!=ticket->event.atMs || row->event.before!=ticket->event.before)
+            return reply(out,"未找到此公告审计记录",EC_NOT_FOUND);
+        if(!validText(row->title,maxTitle) || !validText(row->body,maxBody,true) ||
+           !validText(row->reason,maxReason)) return EC_STORAGE_FAILURE;
+        const auto encoded=editor::encodeAuditDetail({auditSummary(row->event,ticket->code),row->title,row->body,row->reason});
+        return encoded.empty()?EC_STORAGE_FAILURE:reply(out,encoded);
+    }
     const auto actor=hex(call.subject), requestId=hex(call.request_id);
     Write change{};
     change.kind=Kind::Notice;change.key="current";change.actor=actor;change.request=requestId;
     change.atMs=nowMs();change.reason=input->reason;
     if(input->action==editor::Action::Draft) {
         change.action=Action::Draft;change.expected=input->latest;change.title=input->title;change.body=input->body;
-    } else {
+    } else if(input->action==editor::Action::Publish) {
         change.action=Action::Publish;change.expected=input->published;change.version=input->latest;
-    }
+    } else return EC_INVALID_ARGUMENT;
     const auto result=store->change(change);
     if(result.status!=Status::Ok) return answer(out,result);
     return reply(out,editor::receipt(input->action,result.version));
@@ -486,6 +563,7 @@ constexpr Route routes[]{
 };
 void cleanup(std::size_t registered) noexcept {
     enabled = false;
+    auditTickets.clear();
     while (registered) {
         EcPhase2RouteRemovalRequest remove{};
         remove.route_id = ec(routes[--registered].id);

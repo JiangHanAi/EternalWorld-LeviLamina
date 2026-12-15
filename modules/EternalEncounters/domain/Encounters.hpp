@@ -11,6 +11,13 @@ enum class Result { Ok, Invalid, Conflict, Denied, NotFound, Limit, StorageError
 enum class Mode { FinalHit=1, DamageShare=2 };
 enum class DamageSource { Direct=1, OwnedProjectile=2 };
 enum class TerminalState { Killed=1, Aborted=2 };
+enum class AuditState { ReservedUnbound=1, Active=2, Killed=3, Aborted=4, OperatorAborted=5 };
+struct EncounterAudit {
+    Result status{Result::StorageError};
+    AuditState state{};
+    std::int64_t reservedAt{},startedAt{},endedAt{},revision{};
+    std::string entityType;
+};
 struct Reward {
     std::int64_t coinMinor{}, reputation{};
     std::string itemKey;
@@ -67,7 +74,10 @@ public:
     Result reserveIsolatedSpawn(const Spawn&);
     Result spawn(const Spawn&,bool reservedIsolatedSpawn=false);
     Result hits(std::string_view roundKey, std::span<const Hit>);
-    Result finish(std::string_view roundKey,const Terminal&);
+    // expectedOperatorSpawn is reserved for the verified Host console flow.
+    // It cannot close an unbound reservation or act as an ordinary abort.
+    Result finish(std::string_view roundKey,const Terminal&,std::string_view expectedOperatorSpawn={});
+    EncounterAudit audit(std::string_view roundKey) const;
     PendingRewards pending(std::string_view player) const;
 private:
     struct Impl;

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -68,6 +69,20 @@ struct NoticeSnapshot {
     std::optional<Record> latest;
     std::int64_t published{};
 };
+inline constexpr std::size_t noticeAuditPageSize=6;
+struct NoticeAuditEvent {
+    std::int64_t sequence{}, version{}, before{}, atMs{};
+    Action action{};
+    std::string actor, request;
+};
+struct NoticeAuditPage {
+    std::int64_t next{};
+    std::vector<NoticeAuditEvent> events;
+};
+struct NoticeAuditDetail {
+    NoticeAuditEvent event;
+    std::string title, body, reason;
+};
 class Content {
   public:
     explicit Content(const std::string &filename);
@@ -79,6 +94,10 @@ class Content {
     Result change(const Write &write);
     std::optional<Record> latest(Kind kind, std::string_view key) const;
     NoticeSnapshot noticeSnapshot() const;
+    // Private editorial reads. Caller MUST revalidate ContentManage first.
+    NoticeAuditPage noticeAuditPage(std::int64_t before) const;
+    std::optional<NoticeAuditDetail> noticeAuditDetail(std::string_view actor,
+                                                      std::string_view request) const;
     std::optional<Record> published(Kind kind, std::string_view key) const;
     std::vector<Record> listPublished(Kind kind, std::string_view after, std::size_t count) const;
     std::optional<CommissionRecord> latestCommission(std::string_view key) const;

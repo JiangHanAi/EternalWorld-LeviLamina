@@ -1,4 +1,5 @@
 #include "LLAdapter.hpp"
+#include "PersonalHud.hpp"
 #include "ContentEditorPanel.hpp"
 #include "CommerceInbox.hpp"
 #include "CommerceAudit.hpp"
@@ -6,6 +7,7 @@
 #include "ManagementPanel.hpp"
 #include "LifePanel.hpp"
 #include "WorldValidation.hpp"
+#include "WorldHomePanel.hpp"
 #include "LifeCommissionHooks.hpp"
 #include "FriendPresencePrompt.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
@@ -191,6 +193,7 @@ struct LLAdapter::Impl {
     EncountersValidation encountersValidation;
     LifeCommissionHooks commissionHooks;
     FriendPresencePrompt friendPresence;
+    personal_hud::PersonalHud personalHud;
     struct PanelAccess { std::recursive_mutex mutex; Impl* owner{}; };
     std::shared_ptr<PanelAccess> panelAccess=std::make_shared<PanelAccess>();
     Impl(eternal::host::Host& h, eternal::host::LogSink sink, std::filesystem::path directory)
@@ -203,7 +206,7 @@ struct LLAdapter::Impl {
               const auto session=liveSession(player);
               if (!session) return {};
               return PresenceSession{session->id,session->generation};
-          }) {
+          }), personalHud(host) {
         panelAccess->owner=this;
     }
     void invalidatePanels() noexcept {
@@ -290,6 +293,7 @@ struct LLAdapter::Impl {
                     if (std::memcmp(&entry.second.client,&identity->value.client_uuid,sizeof(EcUuid)) != 0)
                         return false;
                     worldValidation.onTravelDisconnect({entry.second.player,entry.second.generation});
+                    personalHud.remove({entry.second.player,entry.second.generation});
                     return true;
                 });
                 sessions[&player] = {identity->value.client_uuid, result.session_generation, result.player_id,
@@ -309,6 +313,7 @@ struct LLAdapter::Impl {
             if (found == sessions.end()) return;
             const auto confirmed=found->second;
             sessions.erase(found);
+            personalHud.remove({confirmed.player,confirmed.generation});
             friendPresence.left({confirmed.player,confirmed.generation});
             worldValidation.onTravelDisconnect({confirmed.player,confirmed.generation});
             const auto* api = ingress();
@@ -597,6 +602,72 @@ struct LLAdapter::Impl {
             else output.error("管理台未启用或暂不可用。");
         } catch (...) { output.error("管理台暂不可用。"); }
     }
+    void openWorldHomes(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("居所表单仅供已认证玩家使用。"); return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("居所表单需要玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            const auto scope=worldValidation.privateHomeLease(player);
+            const auto* coreApi=ingress();
+            const auto current=sessions.find(&player);
+            if (!scope || !coreApi || !coreApi->instance_epoch || current==sessions.end()) {
+                output.error("当前存档未开放居所表单，或玩家会话不可核验。"); return;
+            }
+            const auto opened=current->second;
+            const auto epoch=coreApi->instance_epoch;
+            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            auto invoke=[weak=std::weak_ptr<PanelAccess>{panelAccess},opened,scope=*scope,epoch,expires](
+                Player& sender,const std::optional<home_panel::Mutation>& change)
+                    ->std::optional<home_panel::Reply> {
+                const auto lease=weak.lock();
+                if (!lease) return {};
+                const std::lock_guard lock(lease->mutex);
+                auto* self=lease->owner;
+                if (!self) return {};
+                auto dispatch=self->host.guardTrustedDispatch();
+                if (!dispatch || !self->active || std::chrono::steady_clock::now()>=expires) return {};
+                const auto session=self->sessions.find(&sender);
+                if (session==self->sessions.end() || session->second.generation!=opened.generation ||
+                    session->second.player.low!=opened.player.low || session->second.player.high!=opened.player.high ||
+                    session->second.xuid!=opened.xuid ||
+                    std::memcmp(&session->second.client,&opened.client,sizeof(EcUuid))) return {};
+                const auto now=self->worldValidation.privateHomeLease(sender);
+                if (!now || now->providerGeneration!=scope.providerGeneration ||
+                    now->world.low!=scope.world.low || now->world.high!=scope.world.high) return {};
+                auto identity=authenticated(sender);
+                const auto* api=self->ingress();
+                if (!identity || !api || api->instance_epoch!=epoch ||
+                    identity->value.trusted_xuid!=opened.xuid ||
+                    std::memcmp(&identity->value.client_uuid,&opened.client,sizeof(EcUuid))) return {};
+                const auto command=home_panel::command(scope.world,change);
+                if (command.empty() || command.size()>EC_NATIVE_MAX_COMMAND_UTF8_BYTES) return {};
+                identity->bindName();
+                EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                request.origin=EC_NATIVE_ORIGIN_PLAYER;
+                request.request_id=self->requestId();
+                request.player=identity->value;
+                request.command_text=view(command);
+                std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
+                EcUtf8Buffer text{storage.data(),static_cast<std::uint32_t>(storage.size()),0};
+                EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                const auto status=api->native_command(api->bridge_nonce,&request,&response,&text);
+                if (status!=response.result || response.struct_size!=sizeof(response) ||
+                    response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION || response.reserved ||
+                    response.pending_action.low || response.pending_action.high ||
+                    (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
+                    text.data!=storage.data() || text.capacity!=storage.size() || text.required<2 ||
+                    text.required>storage.size() || storage[text.required-1]!=0 ||
+                    std::memchr(storage.data(),0,text.required-1)) return {};
+                return home_panel::Reply{status,change ? std::string{} : std::string(storage.data(),text.required-1)};
+            };
+            if (home_panel::open(player,std::move(invoke))) output.success("已请求打开我的居所。");
+            else output.error("居所表单暂不可用。");
+        } catch (...) {output.error("居所表单暂不可用。");}
+    }
+
     void openLife(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -791,6 +862,47 @@ struct LLAdapter::Impl {
             else output.error("审核台不可用，或当前会话不是已认证服主。");
         } catch(...) {output.error("交割审核台暂不可用。");}
     }
+    void hudCommand(CommandOrigin const& origin,CommandOutput& output,personal_hud::Mode mode) {
+        try {
+            if(!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("个人浮条仅可由已认证的玩家操作。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity || !entity->isPlayer()) {output.error("此命令需要玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            auto dispatch=host.guardTrustedDispatch();
+            const auto session=dispatch?liveSession(player):std::nullopt;
+            const auto* api=session?ingress():nullptr;
+            if(!session || !api || !api->instance_epoch) {output.error("玩家会话暂不可用。");return;}
+            const personal_hud::Session key{session->id,session->generation};
+            if(mode==personal_hud::Mode::Off) {
+                personalHud.remove(key);
+                output.success("个人浮条已关闭。");
+            } else if(mode==personal_hud::Mode::Status) {
+                output.success(personalHud.enabled(key,api->instance_epoch) ?
+                    "个人浮条已开启，仅本次登录有效。" : "个人浮条未开启。");
+            } else {
+                const auto outcome=personalHud.add(key,api->instance_epoch);
+                if(outcome==personal_hud::Enable::Ok)
+                    output.success("个人浮条已开启：仅自己可见。输入 /ecore hud off 关闭。");
+                else if(outcome==personal_hud::Enable::Full)
+                    output.error("当前浮条名额已满，请稍后尝试。");
+                else output.error("浮条暂不可用。");
+            }
+        } catch (...) {output.error("个人浮条暂不可用。");}
+    }
+
+    std::optional<personal_hud::Session> resolveHudPlayer(Player& player,bool authenticate) {
+        if(authenticate) {
+            const auto live=liveSession(player);
+            if(live) return personal_hud::Session{live->id,live->generation};
+            return {};
+        }
+        const auto found=sessions.find(&player);
+        if(found==sessions.end()) return {};
+        return personal_hud::Session{found->second.player,found->second.generation};
+    }
+
     bool enable() {
         active = true;
         if (!registered) {
@@ -804,6 +916,9 @@ struct LLAdapter::Impl {
                     api->tick(api->bridge_nonce, static_cast<uint64_t>(millis));
                     commissionHooks.onTick(event.level());
                     friendPresence.tick(event.level(),epoch);
+                    personalHud.tick(event.level(),epoch,[this](Player& player,bool authenticate) {
+                        return resolveHudPlayer(player,authenticate);
+                    });
                 }
                 worldValidation.onTravelTick(event.level());
                 if(active)encountersValidation.pollConsoleSpawn();
@@ -837,6 +952,33 @@ struct LLAdapter::Impl {
                 .overload().text("life")
                 .execute([this](CommandOrigin const& origin,CommandOutput& output) {
                     openLife(origin,output);
+                });
+            const std::weak_ptr<PanelAccess> weakHud=panelAccess;
+            auto& hud=ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any);
+            const auto bindHud=[&](const char* text,personal_hud::Mode mode) {
+                hud.overload().text("hud").text(text).execute(
+                    [weakHud,mode](CommandOrigin const& origin,CommandOutput& output) {
+                        const auto lease=weakHud.lock();
+                        if(!lease){output.error("个人浮条暂不可用。");return;}
+                        std::lock_guard lock(lease->mutex);
+                        if(lease->owner) lease->owner->hudCommand(origin,output,mode);
+                        else output.error("个人浮条暂不可用。");
+                    });
+            };
+            bindHud("on",personal_hud::Mode::On);
+            bindHud("off",personal_hud::Mode::Off);
+            bindHud("status",personal_hud::Mode::Status);
+            const std::weak_ptr<PanelAccess> weakHomes=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("homes")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("居所表单暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->openWorldHomes(origin,output);
+                    else output.error("居所表单暂不可用。");
                 });
             const std::weak_ptr<PanelAccess> weakEditor=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
@@ -890,6 +1032,40 @@ struct LLAdapter::Impl {
                         else output.error("未满足隔离存档、模板服务、场地标记或单次操作要求。");
                     } catch(...) {output.error("隔离首领演练未能开始。");}
                 });
+            const auto consoleAudit=[weakEncounter](bool halt,CommandOrigin const& origin,CommandOutput& output,
+                                                  const NativeParams& params) {
+                if(origin.getOriginType()!=CommandOriginType::DedicatedServer||origin.getEntity()) {
+                    output.error("首领演练审查仅允许专用服务器控制台。");return;
+                }
+                const auto lease=weakEncounter.lock();
+                if(!lease){output.error("首领演练审查暂不可用。");return;}
+                std::lock_guard lock(lease->mutex);
+                auto* self=lease->owner;
+                if(!self||!self->active){output.error("首领演练审查暂不可用。");return;}
+                try {
+                    if(halt) {
+                        if(self->encountersValidation.requestConsoleHalt(params.request.mText))
+                            output.success("已请求停止同一回合监测，等待持久结果；不会修改实体。");
+                        else output.error("没有匹配的当前已核验、仍可停止的真实回合。");
+                    } else {
+                        const auto audit=self->encountersValidation.consoleAudit(params.request.mText);
+                        if(audit.empty())output.error("首领演练记录暂不可核验。");
+                        else output.success(audit);
+                    }
+                } catch(...) {output.error("首领演练请求无效或当前不可用。");}
+            };
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("encounter-audit").required("request")
+                .execute([consoleAudit](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    consoleAudit(false,origin,output,params);
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("encounter-halt").required("request")
+                .execute([consoleAudit](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    consoleAudit(true,origin,output,params);
+                });
             registered = true;
         }
         sessions.clear();
@@ -905,6 +1081,7 @@ struct LLAdapter::Impl {
         }
         commissionHooks.enable(modDirectory);
         friendPresence.enable();
+        personalHud.start();
         return true;
     }
 };
@@ -913,6 +1090,7 @@ LLAdapter::LLAdapter(eternal::host::Host& h, eternal::host::LogSink log, std::fi
 LLAdapter::~LLAdapter() { impl_->invalidatePanels(); }
 bool LLAdapter::enable() { return impl_->enable(); }
 void LLAdapter::disable() noexcept {
+    impl_->personalHud.revoke();
     impl_->friendPresence.revoke();
     impl_->encountersValidation.disable();
     impl_->commissionHooks.disable();

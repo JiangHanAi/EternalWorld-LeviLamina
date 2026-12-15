@@ -15,4 +15,11 @@
 
 主题未启用、无法读取或相关值无效时保留原有无主题界面。P6 仍是公告和文章唯一权威，只读取已发布内容。主题不会改变发布状态、编辑权限或将存储的正文当作格式码执行，也不新增后台、HUD 或服务器列表更新。
 
-使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。持续 HUD、首登展示和持久去重、真实 MOTD 热更新，以及风华资产与粒子发送仍不在此适配器内；配置示例仍默认关闭。
+## 个人浮条（默认关闭）
+
+- `/ecore hud on` 开启，`/ecore hud off` 停止，`/ecore hud status` 查看本人状态。只接受已经由 Core 和真实客户端身份双重核对的玩家会话，控制台、模拟玩家及未认证会话不可用；Presentation 模块需先由服主显式启用。
+- 每次只向本人发送 `SetTitlePacketPayload::TitleType::Actionbar`。由引擎实时获取维度、向下取整的坐标与当前/最大生命，若数值不可用则不显示。没有余额、声望、签到、在线列表等未接入字段，不为浮条额外授予权限、生成资产或查询别人。
+- 沿实际 ServerLevel tick 分片刷新，每 300ms 一片、每片最多 8 人，最多 32 个会话。无订阅时不遍历引擎玩家；实际渲染前重新验证本人会话和 Core 实例。关闭、断线、会话替换或 Host 停用时注销；重登必须本人重新开启。关闭时不发送全屏清除包，最后一条提示由客户端自然消失，不干扰别的标题。
+- 不写配置、私有存档或玩家库，不广播，也不触及真实服务器列表/MOTD。桌面与手机实际显示、占用其他 ActionBar 信息的体验、负载与停用仍需隔离服验收。
+
+使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。游戏数据 HUD、首登展示和持久去重、真实 MOTD 热更新，以及风华资产与粒子发送仍不在此适配器内；配置示例仍默认关闭。

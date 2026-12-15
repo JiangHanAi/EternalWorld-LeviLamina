@@ -11,6 +11,11 @@ class Player;
 
 namespace eternal::adapter {
 // Only the Host may connect live LL events to the native World policy.
+struct PrivateHomeLease {
+    EcId128 world;
+    std::uint64_t providerGeneration;
+};
+
 class WorldValidation final {
     struct State;
     std::shared_ptr<State> state_;
@@ -23,6 +28,7 @@ public:
     WorldValidation& operator=(const WorldValidation&) = delete;
     bool enable(const std::filesystem::path& modDirectory);
     void disable() noexcept;
+    std::optional<PrivateHomeLease> privateHomeLease(Player&) noexcept;
     void onTravelTick(Level&) noexcept;
     void onTravelDisconnect(WorldTravelSession) noexcept;
 };

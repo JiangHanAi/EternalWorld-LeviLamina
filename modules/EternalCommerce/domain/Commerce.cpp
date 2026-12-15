@@ -133,6 +133,56 @@ bool saveEvidenceValid(std::string_view ref) {
            ref.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:#-") ==
                std::string_view::npos;
 }
+bool attemptHashValid(std::string_view hash) {
+    return hash.size()==64 && hash.find_first_not_of("0123456789abcdef")==hash.npos;
+}
+// Canonical, local correlation tag. The database content, the tag and live
+// observations are not a substitute for actually inspecting saved world data.
+std::string auditAttemptHash(CustodyAuditKind kind,const CustodyAuditDetail& record,
+                             std::string_view subject,std::string_view source,std::int64_t createdAt) {
+    std::string message="commerce-native-audit-v1";
+    const auto add=[&](std::string_view field){
+        message+=':';
+        message+=std::to_string(field.size());
+        message+=':';
+        message.append(field);
+    };
+    add(kind==CustodyAuditKind::Intake?"intake":"parcel");
+    add(record.reference);
+    add(subject);
+    add(source);
+    add(std::to_string(createdAt));
+    add(std::to_string(record.attempt));
+    add(record.item);
+    add(std::to_string(record.loggedAtMs));
+    add(std::to_string(record.slot));
+    add(std::to_string(record.quantity));
+    add(record.observation);
+    add(record.payloadHash);
+    return detail::sha256(message);
+}
+Status bindNativeSaveProof(sqlite3* db,std::string_view evidence,std::string_view hash,
+                           std::string_view intake,std::int64_t parcel,std::int64_t attempt) {
+    // Called only inside the transaction that writes this attempt's Owner
+    // review. Old references are reserved, without promoting legacy rows.
+    Statement bind(db,intake.empty()?R"SQL(
+INSERT INTO native_save_proof_bindings(evidenceRef,attemptHash,intakeReference,deliveryId,attempt)
+ SELECT ?1,?2,NULL,?3,?4
+ WHERE NOT EXISTS(SELECT 1 FROM native_custody_save_reviews WHERE evidenceRef=?1 COLLATE NOCASE)
+   AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews WHERE evidenceRef=?1 COLLATE NOCASE)
+)SQL":R"SQL(
+INSERT INTO native_save_proof_bindings(evidenceRef,attemptHash,intakeReference,deliveryId,attempt)
+ SELECT ?1,?2,?3,NULL,NULL
+ WHERE NOT EXISTS(SELECT 1 FROM native_custody_save_reviews WHERE evidenceRef=?1 COLLATE NOCASE)
+   AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews WHERE evidenceRef=?1 COLLATE NOCASE)
+)SQL");
+    bind.text(1,evidence);
+    bind.text(2,hash);
+    if(intake.empty()){bind.number(3,parcel);bind.number(4,attempt);}
+    else bind.text(3,intake);
+    bind.done();
+    return sqlite3_changes(db)==1?Status::Ok:Status::Conflict;
+}
 bool isNativeParcel(std::string_view source,std::string_view stack) {
     return ((source.starts_with("consignment:") || source.starts_with("custody-return:native:")) &&
             stack.starts_with("bds-le1:")) ||
@@ -301,7 +351,8 @@ struct Commerce::Impl {
             }
             constexpr std::array migrations{detail::schemaV1, detail::schemaV2, detail::schemaV3,
                                             detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7,
-                                            detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11, detail::schemaV12, detail::schemaV13, detail::schemaV14};
+                                            detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
+                                            detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1091,7 +1142,7 @@ SELECT item,slot,stackCount,startedAtMs,
        CASE WHEN state<>'taking' THEN 'legacy'
             WHEN saveObservation='memory-applied' THEN 'memory'
             ELSE 'uncertain' END,
-       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END
+       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END,sellerUuid
  FROM native_custody_attempts n
  WHERE n.reference=? AND n.state IN ('taking','held','returned') AND n.nbt GLOB 'bds-le1:*'
  AND NOT EXISTS(SELECT 1 FROM native_custody_save_reviews v WHERE v.reference=n.reference)
@@ -1099,9 +1150,11 @@ SELECT item,slot,stackCount,startedAtMs,
         q.text(1,reference);
         if(!q.row())return {Status::NotFound};
         const auto payload=q.string(5);
-        return {Status::Ok,std::string(reference),q.string(0),q.string(4),
-                payload.empty()?std::string{}:detail::sha256(payload),
-                0,q.integer(1),q.integer(2),q.integer(3)};
+        if(payload.empty())return {Status::StorageError};
+        CustodyAuditDetail record{Status::Ok,std::string(reference),q.string(0),q.string(4),
+                                  detail::sha256(payload),0,q.integer(1),q.integer(2),q.integer(3)};
+        record.attemptHash=auditAttemptHash(CustodyAuditKind::Intake,record,q.string(6),{},record.loggedAtMs);
+        return record;
     } catch(const SqlError& e){return {sqlStatus(e)};}
 }
 CustodyAuditDetail Commerce::parcelAuditDetail(std::int64_t id,std::int64_t attempt) const {
@@ -1113,7 +1166,7 @@ SELECT item,updatedAtMs,
        CASE WHEN lastError='Inventory changed in memory; saved player data not verified' THEN 'memory'
             WHEN lastError='Legacy inventory attempt lacks save evidence' THEN 'legacy'
             ELSE 'uncertain' END,
-       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END
+       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END,playerUuid,source,createdAtMs
  FROM delivery_requests d WHERE id=? AND attemptCount=? AND status='reconciling'
  AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
       OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*'))
@@ -1130,9 +1183,11 @@ SELECT item,updatedAtMs,
             if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||quantity<1||quantity>64)
                 quantity=0;
         }
-        return {Status::Ok,std::to_string(id),q.string(0),q.string(2),
-                payload.empty()?std::string{}:detail::sha256(payload),
-                attempt,-1,quantity,q.integer(1)};
+        if(payload.empty())return {Status::StorageError};
+        CustodyAuditDetail record{Status::Ok,std::to_string(id),q.string(0),q.string(2),
+                                  detail::sha256(payload),attempt,-1,quantity,q.integer(1)};
+        record.attemptHash=auditAttemptHash(CustodyAuditKind::Parcel,record,q.string(4),q.string(5),q.integer(6));
+        return record;
     } catch(const SqlError& e){return {sqlStatus(e)};}
 }
 
@@ -1152,20 +1207,28 @@ std::vector<std::string> Commerce::uncertainNativeCustody(std::size_t limit) con
 
 Status Commerce::reviewNativeCustody(std::string_view reference, bool confirmedTaken,
                                     std::string_view reviewer, std::string_view requestId,
-                                    std::int64_t at,std::string_view evidenceRef) {
+                                    std::int64_t at,std::string_view evidenceRef,
+                                    std::string_view attemptHash) {
     std::lock_guard lock(impl_->mutex);
-    if (!reference.starts_with("native:")||reference.size()!=39||!textValid(reference,64)||
-        !textValid(reviewer,64)||!textValid(requestId,64)||at<0||!saveEvidenceValid(evidenceRef))
+    if (!nativeAuditReference(reference)||!textValid(reviewer,64)||!textValid(requestId,64)||
+        at<0||!saveEvidenceValid(evidenceRef)||(!attemptHash.empty()&&!attemptHashValid(attemptHash)))
         return Status::Invalid;
     try {
         Transaction tx(impl_->db);
         const auto decision=confirmedTaken?"taken":"not-taken";
-        Statement prior(impl_->db,"SELECT reference,decision,evidenceRef FROM native_custody_save_reviews "
-                                 "WHERE reviewer=? AND requestId=?");
+        Statement prior(impl_->db,"SELECT v.reference,v.decision,v.evidenceRef,coalesce(b.attemptHash,'') "
+                                 "FROM native_custody_save_reviews v LEFT JOIN native_save_proof_bindings b "
+                                 "ON b.intakeReference=v.reference WHERE v.reviewer=? AND v.requestId=?");
         prior.text(1,reviewer);prior.text(2,requestId);
         if (prior.row())
-            return prior.string(0)==reference&&prior.string(1)==decision&&prior.string(2)==evidenceRef
-                ?Status::Ok:Status::Conflict;
+            return prior.string(0)==reference&&prior.string(1)==decision&&prior.string(2)==evidenceRef&&
+                   prior.string(3)==attemptHash?Status::Ok:Status::Conflict;
+        if(!attemptHashValid(attemptHash))return Status::Invalid;
+        const auto current=intakeAuditDetail(reference);
+        if(current.status!=Status::Ok)return current.status;
+        if(at<current.loggedAtMs||current.attemptHash!=attemptHash)return Status::Conflict;
+        const auto binding=bindNativeSaveProof(impl_->db,evidenceRef,attemptHash,reference,0,0);
+        if(binding!=Status::Ok)return binding;
         std::string seller,state;
         {
             Statement item(impl_->db,"SELECT sellerUuid,state FROM native_custody_attempts "
@@ -2057,7 +2120,8 @@ Status Commerce::recoverInterruptedDeliveries(std::int64_t nowMs) {
 
 Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryReview decision,
                                 std::string_view reviewer, std::string_view requestId,
-                                std::int64_t nowMs,std::string_view evidenceRef) {
+                                std::int64_t nowMs,std::string_view evidenceRef,
+                                std::string_view attemptHash) {
     std::lock_guard lock(impl_->mutex);
     if (id <= 0 || attempt <= 0 || nowMs < 0 || !textValid(reviewer, 64) ||
         !textValid(requestId, 64) ||
@@ -2070,14 +2134,25 @@ Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryR
         const auto row=delivery(id);
         if (!row.delivery)return row.status;
         const bool native=isNativeParcel(row.delivery->source,row.delivery->nbt);
-        if (native && !saveEvidenceValid(evidenceRef))return Status::Invalid;
+        if ((native&&!saveEvidenceValid(evidenceRef))||
+            (!attemptHash.empty()&&(!native||!attemptHashValid(attemptHash))))return Status::Invalid;
         Statement prior(impl_->db,native
-            ? "SELECT deliveryId,attempt,decision,evidenceRef FROM native_parcel_save_reviews WHERE reviewer=? AND requestId=?"
-            : "SELECT deliveryId,attempt,decision,'' FROM delivery_reviews WHERE reviewer=? AND requestId=?");
+            ? "SELECT v.deliveryId,v.attempt,v.decision,v.evidenceRef,coalesce(b.attemptHash,'') "
+              "FROM native_parcel_save_reviews v LEFT JOIN native_save_proof_bindings b "
+              "ON b.deliveryId=v.deliveryId AND b.attempt=v.attempt WHERE v.reviewer=? AND v.requestId=?"
+            : "SELECT deliveryId,attempt,decision,'','' FROM delivery_reviews WHERE reviewer=? AND requestId=?");
         prior.text(1,reviewer);prior.text(2,requestId);
         if (prior.row())
             return prior.integer(0)==id && prior.integer(1)==attempt && prior.string(2)==label &&
-                   (!native || prior.string(3)==evidenceRef) ? Status::Ok:Status::Conflict;
+                   (!native||(prior.string(3)==evidenceRef&&prior.string(4)==attemptHash))?Status::Ok:Status::Conflict;
+        if(native){
+            if(!attemptHashValid(attemptHash))return Status::Invalid;
+            const auto current=parcelAuditDetail(id,attempt);
+            if(current.status!=Status::Ok)return current.status;
+            if(nowMs<current.loggedAtMs||current.attemptHash!=attemptHash)return Status::Conflict;
+            const auto binding=bindNativeSaveProof(impl_->db,evidenceRef,attemptHash,{},id,attempt);
+            if(binding!=Status::Ok)return binding;
+        }
         // Compare attempt as well as state. An old review must never requeue a later handoff.
         Statement update(impl_->db, "UPDATE delivery_requests SET status=?,updatedAtMs=? "
                                     "WHERE id=? AND attemptCount=? AND status='reconciling' "

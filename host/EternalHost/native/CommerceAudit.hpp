@@ -78,7 +78,7 @@ inline std::optional<Json> payload(Player& player,const Read& read,const Request
     if(!raw||raw->empty()||raw->size()>8192)return {};
     auto json=Json::parse(*raw,nullptr,false);
     const auto index=static_cast<std::size_t>(request.section);
-    if(index>=names.size()||!json.is_object()||integer(json,"v")!=1||
+    if(index>=names.size()||!json.is_object()||integer(json,"v")!=(detail?2:1)||
        text(json,"mode")!=std::string_view(detail?"detail":"list")||
        text(json,"section")!=names[index])return {};
     return json;
@@ -92,14 +92,17 @@ inline bool open(Player&,Read,Page page={}) noexcept;
 inline bool detail(Player& player,Read read,Page page,Request request) noexcept {
     try {
         const auto dto=payload(player,read,request,true);
-        if(!dto||dto->size()!=11||text(*dto,"ref")!=std::string_view(request.reference)||
+        if(!dto||dto->size()!=12||text(*dto,"ref")!=std::string_view(request.reference)||
            integer(*dto,"attempt")!=request.attempt)return false;
         const auto item=text(*dto,"item"),observation=text(*dto,"observation"),hash=text(*dto,"payloadHash");
+        const auto attemptHash=text(*dto,"attemptHash");
         const auto logged=integer(*dto,"loggedAtMs"),count=integer(*dto,"quantity"),slot=integer(*dto,"slot");
         if(!item||!itemId(*item)||!observation||!hash||!logged||*logged<0||
            !count||*count<0||*count>64||!slot)return false;
-        if(!hash->empty()&&(hash->size()!=64||hash->find_first_not_of("0123456789abcdef")!=hash->npos))
-            return false;
+        const auto validHash=[](std::string_view value){
+            return value.size()==64&&value.find_first_not_of("0123456789abcdef")==value.npos;
+        };
+        if(!validHash(*hash)||!attemptHash||!validHash(*attemptHash))return false;
         if((request.section==Section::Intake&&(*slot<0||*slot>8))||
            (request.section==Section::Parcel&&*slot!=-1))return false;
         std::string content="单号："+request.reference+"\n物品："+std::string(*item);
@@ -111,9 +114,10 @@ inline bool detail(Player& player,Read read,Page page,Request request) noexcept 
         else if(*observation=="uncertain")content+="\n现场记录：实际变更未确认";
         else return false;
         content+="\n记录时间（UTC 毫秒）："+std::to_string(*logged);
-        if(!hash->empty())content+="\n托管副本 SHA-256（仅供对照）：\n"+std::string(*hash);
+        content+="\n托管副本 SHA-256（仅供对照）：\n"+std::string(*hash);
+        content+="\n本次尝试校验码（不是存档证据）：\n"+std::string(*attemptHash);
         content+="\n\n本页不读取玩家存档，也不是存档证据。只有核对真实保存记录或重载结果后，"
-                 "才可在既有审核指令中填写独立证据编号。不确定时保留待核验。";
+                 "才可在审核指令中填写该次独立证据编号和本次校验码。不确定时保留待核验。";
         ll::form::SimpleForm form("存档复核线索 · 只读",content);
         form.appendButton("返回队列");
         form.appendButton("关闭");

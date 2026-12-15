@@ -8,22 +8,39 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace eternal::content::editor_wire {
 // Private payload over the already-authorized Content edit route. It neither
 // grants new permissions nor participates in the public Content C ABI.
 inline constexpr std::size_t titleMax=120, bodyMax=1350, reasonMax=180, argsMax=1800;
 inline constexpr std::string_view commandPrefix="invoke content edit ";
-enum class Action { Snapshot, Draft, Publish };
+inline constexpr std::size_t historyPageSize=6;
+enum class Action { Snapshot, Draft, Publish, History, AuditDetail };
+enum class AuditOperation : uint32_t { Draft=1, Publish=2, Withdraw=3 };
 struct Request {
     Action action{};
     std::int64_t latest{}, published{};
     std::string title, body, reason;
+    std::int64_t historyBefore{};
+    std::string auditTicket;
 };
 struct Snapshot {
     std::int64_t latest{}, published{};
     std::string title, body;
 };
+struct AuditEvent {
+    std::int64_t sequence{}, version{}, before{}, atMs{};
+    AuditOperation operation{};
+    std::string ticket;
+};
+struct AuditPage { std::int64_t next{}; std::vector<AuditEvent> events; };
+struct AuditDetail { AuditEvent event; std::string title, body, reason; };
+
+inline bool validAuditTicket(std::string_view id) {
+    return id.size()==32 && id.find_first_not_of("0123456789abcdef")==id.npos &&
+           id.find_first_not_of('0')!=id.npos;
+}
 inline std::string_view token(std::string_view& remaining) {
     const auto end=remaining.find(' ');
     const auto value=remaining.substr(0,end);
@@ -88,7 +105,14 @@ inline std::optional<Request> decode(std::string_view wire) {
     if (wire=="snapshot") return Request{Action::Snapshot};
     const auto action=token(wire);
     Request out;
-    if (action=="draft") {
+    if (action=="history") {
+        out.action=Action::History;
+        if (!number(wire,out.historyBefore)) return {};
+    } else if (action=="audit-detail") {
+        out.action=Action::AuditDetail;
+        if (!validAuditTicket(wire)) return {};
+        out.auditTicket=wire;
+    } else if (action=="draft") {
         out.action=Action::Draft;
         if(!number(token(wire),out.latest)) return {};
         std::array<std::size_t,3> lengths{};
@@ -112,10 +136,21 @@ inline std::optional<Request> decode(std::string_view wire) {
 }
 inline std::string command(const Request& input) {
     std::string args="panel v1 ";
-    if (input.action==Action::Snapshot) {
+    const bool writing=input.action==Action::Draft || input.action==Action::Publish;
+    if (!writing) {
         if (input.latest || input.published || !input.title.empty() || !input.body.empty() || !input.reason.empty()) return {};
-        args+="snapshot";
+        if (input.action==Action::Snapshot) {
+            if (input.historyBefore || !input.auditTicket.empty()) return {};
+            args+="snapshot";
+        } else if (input.action==Action::History) {
+            if (input.historyBefore<0 || !input.auditTicket.empty()) return {};
+            args+="history "+std::to_string(input.historyBefore);
+        } else if (input.action==Action::AuditDetail) {
+            if (input.historyBefore || !validAuditTicket(input.auditTicket)) return {};
+            args+="audit-detail "+input.auditTicket;
+        } else return {};
     } else {
+        if (input.historyBefore || !input.auditTicket.empty()) return {};
         auto reason=escape(input.reason,reasonMax);
         if (!reason || input.latest<0 || input.published<0) return {};
         if (input.action==Action::Draft) {
@@ -157,6 +192,78 @@ inline std::optional<Snapshot> readSnapshot(std::string_view value) {
     result.body=std::move(*body);
     return result;
 }
+inline bool validAuditEvent(const AuditEvent& event) {
+    const auto op=static_cast<uint32_t>(event.operation);
+    return event.sequence>0 && event.version>0 && event.before>=0 && event.atMs>=0 &&
+           op>=1 && op<=3 && validAuditTicket(event.ticket);
+}
+inline std::string encodeAuditEvent(const AuditEvent& event) {
+    if (!validAuditEvent(event)) return {};
+    return std::to_string(event.sequence)+" "+std::to_string(static_cast<uint32_t>(event.operation))+
+        " "+std::to_string(event.version)+" "+std::to_string(event.before)+" "+
+        std::to_string(event.atMs)+" "+event.ticket;
+}
+inline bool parseAuditEvent(std::string_view& payload,AuditEvent& event) {
+    uint32_t op{};
+    if (!number(token(payload),event.sequence) || !number(token(payload),op) ||
+        !number(token(payload),event.version) || !number(token(payload),event.before) ||
+        !number(token(payload),event.atMs)) return false;
+    event.operation=static_cast<AuditOperation>(op);
+    event.ticket=token(payload);
+    return validAuditEvent(event);
+}
+inline std::string encodeAuditPage(const AuditPage& page) {
+    if (page.next<0 || page.events.size()>historyPageSize) return {};
+    auto result="v1 history "+std::to_string(page.next)+" "+std::to_string(page.events.size());
+    std::int64_t prior=0;
+    for (const auto& event:page.events) {
+        auto raw=encodeAuditEvent(event);
+        if (raw.empty() || (prior && event.sequence>=prior)) return {};
+        prior=event.sequence;
+        result+=" "+raw;
+    }
+    if (prior && page.next>prior) return {};
+    return result;
+}
+inline std::optional<AuditPage> readAuditPage(std::string_view wire,std::int64_t before) {
+    if (wire.size()>1450 || before<0 || token(wire)!="v1" || token(wire)!="history") return {};
+    AuditPage result;
+    std::size_t n{};
+    if (!number(token(wire),result.next) || !number(token(wire),n) || n>historyPageSize ||
+        (before && result.next>=before)) return {};
+    std::int64_t previous=before;
+    while (n--) {
+        AuditEvent event;
+        if (!parseAuditEvent(wire,event) || (previous && event.sequence>=previous)) return {};
+        previous=event.sequence;
+        result.events.push_back(std::move(event));
+    }
+    if (!wire.empty() || (!result.events.empty() && result.next>previous)) return {};
+    return result;
+}
+inline std::string encodeAuditDetail(const AuditDetail& detail) {
+    auto event=encodeAuditEvent(detail.event);
+    auto title=escape(detail.title,titleMax);
+    auto body=escape(detail.body,bodyMax,true);
+    auto reason=escape(detail.reason,reasonMax);
+    if (event.empty() || !title || !body || !reason) return {};
+    return "v1 audit-detail "+event+" "+std::to_string(title->size())+" "+
+        std::to_string(body->size())+" "+std::to_string(reason->size())+" @"+*title+*body+*reason;
+}
+inline std::optional<AuditDetail> readAuditDetail(std::string_view wire) {
+    AuditDetail result;
+    if (wire.size()>2*(titleMax+bodyMax+reasonMax)+250 ||
+        token(wire)!="v1" || token(wire)!="audit-detail" || !parseAuditEvent(wire,result.event)) return {};
+    std::array<std::size_t,3> lengths{};
+    if (!fields(wire,lengths)) return {};
+    auto title=unescape(wire.substr(0,lengths[0]),titleMax);
+    auto body=unescape(wire.substr(lengths[0],lengths[1]),bodyMax,true);
+    auto reason=unescape(wire.substr(lengths[0]+lengths[1]),reasonMax);
+    if (!title || !body || !reason) return {};
+    result.title=std::move(*title); result.body=std::move(*body); result.reason=std::move(*reason);
+    return result;
+}
+
 inline const char* receiptVerb(Action action) noexcept {
     return action==Action::Draft?"drafted":action==Action::Publish?"published":nullptr;
 }

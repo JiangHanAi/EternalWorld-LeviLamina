@@ -270,7 +270,7 @@ std::optional<NoticeBoard> noticeBoardSettings(const fs::path& modDirectory, std
     return NoticeBoard{dimension,BlockPos{boundedInteger(location[1]),y,boundedInteger(location[3])}};
 }
 
-const EwNativeApi* findPolicy(eternal::host::Host& host) noexcept {
+const EwNativeApi* findPolicy(eternal::host::Host& host,std::uint64_t* generation=nullptr) noexcept {
     const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
         {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,0};
     EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
@@ -280,6 +280,7 @@ const EwNativeApi* findPolicy(eternal::host::Host& host) noexcept {
     if (api->struct_size<sizeof(*api) || api->struct_size>reference.table_size ||
         api->struct_version!=EW_NATIVE_STRUCT_VERSION || api->api_major!=EW_NATIVE_MAJOR ||
         !api->check) return nullptr;
+    if (generation) *generation=reference.generation;
     return api;
 }
 } // namespace
@@ -605,6 +606,18 @@ void WorldValidation::disable() noexcept {
     state_->travel.disable();
     state_->duel.disable();
     state_->active.store(false,std::memory_order_release);
+}
+std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player) noexcept {
+    try {
+        auto& state=*state_;
+        if (!state.active.load(std::memory_order_acquire) || !state.host.onBoundThread() ||
+            !state.homeMarkEnabled || (!state.instance.low && !state.instance.high) ||
+            !player.isInWorld() || !player.isAlive() || !state.isBoundSave(player) ||
+            !state.actor(player)) return {};
+        std::uint64_t provider{};
+        if (!findPolicy(state.host,&provider) || !provider) return {};
+        return PrivateHomeLease{state.instance,provider};
+    } catch (...) { return {}; }
 }
 void WorldValidation::onTravelTick(Level& level) noexcept { state_->travel.onTick(level); }
 void WorldValidation::onTravelDisconnect(WorldTravelSession session) noexcept {

@@ -222,6 +222,44 @@ const EeNativeApi native{sizeof(EeNativeApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,E
 const EeNativeIsolatedSpawnApi isolatedSpawn{sizeof(EeNativeIsolatedSpawnApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
                                             queueSpawn<SpawnWork::Reserve>,queueSpawn<SpawnWork::Bind>};
 
+static_assert(static_cast<uint32_t>(AuditState::ReservedUnbound)==EE_AUDIT_RESERVED_UNBOUND &&
+              static_cast<uint32_t>(AuditState::Active)==EE_AUDIT_ACTIVE &&
+              static_cast<uint32_t>(AuditState::Killed)==EE_AUDIT_KILLED &&
+              static_cast<uint32_t>(AuditState::Aborted)==EE_AUDIT_ABORTED &&
+              static_cast<uint32_t>(AuditState::OperatorAborted)==EE_AUDIT_OPERATOR_ABORTED);
+EcStatus EC_CALL readOperatorAudit(const EeNativeAuditRequest* request,EeNativeAudit* output) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!valid(request)||!valid(output)||zero(request->round_key))return EC_INVALID_ARGUMENT;
+    *output={sizeof(EeNativeAudit),EE_NATIVE_VERSION,0,0,0,0,0,0,{}};
+    try {
+        const auto audit=repository->audit(hex128(request->round_key));
+        if(audit.status!=Result::Ok)return ec(audit.status);
+        if(audit.entityType.empty()||audit.entityType.size()>sizeof(output->entity_type))return EC_STORAGE_FAILURE;
+        output->state=static_cast<uint32_t>(audit.state);
+        output->entity_type_length=static_cast<uint32_t>(audit.entityType.size());
+        std::memcpy(output->entity_type,audit.entityType.data(),audit.entityType.size());
+        output->reserved_at_unix_ms=audit.reservedAt;output->started_at_unix_ms=audit.startedAt;
+        output->ended_at_unix_ms=audit.endedAt;output->template_revision=audit.revision;
+        return EC_OK;
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL queueOperatorAbort(const EeNativeOperatorAbort* request,uint64_t* ticket) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!ticket||!request||!valid(&request->event)||zero(request->expected_spawn_key)||
+       request->event.reserved||request->event.state!=EE_NATIVE_ABORTED||!zero(request->event.fatal_hit))
+        return EC_INVALID_ARGUMENT;
+    *ticket=0;
+    try {
+        const auto& event=request->event;
+        return inbox->post([db=repository.get(),round=hex128(event.round_key),key=hex128(event.event_key),
+                            spawn=hex128(request->expected_spawn_key),at=event.observed_at_unix_ms]{
+            return ec(db->finish(round,{key,{},at,TerminalState::Aborted},spawn));
+        },ticket);
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+const EeNativeOperatorApi operatorApi{sizeof(EeNativeOperatorApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,
+                                       EE_NATIVE_MINOR,readOperatorAudit,queueOperatorAbort};
+
 std::string pad(I n,unsigned width) {
     auto value=std::to_string(n);
     if(value.size()<width)value.insert(0,width-value.size(),'0');
@@ -324,6 +362,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer spawnOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&isolatedSpawn,sizeof(isolatedSpawn),0};
         if(const auto status=host.publish_service(host.instance,&spawnOffer);status!=EM_OK) {
+            removeRoute();inbox.reset();repository.reset();client.reset();return status;
+        }
+        const EmServiceOffer operatorOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_OPERATOR_SERVICE_ID),
+            EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&operatorApi,sizeof(operatorApi),0};
+        if(const auto status=host.publish_service(host.instance,&operatorOffer);status!=EM_OK) {
             removeRoute();inbox.reset();repository.reset();client.reset();return status;
         }
         enabled=true;nativeOwner.store(&thisThread,std::memory_order_release);

@@ -11,8 +11,10 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <sstream>
+#include <utility>
 
 namespace {
 using namespace eternal::sdk;
@@ -578,11 +580,21 @@ EcStatus custodyAuditReply(EcUtf8Buffer* reply,std::string_view args) {
     }
     if(detail.status!=Status::Ok)
         return replyText(reply,"此交割已不在本次待核验队列",domainStatus(detail.status));
-    return replyText(reply,"{\"v\":1,\"mode\":\"detail\",\"section\":\""+std::string(section)+
+    return replyText(reply,"{\"v\":2,\"mode\":\"detail\",\"section\":\""+std::string(section)+
         "\",\"ref\":\""+detail.reference+"\",\"item\":\""+auditItem(detail.item)+
         "\",\"attempt\":"+std::to_string(detail.attempt)+",\"loggedAtMs\":"+std::to_string(detail.loggedAtMs)+
         ",\"quantity\":"+std::to_string(detail.quantity)+",\"slot\":"+std::to_string(detail.slot)+
-        ",\"observation\":\""+detail.observation+"\",\"payloadHash\":\""+detail.payloadHash+"\"}",EC_OK);
+        ",\"observation\":\""+detail.observation+"\",\"payloadHash\":\""+detail.payloadHash+
+        "\",\"attemptHash\":\""+detail.attemptHash+"\"}",EC_OK);
+}
+
+std::optional<std::pair<std::string_view,std::string_view>> auditProofFields(std::string_view tail) {
+    if(tail.empty())return {};
+    const auto split=tail.find(' ');
+    if(split==tail.npos)return std::pair{tail,std::string_view{}}; // Non-native / exact historical replay.
+    const auto hash=tail.substr(split+1);
+    if(!split||hash.size()!=64||hash.find_first_not_of("0123456789abcdef")!=hash.npos)return {};
+    return std::pair{tail.substr(0,split),hash};
 }
 
 EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
@@ -612,13 +624,16 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
             const auto review=args.substr(7);
             const auto first=review.find(' ');
             const auto second=first==review.npos?review.npos:review.find(' ',first+1);
-            if (second==review.npos)
-                return replyText(reply,"usage: delivery intake <reference> taken|not-taken <saveEvidenceRef>",
+            const auto proof=second==review.npos?std::nullopt:auditProofFields(review.substr(second+1));
+            if (!proof)
+                return replyText(reply,"usage: delivery intake <reference> taken|not-taken <saveEvidenceRef> <attemptHash>",
                                  EC_INVALID_ARGUMENT);
             const auto decision=review.substr(first+1,second-first-1);
             if (decision!="taken" && decision!="not-taken") return EC_INVALID_ARGUMENT;
             const auto result=commerce->reviewNativeCustody(review.substr(0,first),decision=="taken",
-                hex128(invocation->subject),hex128(invocation->request_id),wall(),review.substr(second+1));
+                hex128(invocation->subject),hex128(invocation->request_id),wall(),proof->first,proof->second);
+            if(result==Status::Invalid&&proof->second.empty())
+                return replyText(reply,"New native reviews require the current audit attempt hash",EC_INVALID_ARGUMENT);
             return replyText(reply,result==Status::Ok ? "Saved-inventory intake review recorded" :
                              "Intake review not recorded",domainStatus(result));
         }
@@ -636,9 +651,10 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
         const auto second = first == args.npos ? args.npos : args.find(' ', first + 1);
         const auto third = second == args.npos ? args.npos : args.find(' ', second + 1);
         std::int64_t id{}, attempt{};
-        if (third == args.npos || !parsePositive(args.substr(0, first), id) ||
+        const auto proof=third==args.npos?std::nullopt:auditProofFields(args.substr(third+1));
+        if (!proof || !parsePositive(args.substr(0, first), id) ||
             !parsePositive(args.substr(first + 1, second - first - 1), attempt))
-            return replyText(reply, "usage: delivery queue | delivery <id> <attempt> delivered|not-delivered <saveEvidenceRef>",
+            return replyText(reply, "usage: delivery queue | delivery <id> <attempt> delivered|not-delivered <saveEvidenceRef> <attemptHash>",
                              EC_INVALID_ARGUMENT);
         const auto result = args.substr(second + 1,third - second - 1);
         if (result != "delivered" && result != "not-delivered") return EC_INVALID_ARGUMENT;
@@ -646,7 +662,9 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
         const auto decision = result == "delivered" ? DeliveryReview::Delivered
                                                     : DeliveryReview::NotDelivered;
         const auto status = commerce->reviewDelivery(id, attempt, decision, hex128(invocation->subject),
-            hex128(invocation->request_id),wall(),args.substr(third+1));
+            hex128(invocation->request_id),wall(),proof->first,proof->second);
+        if(status==Status::Invalid&&proof->second.empty())
+            return replyText(reply,"New native reviews require the current audit attempt hash",EC_INVALID_ARGUMENT);
         return replyText(reply,status==Status::Ok?"Saved-inventory parcel review recorded":"Review rejected",
                          domainStatus(status));
     } catch (...) {

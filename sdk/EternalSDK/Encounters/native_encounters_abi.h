@@ -10,6 +10,7 @@ extern "C" {
  * originate from actual BDS entity and authenticated-hostile damage/death evidence. */
 #define EE_NATIVE_SERVICE_ID "encounters.native.ingress.v1"
 #define EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID "encounters.native.isolated-spawn.v1"
+#define EE_NATIVE_OPERATOR_SERVICE_ID "encounters.native.operator.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -66,12 +67,40 @@ typedef struct EeNativeIsolatedSpawnApi {
     EeSpawnFn reserve;
     EeSpawnFn bind;
 } EeNativeIsolatedSpawnApi;
+/* Private console audit and verified same-run operator halt. No actor names,
+ * access tokens, damage, player proofs or asset balances are exposed. */
+enum { EE_AUDIT_RESERVED_UNBOUND=1, EE_AUDIT_ACTIVE=2, EE_AUDIT_KILLED=3,
+       EE_AUDIT_ABORTED=4, EE_AUDIT_OPERATOR_ABORTED=5 };
+typedef struct EeNativeAuditRequest {
+    uint32_t struct_size,struct_version;
+    EcId128 round_key;
+} EeNativeAuditRequest;
+typedef struct EeNativeAudit {
+    uint32_t struct_size,struct_version,state,entity_type_length;
+    int64_t reserved_at_unix_ms,started_at_unix_ms,ended_at_unix_ms,template_revision;
+    char entity_type[64];
+} EeNativeAudit;
+typedef struct EeNativeOperatorAbort {
+    EeNativeTerminal event;
+    EcId128 expected_spawn_key;
+} EeNativeOperatorAbort;
+typedef EcStatus (EC_CALL *EeAuditFn)(const EeNativeAuditRequest*,EeNativeAudit*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EeOperatorAbortFn)(const EeNativeOperatorAbort*,uint64_t* work) EC_NOEXCEPT;
+typedef struct EeNativeOperatorApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeAuditFn audit;
+    EeOperatorAbortFn abort;
+} EeNativeOperatorApi;
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(EeNativeSpawn)==96, "Boss spawn layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHit)==56, "Boss hit layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHitBatch)==40, "Boss batch layout");
 EC_STATIC_ASSERT(sizeof(EeNativeTerminal)==72, "Boss terminal layout");
 EC_STATIC_ASSERT(sizeof(EeNativeApi)==48, "Boss Host API layout");
+EC_STATIC_ASSERT(sizeof(EeNativeAuditRequest)==24, "Boss operator audit request");
+EC_STATIC_ASSERT(sizeof(EeNativeAudit)==112, "Boss operator audit view");
+EC_STATIC_ASSERT(sizeof(EeNativeOperatorAbort)==88, "Boss operator abort request");
+EC_STATIC_ASSERT(sizeof(EeNativeOperatorApi)==32, "Boss operator audit table");
 EC_STATIC_ASSERT(sizeof(EeNativeIsolatedSpawnApi)==32, "Isolated Boss spawn Host API layout");
 #ifdef __cplusplus
 }

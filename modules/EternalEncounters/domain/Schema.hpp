@@ -68,4 +68,13 @@ CREATE TABLE isolatedSpawnAttempts(
 ) STRICT;
 PRAGMA user_version=2;
 )sql";
+inline constexpr std::string_view operatorAbortSchema = R"sql(
+CREATE TABLE operatorAborts(
+    roundKey TEXT PRIMARY KEY REFERENCES rounds(roundKey),
+    spawnKey TEXT NOT NULL,
+    terminalKey TEXT NOT NULL UNIQUE,
+    observedAt INTEGER NOT NULL CHECK(observedAt>0)
+) STRICT;
+PRAGMA user_version=3;
+)sql";
 }

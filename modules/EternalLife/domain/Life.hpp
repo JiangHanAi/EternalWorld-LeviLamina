@@ -11,6 +11,13 @@ constexpr std::int64_t msPerDay = 86400000;
 enum class Status { Ok, Invalid, Conflict, StorageError };
 enum class Period { Daily = 1, Weekly = 2, Event = 3 };
 enum class CheckinState { Unrequested, AwaitingSettlement, Settled };
+enum class StarterState { Unverified=0, GuideRequired=1, Ready=2, AwaitingSettlement=3 };
+struct StarterClaim {
+    Status status{Status::StorageError};
+    StarterState state{StarterState::Unverified};
+    std::string receipt; // Private opaque reference, never authority to issue assets.
+    std::int64_t submittedAt{};
+};
 enum class FriendAction { Code=1, Rotate, Request, Accept, Reject, Withdraw, Remove, Block, Unblock, Hide, Presence };
 enum class FriendStatus { Ok, Invalid, Unavailable, Conflict, Limit, StorageError };
 struct FriendResult {
@@ -44,7 +51,8 @@ struct Checkin {
 };
 struct PlayerSummary {
     Status status{Status::StorageError};
-    bool welcomeAcknowledged{}, starterPending{};
+    bool welcomeAcknowledged{};
+    StarterClaim starter;
     CheckinState checkin{CheckinState::Unrequested};
     std::int64_t xpEarned{}, lifetimeCheckins{}, streak{};
 };
@@ -90,6 +98,9 @@ public:
     // Host-only onboarding signal. Existing/migrated players pass created=false.
     Status recordVerifiedJoin(std::string_view player, bool created, std::int64_t now);
     Status acknowledgeWelcome(std::string_view player, std::int64_t now);
+    StarterClaim starterStatus(std::string_view player, std::int64_t now) const;
+    // No caller-supplied receipt, reward, eligibility flag, or settlement state.
+    StarterClaim requestStarterClaim(std::string_view player, std::int64_t now);
     PlayerSummary summary(std::string_view player, std::int64_t now) const;
     Checkin requestCheckin(std::string_view player, std::int64_t now);
     // Uses days in the server's current UTC+8/04:00 cycle; no deduction or reward.

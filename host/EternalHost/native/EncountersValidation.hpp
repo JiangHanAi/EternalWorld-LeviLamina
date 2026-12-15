@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 
 class Player;
@@ -27,5 +28,7 @@ public:
     // route / bound tick, not from a player Invocation.
     bool requestConsoleSpawn();
     void pollConsoleSpawn() noexcept;
+    bool requestConsoleHalt(std::string_view roundKey);
+    std::string consoleAudit(std::string_view roundKey) const;
 };
 } // namespace eternal::adapter

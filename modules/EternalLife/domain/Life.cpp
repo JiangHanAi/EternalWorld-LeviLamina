@@ -23,6 +23,13 @@ bool hexKey(std::string_view key) {
     for (auto c : key) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
     return true;
 }
+std::string randomHex(std::random_device& random) {
+    std::uniform_int_distribution<unsigned> nibble(0,15);
+    constexpr char hex[]="0123456789abcdef";
+    std::string id(32,'0');
+    for(char& c:id) c=hex[nibble(random)];
+    return id;
+}
 bool definition(std::string_view key) {
     if (key.empty() || key.size() > 64) return false;
     for (auto c : key)
@@ -75,6 +82,21 @@ CheckinState state(sqlite3* db, std::string_view player, I day) {
     if (!q.row()) return CheckinState::Unrequested;
     return q.integer(0) ? CheckinState::Settled : CheckinState::AwaitingSettlement;
 }
+StarterClaim starterRecord(sqlite3* db,std::string_view player,I now) {
+    Statement q(db,"SELECT s.requestedAt,COALESCE(p.welcomeAt,0),c.receipt,c.submittedAt "
+                   "FROM starterPlans s JOIN profiles p ON p.player=s.player "
+                   "LEFT JOIN starterClaims c ON c.player=s.player AND c.planVersion=s.planVersion WHERE s.player=?");
+    q.bind(1,player);
+    if (!q.row()) return {Status::Ok,StarterState::Unverified};
+    auto receipt=q.string(2);
+    if (!receipt.empty()) {
+        if (!hexKey(receipt)) throw std::runtime_error("Invalid starter claim receipt");
+        return {Status::Ok,StarterState::AwaitingSettlement,std::move(receipt),q.integer(3)};
+    }
+    const auto welcome=q.integer(1);
+    if (q.integer(0)>now || welcome>now) return {Status::Conflict};
+    return {Status::Ok,welcome?StarterState::Ready:StarterState::GuideRequired};
+}
 struct Drop { std::string_view id; int min, max; };
 constexpr std::array drops{
     Drop{"minecraft:bread",3,6}, Drop{"minecraft:cooked_beef",2,4}, Drop{"minecraft:torch",8,16},
@@ -117,12 +139,13 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 4) || owner != appId) {
+            } else if ((version < 1 || version > 5) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
             if (version < 3) execute(db,detail::commissionSchema.data());
             if (version < 4) execute(db,detail::presenceSchema.data());
+            if (version < 5) execute(db,detail::starterClaimSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -156,21 +179,49 @@ Status Life::acknowledgeWelcome(std::string_view player, I at) {
         return Status::Ok;
     } catch (const std::runtime_error&) { return Status::StorageError; }
 }
+StarterClaim Life::starterStatus(std::string_view player,I now) const {
+    if (!hexKey(player) || !validTime(now)) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return starterRecord(impl_->db,player,now);}
+    catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+StarterClaim Life::requestStarterClaim(std::string_view player,I now) {
+    if (!hexKey(player) || !validTime(now)) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto db=impl_->db;
+        Transaction tx(db);
+        auto current=starterRecord(db,player,now);
+        if (current.status!=Status::Ok || current.state!=StarterState::Ready) return current;
+        std::random_device random;
+        for (unsigned attempt=0;attempt<8;++attempt) {
+            const auto receipt=randomHex(random);
+            if (!hexKey(receipt)) continue;
+            Statement insert(db,"INSERT INTO starterClaims(player,planVersion,receipt,submittedAt) "
+                                "SELECT player,planVersion,?,? FROM starterPlans WHERE player=? "
+                                "ON CONFLICT(receipt) DO NOTHING");
+            insert.bind(1,receipt); insert.bind(2,now); insert.bind(3,player); insert.done();
+            if (sqlite3_changes(db)!=1) continue;
+            tx.commit();
+            return {Status::Ok,StarterState::AwaitingSettlement,receipt,now};
+        }
+        return {Status::StorageError};
+    } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
 PlayerSummary Life::summary(std::string_view player, I now) const {
     const auto cycle = shanghaiCycle(now);
     if (!hexKey(player) || cycle.day < 0) return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
     try {
         PlayerSummary out{Status::Ok};
-        Statement profile(impl_->db,"SELECT welcomeAt IS NOT NULL,xpEarned,"
-                                    "EXISTS(SELECT 1 FROM starterPlans s WHERE s.player=profiles.player) "
-                                    "FROM profiles WHERE player=?");
+        Statement profile(impl_->db,"SELECT welcomeAt IS NOT NULL,xpEarned FROM profiles WHERE player=?");
         profile.bind(1,player);
         if (profile.row()) {
             out.welcomeAcknowledged=profile.integer(0)!=0;
             out.xpEarned=profile.integer(1);
-            out.starterPending=profile.integer(2)!=0;
         }
+        out.starter=starterRecord(impl_->db,player,now);
+        if (out.starter.status!=Status::Ok) return {out.starter.status};
         out.checkin = state(impl_->db,player,cycle.day);
         Statement count(impl_->db,"SELECT count(*) FROM checkins WHERE player=? AND day<=? AND settledAt IS NOT NULL");
         count.bind(1,player); count.bind(2,cycle.day);
@@ -365,11 +416,8 @@ std::string ownCode(sqlite3* db,std::string_view player) {
 }
 std::string newCode(sqlite3* db) {
     std::random_device random;
-    std::uniform_int_distribution<unsigned> nibble(0,15);
-    constexpr char hex[]="0123456789abcdef";
     for(unsigned i=0;i<8;++i) {
-        std::string code(32,'0');
-        for(char& c:code)c=hex[nibble(random)];
+        auto code=randomHex(random);
         if(hexKey(code)&&peerCode(db,code).empty())return code;
     }
     throw std::runtime_error("Cannot issue a unique friend code");

@@ -168,6 +168,18 @@ const EeNativeIsolatedSpawnApi* isolatedService(eternal::host::Host& host,uint64
     generation=ref.generation;
     return api;
 }
+const EeNativeOperatorApi* operatorService(eternal::host::Host& host,uint64_t& generation) noexcept {
+    const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        {EE_NATIVE_OPERATOR_SERVICE_ID,sizeof(EE_NATIVE_OPERATOR_SERVICE_ID)-1,0},EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(EeNativeOperatorApi)||
+       ref.api_major!=EE_NATIVE_MAJOR||!ref.generation)return nullptr;
+    const auto* api=static_cast<const EeNativeOperatorApi*>(ref.table);
+    if(api->struct_size<sizeof(*api)||api->struct_size>ref.table_size||api->struct_version!=EE_NATIVE_VERSION||
+       api->api_major!=EE_NATIVE_MAJOR||!api->audit||!api->abort)return nullptr;
+    generation=ref.generation;
+    return api;
+}
 struct Anchor {
     Level* level{};
     BlockSource* region{};
@@ -220,7 +232,7 @@ struct Run final {
     float expectedHp;
     const int64_t startedAt{unixMs()};
     int64_t lastAt{startedAt};
-    uint64_t ticket{}, eventNo{};
+    uint64_t ticket{}, eventNo{}, operatorGeneration{};
     Work work{Work::None};
     Clock::time_point sentAt{},flushedAt{Clock::now()};
     bool registered{},tainted{};
@@ -315,6 +327,18 @@ struct Run final {
                                    timestamp(),EE_NATIVE_ABORTED,0};
         hitCount=0;
     }
+    bool haltFromConsole(EcId128 round) {
+        if(!host.onBoundThread()||closed||!registered||terminal||ongoing||!same(round,settings.round)||
+           !scope()||!fs::equivalent(settings.storage,fs::canonical(fs::u8path(storage)))||
+           !matchesMarker(settings))return false;
+        auto* mob=level->fetchEntity(settings.entity,false);
+        if(!mob||!exact(*mob)||!mob->isInWorld()||!mob->isAlive()||mob->isDead())return false;
+        uint64_t generation{};
+        if(!operatorService(host,generation))return false;
+        operatorGeneration=generation;
+        abort(); // Stops observation without touching the entity or level.
+        return true;
+    }
     bool request(Work type,EcStatus status,uint64_t pending){
         if(status!=EC_PENDING||!pending)return false;
         ticket=pending;work=type;sentAt=Clock::now();return true;
@@ -337,12 +361,20 @@ struct Run final {
             if(polled==EC_PENDING&&Clock::now()-sentAt<=workDeadline)return;
             const auto last=std::exchange(work,Work::None);
             if(polled!=EC_OK||result!=EC_OK) {
-                if(last==Work::Spawn||last==Work::Terminal){closed=true;return;}
+                if(last==Work::Spawn||last==Work::Terminal){
+                    closed=true;
+                    if(operatorGeneration)log(EM_LOG_WARNING,"Isolated operator halt receipt was not confirmed");
+                    return;
+                }
                 abort();
             } else if(last==Work::Spawn) {
                 registered=true;
                 if(tainted)abort();
-            } else if(last==Work::Terminal) {closed=true;return;}
+            } else if(last==Work::Terminal) {
+                closed=true;
+                if(operatorGeneration)log(EM_LOG_INFO,"Isolated operator halt durably recorded; entity unchanged");
+                return;
+            }
         }
         if(!registered)return;
         // Once terminal evidence exists, do not apply a flush in an unrelated save.
@@ -363,6 +395,29 @@ struct Run final {
             abort();
         }
         if(terminal) {
+            if(operatorGeneration) {
+                // Never substitute a regular abort or another generation for
+                // the explicit console decision.
+                uint64_t generation{};
+                const auto* operatorApi=operatorService(host,generation);
+                bool verified=false;
+                try {
+                    verified=operatorApi&&generation==operatorGeneration&&
+                             fs::equivalent(settings.storage,fs::canonical(fs::u8path(storage)))&&matchesMarker(settings);
+                } catch(...) {} // An uncertain marker closes this attempt, never retries it.
+                if(!verified){
+                    closed=true;
+                    log(EM_LOG_WARNING,"Isolated operator halt not confirmed: save marker or service changed");
+                    return;
+                }
+                const EeNativeOperatorAbort disposition{*terminal,key(1)};
+                const auto status=operatorApi->abort(&disposition,&pending);
+                if(!request(Work::Terminal,status,pending)) {
+                    closed=true;
+                    log(EM_LOG_WARNING,"Isolated operator halt was not accepted by the durable queue");
+                }
+                return;
+            }
             // Before forwarding any death proof, verify the current storage
             // and provisioned marker again (never perform file IO in a hit hook).
             if(terminal->state==EE_NATIVE_KILLED&&
@@ -559,5 +614,59 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
         self.stop(); // A committed reservation still prevents replay after restart.
         self.log(EM_LOG_WARNING,"Isolated spawn not fully confirmed; will not retry. Inspect the test save and reservation.");
     }
+}
+bool EncountersValidation::requestConsoleHalt(std::string_view roundKey) {
+    if(!impl_->host.onBoundThread()||!impl_->run)return false;
+    return impl_->run->haltFromConsole(id(roundKey));
+}
+namespace {
+std::string auditTime(int64_t milliseconds) {
+    using namespace std::chrono;
+    const sys_time<std::chrono::milliseconds> instant{std::chrono::milliseconds{milliseconds}};
+    const auto local=instant+hours{8};
+    const auto day=floor<days>(local);
+    const year_month_day date{day};
+    const hh_mm_ss tod{local-day};
+    const auto pad=[](int64_t value,std::size_t size){
+        auto text=std::to_string(value);
+        if(text.size()<size)text.insert(0,size-text.size(),'0');
+        return text;
+    };
+    return pad(static_cast<int>(date.year()),4)+"-"+pad(static_cast<unsigned>(date.month()),2)+"-"+
+           pad(static_cast<unsigned>(date.day()),2)+" "+pad(tod.hours().count(),2)+":"+
+           pad(tod.minutes().count(),2)+":"+pad(tod.seconds().count(),2)+"."+pad(tod.subseconds().count(),3);
+}
+}
+std::string EncountersValidation::consoleAudit(std::string_view roundKey) const {
+    auto& host=impl_->host;
+    if(!host.onBoundThread())return {};
+    uint64_t generation{};
+    const auto* api=operatorService(host,generation);
+    if(!api)return {};
+    const auto round=id(roundKey);
+    const EeNativeAuditRequest query{sizeof(EeNativeAuditRequest),EE_NATIVE_VERSION,round};
+    EeNativeAudit report{sizeof(EeNativeAudit),EE_NATIVE_VERSION,0,0,0,0,0,0,{}};
+    const auto status=api->audit(&query,&report);
+    if(status==EC_NOT_FOUND)return "未找到该回合的持久记录。不能据此断定引擎没有生成实体。";
+    if(status!=EC_OK||report.struct_size!=sizeof(report)||report.struct_version!=EE_NATIVE_VERSION||
+       !report.entity_type_length||report.entity_type_length>sizeof(report.entity_type)||report.template_revision<=0)
+        return {};
+    const char* state=nullptr;
+    switch(report.state){
+    case EE_AUDIT_RESERVED_UNBOUND:state="已消耗一次性预留，尚无实体绑定记录；引擎结果未知";break;
+    case EE_AUDIT_ACTIVE:state="已登记实例，未记录终态；不代表该实体当前在线";break;
+    case EE_AUDIT_KILLED:state="已记录核验击杀终态；不代表奖励已发放";break;
+    case EE_AUDIT_ABORTED:state="已记录监测中止；不代表实体已消失";break;
+    case EE_AUDIT_OPERATOR_ABORTED:state="已持久化控制台停止监测；实体未因本指令修改";break;
+    default:return {};
+    }
+    std::string out="回合 "+std::string(roundKey)+"："+state+" ｜ 模板版本 "+std::to_string(report.template_revision)+
+                    " ｜ 实体 "+std::string(report.entity_type,report.entity_type_length);
+    // Show exact persisted timestamps, localized to the server policy.
+    out+=" ｜ 北京时间";
+    if(report.reserved_at_unix_ms)out+=" ｜ 预留 "+auditTime(report.reserved_at_unix_ms);
+    if(report.started_at_unix_ms)out+=" ｜ 登记 "+auditTime(report.started_at_unix_ms);
+    if(report.ended_at_unix_ms)out+=" ｜ 终态 "+auditTime(report.ended_at_unix_ms);
+    return out;
 }
 } // namespace eternal::adapter

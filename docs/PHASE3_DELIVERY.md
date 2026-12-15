@@ -6,7 +6,7 @@ Core 的资产、角色变化不是物品。验证构建按 `eventId` 记录不�
 
 - **寄售**：可信库存适配层确认物品已经托管后，调用域方法 `recordCustody` 保存托管凭据、卖家、物品、完整文本 NBT 和中文名称。玩家命令 `invoke commerce list <custodyRef> <priceMinor>` 只能引用自己的凭据，不接受自报物品与 NBT。同一凭据只允许一单，重放校验请求号与价格。没有托管凭据的旧单不能成交。
 - **成交、撤销与过期**：`invoke commerce buy <id>` 与按单号唯一的 `consignment:<id>` 交付申请参加同一 Commerce 事务。结算拒绝或未知时不会发货。卖家可用 `invoke commerce list cancel <id>` 撤销。启用、挂单及检查待核验队列时每次至多处理 100 个到期寄售，跳过待结算订单；退还同样只进入待交付队列。
-- **核验**：进程启动在接单前将遗留 `delivering` 转为 `reconciling`，不自动重发。Core 认证 Owner 用 `invoke commerce delivery queue` 查看首批待核验条目。依据独立背包/日志证据，用 `invoke commerce delivery <id> <attempt> delivered` 标记已交付，或用 `not-delivered` 退回待交付。核验记录包含操作人、请求、尝试次数与决策；旧请求不能改变新一轮尝试。迁移隔离历史通知占位物和未经托管的旧交付，不允许通过核验指令重新发出。
+- **核验**：进程启动在接单前将遗留 `delivering` 转为 `reconciling`，不自动重发。Core 认证 Owner 用 `invoke commerce delivery queue` 查看首批待核验条目。原生交割在 `/ecore commerce-audit` 查阅精确尝试的校验码，并独立核对真实存档或真实重载结果。用 `invoke commerce delivery <id> <attempt> delivered|not-delivered <saveEvidenceRef> <attemptHash>` 记录决定；后者只退回待领取，不自动发放。核验记录包含操作人、请求、尝试次数、决策与唯一的证据编号；校验码并不证明玩家数据本身已持久化，旧尝试的校验码或用过的证据编号均不能处理新尝试。迁移隔离历史通知占位物和未经托管的旧交付，不允许通过核验指令重新发出。
 
 ## 边界与验证
 

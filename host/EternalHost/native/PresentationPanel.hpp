@@ -1,15 +1,13 @@
 #pragma once
 
-#include "PresentationTheme.hpp"
+#include "PresentationOverlay.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/form/SimpleForm.h"
-#include "mc/network/packet/SetTitlePacket.h"
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOriginType.h"
 #include "mc/server/commands/CommandOutput.h"
 #include "mc/world/actor/player/Player.h"
 #include <array>
-#include <chrono>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,34 +16,18 @@
 namespace eternal::adapter::presentation {
 enum class Page { Home, Poem, ServerName, ActionBar, Center };
 
-inline EpFrame now(bool sampleAnimatedFrame = false) {
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    return {sizeof(EpFrame), EM_STRUCT_VERSION, ms > 0 ? static_cast<uint64_t>(ms) : 0ull,
-        sampleAnimatedFrame ? EP_ANIMATIONS : 0u, 0};
-}
-
 inline bool screen(Player& player, const EpPresentationApi& api, Page page) {
     const auto animatedSample = now(true);
     auto t = animatedSample;
     t.flags = 0;
-    Json motd, notice;
+    Json motd;
     if (readObject([&](EpJsonBuffer* out) { return api.motd(&animatedSample, out); }, motd) != EM_OK)
         return false;
     const bool center = page == Page::Center;
     const auto text = center ? label(motd, "title", 96) : label(motd, "subtitle", 120);
     if (text.empty()) return false;
     const auto channel = center ? EP_NOTICE_CENTER : EP_NOTICE_ACTIONBAR;
-    const EpNotice request{sizeof(EpNotice), EM_STRUCT_VERSION, t, view(text),
-        static_cast<uint32_t>(channel), 0};
-    if (readObject([&](EpJsonBuffer* out) { return api.notice(&request, out); }, notice) != EM_OK)
-        return false;
-    const auto message = styled(label(notice, "text", 128), label(notice.at("style"), "color", 20));
-    if (message.empty()) return false;
-    const auto kind = center ? SetTitlePacketPayload::TitleType::Title : SetTitlePacketPayload::TitleType::Actionbar;
-    SetTitlePacket packet(kind, message, std::optional<std::string>{});
-    player.sendNetworkPacket(packet); // This player only; no global title or broadcast.
-    return true;
+    return sendNotice(player,api,t,static_cast<uint32_t>(channel),text);
 }
 
 inline bool show(Host& host, Player& player, Page page) noexcept {

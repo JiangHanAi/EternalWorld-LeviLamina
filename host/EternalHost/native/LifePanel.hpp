@@ -16,7 +16,7 @@
 #include <utility>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, ConfirmWelcome, RegisterCheckin, Makeup, Progress, Contacts };
+enum class Action { Status, Profile, ConfirmWelcome, StarterView, ClaimStarter, RegisterCheckin, Makeup, Progress, Contacts };
 struct Request { Action action; std::int64_t parameter{}; contacts_panel::Request contacts{}; };
 using Reply=contacts_panel::Reply;
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
@@ -39,6 +39,8 @@ inline std::string command(const Request& request) {
     case Action::Status:return "invoke life panel-status";
     case Action::Profile:return "invoke life profile";
     case Action::ConfirmWelcome:return "invoke life welcome";
+    case Action::StarterView:return "invoke life starter-status panel";
+    case Action::ClaimStarter:return "invoke life starter-claim confirm";
     case Action::Progress:return "invoke life progress";
     default:return {};
     }
@@ -74,6 +76,26 @@ inline std::optional<SelfStatus> status(Player& player,const Invoke& invoke) {
     return SelfStatus{*day,static_cast<int>(*check),object.at("welcomed").get<bool>(),
                      object.at("starter_pending").get<bool>()};
 }
+enum class StarterState { Unverified=0, GuideRequired=1, Ready=2, AwaitingSettlement=3 };
+struct StarterStatus { StarterState state; std::string receipt; };
+inline std::optional<StarterStatus> starterStatus(Player& player,const Invoke& invoke) {
+    if (!invoke || player.isSimulated()) return {};
+    const auto reply=invoke(player,{Action::StarterView});
+    if (!reply || reply->result!=EC_OK || reply->text.size()>256) return {};
+    const auto object=nlohmann::json::parse(reply->text,nullptr,false);
+    if (!object.is_object() || object.size()!=3 || !object.contains("v") || !object.contains("state") ||
+        !object.contains("receipt") || !object.at("receipt").is_string()) return {};
+    const auto version=signedNumber(object.at("v"));
+    const auto state=signedNumber(object.at("state"));
+    if (!version || *version!=1 || !state || *state<0 || *state>3) return {};
+    auto receipt=object.at("receipt").get<std::string>();
+    const auto value=static_cast<StarterState>(*state);
+    if (value==StarterState::AwaitingSettlement) {
+        if (receipt.size()!=32 || receipt.find_first_not_of("0123456789abcdef")!=receipt.npos ||
+            receipt=="00000000000000000000000000000000") return {};
+    } else if (!receipt.empty()) return {};
+    return StarterStatus{value,std::move(receipt)};
+}
 inline bool displayable(const std::string& text) {
     return !text.empty() && text.size()<=8192 && text.find("§")==text.npos &&
         std::none_of(text.begin(),text.end(),[](unsigned char c){return c<0x20 || c==0x7f;});
@@ -89,6 +111,7 @@ inline std::string formatted(std::string text) {
 }
 inline bool open(Player&,Invoke) noexcept;
 inline bool onboarding(Player&,Invoke) noexcept;
+inline bool starter(Player&,Invoke) noexcept;
 inline bool checkin(Player&,Invoke) noexcept;
 inline bool makeup(Player&,Invoke) noexcept;
 
@@ -132,7 +155,8 @@ inline bool confirm(Player& player,Invoke invoke,Request request,std::string tit
                 }
                 const auto reply=invoke(sender,request);
                 if (!reply || !displayable(reply->text) ||
-                    (reply->result!=EC_OK && !(request.action==Action::RegisterCheckin&&reply->result==EC_CONFLICT)) ||
+                    (reply->result!=EC_OK && !(reply->result==EC_CONFLICT &&
+                        (request.action==Action::RegisterCheckin || request.action==Action::ClaimStarter))) ||
                     !show(sender,invoke,title,formatted(reply->text))) unavailable(sender);
             } catch (...) {unavailable(sender);}
         });
@@ -145,7 +169,7 @@ inline bool onboarding(Player& player,Invoke invoke) noexcept {
         if (!self) return false;
         std::string detail="使用 /eternal handbook 查看已发布的江湖规矩与须知。";
         detail+=self->starterPending ?
-            "\n你的新手行囊已登记，但尚未发放。" : "\n当前没有待发的新手行囊登记。";
+            "\n当前有已核验的新手行囊资格；可在档案中查询申请与回执。" : "\n当前没有已核验的新手行囊资格。";
         if (self->welcomed) {
             detail+="\n入门引导已确认。";
             return show(player,std::move(invoke),"初入江湖",std::move(detail));
@@ -153,6 +177,26 @@ inline bool onboarding(Player& player,Invoke invoke) noexcept {
         detail+="\n确认只记录你已阅读引导，不代表首次登录或领到行囊。";
         return confirm(player,std::move(invoke),{Action::ConfirmWelcome},"初入江湖",
                        std::move(detail),"确认已阅读");
+    } catch (...) {return false;}
+}
+inline bool starter(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto self=starterStatus(player,invoke);
+        if (!self) return false;
+        switch (self->state) {
+        case StarterState::Unverified:
+            return show(player,std::move(invoke),"新手行囊","当前没有已核验的新手行囊资格。");
+        case StarterState::GuideRequired:
+            return show(player,std::move(invoke),"新手行囊","已核验资格。请先在江湖档案中阅读并确认入门引导。");
+        case StarterState::Ready:
+            return confirm(player,std::move(invoke),{Action::ClaimStarter},"新手行囊",
+                           "登记本人的行囊申请并保存私密回执。这一步不发放银两、物品或手册。",
+                           "确认登记申请");
+        case StarterState::AwaitingSettlement:
+            return show(player,std::move(invoke),"新手行囊",
+                        "已登记，尚未发放。\n私密回执："+self->receipt);
+        }
+        return false;
     } catch (...) {return false;}
 }
 inline bool checkin(Player& player,Invoke invoke) noexcept {
@@ -206,6 +250,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("补签资格查询");
         form.appendButton("已核验悬赏进度");
         form.appendButton("知己名录");
+        form.appendButton("新手行囊");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason) return;
             bool opened=false;
@@ -216,6 +261,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 3:opened=makeup(sender,invoke);break;
             case 4:opened=readPage(sender,invoke,{Action::Progress},"已核验悬赏进度");break;
             case 5:opened=openContacts(sender,invoke);break;
+            case 6:opened=starter(sender,invoke);break;
             default:return;
             }
             if (!opened) unavailable(sender);

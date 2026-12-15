@@ -188,6 +188,7 @@ struct CustodyAuditDetail {
     Status status{Status::Invalid};
     std::string reference,item,observation,payloadHash;
     std::int64_t attempt{},slot{-1},quantity{},loggedAtMs{};
+    std::string attemptHash; // Current local attempt tag, not a saved-player acknowledgement.
 };
 enum class DeliveryReview { Delivered, NotDelivered };
 
@@ -272,7 +273,7 @@ class Commerce {
     std::vector<std::string> uncertainNativeCustody(std::size_t limit = 20) const;
     Status reviewNativeCustody(std::string_view reference, bool confirmedTaken,
                                std::string_view reviewer, std::string_view requestId,
-                               std::int64_t at, std::string_view evidenceRef);
+                               std::int64_t at, std::string_view evidenceRef, std::string_view attemptHash = {});
     ConsignmentResult listCustody(std::string_view sellerUuid, std::string_view reference,
                                   std::int64_t priceMinor, std::string_view requestId,
                                   std::int64_t nowMs);
@@ -323,7 +324,8 @@ class Commerce {
     // Run only on exclusive service startup, before accepting Host work.
     Status recoverInterruptedDeliveries(std::int64_t nowMs);
     Status reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryReview decision,
-                          std::string_view reviewer, std::string_view requestId, std::int64_t nowMs, std::string_view evidenceRef = {});
+                          std::string_view reviewer, std::string_view requestId, std::int64_t nowMs,
+                          std::string_view evidenceRef = {}, std::string_view attemptHash = {});
     std::vector<Delivery> pendingDeliveries(std::size_t limit = 100) const;
     // Exclude quarantined legacy rows from bounded, actionable review queues.
     std::vector<Delivery> reconcilingDeliveries(std::size_t limit = 100,

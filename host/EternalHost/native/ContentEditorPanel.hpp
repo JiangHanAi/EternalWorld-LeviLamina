@@ -5,6 +5,8 @@
 #include "ll/api/form/CustomForm.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
+#include <chrono>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -117,6 +119,95 @@ inline std::optional<wire::Snapshot> readState(Player& player,const Invoke& invo
     return reply && reply->status==EC_OK ? wire::readSnapshot(reply->payload) : std::nullopt;
 }
 
+inline bool open(Player&,Invoke) noexcept;
+inline bool history(Player&,Invoke,std::int64_t before) noexcept;
+
+inline const char* auditLabel(wire::AuditOperation op) {
+    switch (op) {
+    case wire::AuditOperation::Draft: return "保存草稿";
+    case wire::AuditOperation::Publish: return "正式发布";
+    case wire::AuditOperation::Withdraw: return "撤回发布";
+    default: return "未知操作";
+    }
+}
+
+inline std::string shanghaiTime(std::int64_t epochMs) {
+    using namespace std::chrono;
+    const auto wall=sys_seconds{seconds{epochMs/1000}}+hours{8};
+    if (epochMs<0 || wall>=sys_days{year{10000}/January/1}) return "时间不可用";
+    const auto day=floor<days>(wall);
+    const year_month_day date{day};
+    const hh_mm_ss time{wall-day};
+    char buf[40]{};
+    const auto size=std::snprintf(buf,sizeof(buf),"%04d-%02u-%02u %02d:%02d:%02d",
+        static_cast<int>(date.year()),static_cast<unsigned>(date.month()),static_cast<unsigned>(date.day()),
+        static_cast<int>(time.hours().count()),static_cast<int>(time.minutes().count()),
+        static_cast<int>(time.seconds().count()));
+    if (size<=0 || static_cast<size_t>(size)>=sizeof(buf)) return "时间不可用";
+    return buf;
+}
+
+inline bool auditDetail(Player& player,Invoke invoke,const wire::AuditEvent& selected,
+                        std::int64_t before) noexcept {
+    try {
+        wire::Request request{wire::Action::AuditDetail};
+        request.auditTicket=selected.ticket;
+        const auto reply=invoke(player,request);
+        if (!reply || reply->status!=EC_OK) return false;
+        const auto detail=wire::readAuditDetail(reply->payload);
+        if (!detail) return false;
+        const auto& row=detail->event;
+        if (row.ticket!=selected.ticket || row.version!=selected.version ||
+            row.operation!=selected.operation || row.before!=selected.before || row.atMs!=selected.atMs) return false;
+        std::string body=std::string("操作：")+auditLabel(row.operation)+" ｜ 版本 "+version(row.version)+
+            "\n北京时间："+shanghaiTime(row.atMs)+
+            "\n操作前校验的版本："+version(row.before)+"\n操作原因："+detail->reason+
+            "\n\n此版本内容（仅供编审）：\n"+detail->title+"\n\n"+detail->body;
+        ll::form::SimpleForm form("公告审计详情",body);
+        form.appendButton("返回审计历史");
+        form.sendTo(player,[invoke=std::move(invoke),before](
+                Player& sender,int choice,ll::form::FormCancelReason cancel) {
+            if (!cancel && choice==0 && !history(sender,invoke,before))
+                message(sender,"权限、会话或审计数据已变化，请重新打开编审台。");
+        });
+        return true;
+    } catch (...) { return false; }
+}
+
+inline bool history(Player& player,Invoke invoke,std::int64_t before) noexcept {
+    try {
+        if (!invoke || player.isSimulated()) return false;
+        wire::Request request{wire::Action::History};
+        request.historyBefore=before;
+        const auto reply=invoke(player,request);
+        if (!reply || reply->status!=EC_OK) return false;
+        auto page=wire::readAuditPage(reply->payload,before);
+        if (!page) return false;
+        const auto shown=page->events.size();
+        const auto next=page->next;
+        ll::form::SimpleForm form("公告审计历史",shown?
+            "公告的保存草稿、发布和撤回记录。仅供编审，不改变线上内容。":
+            next?"此段无公告记录，可继续向前查阅。":"没有更早的公告审计记录。");
+        for (const auto& row:page->events)
+            form.appendButton(std::string(auditLabel(row.operation))+" "+version(row.version)+
+                " ｜ "+shanghaiTime(row.atMs));
+        if (next) form.appendButton("查阅更早记录");
+        form.appendButton("返回编审台");
+        form.sendTo(player,[invoke=std::move(invoke),events=std::move(page->events),shown,before,next](
+                Player& sender,int choice,ll::form::FormCancelReason cancel) {
+            if (cancel || choice<0) return;
+            const auto index=static_cast<size_t>(choice);
+            bool success=false;
+            if (index<shown) success=auditDetail(sender,invoke,events[index],before);
+            else if (next && index==shown) success=history(sender,invoke,next);
+            else if (index==shown+(next?1u:0u)) success=open(sender,invoke);
+            else return;
+            if (!success) message(sender,"权限、会话或审计数据已变化，请重新打开编审台。");
+        });
+        return true;
+    } catch (...) { return false; }
+}
+
 inline bool open(Player& player,Invoke invoke) noexcept {
     try {
         const auto state=readState(player,invoke);
@@ -126,10 +217,16 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             "\n当前公开："+version(state->published)+"\n\n"+reviewCopy(*state));
         form.appendButton("编辑为新草稿");
         if(publishable) form.appendButton("复核并发布");
+        form.appendButton("查看公告审计历史");
         form.sendTo(player,[invoke=std::move(invoke),latest=state->latest,
                 current=state->published,publishable](Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
-                if(reason || choice<0 || choice>(publishable?1:0)) return;
+                const int historyIndex=publishable?2:1;
+                if(reason || choice<0 || choice>historyIndex) return;
+                if (choice==historyIndex) {
+                    if (!history(sender,invoke,0)) message(sender,"公告审计暂不可访问。");
+                    return;
+                }
                 // Re-authenticate before giving the callback sender any draft
                 // copy, even when the first viewer had ContentManage.
                 const auto fresh=readState(sender,invoke);
