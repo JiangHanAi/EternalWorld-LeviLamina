@@ -4,7 +4,7 @@
 
 #define EW_NATIVE_SERVICE "world.native.policy"
 #define EW_NATIVE_MAJOR UINT32_C(1)
-#define EW_NATIVE_MINOR UINT32_C(1)
+#define EW_NATIVE_MINOR UINT32_C(2)
 #define EW_NATIVE_STRUCT_VERSION UINT32_C(1)
 /* Shared geometry: a first plot is [x-width/2,x+width/2) × [z-width/2,z+width/2).
  * The coordinate guard is not evidence of an administrator-configured border. */
@@ -64,7 +64,7 @@ typedef struct EwPolicyQuery {
 
 enum {
     EW_TRAVEL_INVITE = 1, EW_TRAVEL_ACCEPT, EW_TRAVEL_DECLINE, EW_TRAVEL_MOVED,
-    EW_TRAVEL_DISCONNECT, EW_TRAVEL_READY
+    EW_TRAVEL_DISCONNECT, EW_TRAVEL_READY, EW_TRAVEL_CANCEL
 };
 /* Legacy 1.0 bit accepted for wire compatibility; never considered proof.
  * New callers pass zero. World checks Life directly in v1.1. */
@@ -79,7 +79,9 @@ typedef struct EwTravelAction {
  * safe-landing check, or permission to move the player. Invoke MOVED on any
  * coordinate change. World v1.1 checks Life on invite/accept/ready.
  * Host provides the authenticated live IDs and session generations and must
- * call READY on the game thread immediately before the eventual action. */
+ * call READY on the game thread immediately before the eventual action.
+ * v1.2 CANCEL removes one exact ticket with both session generations, in
+ * either order, without pretending that an actor moved or disconnected. */
 typedef EcStatus (EC_CALL *EwObserveFn)(const EwObservation*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwCheckFn)(const EwPolicyQuery*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwTravelFn)(const EwTravelAction*) EC_NOEXCEPT;

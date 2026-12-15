@@ -914,6 +914,93 @@ DeliveryResult Commerce::returnUnlistedNativeCustody(std::string_view reference,
     } catch (const SqlError &e) { return {sqlStatus(e), {}, "Return unavailable"}; }
 }
 
+InboxPage Commerce::personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
+                                  std::int64_t nowMs,std::string_view candidateDigest) const {
+    if(!textValid(player,64)||before<0||nowMs<0)return {Status::Invalid,0,{}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        InboxPage result{Status::Ok,0,{}};
+        if(kind==InboxKind::Parcels) {
+            Statement q(db,R"SQL(
+SELECT d.id,d.item,
+       CASE WHEN d.status='delivered' THEN 'received'
+            WHEN d.status='pending' AND (
+             (d.source GLOB 'market:*' AND EXISTS(
+                SELECT 1 FROM system_market_orders o WHERE o.deliveryId=d.id AND o.buyer=d.playerUuid
+                AND o.item=d.item AND 'market-v1:'||o.quantity=d.nbt AND 'market:'||o.id=d.source))
+             OR (d.source GLOB 'consignment:*' AND EXISTS(
+                SELECT 1 FROM consignment_custody c JOIN native_custody_save_reviews v
+                   ON v.reference=c.reference AND v.decision='taken'
+                WHERE c.consignmentId=CAST(substr(d.source,13) AS INTEGER)
+                AND 'consignment:'||c.consignmentId=d.source AND c.item=d.item AND c.nbt=d.nbt))
+             OR (d.source GLOB 'custody-return:native:*' AND EXISTS(
+                SELECT 1 FROM native_custody_attempts n JOIN native_custody_save_reviews v
+                   ON v.reference=n.reference AND v.decision='taken'
+                WHERE n.reference=substr(d.source,16) AND n.state='returned' AND n.sellerUuid=d.playerUuid
+                AND n.item=d.item AND n.nbt=d.nbt)))
+             THEN 'available' ELSE 'delivery-review' END
+  FROM delivery_requests d
+ WHERE d.playerUuid=?1 AND (?2=0 OR d.id<?2) AND (
+       ((d.source GLOB 'consignment:*' OR d.source GLOB 'custody-return:native:*') AND d.nbt GLOB 'bds-le1:*')
+       OR (d.source GLOB 'market:*' AND d.nbt GLOB 'market-v1:*'))
+ ORDER BY d.id DESC LIMIT ?3
+)SQL");
+            q.text(1,player);q.number(2,before);q.number(3,inboxPageSize+1);
+            while(q.row()) {
+                if(result.rows.size()==inboxPageSize){result.next=result.rows.back().id;break;}
+                result.rows.push_back({q.integer(0),q.string(1),q.string(2),0,0,0});
+            }
+            return result;
+        }
+        if(kind==InboxKind::MarketOrders) {
+            const auto approval=systemMarketApproval();
+            if(approval.status!=Status::Ok && approval.status!=Status::NotFound)
+                return {approval.status,0,{}};
+            const auto active=approval.approved&&approval.digest==candidateDigest?approval.revision:0;
+            Statement q(db,R"SQL(
+SELECT o.id,o.item,o.quantity,o.totalMinor,coalesce(d.id,0),
+       CASE WHEN d.status='delivered' THEN 'received'
+            WHEN d.status='pending' THEN 'available'
+            WHEN o.deliveryId IS NOT NULL THEN 'delivery-review'
+            WHEN EXISTS(SELECT 1 FROM settlements s WHERE s.actor=o.buyer
+              AND s.resource='market:'||o.id AND s.committed=0) THEN 'payment-review'
+            WHEN o.expiresAtMs<=?3 THEN 'expired'
+            WHEN ?4=0 OR o.approvalId IS NULL OR o.approvalId<>?4 THEN 'quote-unavailable'
+            ELSE 'quoted' END
+  FROM system_market_orders o LEFT JOIN delivery_requests d ON d.id=o.deliveryId
+                AND d.playerUuid=o.buyer AND d.source='market:'||o.id
+ WHERE o.buyer=?1 AND (?2=0 OR o.id<?2)
+ ORDER BY o.id DESC LIMIT ?5
+)SQL");
+            q.text(1,player);q.number(2,before);q.number(3,nowMs);q.number(4,active);q.number(5,inboxPageSize+1);
+            while(q.row()) {
+                if(result.rows.size()==inboxPageSize){result.next=result.rows.back().id;break;}
+                result.rows.push_back({q.integer(0),q.string(1),q.string(5),q.integer(2),q.integer(3),q.integer(4)});
+            }
+            return result;
+        }
+        if(kind!=InboxKind::AcquisitionOrders)return {Status::Invalid,0,{}};
+        Statement q(db,R"SQL(
+SELECT a.id,a.item,k.quantity,a.amountMinor,
+       CASE WHEN a.status='fulfilled' THEN 'paid'
+            WHEN a.status='cancelled' THEN 'cancelled'
+            WHEN EXISTS(SELECT 1 FROM settlements s WHERE s.resource='acquisition:'||a.id
+                 AND s.committed=0) THEN 'payment-review'
+            ELSE 'collection-open' END
+  FROM acquisitions a JOIN acquisition_details k ON k.acquisitionId=a.id
+ WHERE a.requesterUuid=?1 AND (?2=0 OR a.id<?2)
+ ORDER BY a.id DESC LIMIT ?3
+)SQL");
+        q.text(1,player);q.number(2,before);q.number(3,inboxPageSize+1);
+        while(q.row()) {
+            if(result.rows.size()==inboxPageSize){result.next=result.rows.back().id;break;}
+            result.rows.push_back({q.integer(0),q.string(1),q.string(4),q.integer(2),q.integer(3),0});
+        }
+        return result;
+    } catch (const SqlError& e) { return {sqlStatus(e),0,{}}; }
+}
+
 std::vector<Delivery> Commerce::listNativeParcels(std::string_view player, std::size_t limit) const {
     std::lock_guard lock(impl_->mutex);
     if (!textValid(player,64) || !limit || limit>50) return {};

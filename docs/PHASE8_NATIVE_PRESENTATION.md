@@ -9,4 +9,10 @@
 
 关闭界面不产生操作。子页的返回按钮重新查询已启用服务；它只允许本地资源包路径的图标。打开与每次回调都由 Host 守护有效生命周期，不保留模块服务指针或玩家指针。主界面不显示未接入的余额、声望、称号、签到状态，也不读取管理配置、待发布文稿或其他玩家数据。该命令不替代 Phase 6 的 `/eternal handbook`。
 
+## 江湖告示的主题联动
+
+`/eternal handbook` 的首页、分页列表和文章页可选择消费同一套 P8 主题。标题、正文、一般按钮、返回按钮与公告正文各取对应调色板的首个色值；原生表单仅在打开时着色，不在后台刷新或反复弹出。公告入口和返回按钮只使用配置中通过校验的 `textures/` 本地贴图路径，其余布局、分页、取消与返回行为不变。
+
+主题未启用、无法读取或相关值无效时保留原有无主题界面。P6 仍是公告和文章唯一权威，只读取已发布内容。主题不会改变发布状态、编辑权限或将存储的正文当作格式码执行，也不新增后台、HUD 或服务器列表更新。
+
 使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。持续 HUD、首登展示和持久去重、真实 MOTD 热更新，以及风华资产与粒子发送仍不在此适配器内；配置示例仍默认关闭。

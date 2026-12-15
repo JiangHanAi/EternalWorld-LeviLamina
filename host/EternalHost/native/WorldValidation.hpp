@@ -1,5 +1,6 @@
 #pragma once
 #include "EternalSDK/World/native_world_abi.h"
+#include "TravelValidation.hpp"
 #include "runtime/Host.hpp"
 #include <filesystem>
 #include <functional>
@@ -14,7 +15,7 @@ class WorldValidation final {
     struct State;
     std::shared_ptr<State> state_;
 public:
-    using ResolveActor = std::function<std::optional<EcPlayerId>(Player&)>;
+    using ResolveActor = TravelValidation::Resolve;
     using IssueRequest = std::function<EcRequestId()>;
     WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor, IssueRequest);
     ~WorldValidation();
@@ -22,5 +23,7 @@ public:
     WorldValidation& operator=(const WorldValidation&) = delete;
     bool enable(const std::filesystem::path& modDirectory);
     void disable() noexcept;
+    void onTravelTick(Level&) noexcept;
+    void onTravelDisconnect(WorldTravelSession) noexcept;
 };
 } // namespace eternal::adapter

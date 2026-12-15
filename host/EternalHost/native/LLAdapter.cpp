@@ -1,6 +1,8 @@
 #include "LLAdapter.hpp"
+#include "CommerceInbox.hpp"
 #include "EncountersValidation.hpp"
 #include "ManagementPanel.hpp"
+#include "LifePanel.hpp"
 #include "WorldValidation.hpp"
 #include "LifeCommissionHooks.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
@@ -32,6 +34,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -184,13 +187,21 @@ struct LLAdapter::Impl {
     WorldValidation worldValidation;
     EncountersValidation encountersValidation;
     LifeCommissionHooks commissionHooks;
+    struct PanelAccess { std::recursive_mutex mutex; Impl* owner{}; };
+    std::shared_ptr<PanelAccess> panelAccess=std::make_shared<PanelAccess>();
     Impl(eternal::host::Host& h, eternal::host::LogSink sink, std::filesystem::path directory)
         : host(h), log(std::move(sink)), modDirectory(std::move(directory)),
-          worldValidation(host,log,[this](Player& player) { return liveActor(player); },
+          worldValidation(host,log,[this](Player& player) { return liveSession(player); },
                           [this] { return requestId(); }),
           encountersValidation(host,log,[this](Player& player) { return liveActor(player); }),
-          commissionHooks(host,log,[this](Player& player) { return liveActor(player); }) {}
-    std::optional<EcPlayerId> liveActor(Player& player) {
+          commissionHooks(host,log,[this](Player& player) { return liveActor(player); }) {
+        panelAccess->owner=this;
+    }
+    void invalidatePanels() noexcept {
+        std::lock_guard lock(panelAccess->mutex);
+        panelAccess->owner=nullptr;
+    }
+    std::optional<WorldTravelSession> liveSession(Player& player) {
         if (!active || !host.onBoundThread()) return {};
         const auto identity=authenticated(player);
         const auto session=sessions.find(&player);
@@ -198,7 +209,11 @@ struct LLAdapter::Impl {
             session->second.xuid!=identity->value.trusted_xuid ||
             std::memcmp(&session->second.client,&identity->value.client_uuid,sizeof(EcUuid)) ||
             (!session->second.player.low && !session->second.player.high)) return {};
-        return session->second.player;
+        return WorldTravelSession{session->second.player,session->second.generation};
+    }
+    std::optional<EcPlayerId> liveActor(Player& player) {
+        const auto session=liveSession(player);
+        return session ? std::optional<EcPlayerId>{session->id} : std::nullopt;
     }
     const EcNativeIngressApi* ingress() {
         if (!active || !host.onBoundThread()) return nullptr;
@@ -256,7 +271,10 @@ struct LLAdapter::Impl {
             const auto status = api->authenticated_player(api->bridge_nonce, &identity->value, &result);
             if (status == EC_OK) {
                 std::erase_if(sessions, [&](const auto& entry) {
-                    return std::memcmp(&entry.second.client,&identity->value.client_uuid,sizeof(EcUuid)) == 0;
+                    if (std::memcmp(&entry.second.client,&identity->value.client_uuid,sizeof(EcUuid)) != 0)
+                        return false;
+                    worldValidation.onTravelDisconnect({entry.second.player,entry.second.generation});
+                    return true;
                 });
                 sessions[&player] = {identity->value.client_uuid, result.session_generation, result.player_id,
                                      identity->value.trusted_xuid};
@@ -269,14 +287,18 @@ struct LLAdapter::Impl {
     }
     void leave(Player& player) {
         try {
-            const auto* api = ingress();
-            if (!api) return;
+            if (!host.onBoundThread()) return;
             const auto found = sessions.find(&player);
             if (found == sessions.end()) return;
+            const auto confirmed=found->second;
+            sessions.erase(found);
+            worldValidation.onTravelDisconnect({confirmed.player,confirmed.generation});
+            const auto* api = ingress();
+            if (!api) return;
             const EcNativeDisconnectRequest request{sizeof(request), EC_NATIVE_INGRESS_STRUCT_VERSION,
-                found->second.client, found->second.generation, 0};
+                confirmed.client, confirmed.generation, 0};
             commissionHooks.flush();
-            api->disconnect(api->bridge_nonce, &request); sessions.erase(found);
+            api->disconnect(api->bridge_nonce, &request);
         } catch (...) { log(EM_LOG_ERROR, "Core disconnect adapter failed safely"); }
     }
     // Core produces all button meaning. This bridge never executes JSON commands.
@@ -440,21 +462,27 @@ struct LLAdapter::Impl {
             if (!liveActor(*player)) { output.error("玩家会话不可用，请重新连接。"); return; }
             const auto session=sessions.at(player);
             const auto* initial=ingress();
-            if (!initial) { output.error("管理服务不可用。"); return; }
+            if (!initial || !initial->instance_epoch) { output.error("管理服务不可用。"); return; }
             const auto epoch=initial->instance_epoch;
             const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
-            auto read=[this,session,epoch,expires](Player& sender,management_panel::Page target)
+            auto read=[weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires](Player& sender,management_panel::Page target)
                     ->std::optional<std::string> {
                 // Do not hold the original engine player or a DLL service
                 // pointer across form callbacks. Re-authenticate on every page.
-                auto dispatch=host.guardTrustedDispatch();
-                if (!dispatch || !active || std::chrono::steady_clock::now()>=expires) return {};
-                const auto current=sessions.find(&sender);
-                if (current==sessions.end() || current->second.generation!=session.generation ||
+                auto lease=weak.lock();
+                if (!lease) return {};
+                std::lock_guard lock(lease->mutex);
+                auto* self=lease->owner;
+                if (!self) return {};
+                auto dispatch=self->host.guardTrustedDispatch();
+                if (!dispatch || !self->active || std::chrono::steady_clock::now()>=expires) return {};
+                const auto current=self->sessions.find(&sender);
+                if (current==self->sessions.end() || current->second.generation!=session.generation ||
+                    current->second.player.low!=session.player.low || current->second.player.high!=session.player.high ||
                     current->second.xuid!=session.xuid ||
                     std::memcmp(&current->second.client,&session.client,sizeof(EcUuid))) return {};
                 auto identity=authenticated(sender);
-                const auto* api=ingress();
+                const auto* api=self->ingress();
                 if (!identity || !api || api->instance_epoch!=epoch ||
                     identity->value.trusted_xuid!=session.xuid ||
                     std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
@@ -463,7 +491,7 @@ struct LLAdapter::Impl {
                 identity->bindName();
                 EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
                 request.origin=EC_NATIVE_ORIGIN_PLAYER;
-                request.request_id=requestId();
+                request.request_id=self->requestId();
                 request.player=identity->value;
                 request.command_text=view(command);
                 std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
@@ -479,6 +507,131 @@ struct LLAdapter::Impl {
             else output.error("管理台未启用或暂不可用。");
         } catch (...) { output.error("管理台暂不可用。"); }
     }
+    void openLife(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("江湖档案仅可由已认证玩家打开。"); return;
+            }
+            auto* actor=origin.getEntity();
+            if (!actor || !actor->isPlayer()) {
+                output.error("江湖档案需要玩家身份。"); return;
+            }
+            auto& player=*static_cast<Player*>(actor);
+            if (!liveActor(player)) {
+                output.error("玩家会话不可用，请重新连接。"); return;
+            }
+            const auto session=sessions.at(&player);
+            const auto* initial=ingress();
+            if (!initial || !initial->instance_epoch) {
+                output.error("江湖档案尚未启用。"); return;
+            }
+            const auto epoch=initial->instance_epoch;
+            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            auto invoke=[weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires](Player& sender,life_panel::Request page)
+                    ->std::optional<life_panel::Reply> {
+                auto lease=weak.lock();
+                if (!lease) return {};
+                std::lock_guard lock(lease->mutex);
+                auto* self=lease->owner;
+                if (!self) return {};
+                auto dispatch=self->host.guardTrustedDispatch();
+                if (!dispatch || !self->active || std::chrono::steady_clock::now()>=expires) return {};
+                const auto current=self->sessions.find(&sender);
+                if (current==self->sessions.end() || current->second.generation!=session.generation ||
+                    current->second.player.low!=session.player.low || current->second.player.high!=session.player.high ||
+                    current->second.xuid!=session.xuid ||
+                    std::memcmp(&current->second.client,&session.client,sizeof(EcUuid))) return {};
+                auto identity=authenticated(sender);
+                const auto* api=self->ingress();
+                if (!identity || !api || api->instance_epoch!=epoch ||
+                    identity->value.trusted_xuid!=session.xuid ||
+                    std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
+                // Only fixed, self-scoped Life commands and a bounded form parameter.
+                const auto command=life_panel::command(page);
+                if (command.empty()) return {};
+                identity->bindName();
+                EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                request.origin=EC_NATIVE_ORIGIN_PLAYER;
+                request.request_id=self->requestId();
+                request.player=identity->value;
+                request.command_text=view(command);
+                std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
+                EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
+                EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                if (api->native_command(api->bridge_nonce,&request,&response,&text)!=EC_OK ||
+                    response.struct_size!=sizeof(response) || response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION ||
+                    response.reserved || response.pending_action.low || response.pending_action.high ||
+                    (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
+                    text.data!=storage.data() || text.capacity!=storage.size() ||
+                    text.required<2 || text.required>storage.size() || storage[text.required-1]!=0 ||
+                    std::memchr(storage.data(),0,text.required-1))
+                    return {};
+                return life_panel::Reply{response.result,std::string(storage.data(),text.required-1)};
+            };
+            if (life_panel::open(player,std::move(invoke))) output.success("已请求打开江湖档案。");
+            else output.error("江湖档案未启用或暂不可用。");
+        } catch (...) {output.error("江湖档案暂不可用。");}
+    }
+    std::optional<std::string> readCommerceInbox(Player& player,const Session& opened,
+        std::uint64_t coreEpoch,std::chrono::steady_clock::time_point deadline,
+        commerce_inbox::Section section,std::int64_t before) {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!active||std::chrono::steady_clock::now()>=deadline)return {};
+        const auto session=sessions.find(&player);
+        auto identity=authenticated(player);
+        const auto* api=ingress();
+        if(session==sessions.end()||!identity||!api||api->instance_epoch!=coreEpoch||
+           opened.xuid!=identity->value.trusted_xuid||opened.xuid!=session->second.xuid||
+           opened.generation!=session->second.generation||
+           opened.player.low!=session->second.player.low||opened.player.high!=session->second.player.high||
+           std::memcmp(&opened.client,&session->second.client,sizeof(EcUuid))||
+           std::memcmp(&opened.client,&identity->value.client_uuid,sizeof(EcUuid)))return {};
+        const auto command=commerce_inbox::nativeReadCommand(section,before);
+        if(command.empty())return {};
+        identity->bindName();
+        EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
+        request.origin=EC_NATIVE_ORIGIN_PLAYER;
+        request.request_id=requestId();
+        request.player=identity->value;
+        request.command_text=view(command);
+        std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
+        EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
+        EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
+        if(api->native_command(api->bridge_nonce,&request,&response,&text)!=EC_OK||
+           response.result!=EC_OK||(response.flags&~EC_NATIVE_REPLY_DEVELOPMENT_ONLY)||
+           text.data!=storage.data()||!text.required||text.required>storage.size()||
+           storage[text.required-1]!=0)return {};
+        return std::string(storage.data(),text.required-1);
+    }
+    void openCommerceInbox(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("个人商贸记录需要已认证的在线玩家。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("请在游戏内打开个人商贸记录。");return;}
+            auto* player=static_cast<Player*>(entity);
+            const auto* api=ingress();
+            if(!liveActor(*player)||!api){output.error("玩家会话不可用，请重新连接。");return;}
+            const auto opened=sessions.at(player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            std::weak_ptr<PanelAccess> weak=panelAccess;
+            auto read=[weak,opened,epoch,deadline](Player& sender,commerce_inbox::Section section,
+                                                  std::int64_t before)
+                      ->std::optional<std::string> {
+                // A form may remain in the client after Host disable/destruction.
+                // No original Player*, ingress table, or unguarded Impl* is captured.
+                auto lease=weak.lock();
+                if(!lease)return {};
+                std::lock_guard lock(lease->mutex);
+                if(!lease->owner)return {};
+                return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,section,before);
+            };
+            if(commerce_inbox::open(*player,std::move(read)))output.success("个人商贸记录已打开。");
+            else output.error("个人商贸记录暂不可用。");
+        } catch(...) { output.error("个人商贸记录暂不可用。"); }
+    }
     bool enable() {
         active = true;
         if (!registered) {
@@ -491,6 +644,7 @@ struct LLAdapter::Impl {
                     api->tick(api->bridge_nonce, static_cast<uint64_t>(millis));
                     commissionHooks.onTick(event.level());
                 }
+                worldValidation.onTravelTick(event.level());
             });
             if (!joins || !disconnects || !ticks) {
                 active = false;
@@ -516,6 +670,24 @@ struct LLAdapter::Impl {
                 .execute([this](CommandOrigin const& origin, CommandOutput& output) {
                     openManagement(origin,output);
                 });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
+                .overload().text("life")
+                .execute([this](CommandOrigin const& origin,CommandOutput& output) {
+                    openLife(origin,output);
+                });
+            const std::weak_ptr<PanelAccess> weakInbox=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("commerce")
+                .execute([weakInbox](CommandOrigin const& origin,CommandOutput& output) {
+                    auto lease=weakInbox.lock();
+                    if(!lease){output.error("个人商贸记录暂不可用。");return;}
+                    // The initial page may synchronously query Core from this callback.
+                    std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->openCommerceInbox(origin,output);
+                    else output.error("个人商贸记录暂不可用。");
+                });
             registered = true;
         }
         sessions.clear();
@@ -535,7 +707,7 @@ struct LLAdapter::Impl {
 };
 LLAdapter::LLAdapter(eternal::host::Host& h, eternal::host::LogSink log, std::filesystem::path modDirectory)
     : impl_(std::make_unique<Impl>(h,std::move(log),std::move(modDirectory))) {}
-LLAdapter::~LLAdapter() = default;
+LLAdapter::~LLAdapter() { impl_->invalidatePanels(); }
 bool LLAdapter::enable() { return impl_->enable(); }
 void LLAdapter::disable() noexcept {
     impl_->encountersValidation.disable();

@@ -1,0 +1,206 @@
+#pragma once
+#include "EternalSDK/Core/phase2_abi.h"
+#include "ll/api/form/SimpleForm.h"
+#include "mc/world/actor/player/Player.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace eternal::adapter::life_panel {
+enum class Action { Status, Profile, ConfirmWelcome, RegisterCheckin, Makeup, Progress };
+struct Request { Action action; std::int64_t parameter{}; };
+struct Reply { EcStatus result; std::string text; };
+using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
+
+inline std::string command(Request request) {
+    if (request.action==Action::RegisterCheckin)
+        return request.parameter>0 ? "invoke life check-in "+std::to_string(request.parameter):std::string{};
+    if (request.action==Action::Makeup)
+        return request.parameter>=1&&request.parameter<=7 ?
+            "invoke life makeup-window "+std::to_string(request.parameter):std::string{};
+    if (request.parameter) return {};
+    switch (request.action) {
+    case Action::Status:return "invoke life panel-status";
+    case Action::Profile:return "invoke life profile";
+    case Action::ConfirmWelcome:return "invoke life welcome";
+    case Action::Progress:return "invoke life progress";
+    default:return {};
+    }
+}
+inline void unavailable(Player& player) noexcept {
+    try {player.sendMessage("江湖档案已失效或暂不可用。请重新输入 /ecore life。");}
+    catch (...) {}
+}
+struct SelfStatus {
+    std::int64_t day{};
+    int checkin{};
+    bool welcomed{},starterPending{};
+};
+inline std::optional<std::int64_t> signedNumber(const nlohmann::json& value) {
+    if (!value.is_number_integer() || (value.is_number_unsigned() &&
+        value.get<std::uint64_t>()>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))
+        return {};
+    return value.get<std::int64_t>();
+}
+inline std::optional<SelfStatus> status(Player& player,const Invoke& invoke) {
+    if (!invoke || player.isSimulated()) return {};
+    const auto reply=invoke(player,{Action::Status});
+    if (!reply || reply->result!=EC_OK || reply->text.size()>512) return {};
+    const auto object=nlohmann::json::parse(reply->text,nullptr,false);
+    if (!object.is_object() || object.size()!=5 || !object.contains("v") || !object.contains("day") ||
+        !object.contains("checkin") || !object.contains("welcomed") || !object.contains("starter_pending"))
+        return {};
+    const auto version=signedNumber(object.at("v"));
+    const auto day=signedNumber(object.at("day"));
+    const auto check=signedNumber(object.at("checkin"));
+    if (!version || *version!=1 || !day || *day<=0 || !check || *check<0 || *check>2 ||
+        !object.at("welcomed").is_boolean() || !object.at("starter_pending").is_boolean()) return {};
+    return SelfStatus{*day,static_cast<int>(*check),object.at("welcomed").get<bool>(),
+                     object.at("starter_pending").get<bool>()};
+}
+inline bool displayable(const std::string& text) {
+    return !text.empty() && text.size()<=8192 && text.find("§")==text.npos &&
+        std::none_of(text.begin(),text.end(),[](unsigned char c){return c<0x20 || c==0x7f;});
+}
+inline std::string formatted(std::string text) {
+    constexpr std::string_view separator=" ｜ ";
+    std::size_t at=0;
+    while ((at=text.find(separator,at))!=text.npos) {
+        text.replace(at,separator.size(),"\n");
+        ++at;
+    }
+    return text;
+}
+inline bool open(Player&,Invoke) noexcept;
+inline bool onboarding(Player&,Invoke) noexcept;
+inline bool checkin(Player&,Invoke) noexcept;
+inline bool makeup(Player&,Invoke) noexcept;
+
+inline bool show(Player& player,Invoke invoke,std::string title,std::string content) noexcept {
+    try {
+        ll::form::SimpleForm form(std::move(title),std::move(content));
+        form.appendButton("返回江湖档案");
+        form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
+            if (!reason && choice==0 && !open(sender,invoke)) unavailable(sender);
+        });
+        return true;
+    } catch (...) {return false;}
+}
+inline bool readPage(Player& player,Invoke invoke,Request request,std::string title) noexcept {
+    try {
+        const auto reply=invoke(player,request);
+        if (!reply || !displayable(reply->text)) return false;
+        const bool allowed=reply->result==EC_OK ||
+            (request.action==Action::Progress&&reply->result==EC_NOT_READY) ||
+            (request.action==Action::Makeup&&reply->result==EC_CONFLICT);
+        if (!allowed) return false;
+        return show(player,std::move(invoke),std::move(title),formatted(reply->text));
+    } catch (...) {return false;}
+}
+inline bool confirm(Player& player,Invoke invoke,Request request,std::string title,
+                           std::string details,std::string confirmLabel) noexcept {
+    try {
+        // Confirmation parameters exist only in this server-owned callback,
+        // never in client form JSON, player text, or an invented identity.
+        auto used=std::make_shared<std::atomic_bool>(false);
+        ll::form::SimpleForm form(title,std::move(details));
+        form.appendButton(std::move(confirmLabel));
+        form.appendButton("返回，不登记");
+        form.sendTo(player,[invoke=std::move(invoke),request,title=std::move(title),used=std::move(used)](
+                            Player& sender,int choice,ll::form::FormCancelReason reason) {
+            try {
+                if (reason || (choice!=0&&choice!=1) || used->exchange(true)) return;
+                if (choice==1) {
+                    if (!open(sender,invoke)) unavailable(sender);
+                    return;
+                }
+                const auto reply=invoke(sender,request);
+                if (!reply || !displayable(reply->text) ||
+                    (reply->result!=EC_OK && !(request.action==Action::RegisterCheckin&&reply->result==EC_CONFLICT)) ||
+                    !show(sender,invoke,title,formatted(reply->text))) unavailable(sender);
+            } catch (...) {unavailable(sender);}
+        });
+        return true;
+    } catch (...) {return false;}
+}
+inline bool onboarding(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto self=status(player,invoke);
+        if (!self) return false;
+        std::string detail="使用 /eternal handbook 查看已发布的江湖规矩与须知。";
+        detail+=self->starterPending ?
+            "\n你的新手行囊已登记，但尚未发放。" : "\n当前没有待发的新手行囊登记。";
+        if (self->welcomed) {
+            detail+="\n入门引导已确认。";
+            return show(player,std::move(invoke),"初入江湖",std::move(detail));
+        }
+        detail+="\n确认只记录你已阅读引导，不代表首次登录或领到行囊。";
+        return confirm(player,std::move(invoke),{Action::ConfirmWelcome},"初入江湖",
+                       std::move(detail),"确认已阅读");
+    } catch (...) {return false;}
+}
+inline bool checkin(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto self=status(player,invoke);
+        if (!self) return false;
+        if (self->checkin==1)
+            return show(player,std::move(invoke),"今日签到","今日签到已登记，但奖励尚未结算。");
+        if (self->checkin==2)
+            return show(player,std::move(invoke),"今日签到","今日已签到，无需再次登记。");
+        return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},"今日签到",
+                       "登记本周期签到。服务器每天北京时间 04:00 更新。\n这一步不发放银两、经验、声望或物品。",
+                       "确认登记今日签到");
+    } catch (...) {return false;}
+}
+inline bool makeup(Player& player,Invoke invoke) noexcept {
+    try {
+        if (!status(player,invoke)) return false;
+        ll::form::SimpleForm form("补签资格查询","选择相对服务器当前签到周期的日期。仅查询，不扣银两或补登。");
+        for (int day=1;day<=7;++day) form.appendButton(std::to_string(day)+" 天前");
+        form.appendButton("返回江湖档案");
+        form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
+            if (reason || choice<0 || choice>7) return;
+            if (choice==7 ? !open(sender,invoke) :
+                !readPage(sender,invoke,{Action::Makeup,choice+1},"补签资格查询")) unavailable(sender);
+        });
+        return true;
+    } catch (...) {return false;}
+}
+inline bool open(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto self=status(player,invoke);
+        if (!self) return false;
+        std::string info=self->checkin==0?"今日尚未登记签到。":
+            self->checkin==1?"今日签到已登记，奖励尚未结算。":"今日已签到。";
+        if (!self->welcomed) info+="\n你还可以查看入门引导。";
+        ll::form::SimpleForm form("江湖档案",info);
+        form.appendButton("本人档案");
+        form.appendButton("入门引导");
+        form.appendButton("今日签到");
+        form.appendButton("补签资格查询");
+        form.appendButton("已核验悬赏进度");
+        form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
+            if (reason) return;
+            bool opened=false;
+            switch (choice) {
+            case 0:opened=readPage(sender,invoke,{Action::Profile},"本人档案");break;
+            case 1:opened=onboarding(sender,invoke);break;
+            case 2:opened=checkin(sender,invoke);break;
+            case 3:opened=makeup(sender,invoke);break;
+            case 4:opened=readPage(sender,invoke,{Action::Progress},"已核验悬赏进度");break;
+            default:return;
+            }
+            if (!opened) unavailable(sender);
+        });
+        return true;
+    } catch (...) {return false;}
+}
+} // namespace eternal::adapter::life_panel

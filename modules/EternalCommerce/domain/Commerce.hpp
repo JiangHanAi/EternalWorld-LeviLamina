@@ -160,6 +160,19 @@ struct SystemOrderResult {
     std::optional<SystemOrder> order;
 };
 
+enum class InboxKind { Parcels, MarketOrders, AcquisitionOrders };
+inline constexpr std::size_t inboxPageSize=6;
+struct InboxRow {
+    std::int64_t id{};
+    std::string item,state;
+    std::int64_t quantity{},totalMinor{},parcelId{};
+};
+struct InboxPage {
+    Status status{Status::Invalid};
+    std::int64_t next{};
+    std::vector<InboxRow> rows;
+};
+
 enum class DeliveryReview { Delivered, NotDelivered };
 
 struct Delivery {
@@ -229,6 +242,10 @@ class Commerce {
 
     DeliveryResult returnUnlistedNativeCustody(std::string_view reference,
                                                std::string_view seller, std::int64_t at);
+    // Viewer is the Core-derived subject. The read model never contains owner IDs,
+    // counterparty data, NBT, evidence refs, staff notes or financial receipt payloads.
+    InboxPage personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
+                           std::int64_t nowMs,std::string_view candidateDigest) const;
     std::vector<Delivery> listNativeParcels(std::string_view player, std::size_t limit = 20) const;
     std::vector<std::string> uncertainNativeCustody(std::size_t limit = 20) const;
     Status reviewNativeCustody(std::string_view reference, bool confirmedTaken,

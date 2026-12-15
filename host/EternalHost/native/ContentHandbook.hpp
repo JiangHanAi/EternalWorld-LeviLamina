@@ -1,5 +1,5 @@
 #pragma once
-#include "../runtime/Host.hpp"
+#include "PresentationTheme.hpp"
 #include "EternalSDK/Content/content_abi.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
@@ -24,11 +24,20 @@ inline std::string bounded(const char (&bytes)[N]) {
     for (size_t i=0;i<N;++i) if (!bytes[i]) return std::string(bytes,i);
     return {};
 }
-// Bedrock forms recognize inline formatting codes by default. Treat editorial
-// text as plain content; style never comes from the stored body.
+// Bedrock forms recognize inline formatting codes by default. Editorial
+// text stays plain; only the validated P8 palette supplies native formatting.
 inline std::string plain(std::string text) {
     for (size_t i=0;(i=text.find("§",i))!=text.npos;++i) text.replace(i,2,"#");
     return text;
+}
+inline std::string colored(std::string text, std::string_view color) {
+    return presentation::styled(plain(std::move(text)), color);
+}
+inline void button(ll::form::SimpleForm& form, std::string text,
+                   std::string_view color, const std::string& icon = {}) {
+    const auto rendered=colored(std::move(text),color);
+    if (icon.empty()) form.appendButton(rendered);
+    else form.appendButton(rendered,icon,"path");
 }
 inline const EternalContentApi* readApi(Host& host) {
     const EmServiceRequest request{sizeof(EmServiceRequest), EM_STRUCT_VERSION,
@@ -58,8 +67,11 @@ inline void article(Host& host, Player& player, Section section,
         if (status!=EM_OK || !length || length>body.size() || body[length-1]!=0) return;
         const auto title=bounded(item.title);
         if (title.empty()) return;
-        ll::form::SimpleForm form(plain(title),plain(std::string(body.data(),length-1)));
-        form.appendButton("返回上一级");
+        const auto theme=presentation::formTheme(host);
+        const auto& bodyColor=section.kind==ETERNAL_CONTENT_NOTICE ? theme.notice : theme.body;
+        ll::form::SimpleForm form(colored(title,theme.heading),
+            colored(std::string(body.data(),length-1),bodyColor));
+        button(form,"返回上一级",theme.back,theme.backIcon);
         form.sendTo(player,[&host,section,backCursor=std::move(backCursor)](
             Player& sender,int selection,ll::form::FormCancelReason reason) {
             if (reason || selection!=0) return;
@@ -82,16 +94,18 @@ inline bool browse(Host& host, Player& player, Section section, std::string afte
             static_cast<uint32_t>(rows.size()),&count)!=EM_OK || count>rows.size()) return false;
         const uint32_t shown=count>pageSize ? pageSize : count;
         std::array<std::string,pageSize> keys{};
-        ll::form::SimpleForm form(section.label,shown ? "请选择要查看的条目。" : "暂无已发布条目。");
+        const auto theme=presentation::formTheme(host);
+        ll::form::SimpleForm form(colored(section.label,theme.heading),
+            colored(shown ? "请选择要查看的条目。" : "暂无已发布条目。",theme.body));
         for (uint32_t i=0;i<shown;++i) {
             keys[i]=bounded(rows[i].key);
             auto title=bounded(rows[i].title);
             if (keys[i].empty() || title.empty()) return false;
-            form.appendButton(plain(std::move(title)));
+            button(form,std::move(title),theme.button);
         }
         const bool more=count>pageSize;
-        if (more) form.appendButton("下一页");
-        form.appendButton("返回江湖告示");
+        if (more) button(form,"下一页",theme.button);
+        button(form,"返回江湖告示",theme.back,theme.backIcon);
         form.sendTo(player,[&host,section,after=std::move(after),keys=std::move(keys),shown,more](
             Player& sender,int selection,ll::form::FormCancelReason reason) {
             if (reason || selection<0) return;
@@ -108,8 +122,14 @@ inline bool home(Host& host, Player& player) noexcept {
     try {
         auto trusted=host.guardTrustedDispatch();
         if (!trusted || player.isSimulated() || !readApi(host)) return false;
-        ll::form::SimpleForm form("江湖告示","查看已发布的公告、规矩、须知、更新和活动。");
-        for (const auto& section:sections) form.appendButton(section.label);
+        const auto theme=presentation::formTheme(host);
+        ll::form::SimpleForm form(colored("江湖告示",theme.heading),
+            colored("查看已发布的公告、规矩、须知、更新和活动。",theme.body));
+        for (const auto& section:sections) {
+            if (section.kind==ETERNAL_CONTENT_NOTICE)
+                button(form,section.label,theme.button,theme.noticeIcon);
+            else button(form,section.label,theme.button);
+        }
         form.sendTo(player,[&host](Player& sender,int selection,ll::form::FormCancelReason reason) {
             if (reason || selection<0 || static_cast<size_t>(selection)>=sections.size()) return;
             const auto section=sections[static_cast<size_t>(selection)];

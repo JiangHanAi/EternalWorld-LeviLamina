@@ -271,13 +271,58 @@ Result Encounters::finish(std::string_view roundKey,const Terminal& event) {
         tx.commit();return Result::Ok;
     } catch (const std::runtime_error&) {return Result::StorageError;}
 }
-Count Encounters::pending(std::string_view player) const {
-    if (!id(player)) return {Result::Invalid,0};
+PendingRewards Encounters::pending(std::string_view player) const {
+    if(!id(player))return {Result::Invalid,0,{}};
     std::lock_guard lock(impl_->mutex);
     try {
-        Query rows(impl_->db,"SELECT count(*) FROM rewardRequests WHERE player=? AND state='pending_authorization'");
-        rows.bind(1,player);
-        return rows.row()?Count{Result::Ok,rows.integer(0)}:Count{};
-    } catch (const std::runtime_error&) {return {};}
+        auto* db=impl_->db;
+        PendingRewards result{Result::Ok,0,{}};
+        {
+            Query total(db,"SELECT count(*) FROM rewardRequests WHERE player=? AND state='pending_authorization'");
+            total.bind(1,player);
+            if(!total.row())return {};
+            result.total=total.integer(0);
+        }
+        if(!result.total)return result;
+        // These LEFT JOINs deliberately retain any orphaned pending row: the
+        // checks below fail closed instead of calling corrupt evidence verified.
+        // Player ID is only the authenticated WHERE operand. No peer ID,
+        // balance, template key, event key or fatal-hitter ID leaves this DTO.
+        Query rows(db,
+            "SELECT rr.queuedAt, r.endedAt, r.revision, t.mode, t.minDamage, t.minShare,"
+            " p.damage, r.totalDamage, rr.coinMinor, rr.reputation, rr.itemCount,"
+            " r.state=1 AND r.templateKey=rr.templateKey AND p.player IS NOT NULL AND h.eventKey IS NOT NULL,"
+            " rr.coinMinor=t.coinMinor AND rr.reputation=t.reputation AND rr.itemKey=t.itemKey AND rr.itemCount=t.itemCount,"
+            " h.player=rr.player"
+            " FROM rewardRequests rr"
+            " LEFT JOIN rounds r ON r.roundKey=rr.roundKey"
+            " LEFT JOIN bossTemplates t ON t.templateKey=r.templateKey AND t.revision=r.revision"
+            " LEFT JOIN participants p ON p.roundKey=r.roundKey AND p.player=rr.player"
+            " LEFT JOIN hits h ON h.eventKey=r.fatalHit AND h.roundKey=r.roundKey"
+            " AND h.observedAt BETWEEN r.startedAt AND r.endedAt AND h.source IN (1,2)"
+            " WHERE rr.player=? AND rr.state='pending_authorization'"
+            " ORDER BY rr.queuedAt DESC,rr.roundKey ASC LIMIT ?");
+        rows.bind(1,player);rows.bind(2,static_cast<I>(pendingRewardLimit));
+        result.latest.reserve(pendingRewardLimit);
+        while(rows.row()) {
+            const auto mode=static_cast<Mode>(rows.integer(3));
+            const auto at=rows.integer(0),revision=rows.integer(2),damage=rows.integer(6),allDamage=rows.integer(7);
+            const auto minimumDamage=rows.integer(4),minimumShare=rows.integer(5);
+            const auto coin=rows.integer(8),rep=rows.integer(9),items=rows.integer(10);
+            if(!rows.integer(11)||!rows.integer(12)||!timeValid(at)||at!=rows.integer(1)||revision<=0||
+               minimumDamage<=0||damage<minimumDamage||allDamage<damage||allDamage>safeDamage||
+               coin<0||rep<0||items<0||(!coin&&!rep&&!items))return {};
+            if(mode==Mode::FinalHit) {
+                if(minimumShare!=0||!rows.integer(13))return {};
+            } else if(mode==Mode::DamageShare) {
+                if(minimumShare<1||minimumShare>1000||damage*1000<allDamage*minimumShare)return {};
+            } else return {};
+            result.latest.push_back({at,revision,damage,mode,coin,rep,items});
+        }
+        const auto expected=result.total<static_cast<I>(pendingRewardLimit)?
+            result.total:static_cast<I>(pendingRewardLimit);
+        if(static_cast<I>(result.latest.size())!=expected)return {};
+        return result;
+    } catch(const std::runtime_error&) {return {};}
 }
 } // namespace eternal::encounters

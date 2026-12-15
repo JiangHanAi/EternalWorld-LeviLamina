@@ -653,12 +653,61 @@ EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
 const EcCommerceInventoryApi inventoryApi{sizeof(inventoryApi),
     EC_COMMERCE_INVENTORY_MAJOR, EC_COMMERCE_INVENTORY_MINOR, 0, nativeTake, nativeClaim};
 
+// This payload is a private, bounded projection sent through a normal authenticated
+// invocation. It is never an action DTO and contains no identity or executable command.
+EcStatus inboxPage(const EcPhase2Invocation &invocation,EcUtf8Buffer *reply,
+                   std::string_view args) {
+    using eternal::commerce::InboxKind;
+    args.remove_prefix(3); // "ui "
+    const auto split=args.find(' ');
+    if(split==args.npos||split+1==args.size())return EC_INVALID_ARGUMENT;
+    const auto viewName=args.substr(0,split);
+    const auto cursor=args.substr(split+1);
+    InboxKind kind;
+    if(viewName=="parcels")kind=InboxKind::Parcels;
+    else if(viewName=="orders")kind=InboxKind::MarketOrders;
+    else if(viewName=="acquisitions")kind=InboxKind::AcquisitionOrders;
+    else return EC_INVALID_ARGUMENT;
+    std::int64_t before{};
+    if(cursor!="0"&&(cursor.starts_with("0")||!parsePositive(cursor,before)))
+        return EC_INVALID_ARGUMENT;
+    const auto page=commerce->personalInbox(hex128(invocation.subject),kind,before,wall(),marketCandidateDigest);
+    if(page.status!=Status::Ok)return domainStatus(page.status);
+    std::string out="{\"v\":1,\"view\":\""+std::string(viewName)+"\",\"next\":"+
+                    std::to_string(page.next)+",\"rows\":[";
+    bool first=true;
+    for(const auto &row:page.rows) {
+        // Only namespaced resource IDs survive. No item display/NBT text or
+        // formatting codes can be copied from the engine or a seller.
+        const auto valid=[](std::string_view value){
+            return !value.empty()&&value.size()<=96&&
+                   value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")==value.npos;
+        };
+        const auto item=valid(row.item)?std::string_view(row.item):std::string_view("unknown");
+        if(!valid(row.state))return EC_STORAGE_FAILURE;
+        if(!first)out+=',';
+        first=false;
+        out+="{\"id\":"+std::to_string(row.id)+",\"item\":\""+std::string(item)+
+             "\",\"state\":\""+row.state+"\",\"quantity\":"+std::to_string(row.quantity)+
+             ",\"totalMinor\":"+std::to_string(row.totalMinor)+
+             ",\"parcelId\":"+std::to_string(row.parcelId)+"}";
+    }
+    return replyText(reply,out+"]}",EC_OK);
+}
+
 EcStatus EM_CALL onParcels(void*,const EcPhase2Invocation* invocation,EcUtf8Buffer* reply) noexcept {
     try {
-        if (!invocation || !reply || invocation->arguments.length || !commerce) return EC_INVALID_ARGUMENT;
+        if (!invocation || !reply || !commerce) return EC_INVALID_ARGUMENT;
+        std::string_view args;
+        if(invocation->arguments.length) {
+            if(!invocation->arguments.data)return EC_INVALID_ARGUMENT;
+            args={invocation->arguments.data,invocation->arguments.length};
+            if(!args.starts_with("ui "))return EC_INVALID_ARGUMENT;
+        }
         EcPhase2AssetSnapshot own{};
         const auto auth=readBalance(*invocation,own);
         if (auth!=EC_OK) return auth;
+        if(!args.empty())return inboxPage(*invocation,reply,args);
         const auto sweep=commerce->returnDueConsignments(wall());
         if (sweep!=Status::Ok) return domainStatus(sweep);
         std::string result;

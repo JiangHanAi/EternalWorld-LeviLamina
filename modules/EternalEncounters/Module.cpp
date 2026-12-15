@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -215,21 +216,62 @@ EcStatus EC_CALL poll(uint64_t ticket,EcStatus* result) noexcept {
 const EeNativeApi native{sizeof(EeNativeApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
                          queueSpawn,queueHits,queueFinish,poll};
 
+std::string pad(I n,unsigned width) {
+    auto value=std::to_string(n);
+    if(value.size()<width)value.insert(0,width-value.size(),'0');
+    return value;
+}
+std::string registeredAt(I unixMs) {
+    using namespace std::chrono;
+    const sys_seconds instant{seconds{unixMs/1000}+hours{8}};
+    const auto day=floor<days>(instant);
+    const year_month_day date{day};
+    const hh_mm_ss tod{instant-day};
+    return std::to_string(static_cast<int>(date.year()))+"-"+pad(static_cast<unsigned>(date.month()),2)+
+        "-"+pad(static_cast<unsigned>(date.day()),2)+" "+pad(tod.hours().count(),2)+":"+
+        pad(tod.minutes().count(),2)+":"+pad(tod.seconds().count(),2);
+}
+std::string pendingDescription(const PendingRewards& pending) {
+    if(!pending.total)return "首领奖励记录：暂无本人待授权记录。";
+    std::string reply="首领奖励记录 · 本人 "+std::to_string(pending.total)+
+        " 笔待授权（北京时间，均未发放）。";
+    for(const auto& row:pending.latest) {
+        reply+=" ｜ "+registeredAt(row.queuedAt)+"："+(row.mode==Mode::FinalHit?"末击资格":"伤害贡献资格")+
+            "（本人已核验伤害 "+std::to_string(row.damageMilli/1000)+"."+pad(row.damageMilli%1000,3)+
+            "，模板版本 "+std::to_string(row.templateRevision)+"）；待授权：";
+        std::string amounts;
+        const auto append=[&](std::string text){if(!amounts.empty())amounts+="、";amounts+=text;};
+        if(row.coinMinor)append("银两 "+std::to_string(row.coinMinor/100)+"."+pad(row.coinMinor%100,2)+" 两");
+        if(row.reputation)append("声望 "+std::to_string(row.reputation));
+        if(row.itemCount)append("物资 "+std::to_string(row.itemCount)+" 件");
+        reply+=amounts;
+    }
+    if(pending.total>static_cast<I>(pending.latest.size()))
+        reply+=" ｜ 仅显示最近 "+std::to_string(pending.latest.size())+" 笔。";
+    return reply;
+}
+EcStatus pendingReply(EcUtf8Buffer& reply,std::string_view text,EcStatus result) {
+    if(!reply.data||reply.capacity<text.size()+1)return EC_BUFFER_TOO_SMALL;
+    std::memcpy(reply.data,text.data(),text.size());reply.data[text.size()]=0;
+    reply.required=static_cast<uint32_t>(text.size()+1);
+    return result;
+}
 EcStatus EM_CALL onPending(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
     try {
         if (!input||!reply||!enabled||!repository)return EC_NOT_READY;
-        if (input->arguments.length)return EC_INVALID_ARGUMENT;
+        if(input->struct_size!=sizeof(*input)||input->struct_version!=EC_PHASE2_STRUCT_VERSION)
+            return EC_ABI_MISMATCH;
+        if(input->arguments.length)
+            return pendingReply(*reply,"只可查询本人首领奖励，不接受玩家参数。",EC_INVALID_ARGUMENT);
         EcPhase2InvocationAuthorization ask{};
         ask.invocation=input->invocation;ask.target=input->subject;ask.operation=EC_P2_OP_IDENTITY_READ;
         EcPhase2InvocationGrant grant{};
         if (const auto permission=client.authorize(ask,grant);permission!=EC_OK)return permission;
         if (grant.subject.low!=input->subject.low||grant.subject.high!=input->subject.high)return EC_DENIED;
         const auto result=repository->pending(hex128(grant.subject));
-        if (result.status!=Result::Ok)return ec(result.status);
-        const auto text="首领奖励：本人 "+std::to_string(result.value)+" 笔待授权；尚未发放。";
-        if(!reply->data||reply->capacity<text.size()+1)return EC_BUFFER_TOO_SMALL;
-        std::memcpy(reply->data,text.c_str(),text.size()+1);reply->required=static_cast<uint32_t>(text.size()+1);
-        return EC_OK;
+        if(result.status!=Result::Ok)
+            return pendingReply(*reply,"首领奖励记录暂不可核验。",ec(result.status));
+        return pendingReply(*reply,pendingDescription(result),EC_OK);
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
 void removeRoute() noexcept {

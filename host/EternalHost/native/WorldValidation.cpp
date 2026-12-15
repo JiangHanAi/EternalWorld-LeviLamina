@@ -210,6 +210,7 @@ struct WorldValidation::State {
     eternal::host::LogSink log;
     ResolveActor actor;
     IssueRequest issue;
+    TravelValidation travel;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
     // the final LL stop callback can run before the server thread exits.
@@ -222,7 +223,8 @@ struct WorldValidation::State {
     ll::event::ListenerPtr place;
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_)
-        : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)) {}
+        : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
+          travel(host,log,actor,issue) {}
 
     bool isBoundSave(Player& player) const {
         auto& resolved=player.getLevel();
@@ -290,7 +292,7 @@ struct WorldValidation::State {
             event.struct_version=EW_NATIVE_STRUCT_VERSION;
             event.operation=EW_OBS_FIRST_LAND;
             event.flags=EW_CHECKED_AREA;
-            event.actor=*live;
+            event.actor=live->id;
             event.event_id=id;
             event.position={instance,center.dimension,center.x,y,center.z};
             event.unix_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -325,7 +327,7 @@ struct WorldValidation::State {
             query.struct_size=sizeof(query);
             query.struct_version=EW_NATIVE_STRUCT_VERSION;
             query.action=action;
-            query.actor=*live;
+            query.actor=live->id;
             query.at={instance,static_cast<int>(player.getDimensionId()),target.x,target.y,target.z};
             if (api->check(&query)!=EC_OK) event.cancel();
         } catch (...) { if (matched) event.cancel(); }
@@ -336,7 +338,12 @@ WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSin
     : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue))) {}
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
+    state_->travel.disable();
     state_->active.store(false,std::memory_order_release);
+}
+void WorldValidation::onTravelTick(Level& level) noexcept { state_->travel.onTick(level); }
+void WorldValidation::onTravelDisconnect(WorldTravelSession session) noexcept {
+    state_->travel.onDisconnect(session);
 }
 
 bool WorldValidation::enable(const fs::path& modDirectory) {
@@ -405,6 +412,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         else
             state.log(EM_LOG_WARNING,"Isolated World validation: block edits denied until identity and policy are ready");
         state.active.store(true,std::memory_order_release);
+        if (identified) state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
         return true;
     } catch (...) {
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");

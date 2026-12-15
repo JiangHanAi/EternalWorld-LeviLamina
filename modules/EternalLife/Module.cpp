@@ -7,6 +7,7 @@
 #include <atomic>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <limits>
 #include <iterator>
 #include <chrono>
@@ -206,7 +207,7 @@ const ElCommissionIngress progressIngress{sizeof(ElCommissionIngress),EL_COMMISS
     EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,bindCommissionWorld,observeDefeat,flushDefeats};
 
 std::string_view checkinLabel(CheckinState state) {
-    if (state==CheckinState::Unrequested) return "今日签到尚未领取";
+    if (state==CheckinState::Unrequested) return "今日尚未登记签到";
     if (state==CheckinState::Settled) return "今日已签到";
     return "今日签到已登记，奖励尚未结算";
 }
@@ -303,14 +304,16 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide。",EC_INVALID_ARGUMENT);
 }
 
-enum class Action { Profile, Welcome, Checkin, Makeup, Progress, Titles, Friends };
+enum class Action { Profile, PanelStatus, Welcome, Checkin, Makeup, Progress, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
         if (!input || !output || !enabled || !life) return EC_NOT_READY;
         if (input->struct_size!=sizeof(*input) || input->struct_version!=EC_PHASE2_STRUCT_VERSION ||
-            (input->arguments.length && !input->arguments.data)) return EC_INVALID_ARGUMENT;
-        if constexpr(action!=Action::Makeup && action!=Action::Friends) if (input->arguments.length) return EC_INVALID_ARGUMENT;
+            input->arguments.reserved || (input->arguments.length && !input->arguments.data))
+            return EC_INVALID_ARGUMENT;
+        if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin)
+            if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
         if (status!=EC_OK) return status;
@@ -319,11 +322,35 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
 
         if constexpr(action==Action::Friends) {
             return friendRoute(*input,player,now,output);
+        } else if constexpr(action==Action::PanelStatus) {
+            const auto day=shanghaiCycle(now).day;
+            const auto row=life->summary(player,now);
+            if (day<0 || row.status!=Status::Ok) return EC_NOT_READY;
+            const auto state=row.checkin==CheckinState::Unrequested?0:
+                row.checkin==CheckinState::AwaitingSettlement?1:2;
+            // Compact stable DTO for the authenticated player's own Bedrock form.
+            return replyText(output,"{\"v\":1,\"day\":"+std::to_string(day)+
+                ",\"checkin\":"+std::to_string(state)+",\"welcomed\":"+
+                (row.welcomeAcknowledged?"true":"false")+",\"starter_pending\":"+
+                (row.starterPending?"true":"false")+"}");
         } else if constexpr(action==Action::Welcome) {
             // Acknowledge onboarding, never infer authenticated first-seen or starter eligibility.
             status=ec(life->acknowledgeWelcome(player,now));
             return replyText(output,status==EC_OK?"欢迎来到永恒世界。江湖引导已确认；未发放新手行囊。":"暂无法保存江湖引导记录",status);
         } else if constexpr(action==Action::Checkin) {
+            // The existing direct command can omit a day. The native UI always
+            // pins its confirmation to the date it displayed, checked against
+            // the SAME time value used by the database transaction.
+            if (input->arguments.length) {
+                const auto args=std::string_view(input->arguments.data,input->arguments.length);
+                if (args.size()>19 || args.front()<'1' || args.front()>'9') return EC_INVALID_ARGUMENT;
+                std::int64_t day{};
+                const auto result=std::from_chars(args.data(),args.data()+args.size(),day);
+                if (result.ec!=std::errc{} || result.ptr!=args.data()+args.size() || day<=0)
+                    return EC_INVALID_ARGUMENT;
+                if (shanghaiCycle(now).day!=day)
+                    return replyText(output,"签到周期已切换；请返回并重新确认。未登记新的签到。",EC_CONFLICT);
+            }
             const auto result=life->requestCheckin(player,now);
             status=ec(result.status);
             return replyText(output,status==EC_OK?checkinLabel(result.state):"签到暂不可用",status);
@@ -398,7 +425,8 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
 struct Route { const char* name; uint64_t operations; EcPhase2CommandCallback callback; };
 constexpr auto identity=op(EC_P2_OP_IDENTITY_READ);
 constexpr Route routes[]{
-    {"profile",identity,run<Action::Profile>}, {"welcome",identity,run<Action::Welcome>},
+    {"profile",identity,run<Action::Profile>}, {"panel-status",identity,run<Action::PanelStatus>},
+    {"welcome",identity,run<Action::Welcome>},
     {"check-in",identity,run<Action::Checkin>}, {"makeup-window",identity,run<Action::Makeup>},
     {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
     {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},

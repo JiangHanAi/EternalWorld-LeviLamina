@@ -362,6 +362,15 @@ EcStatus World::travel(const EwTravelAction& a,Time now,SocialCheck mayInvite) {
         return same(i.token,a.invitation);
     });
     if (it==pending.end()) return EC_NOT_FOUND;
+    if (a.action==EW_TRAVEL_CANCEL) {
+        const auto senderMatch=same(it->sender,a.actor) && same(it->recipient,a.peer) &&
+            it->senderSession==a.actor_session && it->recipientSession==a.peer_session;
+        const auto recipientMatch=same(it->recipient,a.actor) && same(it->sender,a.peer) &&
+            it->recipientSession==a.actor_session && it->senderSession==a.peer_session;
+        if (!senderMatch && !recipientMatch) return EC_DENIED;
+        pending.erase(it);
+        return EC_OK;
+    }
     if (a.action==EW_TRAVEL_READY) {
         if (!it->accepted || !same(it->sender,a.actor) || it->senderSession!=a.actor_session ||
             !same(it->recipient,a.peer) || it->recipientSession!=a.peer_session) return EC_DENIED;

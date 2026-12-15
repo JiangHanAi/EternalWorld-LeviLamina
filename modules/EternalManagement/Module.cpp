@@ -1,4 +1,5 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
+#include "EternalSDK/UI/management_panel.hpp"
 #include "domain/Journal.hpp"
 #include <sqlite3.h>
 #include <algorithm>
@@ -15,6 +16,8 @@ namespace {
 using namespace eternal::management;
 using namespace eternal::sdk;
 using View = std::string_view;
+namespace wire = eternal::management::panel_contract;
+static_assert(wire::version==2, "Update Management panel JSON when its wire version changes");
 constexpr uint64_t caps=EC_MODULE_CAP_PLAYER_READ;
 const EmDependency dependencies[]{
     {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0}};
@@ -128,19 +131,23 @@ std::string confirmationCode() {
     for (auto byte:random) { code+=digits[byte>>4]; code+=digits[byte&15]; }
     return code;
 }
-EcStatus changed(const Change& result,EcUtf8Buffer* out) {
+bool mirrorChange(const Change& result) {
     const bool mirrored=journal->flushAudit();
     if (!mirrored) host.log(host.instance,EM_LOG_ERROR,view("Management journal committed; file mirror pending"));
     if (!result.replay && (result.state=="unread" || result.state=="appealed"))
         host.log(host.instance,EM_LOG_WARNING,view("Management warning requires review; see management cases alerts"));
+    return mirrored;
+}
+EcStatus changed(const Change& result,EcUtf8Buffer* out) {
+    const bool mirrored=mirrorChange(result);
     auto response="案件 #"+std::to_string(result.id)+" ["+result.state+"]";
     if (result.state=="approved") response+=" ｜ 仅记录审批，未执行封禁或调整数值";
     if (!mirrored) response+=" ｜ 审计文件待同步，不要重复提交";
     return reply(out,response);
 }
 
-// Read-only protocol for the Bedrock case viewer. Core validates UTF-8; these
-// JSON strings only escape presentation data and can never encode actions.
+// Case viewer protocol. JSON response fields are presentation data only.
+// They are never interpreted as Native command text.
 std::string jsonText(View text) {
     std::string result;
     result.reserve(text.size()+2);
@@ -203,8 +210,8 @@ EcStatus panel(View args,bool staff,View actor,EcUtf8Buffer* out) {
     if (action=="home") {
         if (!args.empty()) throw Fault::Invalid;
         return reply(out,staff ?
-          R"JSON({"v":1,"view":"home","sections":["mine","alerts","pending","decisions"]})JSON" :
-          R"JSON({"v":1,"view":"home","sections":["mine"]})JSON");
+          R"JSON({"v":2,"view":"home","sections":["mine","alerts","pending","decisions"]})JSON" :
+          R"JSON({"v":2,"view":"home","sections":["mine"]})JSON");
     }
     if (action!="list" && action!="detail") throw Fault::Invalid;
     const auto rawSection=word(args);
@@ -219,7 +226,7 @@ EcStatus panel(View args,bool staff,View actor,EcUtf8Buffer* out) {
         const auto rows=journal->inbox(selected->inbox,actor,before,9);
         const auto displayed=std::min<size_t>(8,rows.size());
         const auto next=rows.size()>8?rows[7].id:0;
-        std::string body="{\"v\":1,\"view\":\"list\",\"section\":"+section+
+        std::string body="{\"v\":2,\"view\":\"list\",\"section\":"+section+
                          ",\"next\":"+std::to_string(next)+",\"items\":[";
         for (size_t i=0;i<displayed;++i) {
             if (i) body+=',';
@@ -241,9 +248,44 @@ EcStatus panel(View args,bool staff,View actor,EcUtf8Buffer* out) {
         auto history=journal->history(c.id);
         if (!history.empty()) description+="\n\n处理记录："+history;
     }
-    return reply(out,"{\"v\":1,\"view\":\"case\",\"section\":"+section+
+    uint32_t actions=0;
+    if (personal && c.state=="unread") actions|=wire::canAcknowledge|wire::canAppeal;
+    if (personal && c.state=="acknowledged") actions|=wire::canAppeal;
+    return reply(out,"{\"v\":2,\"view\":\"case\",\"section\":"+section+
         ",\"id\":"+std::to_string(c.id)+",\"label\":"+jsonText(label)+
-        ",\"body\":"+jsonText(description)+"}");
+        ",\"body\":"+jsonText(description)+",\"actions\":"+std::to_string(actions)+"}");
+}
+
+Change ownWarning(Number id,const Event& event) {
+    // Presenting a warning button is not authorization. Check current row
+    // ownership and let the Journal enforce transitions under its transaction.
+    Case row;
+    try { row=journal->get(id); }
+    catch (Fault error) { if (error==Fault::Missing) throw Fault::Forbidden; throw; }
+    if (row.player!=event.actor || row.kind!="warning") throw Fault::Forbidden;
+    return journal->transition(event,id,row.state);
+}
+
+std::string decodedAppeal(View hex) {
+    if (hex.empty() || hex.size()>2*wire::reasonMaxBytes || hex.size()%2) throw Fault::Invalid;
+    auto digit=[](char c) {
+        if (c>='0' && c<='9') return c-'0';
+        if (c>='a' && c<='f') return c-'a'+10;
+        throw Fault::Invalid;
+    };
+    std::string reason;
+    reason.reserve(hex.size()/2);
+    for (size_t i=0;i<hex.size();i+=2)
+        reason+=static_cast<char>((digit(hex[i])<<4)|digit(hex[i+1]));
+    if (!validReason(reason)) throw Fault::Invalid;
+    return reason;
+}
+
+EcStatus panelReceipt(const Change& result,EcUtf8Buffer* out) {
+    const bool mirrored=mirrorChange(result);
+    return reply(out,"{\"v\":2,\"view\":\"receipt\",\"id\":"+std::to_string(result.id)+
+                     ",\"state\":"+jsonText(result.state)+",\"mirrorPending\":"+
+                     (mirrored?"false":"true")+"}");
 }
 EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     const auto access=roles(inv,inv.subject);
@@ -257,7 +299,16 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count()};
     };
-    if (verb=="panel") return panel(args,staff,actor,out);
+    if (verb=="panel") {
+        if (args.starts_with("ack ") || args.starts_with("appeal ")) {
+            const auto action=word(args);
+            const auto id=number(word(args));
+            if (action=="ack" && !args.empty()) throw Fault::Invalid;
+            const auto reason=action=="ack"?std::string("read"):decodedAppeal(args);
+            return panelReceipt(ownWarning(id,event(action,reason)),out);
+        }
+        return panel(args,staff,actor,out);
+    }
     if (verb=="clock") {
         if (!args.empty()) throw Fault::Invalid;
         std::string menu="我的戒律：mine / ack / appeal";
@@ -284,11 +335,7 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     if (verb=="ack" || verb=="appeal") {
         const auto id=number(word(args));
         if (verb=="ack" && !args.empty()) throw Fault::Invalid;
-        Case c;
-        try { c=journal->get(id); }
-        catch (Fault error) { if (error==Fault::Missing) throw Fault::Forbidden; throw; }
-        if (c.player!=actor || c.kind!="warning") throw Fault::Forbidden;
-        return changed(journal->transition(event(verb,verb=="ack"?View{"read"}:args),id,c.state),out);
+        return changed(ownWarning(id,event(verb,verb=="ack"?View{"read"}:args)),out);
     }
     if (!staff) throw Fault::Forbidden;
     if (verb=="warn" || verb=="request") {

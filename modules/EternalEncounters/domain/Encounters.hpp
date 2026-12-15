@@ -4,6 +4,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace eternal::encounters {
 enum class Result { Ok, Invalid, Conflict, Denied, NotFound, Limit, StorageError };
@@ -39,9 +40,17 @@ struct Terminal {
     std::int64_t observedAt{};
     TerminalState state{};
 };
-struct Count {
+// Minimal projection for the authenticated player's own pending listing.
+inline constexpr unsigned pendingRewardLimit=8;
+struct PendingRewardView {
+    std::int64_t queuedAt{},templateRevision{},damageMilli{};
+    Mode mode{};
+    std::int64_t coinMinor{},reputation{},itemCount{};
+};
+struct PendingRewards {
     Result status{Result::StorageError};
-    std::int64_t value{};
+    std::int64_t total{};
+    std::vector<PendingRewardView> latest;
 };
 
 class Encounters final {
@@ -56,7 +65,7 @@ public:
     Result spawn(const Spawn&);
     Result hits(std::string_view roundKey, std::span<const Hit>);
     Result finish(std::string_view roundKey,const Terminal&);
-    Count pending(std::string_view player) const;
+    PendingRewards pending(std::string_view player) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
