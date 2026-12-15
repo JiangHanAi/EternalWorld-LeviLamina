@@ -1,5 +1,8 @@
 #include "LLAdapter.hpp"
+#include "EncountersValidation.hpp"
+#include "ManagementPanel.hpp"
 #include "WorldValidation.hpp"
+#include "LifeCommissionHooks.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_life_abi.h"
@@ -179,9 +182,14 @@ struct LLAdapter::Impl {
     ll::event::ListenerPtr joins, disconnects, ticks;
     std::filesystem::path modDirectory;
     WorldValidation worldValidation;
+    EncountersValidation encountersValidation;
+    LifeCommissionHooks commissionHooks;
     Impl(eternal::host::Host& h, eternal::host::LogSink sink, std::filesystem::path directory)
         : host(h), log(std::move(sink)), modDirectory(std::move(directory)),
-          worldValidation(host,log,[this](Player& player) { return liveActor(player); }) {}
+          worldValidation(host,log,[this](Player& player) { return liveActor(player); },
+                          [this] { return requestId(); }),
+          encountersValidation(host,log,[this](Player& player) { return liveActor(player); }),
+          commissionHooks(host,log,[this](Player& player) { return liveActor(player); }) {}
     std::optional<EcPlayerId> liveActor(Player& player) {
         if (!active || !host.onBoundThread()) return {};
         const auto identity=authenticated(player);
@@ -267,6 +275,7 @@ struct LLAdapter::Impl {
             if (found == sessions.end()) return;
             const EcNativeDisconnectRequest request{sizeof(request), EC_NATIVE_INGRESS_STRUCT_VERSION,
                 found->second.client, found->second.generation, 0};
+            commissionHooks.flush();
             api->disconnect(api->bridge_nonce, &request); sessions.erase(found);
         } catch (...) { log(EM_LOG_ERROR, "Core disconnect adapter failed safely"); }
     }
@@ -420,16 +429,67 @@ struct LLAdapter::Impl {
             output.error("Usage: /ecore custody deposit | claim <deliveryId>");
         } catch (...) { output.error("Commerce inventory action not confirmed"); }
     }
+    void openManagement(CommandOrigin const& origin, CommandOutput& output) {
+        try {
+            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("管理台需要已认证的玩家会话。"); return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) { output.error("管理台需要玩家身份。"); return; }
+            auto* player=static_cast<Player*>(entity);
+            if (!liveActor(*player)) { output.error("玩家会话不可用，请重新连接。"); return; }
+            const auto session=sessions.at(player);
+            const auto* initial=ingress();
+            if (!initial) { output.error("管理服务不可用。"); return; }
+            const auto epoch=initial->instance_epoch;
+            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            auto read=[this,session,epoch,expires](Player& sender,management_panel::Page target)
+                    ->std::optional<std::string> {
+                // Do not hold the original engine player or a DLL service
+                // pointer across form callbacks. Re-authenticate on every page.
+                auto dispatch=host.guardTrustedDispatch();
+                if (!dispatch || !active || std::chrono::steady_clock::now()>=expires) return {};
+                const auto current=sessions.find(&sender);
+                if (current==sessions.end() || current->second.generation!=session.generation ||
+                    current->second.xuid!=session.xuid ||
+                    std::memcmp(&current->second.client,&session.client,sizeof(EcUuid))) return {};
+                auto identity=authenticated(sender);
+                const auto* api=ingress();
+                if (!identity || !api || api->instance_epoch!=epoch ||
+                    identity->value.trusted_xuid!=session.xuid ||
+                    std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
+                const auto command=management_panel::nativeCommand(target);
+                if (command.empty()) return {};
+                identity->bindName();
+                EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                request.origin=EC_NATIVE_ORIGIN_PLAYER;
+                request.request_id=requestId();
+                request.player=identity->value;
+                request.command_text=view(command);
+                std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
+                EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
+                EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                if (api->native_command(api->bridge_nonce,&request,&response,&text)!=EC_OK ||
+                    response.result!=EC_OK || (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
+                    !text.required || text.required>storage.size() || storage[text.required-1]!=0)
+                    return {};
+                return std::string(storage.data(),text.required-1);
+            };
+            if (management_panel::open(*player,std::move(read))) output.success("管理台已打开。");
+            else output.error("管理台未启用或暂不可用。");
+        } catch (...) { output.error("管理台暂不可用。"); }
+    }
     bool enable() {
         active = true;
         if (!registered) {
             auto& bus = ll::event::EventBus::getInstance();
             joins = bus.emplaceListener<ll::event::PlayerJoinEvent>([this](ll::event::PlayerJoinEvent& e) { if (active) join(e.self()); });
             disconnects = bus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& e) { if (active) leave(e.self()); });
-            ticks = bus.emplaceListener<ll::event::ServerLevelTickEvent>([this](ll::event::ServerLevelTickEvent&) {
+            ticks = bus.emplaceListener<ll::event::ServerLevelTickEvent>([this](ll::event::ServerLevelTickEvent& event) {
                 if (const auto* api = ingress()) {
                     const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
                     api->tick(api->bridge_nonce, static_cast<uint64_t>(millis));
+                    commissionHooks.onTick(event.level());
                 }
             });
             if (!joins || !disconnects || !ticks) {
@@ -450,6 +510,12 @@ struct LLAdapter::Impl {
                 .execute([this](CommandOrigin const& origin, CommandOutput& output, NativeParams const& params) {
                     inventoryCommand(origin, output, params);
                 });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
+                .overload().text("management")
+                .execute([this](CommandOrigin const& origin, CommandOutput& output) {
+                    openManagement(origin,output);
+                });
             registered = true;
         }
         sessions.clear();
@@ -458,6 +524,12 @@ struct LLAdapter::Impl {
             active=false;
             return false;
         }
+        if (!encountersValidation.enable(modDirectory)) {
+            worldValidation.disable();
+            active=false;
+            return false;
+        }
+        commissionHooks.enable(modDirectory);
         return true;
     }
 };
@@ -466,6 +538,8 @@ LLAdapter::LLAdapter(eternal::host::Host& h, eternal::host::LogSink log, std::fi
 LLAdapter::~LLAdapter() = default;
 bool LLAdapter::enable() { return impl_->enable(); }
 void LLAdapter::disable() noexcept {
+    impl_->encountersValidation.disable();
+    impl_->commissionHooks.disable();
     impl_->worldValidation.disable();
     impl_->active = false;
 }

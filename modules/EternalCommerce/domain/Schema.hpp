@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 13;
+inline constexpr int schemaVersion = 14;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -181,5 +181,23 @@ WHERE status IN ('pending','delivered') AND attemptCount>0 AND (
     ((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
     OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*'));
 PRAGMA user_version=13;
+)SQL";
+inline constexpr std::string_view schemaV14 = R"SQL(
+CREATE TABLE system_market_reviews(
+    reviewId INTEGER PRIMARY KEY AUTOINCREMENT,
+    snapshotHash TEXT NOT NULL CHECK(length(snapshotHash)=64),
+    decision TEXT NOT NULL CHECK(decision IN ('approve','revoke')),
+    evidenceRef TEXT NOT NULL CHECK(length(evidenceRef) BETWEEN 3 AND 128),
+    reviewer TEXT NOT NULL,
+    requestId TEXT NOT NULL,
+    reviewedAtMs INTEGER NOT NULL CHECK(reviewedAtMs>=0),
+    UNIQUE(reviewer,requestId)
+) STRICT;
+-- Existing paid parcels and historical orders remain intact; old unapproved
+-- quotes cannot start or resume a wallet mutation until reconciled.
+ALTER TABLE system_market_orders ADD COLUMN approvalId INTEGER REFERENCES system_market_reviews(reviewId);
+CREATE INDEX system_market_approved_quotes ON system_market_orders(buyer,approvalId,expiresAtMs)
+    WHERE deliveryId IS NULL;
+PRAGMA user_version=14;
 )SQL";
 } // namespace eternal::commerce::detail

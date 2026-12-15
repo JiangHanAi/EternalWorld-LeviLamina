@@ -172,16 +172,17 @@ Case Journal::get(Number id) const {
     if (!q.row()) throw Fault::Missing;
     return readCase(q);
 }
-std::vector<Case> Journal::inbox(Inbox view, std::string_view subject, Number before) const {
-    if (!idText(subject) || before<=0) throw Fault::Invalid;
+std::vector<Case> Journal::inbox(Inbox view, std::string_view subject, Number before, uint32_t limit) const {
+    if (!idText(subject) || before<=0 || limit<1 || limit>9) throw Fault::Invalid;
     const auto* filter=view==Inbox::Personal ? "player=? AND kind='warning'" :
                        view==Inbox::Alerts ? "kind='warning' AND state IN ('unread','appealed','acknowledged')" :
                        view==Inbox::Decisions ? "state IN ('rejected','approved','withdrawn','upheld','dismissed')" :
                        "state='pending'";
-    const std::string query=std::string("SELECT id,requester,player,kind,delta,reason,openedAt,state FROM cases WHERE id<? AND ")+filter+" ORDER BY id DESC LIMIT 8";
+    const std::string query=std::string("SELECT id,requester,player,kind,delta,reason,openedAt,state FROM cases WHERE id<? AND ")+filter+" ORDER BY id DESC LIMIT ?";
     Query q(db_,query.c_str());
     q.bind(1,before);
     if (view==Inbox::Personal) q.bind(2,subject);
+    q.bind(view==Inbox::Personal?3:2,static_cast<Number>(limit));
     std::vector<Case> result;
     while (q.row()) result.push_back(readCase(q));
     return result;

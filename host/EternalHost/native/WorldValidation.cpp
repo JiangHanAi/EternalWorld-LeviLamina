@@ -1,25 +1,38 @@
 #include "WorldValidation.hpp"
+#include "ll/api/command/CommandHandle.h"
+#include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/player/PlayerDestroyBlockEvent.h"
 #include "ll/api/event/player/PlayerPlaceBlockEvent.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/server/commands/CommandOrigin.h"
+#include "mc/server/commands/CommandOriginType.h"
+#include "mc/server/commands/CommandOutput.h"
+#include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/DimensionType.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace eternal::adapter {
 namespace {
 constexpr char configName[] = "world-validation.json";
 constexpr char markerName[] = ".eternalworld-validation-id";
+constexpr char claimsName[] = "world-claim-validation.json";
+constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
 namespace fs = std::filesystem;
 
 std::string readBounded(const fs::path& path) {
@@ -92,6 +105,92 @@ bool matchesMarker(const fs::path& storage,std::string_view id) {
     return marker==id;
 }
 
+struct PlotCenter {
+    std::int32_t dimension, x, z;
+    bool operator==(const PlotCenter&) const = default;
+};
+struct Reserved {
+    std::int32_t dimension, x0, z0, x1, z1;
+};
+struct ClaimPolicy {
+    std::vector<PlotCenter> centers;
+    std::vector<Reserved> reserved;
+    bool permits(const PlotCenter& selected) const {
+        if (std::find(centers.begin(),centers.end(),selected)==centers.end()) return false;
+        return std::none_of(reserved.begin(),reserved.end(),[&](const Reserved& r) {
+            return r.dimension==selected.dimension &&
+                r.x0<selected.x+plotHalf && r.x1>selected.x-plotHalf &&
+                r.z0<selected.z+plotHalf && r.z1>selected.z-plotHalf;
+        });
+    }
+};
+
+std::int32_t boundedInteger(const nlohmann::json& value) {
+    if (!value.is_number_integer()) throw std::runtime_error("Expected integer coordinate");
+    if (value.is_number_unsigned()) {
+        const auto n=value.get<std::uint64_t>();
+        if (n>static_cast<std::uint64_t>(EW_COORDINATE_LIMIT))
+            throw std::runtime_error("Invalid coordinate");
+        return static_cast<std::int32_t>(n);
+    }
+    const auto n=value.get<std::int64_t>();
+    if (n < -EW_COORDINATE_LIMIT || n > EW_COORDINATE_LIMIT)
+        throw std::runtime_error("Invalid coordinate");
+    return static_cast<std::int32_t>(n);
+}
+
+std::optional<ClaimPolicy> claimSettings(const fs::path& modDirectory,std::string_view instance) {
+    const auto file=modDirectory/"config"/claimsName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return {};
+    if (error) throw std::runtime_error("Cannot inspect verified claim configuration");
+
+    // The two lists use tuples, with no object members nested inside. Reject
+    // duplicate/unknown keys rather than allowing last-key-wins geometry.
+    std::array<bool,3> seen{};
+    bool badKeys=false;
+    auto checkKeys=[&](int,nlohmann::json::parse_event_t event,nlohmann::json& value) {
+        if (event==nlohmann::json::parse_event_t::key) {
+            const auto& key=value.get_ref<const std::string&>();
+            const auto index=key=="world_instance_id"?0u:key=="verified_centers"?1u:key=="reserved_bounds"?2u:3u;
+            if (index>=seen.size() || seen[index]) badKeys=true;
+            else seen[index]=true;
+        }
+        return true;
+    };
+    const auto json=nlohmann::json::parse(readBounded(file),checkKeys);
+    if (badKeys || !json.is_object() || json.size()!=3 ||
+        !json.contains("world_instance_id") || !json.contains("verified_centers") ||
+        !json.contains("reserved_bounds") || !json["world_instance_id"].is_string() ||
+        std::string_view(json["world_instance_id"].get_ref<const std::string&>())!=instance ||
+        !json["verified_centers"].is_array() || json["verified_centers"].empty() ||
+        json["verified_centers"].size()>64 || !json["reserved_bounds"].is_array() ||
+        json["reserved_bounds"].size()>64) throw std::runtime_error("Invalid verified plot schema");
+
+    ClaimPolicy policy;
+    for (const auto& row:json["verified_centers"]) {
+        if (!row.is_array() || row.size()!=3) throw std::runtime_error("Invalid plot tuple");
+        const PlotCenter center{boundedInteger(row[0]),boundedInteger(row[1]),boundedInteger(row[2])};
+        if (center.dimension<0 || center.x-plotHalf < -EW_COORDINATE_LIMIT ||
+            center.x+plotHalf > EW_COORDINATE_LIMIT || center.z-plotHalf < -EW_COORDINATE_LIMIT ||
+            center.z+plotHalf > EW_COORDINATE_LIMIT ||
+            std::find(policy.centers.begin(),policy.centers.end(),center)!=policy.centers.end())
+            throw std::runtime_error("Invalid or duplicate plot center");
+        policy.centers.push_back(center);
+    }
+    for (const auto& row:json["reserved_bounds"]) {
+        if (!row.is_array() || row.size()!=5) throw std::runtime_error("Invalid reserved tuple");
+        const Reserved r{boundedInteger(row[0]),boundedInteger(row[1]),boundedInteger(row[2]),
+                         boundedInteger(row[3]),boundedInteger(row[4])};
+        if (r.dimension<0 || r.x0>=r.x1 || r.z0>=r.z1)
+            throw std::runtime_error("Invalid reserved bounds");
+        policy.reserved.push_back(r);
+    }
+    return policy;
+}
+
 const EwNativeApi* findPolicy(eternal::host::Host& host) noexcept {
     const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
         {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,0};
@@ -102,7 +201,6 @@ const EwNativeApi* findPolicy(eternal::host::Host& host) noexcept {
     if (api->struct_size<sizeof(*api) || api->struct_size>reference.table_size ||
         api->struct_version!=EW_NATIVE_STRUCT_VERSION || api->api_major!=EW_NATIVE_MAJOR ||
         !api->check) return nullptr;
-    // EW_NATIVE_MINOR=0 in this release. Discovery enforces it before returning.
     return api;
 }
 } // namespace
@@ -111,17 +209,100 @@ struct WorldValidation::State {
     eternal::host::Host& host;
     eternal::host::LogSink log;
     ResolveActor actor;
+    IssueRequest issue;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
     // the final LL stop callback can run before the server thread exits.
     Level* level{};
     std::string rawStorage;
     EcId128 instance{};
+    std::optional<ClaimPolicy> claims;
+    bool claimCommandRegistered{};
     ll::event::ListenerPtr destroy;
     ll::event::ListenerPtr place;
 
-    State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_)
-        : host(host_),log(std::move(log_)),actor(std::move(actor_)) {}
+    State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_)
+        : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)) {}
+
+    bool isBoundSave(Player& player) const {
+        auto& resolved=player.getLevel();
+        return &resolved==level && resolved.getLevelStorage().getFullPath().value==rawStorage;
+    }
+
+    void claimFirst(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if (!active.load(std::memory_order_acquire) ||
+                !host.onBoundThread() || !claims || (!instance.high && !instance.low) ||
+                origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("此处未开放首块宅地申领。");
+                return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch) { output.error("宅地服务暂不可用。"); return; }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) { output.error("请从已认证的玩家会话申领。"); return; }
+            auto& player=static_cast<Player&>(*entity);
+            if (!isBoundSave(player) || !player.isInWorld() || !player.isAlive() ||
+                (player.getPlayerGameType()!=GameType::Survival &&
+                 player.getPlayerGameType()!=GameType::Adventure)) {
+                output.error("请在获准的隔离存档内以生存或冒险模式申领。");
+                return;
+            }
+            const auto live=actor(player);
+            const auto* api=findPolicy(host);
+            if (!live || !api || !api->observe) { output.error("宅地服务暂不可用。"); return; }
+
+            const auto& feet=player.getPosition();
+            if (!std::isfinite(feet.x) || !std::isfinite(feet.y) || !std::isfinite(feet.z) ||
+                feet.x < -EW_COORDINATE_LIMIT || feet.x >= EW_COORDINATE_LIMIT ||
+                feet.z < -EW_COORDINATE_LIMIT || feet.z >= EW_COORDINATE_LIMIT) {
+                output.error("当前位置不在可核验的范围。");
+                return;
+            }
+            const auto& source=player.getDimensionBlockSourceConst();
+            if (feet.y < source.getMinHeight() || feet.y >= source.getMaxHeight()) {
+                output.error("当前位置高度不在可核验的范围。");
+                return;
+            }
+            // Use floor, not truncation toward zero, for negative coordinates.
+            const PlotCenter center{static_cast<int>(player.getDimensionId()),
+                                    static_cast<int>(std::floor(feet.x)),
+                                    static_cast<int>(std::floor(feet.z))};
+            if (!claims->permits(center)) {
+                output.error("请站在已核验的宅地中心；有禁区重叠的地块不能申领。");
+                return;
+            }
+            const int y=static_cast<int>(std::floor(feet.y));
+            const BlockPos min{center.x-plotHalf,y,center.z-plotHalf};
+            const BlockPos max{center.x+plotHalf,y,center.z+plotHalf};
+            // Pass the outer edge so neither a closed nor half-open chunk
+            // query can omit the last plot column. At an aligned edge this
+            // can conservatively require one extra neighboring chunk.
+            // This is not operator verification of border/reservations.
+            if (!source.areChunksFullyLoaded(min,max)) {
+                output.error("宅地覆盖的区块尚未全部载入，请稍后再试。");
+                return;
+            }
+            const auto id=issue();
+            if (!id.high && !id.low) { output.error("宅地请求未能生成。"); return; }
+            EwObservation event{};
+            event.struct_size=sizeof(event);
+            event.struct_version=EW_NATIVE_STRUCT_VERSION;
+            event.operation=EW_OBS_FIRST_LAND;
+            event.flags=EW_CHECKED_AREA;
+            event.actor=*live;
+            event.event_id=id;
+            event.position={instance,center.dimension,center.x,y,center.z};
+            event.unix_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const auto result=api->observe(&event);
+            if (result==EC_OK) output.success("首块宅地已免费登记，使用 /ecore native invoke world land 查看。");
+            else if (result==EC_CONFLICT) output.error("宅地与已登记地块重叠，未建立新宅地。");
+            else if (result==EC_UNSUPPORTED || result==EC_LIMIT_EXCEEDED)
+                output.error("首块免费宅地已申领；本入口不处理额外地块或扩建。");
+            else output.error("宅地未确认登记。");
+        } catch (...) { output.error("宅地未确认登记。"); }
+    }
 
     template<class Event>
     void enforce(Event& event,uint32_t action) noexcept {
@@ -132,9 +313,7 @@ struct WorldValidation::State {
         bool matched=false;
         try {
             auto& player=event.self();
-            auto& eventLevel=player.getLevel();
-            if (&eventLevel!=level || eventLevel.getLevelStorage().getFullPath().value!=rawStorage)
-                return; // A different world was never authorized for these listeners.
+            if (!isBoundSave(player)) return; // Never affect a different world.
             matched=true;
             auto dispatch=host.guardTrustedDispatch();
             if (!dispatch || (!instance.low && !instance.high)) { event.cancel(); return; }
@@ -153,8 +332,8 @@ struct WorldValidation::State {
     }
 };
 
-WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor)
-    : state_(std::make_shared<State>(host,std::move(log),std::move(actor))) {}
+WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor,IssueRequest issue)
+    : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue))) {}
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
     state_->active.store(false,std::memory_order_release);
@@ -183,6 +362,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.rawStorage=storageText;
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
+        state.claims.reset();
         try {
             if (matchesMarker(storage,configured->instanceText)) state.instance=configured->instance;
         } catch (...) {
@@ -202,6 +382,24 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 ll::event::EventPriority::Highest);
         if (!state.destroy || !state.place) throw std::runtime_error("World validation listener registration failed");
         const bool identified=(state.instance.low || state.instance.high);
+        if (identified) {
+            try {
+                state.claims=claimSettings(modDirectory,configured->instanceText);
+                if (state.claims && !state.claimCommandRegistered) {
+                    ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                        "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                        .overload().text("claim-first-plot")
+                        .execute([access](CommandOrigin const& origin,CommandOutput& output) {
+                            if (auto owner=access.lock()) owner->claimFirst(origin,output);
+                            else output.error("宅地服务暂不可用。");
+                        });
+                    state.claimCommandRegistered=true;
+                }
+            } catch (...) {
+                state.claims.reset();
+                state.log(EM_LOG_WARNING,"Isolated World first-plot command inactive: verified geometry unavailable");
+            }
+        }
         if (identified && findPolicy(state.host))
             state.log(EM_LOG_INFO,"Isolated World validation: block break and place policies armed");
         else

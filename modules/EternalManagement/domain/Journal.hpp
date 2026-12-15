@@ -41,7 +41,7 @@ public:
     Journal& operator=(const Journal&)=delete;
 
     Case get(Number id) const;
-    std::vector<Case> inbox(Inbox view, std::string_view subject, Number before) const;
+    std::vector<Case> inbox(Inbox view, std::string_view subject, Number before, uint32_t limit=8) const;
     std::string history(Number id) const;
     Change open(const Event& event, std::string_view target, std::string_view kind, Number delta);
     Change transition(const Event& event, Number id, std::string_view expectedState);

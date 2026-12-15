@@ -1,5 +1,6 @@
 #include "Host.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Life/world_invite_policy_abi.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -305,6 +306,9 @@ struct Host::Impl {
                view(request->id).starts_with("world.native.") ||
                view(request->id).starts_with("encounters.native."))return EM_CONFLICT;
             auto service=n->host->services.find(std::string(view(request->id)));
+            if(view(request->id)==EL_WORLD_INVITE_POLICY_SERVICE && n->report.id!="world")
+                return EM_CONFLICT; // Never expose pair privacy to unrelated consumers.
+
             if(service!=n->host->services.end() && service->second.owner!=n &&
                std::none_of(n->dependencies.begin(),n->dependencies.end(),[&](const auto& d){return d.id==service->second.owner->report.id;}))return EM_CONFLICT;
             if(view(request->id)==EC_PHASE2_SERVICE_ID)return n->host->scopedQuery(*n,request,out);

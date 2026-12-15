@@ -117,10 +117,11 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version != 1 && version != 2) || owner != appId) {
+            } else if ((version < 1 || version > 3) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
+            if (version < 3) execute(db,detail::commissionSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -211,17 +212,16 @@ Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) 
         return state(impl_->db,player,cycle.day-daysAgo)==CheckinState::Unrequested?Status::Ok:Status::Conflict;
     } catch (const std::runtime_error&) { return Status::StorageError; }
 }
-ProgressPage Life::currentTasks(std::string_view player, I now) const {
-    const auto cycle=shanghaiCycle(now);
-    if (!hexKey(player) || cycle.day<0) return {Status::Invalid,{}};
+ProgressPage Life::currentTasks(std::string_view world,std::string_view player,I now) const {
+    if (!hexKey(world) || !hexKey(player) || !validTime(now)) return {Status::Invalid,{}};
     std::lock_guard lock(impl_->mutex);
     try {
         ProgressPage result{Status::Ok,{}};
-        Statement q(impl_->db,"SELECT definitionKey,definitionRevision,target,done,period FROM taskProgress "
-                              "WHERE player=? AND ((period=1 AND cycle=?) OR (period=2 AND cycle=?)) "
-                              "ORDER BY period,definitionKey,definitionRevision LIMIT 32");
-        q.bind(1,player); q.bind(2,cycle.day); q.bind(3,cycle.week);
-        while (q.row()) result.tasks.push_back({q.string(0),q.integer(1),q.integer(2),q.integer(3),static_cast<Period>(q.integer(4))});
+        Statement q(impl_->db,"SELECT key,version,target,done,period,startsAt,endsAt FROM commission_runs "
+                              "WHERE world=? AND player=? AND startsAt<=? AND endsAt>? ORDER BY period,key LIMIT 32");
+        q.bind(1,world); q.bind(2,player); q.bind(3,now); q.bind(4,now);
+        while (q.row()) result.tasks.push_back({q.string(0),q.integer(1),q.integer(2),q.integer(3),
+            static_cast<Period>(q.integer(4)),q.integer(5),q.integer(6)});
         return result;
     } catch (const std::runtime_error&) { return {Status::StorageError,{}}; }
 }
@@ -231,11 +231,8 @@ Status Life::applyVerifiedBatch(std::string_view key, std::span<const VerifiedPr
     for (const auto& d:progress) {
         const auto span=static_cast<int>(d.period);
         if (!hexKey(d.player) || d.xpGained<0 || span<1 || span>3) return Status::Invalid;
-        if (d.definitionKey.empty()) {
-            if (d.xpGained<=0 || d.units || d.target || d.definitionRevision || d.cycle) return Status::Invalid;
-        } else if (!definition(d.definitionKey) || d.definitionRevision<=0 || d.units<=0 ||
-                   d.target<=0 || d.units>d.target || d.cycle<0 ||
-                   (d.period==Period::Weekly && d.cycle%7!=4)) return Status::Invalid;
+        if (!d.definitionKey.empty() || d.xpGained<=0 || d.units || d.target ||
+            d.definitionRevision || d.cycle) return Status::Invalid;
         for (const auto& field:{d.player,d.definitionKey,std::to_string(span),std::to_string(d.cycle),
              std::to_string(d.definitionRevision),std::to_string(d.target),std::to_string(d.units),
              std::to_string(d.xpGained)}) { payload+=field; payload+='|'; }
@@ -256,17 +253,66 @@ Status Life::applyVerifiedBatch(std::string_view key, std::span<const VerifiedPr
                 xp.bind(1,d.xpGained); xp.bind(2,d.player); xp.bind(3,maxCounter-d.xpGained); xp.done();
                 if (sqlite3_changes(db)!=1) return Status::Conflict;
             }
-            if (d.definitionKey.empty()) continue;
-            Statement q(db,"INSERT INTO taskProgress(player,period,cycle,definitionKey,definitionRevision,target,done) VALUES(?,?,?,?,?,?,?) "
-                           "ON CONFLICT(player,period,cycle,definitionKey,definitionRevision) DO UPDATE SET "
-                           "done=CASE WHEN excluded.done>=taskProgress.target-taskProgress.done THEN taskProgress.target "
-                           "ELSE taskProgress.done+excluded.done END WHERE taskProgress.target=excluded.target");
-            q.bind(1,d.player); q.bind(2,static_cast<I>(d.period)); q.bind(3,d.cycle); q.bind(4,d.definitionKey);
-            q.bind(5,d.definitionRevision); q.bind(6,d.target); q.bind(7,d.units); q.done();
-            if (sqlite3_changes(db)!=1) return Status::Conflict;
         }
         Statement id(db,"INSERT INTO progressBatches(batchKey,payload) VALUES(?,?)");
         id.bind(1,key); id.bind(2,payload); id.done(); tx.commit();
+        return Status::Ok;
+    } catch (const std::runtime_error&) { return Status::StorageError; }
+}
+bool validCommissionPin(const CommissionPin& def,I observed) {
+    const auto period=static_cast<int>(def.period);
+    if (!validTime(observed)||!definition(def.key)||def.key.size()<=11||
+        !std::string_view(def.key).starts_with("commission-")||def.version<=0||def.target<=0||
+        def.target>1000000||period<1||period>3||!validTime(def.startsAt)||!validTime(def.endsAt)||
+        observed<def.startsAt||observed>=def.endsAt) return false;
+    constexpr I hour=3600000;
+    return def.period==Period::Event || (def.startsAt%msPerDay==20*hour &&
+        def.endsAt-def.startsAt==(def.period==Period::Daily?msPerDay:7*msPerDay) &&
+        (def.period!=Period::Weekly || (def.startsAt/msPerDay)%7==3));
+}
+Status Life::applyCommissionKills(std::span<const VerifiedCommissionKill> facts) {
+    if (facts.empty() || facts.size()>256) return Status::Invalid;
+    for (const auto& fact:facts) {
+        if (fact.factKey.size()!=48||!hexKey(std::string_view(fact.factKey).substr(0,32))||
+            std::string_view(fact.factKey).substr(32).find_first_not_of("0123456789abcdef")!=std::string_view::npos||
+            std::string_view(fact.factKey).substr(32)=="0000000000000000"||
+            !hexKey(fact.player)||!validTime(fact.observedAt)||
+            fact.definitions.empty()||fact.definitions.size()>26) return Status::Invalid;
+        for (const auto& def:fact.definitions) {
+            if (!validCommissionPin(def,fact.observedAt)) return Status::Invalid;
+        }
+    }
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto db=impl_->db;
+        Transaction tx(db);
+        for (const auto& fact:facts) {
+            ensurePlayer(db,fact.player);
+            Statement accepted(db,"INSERT INTO commission_facts(factKey,player,observedAt) VALUES(?,?,?) "
+                                  "ON CONFLICT(factKey) DO NOTHING");
+            accepted.bind(1,fact.factKey); accepted.bind(2,fact.player);
+            accepted.bind(3,fact.observedAt); accepted.done();
+            if (!sqlite3_changes(db)) continue; // One victim; retries never add progress.
+            for (std::size_t i=0;i<fact.definitions.size();++i) {
+                const auto& def=fact.definitions[i];
+                // Even a malformed provider page cannot double-credit a definition.
+                if (std::any_of(fact.definitions.begin(),fact.definitions.begin()+i,[&](const auto& earlier){
+                    return earlier.key==def.key;
+                })) continue;
+                Statement q(db,"INSERT INTO commission_runs(world,player,key,period,startsAt,endsAt,version,target,done) "
+                               "VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(world,player,key,period,startsAt) DO UPDATE SET "
+                               "done=min(commission_runs.target,commission_runs.done+1) "
+                               "WHERE commission_runs.target=excluded.target "
+                               "AND commission_runs.endsAt=excluded.endsAt");
+                q.bind(1,std::string_view(fact.factKey).substr(0,32));q.bind(2,fact.player);
+                q.bind(3,def.key); q.bind(4,static_cast<I>(def.period)); q.bind(5,def.startsAt);
+                q.bind(6,def.endsAt); q.bind(7,def.version); q.bind(8,def.target);
+                // First verified event owns the revision. A replacement with new
+                // goal/window never rewrites or advances that pinned run.
+                q.done();
+            }
+        }
+        tx.commit();
         return Status::Ok;
     } catch (const std::runtime_error&) { return Status::StorageError; }
 }
@@ -480,6 +526,23 @@ FriendPage Life::friends(std::string_view player) const {
         if(setting.row())out.hidden=setting.integer(0)!=0;
         return out;
     } catch(const std::runtime_error&) {return {};}
+}
+
+FriendStatus Life::travelInvitationPolicy(std::string_view first,std::string_view second) const {
+    if (!hexKey(first) || !hexKey(second) || first==second) return FriendStatus::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        // One SQLite snapshot, with the paired checks using the blocker/blocked
+        // unique index. Unknown profiles are not treated as an empty block list.
+        Statement q(impl_->db,"SELECT EXISTS(SELECT 1 FROM profiles WHERE player=?) "
+            "AND EXISTS(SELECT 1 FROM profiles WHERE player=?) "
+            "AND NOT EXISTS(SELECT 1 FROM friendBlocks WHERE blocker=? AND blocked=?) "
+            "AND NOT EXISTS(SELECT 1 FROM friendBlocks WHERE blocker=? AND blocked=?)");
+        q.bind(1,first); q.bind(2,second); q.bind(3,first); q.bind(4,second);
+        q.bind(5,second); q.bind(6,first);
+        if (!q.row()) return FriendStatus::StorageError;
+        return q.integer(0)==1 ? FriendStatus::Ok : FriendStatus::Unavailable;
+    } catch (...) { return FriendStatus::StorageError; }
 }
 
 } // namespace eternal::life

@@ -61,6 +61,7 @@ constexpr char downgradeBeforeCustody[] =
     "DROP TABLE native_custody_save_reviews;"
     "DROP TABLE acquisition_custody;"
     "DROP TABLE system_market_orders;"
+    "DROP TABLE system_market_reviews;"
     "DROP TABLE native_custody_reviews;"
     "DROP TABLE native_custody_attempts;"
     "DROP INDEX delivery_native_return;"
@@ -118,6 +119,8 @@ int main() {
                 "SQL and compiled schema v12 differ");
         require(read(sql5.parent_path() / "013_inventory_save_evidence.sql") == detail::schemaV13,
                 "SQL and compiled schema v13 differ");
+        require(read(sql5.parent_path() / "014_market_approvals.sql") == detail::schemaV14,
+                "SQL and compiled schema v14 differ");
     });
 
     test("upgrade a populated v5 database without replaying prior migrations", [&] {

@@ -1,7 +1,13 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Life/native_life_abi.h"
+#include "EternalSDK/Life/world_invite_policy_abi.h"
+#include "EternalSDK/Life/native_commission_abi.h"
+#include "EternalSDK/Content/commissions_abi.h"
 #include "domain/Life.hpp"
 #include <atomic>
+#include <algorithm>
+#include <array>
+#include <limits>
 #include <iterator>
 #include <chrono>
 #include <cstring>
@@ -16,10 +22,12 @@ constexpr uint64_t caps=EC_MODULE_CAP_PLAYER_READ|EC_MODULE_CAP_REPUTATION;
 constexpr uint64_t op(uint32_t code){return UINT64_C(1)<<(code-1);}
 const EmDependency dependencies[]{
     {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0},
+    {sizeof(EmDependency),EM_STRUCT_VERSION,view("content"),{0,1,0,0},0,EM_DEPENDENCY_OPTIONAL,0},
 };
 const EmModuleDescriptor descriptor{
     sizeof(EmModuleDescriptor),EM_STRUCT_VERSION,view("life"),view("EternalLife"),{0,1,0,0},
-    EM_ABI_MAJOR,EM_ABI_MINOR,EM_HOST_LOGGING|EM_HOST_SERVICES,0,0,dependencies,1,0,{0,0},
+    EM_ABI_MAJOR,EM_ABI_MINOR,EM_HOST_LOGGING|EM_HOST_SERVICES,0,0,dependencies,
+    static_cast<std::uint32_t>(std::size(dependencies)),0,{0,0},
 };
 EmHostContext host{};
 Phase2Client client;
@@ -27,6 +35,8 @@ std::unique_ptr<Life> life;
 bool loaded{}, enabled{};
 thread_local const unsigned char thisThread{};
 std::atomic<const void*> nativeOwner{};
+EcId128 commissionWorld{};
+std::vector<VerifiedCommissionKill> pendingDefeats; // Only the bound Host thread touches this.
 
 std::string playerKey(EcPlayerId id) {
     constexpr char hex[]="0123456789abcdef";
@@ -68,6 +78,21 @@ EcStatus EC_CALL onAuthenticatedJoin(const ElNativeJoin* input) noexcept {
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
 const ElNativeApi native{sizeof(ElNativeApi),EL_NATIVE_VERSION,EL_NATIVE_MAJOR,EL_NATIVE_MINOR,onAuthenticatedJoin};
+EcStatus EC_CALL allowWorldInvitation(const ElWorldInvitePair* pair) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    if (!pair || pair->struct_size!=sizeof(*pair) ||
+        pair->struct_version!=EL_WORLD_INVITE_POLICY_STRUCT_VERSION) return EC_INVALID_ARGUMENT;
+    try {
+        const auto result=life->travelInvitationPolicy(playerKey(pair->first),playerKey(pair->second));
+        // Deliberately no difference between pair rejection and other
+        // unavailability when reporting to the inter-module consumer.
+        return result==FriendStatus::Ok ? EC_OK : EC_DENIED;
+    } catch (...) { return EC_DENIED; }
+}
+const ElWorldInvitePolicy worldInvitePolicy{sizeof(worldInvitePolicy),EL_WORLD_INVITE_POLICY_STRUCT_VERSION,
+    EL_WORLD_INVITE_POLICY_MAJOR,EL_WORLD_INVITE_POLICY_MINOR,allowWorldInvitation};
 EcStatus authorizeSelf(const EcPhase2Invocation& invocation,uint32_t operation,EcPhase2InvocationGrant& grant) {
     EcPhase2InvocationAuthorization request{};
     request.invocation=invocation.invocation; request.target=invocation.subject; request.operation=operation;
@@ -76,6 +101,110 @@ EcStatus authorizeSelf(const EcPhase2Invocation& invocation,uint32_t operation,E
     if (status!=EC_OK) return status;
     return (grant.subject.low==invocation.subject.low && grant.subject.high==invocation.subject.high)?EC_OK:EC_DENIED;
 }
+const EternalCommissionsApi* publishedCommissions() {
+    const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,view(ETERNAL_COMMISSIONS_SERVICE_ID),
+        ETERNAL_COMMISSIONS_API_MAJOR,ETERNAL_COMMISSIONS_API_MINOR,0,0};
+    EmServiceReference result{sizeof(EmServiceReference),EM_STRUCT_VERSION};
+    if (host.query_service(host.instance,&request,&result)!=EM_OK || !result.table ||
+        result.table_size<sizeof(EternalCommissionsApi) || result.api_major!=ETERNAL_COMMISSIONS_API_MAJOR)
+        return nullptr;
+    const auto* api=static_cast<const EternalCommissionsApi*>(result.table);
+    if (api->struct_size<sizeof(*api)||api->struct_size>result.table_size||
+        api->struct_version!=EM_STRUCT_VERSION||api->api_major!=ETERNAL_COMMISSIONS_API_MAJOR||
+        !api->read_active||!api->list_active||!api->read_released) return nullptr;
+    return api;
+}
+template<std::size_t N>
+std::string_view bounded(const char (&text)[N]) {
+    const auto end=std::find(text,text+N,'\0');
+    return end==text+N?std::string_view{}:std::string_view(text,static_cast<std::size_t>(end-text));
+}
+EcStatus persistDefeats() {
+    if (pendingDefeats.empty()) return EC_OK;
+    if (!life) return EC_NOT_READY;
+    const auto result=ec(life->applyCommissionKills(pendingDefeats));
+    if (result==EC_OK) pendingDefeats.clear();
+    return result;
+}
+EcStatus EC_CALL flushDefeats() noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    try {return persistDefeats();} catch (...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL bindCommissionWorld(EcId128 world) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    if (!world.low&&!world.high) return EC_INVALID_ARGUMENT;
+    if ((commissionWorld.low||commissionWorld.high) &&
+        (commissionWorld.low!=world.low||commissionWorld.high!=world.high)) return EC_DENIED;
+    commissionWorld=world;
+    return EC_OK;
+}
+EcStatus EC_CALL observeDefeat(const ElVerifiedHostileDefeat* input) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    if (!input || input->struct_size!=sizeof(*input) ||
+        input->struct_version!=EL_COMMISSIONS_NATIVE_VERSION ||
+        (!input->world_instance.low&&!input->world_instance.high) || !input->victim_id ||
+        (!input->player_id.low&&!input->player_id.high))
+        return EC_INVALID_ARGUMENT;
+    if (commissionWorld.low!=input->world_instance.low||commissionWorld.high!=input->world_instance.high)
+        return EC_DENIED;
+    try {
+        const auto now=wall();
+        if (input->observed_at_unix_ms<=0 || input->observed_at_unix_ms>now ||
+            now-input->observed_at_unix_ms>10000) return EC_EXPIRED;
+        const auto key=playerKey(input->world_instance)+playerKey({input->victim_id,0}).substr(16);
+        if (std::any_of(pendingDefeats.begin(),pendingDefeats.end(),[&](const auto& row){
+            return row.factKey==key;
+        })) return EC_OK;
+        const auto* definitions=publishedCommissions();
+        if (!definitions) return EC_NOT_READY;
+        VerifiedCommissionKill fact{key,playerKey(input->player_id),input->observed_at_unix_ms,{}};
+        constexpr auto maxValue=static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        for (std::uint32_t period=ETERNAL_COMMISSION_DAILY;period<=ETERNAL_COMMISSION_EVENT;++period) {
+            std::array<EwCommissionDefinition,ETERNAL_CONTENT_MAX_PAGE> rows{};
+            const auto maximum=period==ETERNAL_COMMISSION_EVENT?ETERNAL_CONTENT_MAX_PAGE:3u;
+            std::uint32_t count{};
+            if (definitions->list_active(period,{},rows.data(),maximum,&count)!=EM_OK ||
+                count>maximum) return EC_STORAGE_FAILURE;
+            if (count==maximum) {
+                const auto last=bounded(rows[count-1].content.key);
+                if (last.empty()) return EC_STORAGE_FAILURE;
+                EwCommissionDefinition overflow{};
+                std::uint32_t extra{};
+                if (definitions->list_active(period,view(last),&overflow,1,&extra)!=EM_OK)
+                    return EC_STORAGE_FAILURE;
+                if (extra) return EC_LIMIT_EXCEEDED;
+            }
+            for (std::uint32_t i=0;i<count;++i) {
+                const auto& item=rows[i];
+                if (item.event_kind!=ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED) continue;
+                if (item.period!=period || item.content.version>maxValue || item.goal>maxValue ||
+                    item.starts_at_unix_ms>maxValue || item.ends_at_unix_ms>maxValue) return EC_ABI_MISMATCH;
+                CommissionPin pin{std::string(bounded(item.content.key)),
+                    static_cast<std::int64_t>(item.content.version),static_cast<std::int64_t>(item.goal),
+                    static_cast<std::int64_t>(item.starts_at_unix_ms),static_cast<std::int64_t>(item.ends_at_unix_ms),
+                    static_cast<Period>(item.period)};
+                if (validCommissionPin(pin,fact.observedAt)&&item.content.published_at_unix_ms<=
+                    static_cast<std::uint64_t>(fact.observedAt)) fact.definitions.push_back(std::move(pin));
+            }
+        }
+        if (fact.definitions.empty()) return EC_OK;
+        if (pendingDefeats.size()>=256) {
+            const auto persisted=persistDefeats();
+            if (persisted!=EC_OK) return persisted;
+        }
+        pendingDefeats.push_back(std::move(fact));
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+const ElCommissionIngress progressIngress{sizeof(ElCommissionIngress),EL_COMMISSIONS_NATIVE_VERSION,
+    EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,bindCommissionWorld,observeDefeat,flushDefeats};
+
 std::string_view checkinLabel(CheckinState state) {
     if (state==CheckinState::Unrequested) return "今日签到尚未领取";
     if (state==CheckinState::Settled) return "今日已签到";
@@ -206,18 +335,31 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             if (status==EC_CONFLICT) return replyText(output,"该日已经登记或完成签到，不可重复补签。",status);
             return replyText(output,status==EC_OK?"该日尚未签到；补签结算尚未开放，未扣除 150 两。":"补签资格暂不可用",status);
         } else if constexpr(action==Action::Progress) {
-            const auto result=life->currentTasks(player,now);
+            const auto* published=publishedCommissions();
+            if (!published) return replyText(output,"悬赏内容尚未启用。",EC_NOT_READY);
+            if (!commissionWorld.low&&!commissionWorld.high)
+                return replyText(output,"当前存档未开启悬赏来源验证。",EC_NOT_READY);
+            const auto result=life->currentTasks(playerKey(commissionWorld),player,now);
             status=ec(result.status);
             if (status!=EC_OK) return replyText(output,"江湖悬赏进度暂不可用",status);
-            if (result.tasks.empty()) return replyText(output,"当前周期尚无经核验的悬赏进度。");
-            unsigned daily{}, dailyDone{}, weekly{}, weeklyDone{};
+            std::string text;
             for (const auto& task:result.tasks) {
-                if (task.period==Period::Daily) { ++daily; if(task.done==task.target)++dailyDone; }
-                if (task.period==Period::Weekly) { ++weekly; if(task.done==task.target)++weeklyDone; }
+                EwCommissionDefinition active{}, pinned{};
+                const auto key=view(task.definitionKey);
+                if (published->read_active(key,&active)!=EM_OK ||
+                    active.event_kind!=ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED ||
+                    active.starts_at_unix_ms!=static_cast<std::uint64_t>(task.startsAt) ||
+                    active.ends_at_unix_ms!=static_cast<std::uint64_t>(task.endsAt) ||
+                    active.goal!=static_cast<std::uint64_t>(task.target) ||
+                    published->read_released(key,static_cast<std::uint64_t>(task.revision),&pinned)!=EM_OK)
+                    continue;
+                if (!text.empty()) text+=" ｜ ";
+                text+=bounded(pinned.content.title);
+                text+=" v"+std::to_string(task.revision)+" "+std::to_string(task.done)+"/"+
+                       std::to_string(task.target);
             }
-            return replyText(output,"江湖悬赏 · 已记录进度的任务：日常 "+std::to_string(dailyDone)+"/"+
-                std::to_string(daily)+" 项完成 ｜ 周常 "+std::to_string(weeklyDone)+"/"+
-                std::to_string(weekly)+" 项完成。奖励未接入。");
+            if (text.empty()) return replyText(output,"当前周期尚无经核验的悬赏进度。");
+            return replyText(output,"江湖悬赏 · "+text+" ｜ 不发放奖励。");
         } else if constexpr(action==Action::Titles) {
             status=authorizeSelf(*input,EC_P2_OP_ASSET_READ,self);
             EcPhase2AssetSnapshot reputation{};
@@ -303,9 +445,21 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             }
             ++registered;
         }
+        const EmServiceOffer progressOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_COMMISSIONS_NATIVE_SERVICE),EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,
+            0,&progressIngress,sizeof(progressIngress),0};
+        if (const auto status=host.publish_service(host.instance,&progressOffer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
         const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_NATIVE_SERVICE_ID),
             EL_NATIVE_MAJOR,EL_NATIVE_MINOR,0,&native,sizeof(native),0};
         if (const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer invitePolicy{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_WORLD_INVITE_POLICY_SERVICE),EL_WORLD_INVITE_POLICY_MAJOR,EL_WORLD_INVITE_POLICY_MINOR,0,
+            &worldInvitePolicy,sizeof(worldInvitePolicy),0};
+        if (const auto status=host.publish_service(host.instance,&invitePolicy);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
         enabled=true;
@@ -319,6 +473,13 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
     if (enabled) removeRoutes(std::size(routes));
     nativeOwner.store(nullptr,std::memory_order_release);
+    if (enabled && life) {
+        try {
+            if (persistDefeats()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life defeat batch not saved"));
+        } catch (...) { host.log(host.instance,EM_LOG_WARNING,view("Life defeat batch not saved")); }
+    }
+    pendingDefeats.clear();
+    commissionWorld={};
     enabled=false; life.reset(); client.reset(); return EM_OK;
 }
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Unload() noexcept {

@@ -4,8 +4,12 @@
 
 #define EW_NATIVE_SERVICE "world.native.policy"
 #define EW_NATIVE_MAJOR UINT32_C(1)
-#define EW_NATIVE_MINOR UINT32_C(0)
+#define EW_NATIVE_MINOR UINT32_C(1)
 #define EW_NATIVE_STRUCT_VERSION UINT32_C(1)
+/* Shared geometry: a first plot is [x-width/2,x+width/2) × [z-width/2,z+width/2).
+ * The coordinate guard is not evidence of an administrator-configured border. */
+#define EW_FIRST_LAND_WIDTH INT32_C(32)
+#define EW_COORDINATE_LIMIT INT32_C(30000000)
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,7 +30,7 @@ enum {
     EW_OBS_SHARE_HOME = 5
 };
 enum {
-    EW_CHECKED_AREA = 1,   /* Full 32x32 footprint inside border, no restricted zone */
+    EW_CHECKED_AREA = 1,   /* Entire 32x32 verified inside legal, nonreserved area */
     EW_SAFE_GROUND = 2,    /* Host verified loaded safe footing and headroom */
     EW_SHARE_CONFIRMED = 4 /* Current authenticated owner confirmed exact revision in UI */
 };
@@ -62,16 +66,20 @@ enum {
     EW_TRAVEL_INVITE = 1, EW_TRAVEL_ACCEPT, EW_TRAVEL_DECLINE, EW_TRAVEL_MOVED,
     EW_TRAVEL_DISCONNECT, EW_TRAVEL_READY
 };
+/* Legacy 1.0 bit accepted for wire compatibility; never considered proof.
+ * New callers pass zero. World checks Life directly in v1.1. */
 #define EW_VERIFIED_SOCIAL_ALLOWED UINT32_C(1)
 typedef struct EwTravelAction {
     uint32_t struct_size, struct_version, action, flags;
-    EcPlayerId actor, peer; /* Sender -> recipient on invite; reversed on reply */
+    EcPlayerId actor, peer; /* Sender -> recipient on invite/ready; reversed on reply */
     uint64_t actor_session, peer_session;
     EcRequestId invitation;
 } EwTravelAction;
 /* A READY success consumes the warmup only. This is NOT a payment receipt, a
  * safe-landing check, or permission to move the player. Invoke MOVED on any
- * coordinate change. Recheck block lists on invite, accept, and ready. */
+ * coordinate change. World v1.1 checks Life on invite/accept/ready.
+ * Host provides the authenticated live IDs and session generations and must
+ * call READY on the game thread immediately before the eventual action. */
 typedef EcStatus (EC_CALL *EwObserveFn)(const EwObservation*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwCheckFn)(const EwPolicyQuery*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwTravelFn)(const EwTravelAction*) EC_NOEXCEPT;

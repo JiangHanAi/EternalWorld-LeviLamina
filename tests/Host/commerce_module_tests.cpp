@@ -178,6 +178,13 @@ void marketQuoteTests(const std::filesystem::path &core, const std::filesystem::
     require(transferPreview.find("手续费 500") != std::string::npos &&
             transferPreview.find("到账 109500") != std::string::npos,
             "Transfer preview did not include the verified fee and net");
+    // Synthetic approval fixture, never an attestation about the real world recipes.
+    const auto audit=run.command(run.owner,"invoke commerce market audit");
+    constexpr std::string_view marker="SHA-256：";
+    const auto start=audit.find(marker);
+    require(start!=std::string::npos&&audit.size()>=start+marker.size()+64,"Missing candidate fingerprint");
+    const auto digest=audit.substr(start+marker.size(),64);
+    run.command(run.owner,"invoke commerce market approve "+digest+" fixture.recipes-1");
     const auto catalog = run.command(run.recipient, "invoke commerce market");
     require(catalog.find("minecraft:bread 120") != std::string::npos &&
             catalog.find("minecraft:iron_ingot") == std::string::npos,

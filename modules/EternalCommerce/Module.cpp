@@ -2,6 +2,7 @@
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "domain/Commerce.hpp"
 #include "domain/SystemMarket.hpp"
+#include "domain/Sha256.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <sstream>
 
 namespace {
 using namespace eternal::sdk;
@@ -31,6 +33,7 @@ EmHostContext host{};
 Phase2Client client;
 std::unique_ptr<eternal::commerce::Commerce> commerce;
 eternal::commerce::SystemMarket systemMarket;
+std::string marketCandidateDigest;
 EcConsumerHandle deliveryConsumer{};
 uint64_t deliverySerial{};
 bool loaded{}, enabled{};
@@ -713,15 +716,54 @@ EcStatus EM_CALL onConsignmentShelf(void *, const EcPhase2Invocation *invocation
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
 
+EcStatus marketReviewCommand(const EcPhase2Invocation &invocation,EcUtf8Buffer *reply,std::string_view args) {
+    const auto owner=requireOwner(invocation);
+    if(owner!=EC_OK)return owner;
+    if(args=="audit") {
+        const auto active=commerce->systemMarketApproval();
+        if(active.status!=Status::Ok&&active.status!=Status::NotFound)return domainStatus(active.status);
+        auto summary=marketCandidateDigest.empty()?std::string("暂无有效售价候选快照。"):
+            "售价候选 SHA-256："+marketCandidateDigest;
+        if(active.status==Status::Ok) {
+            summary+=" ｜ 最近决定 #"+std::to_string(active.revision)+" "+
+                (active.approved?"已批准 ":"已撤回 ")+active.digest;
+            if(active.approved && active.digest==marketCandidateDigest)summary+=" ｜ 当前候选可报价";
+            else summary+=" ｜ 当前候选未开放";
+        } else summary+=" ｜ 尚未批准";
+        return replyText(reply,summary,EC_OK);
+    }
+    const bool approving=args.starts_with("approve ");
+    auto details=args.substr(approving?8:7);
+    const auto split=details.find(' ');
+    if(split==details.npos || split!=64 || split+1==details.size())
+        return replyText(reply,"用法：market approve|revoke <快照 SHA-256> <配方审计记录编号>",
+                         EC_INVALID_ARGUMENT);
+    const auto candidate=details.substr(0,split);
+    if(approving&&(marketCandidateDigest.empty()||candidate!=marketCandidateDigest))
+        return replyText(reply,"批准目标与当前加载的售价候选不符",EC_CONFLICT);
+    const auto status=commerce->reviewSystemMarket(candidate,approving,hex128(invocation.subject),
+        hex128(invocation.request_id),details.substr(split+1),wall());
+    if(status!=Status::Ok)return replyText(reply,"未记录该集市审批决定",domainStatus(status));
+    return replyText(reply,approving?"集市审批已记录":"集市撤回已记录",EC_OK);
+}
+
 EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
                                EcUtf8Buffer *reply) noexcept {
     try {
         if (!invocation || !reply || !commerce) return EC_NOT_READY;
+        const auto length=invocation->arguments.length;
+        if(length&&!invocation->arguments.data)return EC_INVALID_ARGUMENT;
+        const auto args=length?std::string_view(invocation->arguments.data,length):std::string_view{};
+        if(args=="audit" || args.starts_with("approve ") || args.starts_with("revoke "))
+            return marketReviewCommand(*invocation,reply,args);
         EcPhase2AssetSnapshot snapshot{};
-        const auto access = readBalance(*invocation, snapshot);
-        if (access != EC_OK) return access;
-        const auto length = invocation->arguments.length;
-        if (!length) {
+        const auto access=readBalance(*invocation,snapshot);
+        if(access!=EC_OK)return access;
+        const auto active=commerce->systemMarketApproval();
+        if(active.status!=Status::Ok&&active.status!=Status::NotFound)return domainStatus(active.status);
+        if(marketCandidateDigest.empty()||!active.approved||active.digest!=marketCandidateDigest)
+            return replyText(reply,"江湖集市暂无已审核售价",args.empty()?EC_OK:EC_NOT_FOUND);
+        if(args.empty()) {
             #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
             std::string out = "江湖集市（隔离验证）";
 #else
@@ -737,8 +779,6 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
             if (out.size() == startSize) out += "：暂无已审核的售价";
             return replyText(reply, out, EC_OK);
         }
-        if (!invocation->arguments.data) return EC_INVALID_ARGUMENT;
-        const std::string_view args(invocation->arguments.data, length);
         std::int64_t quantity{};
         const auto split = args.find(' ');
         if (split == args.npos || !parsePositive(args.substr(split+1),quantity) || quantity > 64)
@@ -749,7 +789,7 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
             +"，报价 "+std::to_string(quote.totalMinor)+"（最小货币单位，未扣款）";
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
         const auto order=commerce->quoteSystemOrder(hex128(invocation->subject),quote.item->id,
-            quantity,quote.totalMinor,wall());
+            quantity,quote.totalMinor,wall(),marketCandidateDigest);
         if (!order.order) return replyText(reply,"暂不能创建购买单",domainStatus(order.status));
         message+="。60 秒内确认：/ecore native invoke commerce market-buy "
             +std::to_string(order.order->id)+" "+std::string(quote.item->id)+" "
@@ -791,7 +831,7 @@ EcStatus EM_CALL onMarketBuy(void*, const EcPhase2Invocation* invocation, EcUtf8
         EcStatus debitStatus=EC_DENIED;
         auto stageStatus=Status::Invalid;
         const auto status=commerce->settle(buyer,key,key,payload,wall(),[&](std::int64_t settledAt) {
-            stageStatus=commerce->stageSystemOrder(buyer,id,settledAt);
+            stageStatus=commerce->stageSystemOrder(buyer,id,settledAt,marketCandidateDigest);
             if (stageStatus!=Status::Ok) return Payment::Rejected;
             EcPhase2MarketDebitResult debit{};
             debitStatus=client.marketDebit(invocation->invocation,debit);
@@ -809,7 +849,11 @@ EcStatus EM_CALL onMarketBuy(void*, const EcPhase2Invocation* invocation, EcUtf8
         }
         if (status==Status::Busy) return replyText(reply,"扣款结果待核验，请用原报价单重试",EC_PENDING);
         if (stageStatus==Status::Expired) return replyText(reply,"报价已过期，请重新报价",EC_EXPIRED);
-        return replyText(reply,"购买未完成",debitStatus==EC_OK ? domainStatus(status) : debitStatus);
+        if (stageStatus==Status::Conflict || stageStatus==Status::NotFound)
+            return replyText(reply,"原审批已失效，请重新查询报价",EC_CONFLICT);
+        if (status==Status::StorageError) return replyText(reply,"购买记录无法写入",EC_STORAGE_FAILURE);
+        return replyText(reply,"购买未完成",stageStatus!=Status::Ok ? domainStatus(stageStatus) :
+            debitStatus==EC_OK ? domainStatus(status) : debitStatus);
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
 #endif
@@ -907,7 +951,7 @@ constexpr RouteSpec routes[]{
     {"parcels",op(EC_P2_OP_ASSET_READ),onParcels},
     {"buy",op(EC_P2_OP_TRANSFER),onBuy},
     {"balance",op(EC_P2_OP_ASSET_READ),onBalance},
-    {"market",op(EC_P2_OP_ASSET_READ),onSystemMarket},
+    {"market",op(EC_P2_OP_ASSET_READ)|op(EC_P2_OP_ROLE_READ),onSystemMarket},
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
     {"market-buy",op(EC_P2_OP_ASSET_READ),onMarketBuy},
 #endif
@@ -958,17 +1002,31 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         auto directory = std::filesystem::u8path(
             std::string(host.data_directory.data, host.data_directory.length));
         std::filesystem::create_directories(directory);
-        systemMarket = {};
-        const auto marketPath = directory / "market-prices.txt";
+        systemMarket={};
+        marketCandidateDigest.clear();
+        const auto marketPath=directory/"market-prices.txt";
         std::error_code marketError;
-        if (std::filesystem::exists(marketPath, marketError) && !marketError) {
-            const auto regular = std::filesystem::is_regular_file(marketPath, marketError);
-            const auto size = regular && !marketError
-                ? std::filesystem::file_size(marketPath, marketError) : 0;
+        if(std::filesystem::exists(marketPath,marketError)&&!marketError) {
+            constexpr std::size_t limit=16384;
+            const auto regular=std::filesystem::is_regular_file(marketPath,marketError);
             std::ifstream marketFile;
-            if (regular && !marketError && size <= 16384) marketFile.open(marketPath, std::ios::binary);
-            if (!marketFile || !systemMarket.load(marketFile))
-                host.log(host.instance, EM_LOG_WARNING, view("Market price snapshot rejected; no offers"));
+            if(regular&&!marketError)marketFile.open(marketPath,std::ios::binary);
+            if(marketFile) {
+                // Bounded and immutable bytes: hash precisely the snapshot we parsed.
+                std::array<char,limit+1> raw{};
+                marketFile.read(raw.data(),static_cast<std::streamsize>(raw.size()));
+                if(marketFile.eof()&&!marketFile.bad()&&marketFile.gcount()<=static_cast<std::streamsize>(limit)) {
+                    const std::string body(raw.data(),static_cast<std::size_t>(marketFile.gcount()));
+                    std::istringstream parsed(body);
+                    if(systemMarket.load(parsed)&&
+                       std::any_of(eternal::commerce::marketItems.begin(),eternal::commerce::marketItems.end(),
+                           [](const auto& item){return bool(systemMarket.quote(item.id,1));})) {
+                        marketCandidateDigest=eternal::commerce::detail::sha256("system-market-recipe-audit-v1\n"+body);
+                    }
+                }
+            }
+            if(marketCandidateDigest.empty())
+                host.log(host.instance,EM_LOG_WARNING,view("Market price snapshot rejected; no offers"));
         }
         auto u8path = (directory / "commerce.sqlite3").u8string();
         commerce = std::make_unique<eternal::commerce::Commerce>(

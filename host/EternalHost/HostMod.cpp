@@ -1,5 +1,6 @@
 #include "HostMod.hpp"
 #include "native/ContentHandbook.hpp"
+#include "native/PresentationPanel.hpp"
 #include "runtime/Config.hpp"
 #include "EternalSDK/abi.h"
 
@@ -130,6 +131,10 @@ bool HostMod::enable() {
             }
             output.success(summary);
         });
+        if (!presentationCommandRegistered_) {
+            presentation::registerCommand(host_, hostCommand);
+            presentationCommandRegistered_ = true;
+        }
         if (!handbookCommandRegistered_) {
             hostCommand.overload().text("handbook").execute([this](CommandOrigin const& origin, CommandOutput& output) {
                 if (origin.getOriginType()!=CommandOriginType::Player) {

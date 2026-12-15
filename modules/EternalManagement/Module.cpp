@@ -139,6 +139,112 @@ EcStatus changed(const Change& result,EcUtf8Buffer* out) {
     return reply(out,response);
 }
 
+// Read-only protocol for the Bedrock case viewer. Core validates UTF-8; these
+// JSON strings only escape presentation data and can never encode actions.
+std::string jsonText(View text) {
+    std::string result;
+    result.reserve(text.size()+2);
+    result+='"';
+    for (unsigned char c:text) {
+        if (c=='"' || c=='\\') { result+='\\'; result+=static_cast<char>(c); }
+        else if (c=='\n') result+="\\n";
+        else if (c<' ') { result+=' '; }
+        else result+=static_cast<char>(c);
+    }
+    result+='"';
+    return result;
+}
+
+struct PanelSection { View id; Inbox inbox; };
+constexpr std::array panelSections{
+    PanelSection{"mine",Inbox::Personal}, PanelSection{"alerts",Inbox::Alerts},
+    PanelSection{"pending",Inbox::Pending}, PanelSection{"decisions",Inbox::Decisions}};
+
+bool panelAllows(Inbox view,const Case& row,View actor) {
+    if (view==Inbox::Personal) return row.player==actor && row.kind=="warning";
+    if (view==Inbox::Pending) return row.state=="pending";
+    if (view==Inbox::Alerts)
+        return row.kind=="warning" && (row.state=="unread" || row.state=="appealed" || row.state=="acknowledged");
+    return row.state=="rejected" || row.state=="approved" || row.state=="withdrawn" ||
+           row.state=="upheld" || row.state=="dismissed";
+}
+
+View kindLabel(View kind) {
+    if (kind=="warning") return "江湖戒律";
+    if (kind=="ban") return "封禁申请";
+    if (kind=="unban") return "解封申请";
+    if (kind=="coin") return "银两调整";
+    if (kind=="reputation") return "声望调整";
+    return "经验调整";
+}
+
+View stateLabel(View state) {
+    if (state=="unread") return "未读";
+    if (state=="acknowledged") return "已签收";
+    if (state=="appealed") return "申诉待复核";
+    if (state=="dismissed") return "已撤销警示";
+    if (state=="upheld") return "已维持警示";
+    if (state=="approved") return "审批通过（未执行）";
+    if (state=="rejected") return "申请驳回";
+    if (state=="withdrawn") return "申请撤回";
+    return "待审批";
+}
+
+std::string panelLabel(const Case& row) {
+    auto value="#"+std::to_string(row.id)+" ";
+    value+=kindLabel(row.kind);
+    value+=" · ";
+    value+=stateLabel(row.state);
+    return value;
+}
+
+EcStatus panel(View args,bool staff,View actor,EcUtf8Buffer* out) {
+    const auto action=word(args);
+    if (action=="home") {
+        if (!args.empty()) throw Fault::Invalid;
+        return reply(out,staff ?
+          R"JSON({"v":1,"view":"home","sections":["mine","alerts","pending","decisions"]})JSON" :
+          R"JSON({"v":1,"view":"home","sections":["mine"]})JSON");
+    }
+    if (action!="list" && action!="detail") throw Fault::Invalid;
+    const auto rawSection=word(args);
+    const auto selected=std::find_if(panelSections.begin(),panelSections.end(),
+        [&](const PanelSection& s){return s.id==rawSection;});
+    if (selected==panelSections.end()) throw Fault::Invalid;
+    const bool personal=selected->inbox==Inbox::Personal;
+    if (!personal && !staff) throw Fault::Forbidden;
+    const auto section=jsonText(selected->id);
+    if (action=="list") {
+        const auto before=args.empty()?std::numeric_limits<Number>::max():number(args);
+        const auto rows=journal->inbox(selected->inbox,actor,before,9);
+        const auto displayed=std::min<size_t>(8,rows.size());
+        const auto next=rows.size()>8?rows[7].id:0;
+        std::string body="{\"v\":1,\"view\":\"list\",\"section\":"+section+
+                         ",\"next\":"+std::to_string(next)+",\"items\":[";
+        for (size_t i=0;i<displayed;++i) {
+            if (i) body+=',';
+            body+="{\"id\":"+std::to_string(rows[i].id)+",\"label\":"+jsonText(panelLabel(rows[i]))+"}";
+        }
+        body+="]}";
+        return reply(out,body);
+    }
+    const auto id=number(args);
+    Case c;
+    try { c=journal->get(id); }
+    catch (Fault error) { if (personal && error==Fault::Missing) throw Fault::Forbidden; throw; }
+    if (!panelAllows(selected->inbox,c,actor)) throw Fault::Forbidden;
+    auto label=panelLabel(c);
+    std::string description="原因："+c.reason;
+    if (!personal) {
+        description+="\n\n目标 player_"+c.player+"\n提交者 player_"+c.requester;
+        if (c.delta) description+="\n申请差值："+std::to_string(c.delta)+(c.kind=="coin"?" 分":" 点");
+        auto history=journal->history(c.id);
+        if (!history.empty()) description+="\n\n处理记录："+history;
+    }
+    return reply(out,"{\"v\":1,\"view\":\"case\",\"section\":"+section+
+        ",\"id\":"+std::to_string(c.id)+",\"label\":"+jsonText(label)+
+        ",\"body\":"+jsonText(description)+"}");
+}
 EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     const auto access=roles(inv,inv.subject);
     const bool owner=(access.role_mask&EC_P2_ROLE_OWNER)!=0;
@@ -151,6 +257,7 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count()};
     };
+    if (verb=="panel") return panel(args,staff,actor,out);
     if (verb=="clock") {
         if (!args.empty()) throw Fault::Invalid;
         std::string menu="我的戒律：mine / ack / appeal";

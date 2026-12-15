@@ -1,0 +1,432 @@
+#include "EncountersValidation.hpp"
+#include "ll/api/event/EventBus.h"
+#include "ll/api/event/entity/MobDieEvent.h"
+#include "ll/api/event/world/ServerLevelTickEvent.h"
+#include "ll/api/memory/Hook.h"
+#include "ll/api/service/Bedrock.h"
+#include "mc/deps/core/file/PathBuffer.h"
+#include "mc/world/actor/ActorHurtResult.h"
+#include "mc/world/actor/HurtParameters.h"
+#include "mc/world/actor/Mob.h"
+#include "mc/world/actor/player/Player.h"
+#include "mc/world/attribute/AttributeInstance.h"
+#include "mc/world/attribute/AttributeInstanceConstRef.h"
+#include "mc/world/attribute/SharedAttributes.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/storage/LevelStorage.h"
+#include <nlohmann/json.hpp>
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+
+namespace eternal::adapter {
+namespace {
+namespace fs=std::filesystem;
+using Clock=std::chrono::steady_clock;
+constexpr auto configFile="encounters-validation.json";
+constexpr auto markerFile=".eternalworld-encounters-validation-id";
+constexpr auto flushInterval=std::chrono::seconds(60);
+constexpr auto workDeadline=std::chrono::seconds(10);
+struct Settings {
+    fs::path storage;
+    std::string marker,definition,entityType;
+    EcId128 round{};
+    ActorUniqueID entity{};
+    int64_t revision{};
+};
+bool same(EcId128 a,EcId128 b){return a.low==b.low&&a.high==b.high;}
+bool zero(EcId128 a){return !a.low&&!a.high;}
+int64_t unixMs(){return std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::system_clock::now().time_since_epoch()).count();}
+std::string readBounded(const fs::path& file) {
+    if(fs::symlink_status(file).type()!=fs::file_type::regular)throw std::runtime_error("Not a regular file");
+    std::ifstream stream(file,std::ios::binary);
+    std::array<char,4097> buffer{};
+    if(!stream)throw std::runtime_error("Cannot read Encounters validation file");
+    stream.read(buffer.data(),static_cast<std::streamsize>(buffer.size()));
+    const auto n=stream.gcount();
+    if(stream.bad()||n>=static_cast<std::streamsize>(buffer.size()))throw std::runtime_error("File too large");
+    return {buffer.data(),static_cast<std::size_t>(n)};
+}
+EcId128 id(std::string_view value) {
+    if(value.size()!=32||value.find_first_not_of("0123456789abcdef")!=value.npos)
+        throw std::runtime_error("Invalid Encounters validation ID");
+    EcId128 out{};
+    const auto high=std::from_chars(value.data(),value.data()+16,out.high,16);
+    const auto low=std::from_chars(value.data()+16,value.data()+32,out.low,16);
+    if(high.ec!=std::errc{}||low.ec!=std::errc{}||zero(out))
+        throw std::runtime_error("Empty Encounters validation ID");
+    return out;
+}
+int64_t integer(std::string_view value){
+    int64_t out{};
+    const auto parsed=std::from_chars(value.data(),value.data()+value.size(),out);
+    if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||!out)
+        throw std::runtime_error("Invalid Encounters validation integer");
+    return out;
+}
+std::optional<Settings> readSettings(const fs::path& config) {
+    std::error_code error;
+    const auto file=config/"config"/configFile;
+    if(fs::symlink_status(file,error).type()==fs::file_type::not_found&&
+        (!error||error==std::errc::no_such_file_or_directory))return {};
+    if(error)throw std::runtime_error("Cannot inspect Encounters validation configuration");
+    constexpr std::array<std::string_view,8> keys{
+        "mode","storage_path","world_instance_id","round_key","actor_unique_id",
+        "template_key","template_revision","entity_type"};
+    bool malformed=false;
+    std::array<bool,keys.size()> seen{};
+    auto onKey=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& key){
+        if(event==nlohmann::json::parse_event_t::key) {
+            const auto& name=key.get_ref<const std::string&>();
+            std::size_t i=0;
+            while(i<keys.size()&&keys[i]!=name)++i;
+            if(depth!=1||i==keys.size()||seen[i])malformed=true;
+            else seen[i]=true;
+        }
+        return true;
+    };
+    const auto j=nlohmann::json::parse(readBounded(file),onKey);
+    if(malformed||!j.is_object()||j.size()!=keys.size()||j.at("mode")!="isolated-test")
+        throw std::runtime_error("Invalid Encounters validation configuration");
+    Settings out;
+    const auto path=j.at("storage_path").get<std::string>();
+    if(path.empty()||path.size()>1024||path.find('\0')!=path.npos)
+        throw std::runtime_error("Invalid Encounters validation path");
+    out.storage=fs::canonical(fs::u8path(path));
+    if(!fs::u8path(path).is_absolute()||!fs::is_directory(out.storage))
+        throw std::runtime_error("Encounters needs an absolute isolated save path");
+    out.marker=j.at("world_instance_id").get<std::string>();
+    const auto worldId=id(out.marker);
+    out.round=id(j.at("round_key").get<std::string>());
+    if(same(out.round,worldId))throw std::runtime_error("Round must not alias the save marker");
+    out.entity.rawID=integer(j.at("actor_unique_id").get<std::string>());
+    out.revision=integer(j.at("template_revision").get<std::string>());
+    out.definition=j.at("template_key").get<std::string>();
+    out.entityType=j.at("entity_type").get<std::string>();
+    const auto allowed=[](std::string_view v,std::string_view punctuation){
+        if(v.empty()||v.size()>64)return false;
+        for(const char c:v)
+            if(!((c>='0'&&c<='9')||(c>='a'&&c<='z')||punctuation.find(c)!=punctuation.npos))return false;
+        return true;
+    };
+    const auto colon=out.entityType.find(':');
+    if(out.revision<=0||!allowed(out.definition,"_-")||!allowed(out.entityType,"_-.:")||
+       colon==0||colon==out.entityType.npos||colon+1==out.entityType.size()||
+       out.entityType.find(':',colon+1)!=out.entityType.npos||out.entityType=="minecraft:player")
+        throw std::runtime_error("Invalid Encounters target template");
+    return out;
+}
+bool matchesMarker(const Settings& config) {
+    auto marker=readBounded(config.storage/markerFile);
+    if(!marker.empty()&&marker.back()=='\n'){
+        marker.pop_back();
+        if(!marker.empty()&&marker.back()=='\r')marker.pop_back();
+    }
+    return marker==config.marker;
+}
+const EeNativeApi* service(eternal::host::Host& host) noexcept {
+    const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        {EE_NATIVE_SERVICE_ID,sizeof(EE_NATIVE_SERVICE_ID)-1,0},EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(EeNativeApi)||
+       ref.api_major!=EE_NATIVE_MAJOR)return nullptr;
+    const auto* api=static_cast<const EeNativeApi*>(ref.table);
+    if(api->struct_size<sizeof(*api)||api->struct_size>ref.table_size||
+       api->struct_version!=EE_NATIVE_VERSION||api->api_major!=EE_NATIVE_MAJOR||
+       !api->spawn||!api->hits||!api->finish||!api->poll)return nullptr;
+    return api;
+}
+std::optional<float> health(Actor& mob) {
+    const auto ref=mob.getAttribute(SharedAttributes::HEALTH());
+    const auto* value=*ref.mPtr;
+    if(!value)return {};
+    const auto hp=*value->mCurrentValue;
+    return std::isfinite(hp)&&hp>=0?std::optional<float>{hp}:std::nullopt;
+}
+EcUtf8View view(std::string_view text){return {text.data(),static_cast<uint32_t>(text.size()),0};}
+
+struct Observation {
+    ActorUniqueID source{};
+    std::optional<EcPlayerId> player;
+    std::optional<float> before;
+    bool deathSeen{},disputed{};
+};
+struct Run final {
+    using ResolveActor=EncountersValidation::ResolveActor;
+    enum class Work { None, Spawn, Hits, Terminal };
+    eternal::host::Host& host;
+    eternal::host::LogSink log;
+    ResolveActor resolve;
+    Settings settings;
+    Level* const level;
+    const std::string storage;
+    const uint64_t runtimeId;
+    float expectedHp;
+    const int64_t startedAt{unixMs()};
+    int64_t lastAt{startedAt};
+    uint64_t ticket{}, eventNo{};
+    Work work{Work::None};
+    Clock::time_point sentAt{},flushedAt{Clock::now()};
+    bool registered{},tainted{};
+    std::atomic_bool closed{};
+    std::array<EeNativeHit,EE_NATIVE_MAX_HITS> hits{};
+    uint32_t hitCount{};
+    std::optional<EeNativeTerminal> terminal;
+    Observation* ongoing{};
+
+    Run(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup,
+        Settings value,Level& current,std::string save,uint64_t identity,float initialHp)
+        :host(h),log(std::move(sink)),resolve(std::move(lookup)),settings(std::move(value)),
+         level(&current),storage(std::move(save)),runtimeId(identity),expectedHp(initialHp){}
+
+    // Stable, bounded namespace for facts of this operator-issued, never-reused
+    // run. Keys are based on the run UUID, not on ephemeral entity pointers.
+    EcId128 key(uint64_t index)const {
+        // Preserve run identity with a distinct counter in the low half.
+        // Operator round UUIDs must reserve their final 16 bits (all zero).
+        return {settings.round.low|index,settings.round.high};
+    }
+    bool scope() const {
+        if(!host.onBoundThread()||closed)return false;
+        const auto live=ll::service::getLevel();
+        return live && &*live==level && live->getLevelStorage().getFullPath().value==storage;
+    }
+    bool stillHasReadableActor(Mob* mob) const {
+        return scope()&&level->fetchEntity(settings.entity,true)==mob &&
+               mob->getRuntimeID().rawID==runtimeId;
+    }
+    bool exact(Actor& mob) const {
+        return scope() && &mob.getLevel()==level && mob.getRuntimeID().rawID==runtimeId&&
+               level->fetchEntity(settings.entity,false)==&mob&&!mob.isPlayer()&&
+               mob.hasCategory(ActorCategory::Monster)&&mob.getTypeName()==settings.entityType;
+    }
+    std::optional<EcPlayerId> attacker(const ActorDamageSource& source) {
+        using Cause=SharedTypes::Legacy::ActorDamageCause;
+        if(*source.mCause!=Cause::EntityAttack||!source.isEntitySource()||source.isChildEntitySource())
+            return {};
+        auto* actor=level->fetchEntity(source.getEntityUniqueID(),false);
+        if(!actor||!actor->isPlayer()||actor->isSimulatedPlayer()||!actor->isInWorld()||
+           &actor->getLevel()!=level)return {};
+        return resolve(static_cast<Player&>(*actor));
+    }
+    int64_t timestamp(){
+        const auto now=unixMs();
+        if(now>lastAt)lastAt=now;
+        return lastAt;
+    }
+    void observeDeath(Mob& mob,const ActorDamageSource& source) {
+        if(!host.onBoundThread()||!registered||terminal||!exact(mob))return;
+        if(!ongoing){abort();return;}
+        if(ongoing->deathSeen)ongoing->disputed=true;
+        ongoing->deathSeen=true;
+        const auto player=attacker(source);
+        if(!player||!ongoing->player||!same(*player,*ongoing->player)||
+           source.getEntityUniqueID()!=ongoing->source)ongoing->disputed=true;
+    }
+    Observation begin(Mob& mob,const ActorDamageSource& source) {
+        return {source.getEntityUniqueID(),attacker(source),health(mob),false,false};
+    }
+    void observed(Mob& mob,const Observation& obs,const ActorHurtResult& applied) {
+        if(terminal)return;
+        const auto after=health(mob);
+        if(!after||!obs.before||obs.disputed||*obs.before!=expectedHp) {abort();return;}
+        expectedHp=*after;
+        const double loss=*obs.before-*after;
+        // Unknown applied damage invalidates the round, rather than shrinking
+        // the denominator and accidentally boosting a verified player's share.
+        if(loss>0&&(!obs.player||!applied)) {abort();return;}
+        if(loss<=0) {
+            if(obs.deathSeen||mob.isDead()||!mob.isAlive())abort();
+            return;
+        }
+        const auto milli=std::floor(loss*1000);
+        if(milli<1||milli>static_cast<double>(INT64_MAX/1000)||eventNo>=0xff00u||hitCount>=hits.size()) {
+            abort();return;
+        }
+        auto& hit=hits[hitCount++];
+        hit={key(++eventNo+2),*obs.player,timestamp(),static_cast<int64_t>(milli),EE_NATIVE_DIRECT,0};
+        if(obs.deathSeen) {
+            if(!mob.isDead()) {abort();return;}
+            terminal=EeNativeTerminal{sizeof(EeNativeTerminal),EE_NATIVE_VERSION,settings.round,key(2),hit.event_key,
+                timestamp(),EE_NATIVE_KILLED,0};
+        } else if(mob.isDead()||!mob.isAlive())abort();
+    }
+    void abort() {
+        tainted=true;
+        if(closed||!registered||work==Work::Terminal)return;
+        terminal=EeNativeTerminal{sizeof(EeNativeTerminal),EE_NATIVE_VERSION,settings.round,key(2),{},
+                                   timestamp(),EE_NATIVE_ABORTED,0};
+        hitCount=0;
+    }
+    bool request(Work type,EcStatus status,uint64_t pending){
+        if(status!=EC_PENDING||!pending)return false;
+        ticket=pending;work=type;sentAt=Clock::now();return true;
+    }
+    bool spawn(const EeNativeApi& api) {
+        const EeNativeSpawn spawn{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,settings.round,key(1),
+            view(settings.definition),view(settings.entityType),settings.revision,startedAt,0};
+        uint64_t pending{};
+        const auto status=api.spawn(&spawn,&pending);
+        return request(Work::Spawn,status,pending);
+    }
+    void tick() {
+        if(closed||!host.onBoundThread())return;
+        const auto* api=service(host);
+        if(!api){closed=true;return;}
+        if(work!=Work::None) {
+            EcStatus result=EC_INTERNAL_ERROR;
+            const auto polled=api->poll(ticket,&result);
+            if(polled==EC_PENDING&&Clock::now()-sentAt<=workDeadline)return;
+            const auto last=std::exchange(work,Work::None);
+            if(polled!=EC_OK||result!=EC_OK) {
+                if(last==Work::Spawn||last==Work::Terminal){closed=true;return;}
+                abort();
+            } else if(last==Work::Spawn) {
+                registered=true;
+                if(tainted)abort();
+            } else if(last==Work::Terminal) {closed=true;return;}
+        }
+        if(!registered)return;
+        // Once terminal evidence exists, do not apply a flush in an unrelated save.
+        if(!scope()){closed=true;return;}
+        if(!terminal) {
+            auto* actor=level->fetchEntity(settings.entity,false);
+            if(!actor||!exact(*actor)||!actor->isAlive()||actor->isDead())abort();
+            else {
+                const auto hp=health(*actor);
+                if(!hp||*hp!=expectedHp)abort(); // An unobserved change cannot shrink the attribution denominator.
+            }
+        }
+        uint64_t pending{};
+        if(hitCount && (terminal||hitCount>=hits.size()/2||Clock::now()-flushedAt>=flushInterval)) {
+            const EeNativeHitBatch batch{sizeof(EeNativeHitBatch),EE_NATIVE_VERSION,settings.round,hits.data(),hitCount,0};
+            const auto status=api->hits(&batch,&pending);
+            if(request(Work::Hits,status,pending)) {hitCount=0;flushedAt=Clock::now();return;}
+            abort();
+        }
+        if(terminal) {
+            // Before forwarding any death proof, verify the current storage
+            // and provisioned marker again (never perform file IO in a hit hook).
+            if(terminal->state==EE_NATIVE_KILLED&&
+               (!fs::equivalent(settings.storage,fs::canonical(fs::u8path(storage)))||
+                !matchesMarker(settings)))abort();
+            const auto status=api->finish(&*terminal,&pending);
+            if(!request(Work::Terminal,status,pending))closed=true;
+        }
+    }
+};
+// LL can stop the mod from a thread other than the server thread. Holding
+// a shared reference prevents freeing the state while a hook unwinds.
+std::atomic<std::shared_ptr<Run>> activeRun{};
+
+LL_TYPE_INSTANCE_HOOK(
+    EncounterObservedMobHurt, ll::memory::HookPriority::Normal, Mob, &Mob::$_hurt,
+    ActorHurtResult, ActorDamageSource const& source, float damage, HurtParameters const& parameters
+) {
+    auto run=activeRun.load(std::memory_order_acquire);
+    if(!run||run->closed||!run->host.onBoundThread()||run->terminal)return origin(source,damage,parameters);
+    std::optional<Observation> observation;
+    try {
+        if(run->exact(*this)) {
+            if(!run->registered)run->tainted=true;
+            else if(run->ongoing)run->ongoing->disputed=true;
+            else observation=run->begin(*this,source);
+        }
+    } catch(...) {run->abort();}
+    if(!observation)return origin(source,damage,parameters);
+    struct Clear {Run& run;~Clear(){run.ongoing=nullptr;}} clear{*run};
+    run->ongoing=&*observation;
+    auto result=origin(source,damage,parameters);
+    try {
+        // Re-resolve even removed entities through Level before dereferencing
+        // after the engine call. A lost entity means unknown, not loot.
+        if(!run->stillHasReadableActor(this))run->abort();
+        else run->observed(*this,*observation,result);
+    } catch(...) {run->abort();}
+    return result;
+}
+} // namespace
+
+struct EncountersValidation::Impl {
+    eternal::host::Host& host;
+    eternal::host::LogSink log;
+    ResolveActor resolve;
+    std::shared_ptr<Run> run;
+    ll::event::ListenerPtr death,tick;
+    bool hooked{};
+    Impl(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup)
+        :host(h),log(std::move(sink)),resolve(std::move(lookup)){}
+    void stop() noexcept {
+        if(run) {
+            run->closed.store(true,std::memory_order_release);
+            auto expected=run;
+            (void)activeRun.compare_exchange_strong(expected,{},std::memory_order_acq_rel);
+        }
+        if(hooked){EncounterObservedMobHurt::unhook();hooked=false;}
+        try {
+            auto& bus=ll::event::EventBus::getInstance();
+            if(death)bus.removeListener<ll::event::MobDieEvent>(death);
+            if(tick)bus.removeListener<ll::event::ServerLevelTickEvent>(tick);
+        } catch(...) {}
+        death.reset();tick.reset();run.reset();
+    }
+};
+EncountersValidation::EncountersValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor resolve)
+    :impl_(std::make_unique<Impl>(host,std::move(log),std::move(resolve))){}
+EncountersValidation::~EncountersValidation(){disable();}
+void EncountersValidation::disable() noexcept {impl_->stop();}
+bool EncountersValidation::enable(const fs::path& root) {
+    disable();
+    auto& self=*impl_;
+    try {
+        auto config=readSettings(root);
+        if(!config||!self.host.onBoundThread())return true;
+        auto live=ll::service::getLevel();
+        if(!live)return true;
+        const auto raw=live->getLevelStorage().getFullPath().value;
+        if(raw.empty()||!fs::equivalent(config->storage,fs::canonical(fs::u8path(raw))))return true;
+        if(!matchesMarker(*config))return true;
+        // Low 16 bits define the per-round namespace for immutable event keys.
+        if(config->round.low&0xffffu)throw std::runtime_error("Round key suffix must be 0000");
+        auto* entity=live->fetchEntity(config->entity,false);
+        const auto* api=service(self.host);
+        if(!api||!entity||!entity->isInWorld()||!entity->isAlive()||entity->isDead()||entity->isPlayer()||
+           &entity->getLevel()!=&*live||!entity->hasCategory(ActorCategory::Monster)||
+           entity->getTypeName()!=config->entityType||!entity->getRuntimeID().rawID)return true;
+        const auto initial=health(*entity);
+        if(!initial||*initial<=0)return true;
+        self.run=std::make_shared<Run>(self.host,self.log,self.resolve,std::move(*config),*live,raw,
+                                       entity->getRuntimeID().rawID,*initial);
+        const std::weak_ptr<Run> weak=self.run;
+        auto& events=ll::event::EventBus::getInstance();
+        self.death=events.emplaceListener<ll::event::MobDieEvent>([weak](auto& event) {
+            if(const auto state=weak.lock();state&&state->host.onBoundThread()) {
+                try {state->observeDeath(event.self(),event.source());}
+                catch(...) {state->abort();}
+            }
+        });
+        self.tick=events.emplaceListener<ll::event::ServerLevelTickEvent>([weak](auto&) {
+            if(const auto state=weak.lock();state&&state->host.onBoundThread()) {
+                try {state->tick();}catch(...) {state->abort();}
+            }
+        });
+        if(!self.death||!self.tick)throw std::runtime_error("Could not attach Encounters validation listeners");
+        if(EncounterObservedMobHurt::hook()!=0)throw std::runtime_error("Could not attach Encounters validation damage hook");
+        self.hooked=true;
+        activeRun.store(self.run,std::memory_order_release);
+        if(!self.run->spawn(*api))throw std::runtime_error("Could not queue the verified encounter registration");
+        self.log(EM_LOG_INFO,"Isolated encounter validation armed for one existing hostile entity");
+    } catch(...) {
+        self.stop();
+        self.log(EM_LOG_WARNING,"Isolated encounter validation was not armed");
+    }
+    return true; // Optional and fail closed; never disrupt unrelated server play.
+}
+} // namespace eternal::adapter

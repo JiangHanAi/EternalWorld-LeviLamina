@@ -14,7 +14,7 @@ namespace eternal::world {
 namespace {
 using Text = std::string_view;
 constexpr Time maxTime = 253402300799999LL;
-constexpr Time blockLimit = 30000000;
+constexpr Time blockLimit = EW_COORDINATE_LIMIT;
 constexpr int cellSize = 32;
 constexpr int maxInvitations = 2048;
 constexpr int maxClaims = 4;
@@ -136,7 +136,8 @@ bool duelEnabled(sqlite3* db,Text player) {
 // Caller already holds the write transaction. Closed-open rectangles never
 // reject merely touching edges. A 32-cell index allows non-grid-aligned plots.
 EcStatus firstLand(sqlite3* db,const EwBlock& p,Text owner,Text event) {
-    constexpr int width=tiers[0].width;
+    constexpr int width=EW_FIRST_LAND_WIDTH;
+    static_assert(width==tiers[0].width);
     const int x=p.x-width/2, z=p.z-width/2;
     if (x < -blockLimit || z < -blockLimit || x+width>blockLimit || z+width>blockLimit)
         return EC_INVALID_ARGUMENT;
@@ -331,7 +332,7 @@ EcStatus World::policy(const EwPolicyQuery& q) {
     return permission>=Builder ? EC_OK : EC_DENIED;
 }
 
-EcStatus World::travel(const EwTravelAction& a,Time now) {
+EcStatus World::travel(const EwTravelAction& a,Time now,SocialCheck mayInvite) {
     if (!nonzero(a.actor) || !a.actor_session || now<0 ||
         now>std::numeric_limits<Time>::max()-60000) return EC_INVALID_ARGUMENT;
     using Invite=State::Invite;
@@ -348,8 +349,9 @@ EcStatus World::travel(const EwTravelAction& a,Time now) {
     }
     if (!nonzero(a.peer) || !a.peer_session || same(a.actor,a.peer) || !nonzero(a.invitation))
         return EC_INVALID_ARGUMENT;
-    if (a.action!=EW_TRAVEL_DECLINE && a.flags!=EW_VERIFIED_SOCIAL_ALLOWED) return EC_DENIED;
+    if (a.flags!=0 && a.flags!=EW_VERIFIED_SOCIAL_ALLOWED) return EC_INVALID_ARGUMENT;
     if (a.action==EW_TRAVEL_INVITE) {
+        if (!mayInvite || !mayInvite(a.actor,a.peer)) return EC_DENIED;
         if (pending.size()>=maxInvitations) return EC_LIMIT_EXCEEDED;
         for (const auto& i:pending) if (same(i.token,a.invitation) ||
             same(i.sender,a.actor) || same(i.recipient,a.peer)) return EC_CONFLICT;
@@ -363,6 +365,10 @@ EcStatus World::travel(const EwTravelAction& a,Time now) {
     if (a.action==EW_TRAVEL_READY) {
         if (!it->accepted || !same(it->sender,a.actor) || it->senderSession!=a.actor_session ||
             !same(it->recipient,a.peer) || it->recipientSession!=a.peer_session) return EC_DENIED;
+        if (!mayInvite || !mayInvite(it->sender,it->recipient)) {
+            pending.erase(it);
+            return EC_DENIED;
+        }
         if (now<it->readyAt) return EC_PENDING;
         pending.erase(it);
         return EC_OK;
@@ -371,6 +377,10 @@ EcStatus World::travel(const EwTravelAction& a,Time now) {
         !same(it->sender,a.peer) || it->senderSession!=a.peer_session) return EC_DENIED;
     if (a.action==EW_TRAVEL_DECLINE) { pending.erase(it); return EC_OK; }
     if (a.action!=EW_TRAVEL_ACCEPT || now>std::numeric_limits<Time>::max()-65000) return EC_INVALID_ARGUMENT;
+    if (!mayInvite || !mayInvite(it->sender,it->recipient)) {
+        pending.erase(it);
+        return EC_DENIED;
+    }
     it->accepted=true;
     it->readyAt=now+5000;
     it->deadline=it->readyAt+60000; // Five seconds still, then bound an abandoned handoff.

@@ -15,7 +15,8 @@ class WorldValidation final {
     std::shared_ptr<State> state_;
 public:
     using ResolveActor = std::function<std::optional<EcPlayerId>(Player&)>;
-    WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor);
+    using IssueRequest = std::function<EcRequestId()>;
+    WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor, IssueRequest);
     ~WorldValidation();
     WorldValidation(const WorldValidation&) = delete;
     WorldValidation& operator=(const WorldValidation&) = delete;

@@ -1,4 +1,5 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
+#include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "domain/World.hpp"
 #include <atomic>
 #include <chrono>
@@ -12,12 +13,13 @@ using namespace eternal::sdk;
 using namespace eternal::world;
 
 constexpr std::uint64_t caps=EC_MODULE_CAP_PLAYER_READ;
-const EmDependency required[]{
-    {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0}
+const EmDependency dependencies[]{
+    {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0},
+    {sizeof(EmDependency),EM_STRUCT_VERSION,view("life"),{0,1,0,0},0,EM_DEPENDENCY_OPTIONAL,0}
 };
 const EmModuleDescriptor descriptor{
     sizeof(EmModuleDescriptor),EM_STRUCT_VERSION,view("world"),view("EternalWorld"),{0,1,0,0},
-    EM_ABI_MAJOR,EM_ABI_MINOR,EM_HOST_SERVICES,0,0,required,1,0,{0,0}
+    EM_ABI_MAJOR,EM_ABI_MINOR,EM_HOST_SERVICES,0,0,dependencies,2,0,{0,0}
 };
 EmHostContext host{};
 Phase2Client core;
@@ -51,8 +53,24 @@ EcStatus EC_CALL observe(const EwObservation* value) noexcept {
 EcStatus EC_CALL checkPolicy(const EwPolicyQuery* value) noexcept {
     return native(value,[](const EwPolicyQuery& q) { return world->policy(q); });
 }
+bool mayInvite(EcPlayerId first,EcPlayerId second) noexcept {
+    // Do not cache either this table or its decision across invites, stages,
+    // module reloads, or between a policy read and another event dispatch.
+    const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        view(EL_WORLD_INVITE_POLICY_SERVICE),EL_WORLD_INVITE_POLICY_MAJOR,EL_WORLD_INVITE_POLICY_MINOR,0,0};
+    EmServiceReference found{sizeof(EmServiceReference),EM_STRUCT_VERSION};
+    if (host.query_service(host.instance,&request,&found)!=EM_OK ||
+        !found.table || found.table_size<sizeof(ElWorldInvitePolicy)) return false;
+    const auto* api=static_cast<const ElWorldInvitePolicy*>(found.table);
+    if (api->struct_size<sizeof(*api) || api->struct_size>found.table_size ||
+        api->struct_version!=EL_WORLD_INVITE_POLICY_STRUCT_VERSION ||
+        api->api_major!=EL_WORLD_INVITE_POLICY_MAJOR || !api->allowed) return false;
+    const ElWorldInvitePair pair{sizeof(pair),EL_WORLD_INVITE_POLICY_STRUCT_VERSION,first,second};
+    return api->allowed(&pair)==EC_OK;
+}
+
 EcStatus EC_CALL travel(const EwTravelAction* value) noexcept {
-    return native(value,[](const EwTravelAction& a) { return world->travel(a,steady()); });
+    return native(value,[](const EwTravelAction& a) { return world->travel(a,steady(),mayInvite); });
 }
 const EwNativeApi service{
     sizeof(EwNativeApi),EW_NATIVE_STRUCT_VERSION,EW_NATIVE_MAJOR,EW_NATIVE_MINOR,observe,checkPolicy,travel

@@ -180,15 +180,25 @@ int main() {
             require(reopened.change(task).version==2,"Commission revision 2");
             auto republish=release(Kind::Activity,key,four,2,1);
             republish.atMs=400;
+            require(reopened.change(republish).status==Status::Conflict &&
+                    reopened.activeCommission(key,500)->definition.goal==12 &&
+                    !reopened.releasedCommission(key,2),
+                    "Active pinned goal changed");
+            task.request=six;
+            task.expected=2;
+            task.commission->goal=12;
+            task.title="更新文字";
+            require(reopened.change(task).version==3,"Copy revision");
+            republish.version=3;
             require(reopened.change(republish).status==Status::Ok &&
-                    reopened.activeCommission(key,500)->definition.goal==30 &&
+                    reopened.activeCommission(key,500)->content.version==3 &&
                     reopened.releasedCommission(key,1)->definition.goal==12,
-                    "Historic definition changed or replacement failed");
-            auto withdraw=release(Kind::Activity,key,five,2,2);
+                    "Copy edit changed the pinned historic definition");
+            auto withdraw=release(Kind::Activity,key,five,3,3);
             withdraw.action=Action::Withdraw;
             withdraw.atMs=410;
             require(reopened.change(withdraw).status==Status::Ok &&
-                    !reopened.activeCommission(key,500) && reopened.releasedCommission(key,2),
+                    !reopened.activeCommission(key,500) && reopened.releasedCommission(key,3),
                     "Withdrawal erased the released identity or left it active");
         });
         test("daily commission cap and future replacement preserve the currently active set",[] {

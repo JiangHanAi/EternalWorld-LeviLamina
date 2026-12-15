@@ -51,20 +51,34 @@ struct TaskProgress {
     std::string definitionKey;
     std::int64_t revision{}, target{}, done{};
     Period period{};
+    std::int64_t startsAt{}, endsAt{};
 };
 struct ProgressPage {
     Status status{Status::StorageError};
     std::vector<TaskProgress> tasks;
 };
 
-// Internal-only contract for a future trusted Host bridge and Content publication.
-// Never construct from /invoke arguments, inventory totals or an untrusted event.
+// Reserved XP-only batch contract for a future trusted Host XP observer.
+// The legacy task fields must remain zero; commissions use actual Content pins.
 struct VerifiedProgress {
     std::string player;
     std::int64_t xpGained{}; // XP actually received from the engine; spending is not a change.
     std::string definitionKey; // Empty for XP-only deltas.
     std::int64_t definitionRevision{}, target{}, units{}, cycle{};
     Period period{Period::Daily};
+};
+struct CommissionPin {
+    std::string key;
+    std::int64_t version{}, target{}, startsAt{}, endsAt{};
+    Period period{};
+};
+bool validCommissionPin(const CommissionPin& pin, std::int64_t observedAt);
+struct VerifiedCommissionKill {
+    std::string factKey, player;
+    std::int64_t observedAt{};
+    // Captured synchronously from the active Content API while sampling the
+    // authenticated Host fact; never provided by an engine command.
+    std::vector<CommissionPin> definitions;
 };
 class Life final {
 public:
@@ -84,11 +98,15 @@ public:
     FriendResult friendsAct(std::string_view player, std::string_view requestKey, FriendAction action,
                             std::string_view operand, unsigned capacity, std::int64_t now);
     FriendPage friends(std::string_view player) const;
-    ProgressPage currentTasks(std::string_view player, std::int64_t now) const;
+    // Read the live symmetric privacy decision without sharing Life data.
+    FriendStatus travelInvitationPolicy(std::string_view first, std::string_view second) const;
+    ProgressPage currentTasks(std::string_view world,std::string_view player,std::int64_t now) const;
     // Worker commits a bounded verified batch, not one write per game action.
     // The same key + bytes replays; a changed payload is a permanent conflict.
     // Neither this method nor a progress threshold issues currency/items/XP.
     Status applyVerifiedBatch(std::string_view key, std::span<const VerifiedProgress> progress);
+    Status applyCommissionKills(std::span<const VerifiedCommissionKill> facts);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

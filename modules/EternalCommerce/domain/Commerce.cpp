@@ -301,7 +301,7 @@ struct Commerce::Impl {
             }
             constexpr std::array migrations{detail::schemaV1, detail::schemaV2, detail::schemaV3,
                                             detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7,
-                                            detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11, detail::schemaV12, detail::schemaV13};
+                                            detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11, detail::schemaV12, detail::schemaV13, detail::schemaV14};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1537,8 +1537,49 @@ Status Commerce::fulfillQuotedAcquisition(std::int64_t id, bool requireNativeCus
     } catch (const SqlError &e) {return sqlStatus(e);}
 }
 
+namespace {
+bool marketDigest(std::string_view digest) {
+    return digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==digest.npos;
+}
+}
+MarketApproval Commerce::systemMarketApproval() const {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,"SELECT reviewId,snapshotHash,decision FROM system_market_reviews "
+                               "ORDER BY reviewId DESC LIMIT 1");
+        if (!q.row())return {};
+        return {Status::Ok,q.integer(0),q.string(1),q.string(2)=="approve"};
+    } catch (const SqlError& e) {return {sqlStatus(e),0,{},false};}
+}
+Status Commerce::reviewSystemMarket(std::string_view digest,bool approve,std::string_view reviewer,
+                                    std::string_view requestId,std::string_view evidenceRef,std::int64_t at) {
+    if(!marketDigest(digest)||!textValid(reviewer,64)||!textValid(requestId,64)||
+       !saveEvidenceValid(evidenceRef)||at<0)return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Transaction tx(impl_->db);
+        const auto decision=approve?"approve":"revoke";
+        Statement prior(impl_->db,"SELECT snapshotHash,decision,evidenceRef FROM system_market_reviews "
+                                 "WHERE reviewer=? AND requestId=?");
+        prior.text(1,reviewer);prior.text(2,requestId);
+        if(prior.row())
+            return prior.string(0)==digest&&prior.string(1)==decision&&prior.string(2)==evidenceRef
+                ?Status::Ok:Status::Conflict;
+        const auto latest=systemMarketApproval();
+        if(latest.status!=Status::Ok&&latest.status!=Status::NotFound)return latest.status;
+        if(!approve&&(latest.status!=Status::Ok||!latest.approved||latest.digest!=digest))return Status::Conflict;
+        Statement insert(impl_->db,"INSERT INTO system_market_reviews(snapshotHash,decision,evidenceRef,"
+                                  "reviewer,requestId,reviewedAtMs) VALUES(?,?,?,?,?,?)");
+        insert.text(1,digest);insert.text(2,decision);insert.text(3,evidenceRef);insert.text(4,reviewer);
+        insert.text(5,requestId);insert.number(6,at);insert.done();
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError& e) {return sqlStatus(e);}
+}
+
 SystemOrderResult Commerce::quoteSystemOrder(std::string_view buyer, std::string_view item,
-                                             std::int64_t quantity, std::int64_t total, std::int64_t at) {
+                                             std::int64_t quantity, std::int64_t total, std::int64_t at,
+                                             std::string_view candidateDigest) {
     std::lock_guard lock(impl_->mutex);
     constexpr int64_t expires=60'000;
     if (!textValid(buyer,64) || quantity<1 || quantity>64 || total<=0 || total>systemMarketOrderLimitMinor || total%quantity ||
@@ -1547,9 +1588,12 @@ SystemOrderResult Commerce::quoteSystemOrder(std::string_view buyer, std::string
         return {Status::Invalid,{}};
     try {
         Transaction tx(impl_->db);
+        const auto approval=systemMarketApproval();
+        if (approval.status!=Status::Ok)return {approval.status,{}};
+        if (!approval.approved||approval.digest!=candidateDigest)return {Status::Conflict,{}};
         Statement q(impl_->db,"SELECT id,item,quantity,totalMinor,expiresAtMs FROM system_market_orders "
-            "WHERE buyer=? AND deliveryId IS NULL AND expiresAtMs>? ORDER BY id LIMIT 5");
-        q.text(1,buyer); q.number(2,at);
+            "WHERE buyer=? AND deliveryId IS NULL AND expiresAtMs>? AND approvalId=? ORDER BY id LIMIT 5");
+        q.text(1,buyer);q.number(2,at);q.number(3,approval.revision);
         int count=0;
         while (q.row()) {
             if (q.string(1)==item && q.integer(2)==quantity && q.integer(3)==total)
@@ -1564,9 +1608,10 @@ SystemOrderResult Commerce::quoteSystemOrder(std::string_view buyer, std::string
             "AND NOT EXISTS(SELECT 1 FROM settlements s WHERE s.actor=q.buyer AND s.resource='market:'||q.id) "
             "ORDER BY q.id LIMIT 100)");
         prune.number(1,at); prune.done();
-        Statement add(impl_->db,"INSERT INTO system_market_orders(buyer,item,quantity,totalMinor,createdAtMs,expiresAtMs) VALUES(?,?,?,?,?,?)");
+        Statement add(impl_->db,"INSERT INTO system_market_orders(buyer,item,quantity,totalMinor,"
+                                  "createdAtMs,expiresAtMs,approvalId) VALUES(?,?,?,?,?,?,?)");
         add.text(1,buyer); add.text(2,item); add.number(3,quantity); add.number(4,total);
-        add.number(5,at); add.number(6,at+expires); add.done();
+        add.number(5,at);add.number(6,at+expires);add.number(7,approval.revision);add.done();
         const auto id=sqlite3_last_insert_rowid(impl_->db);
         tx.commit();
         return {Status::Ok,SystemOrder{id,quantity,total,at+expires,0,std::string(item)}};
@@ -1585,7 +1630,8 @@ SystemOrderResult Commerce::systemOrder(std::string_view buyer, std::int64_t id)
     } catch (const SqlError& e) { return {sqlStatus(e),{}}; }
 }
 
-Status Commerce::stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t at) {
+Status Commerce::stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t at,
+                                 std::string_view candidateDigest) {
     std::lock_guard lock(impl_->mutex);
     if (sqlite3_get_autocommit(impl_->db)) return Status::Invalid;
     try {
@@ -1593,10 +1639,14 @@ Status Commerce::stageSystemOrder(std::string_view buyer, std::int64_t id, std::
         if (!row.order) return row.status;
         if (row.order->deliveryId) return Status::Conflict;
         if (at<0 || at>=row.order->expiresAtMs) return Status::Expired;
+        const auto approval=systemMarketApproval();
+        if (approval.status!=Status::Ok)return approval.status;
+        if (!approval.approved||approval.digest!=candidateDigest)return Status::Conflict;
         Statement add(impl_->db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
             "SELECT buyer,item,'market-v1:'||quantity,'market:'||id,?,? FROM system_market_orders "
-            "WHERE id=? AND buyer=? AND deliveryId IS NULL");
-        add.number(1,at); add.number(2,at); add.number(3,id); add.text(4,buyer); add.done();
+            "WHERE id=? AND buyer=? AND deliveryId IS NULL AND approvalId=?");
+        add.number(1,at);add.number(2,at);add.number(3,id);add.text(4,buyer);
+        add.number(5,approval.revision);add.done();
         if (sqlite3_changes(impl_->db)!=1) return Status::Conflict;
         const auto parcel=sqlite3_last_insert_rowid(impl_->db);
         Statement update(impl_->db,"UPDATE system_market_orders SET deliveryId=? WHERE id=? AND buyer=? AND deliveryId IS NULL");

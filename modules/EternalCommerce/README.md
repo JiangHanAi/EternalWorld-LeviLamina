@@ -1,17 +1,17 @@
 # EternalCommerce
 
-PLANNED / NOT IMPLEMENTED
+默认关闭。资金结算依赖 Core；系统售货扣款和原生背包交割只在隔离验证版开放，尚未完成实际服务器与客户端验收。
 
-此 DLL 只提供模块描述符与安全拒绝加载的骨架。默认关闭，尚未提供玩法、UI、资产或数据库。
+### 江湖集市：配方审核、目录与报价
 
-### 江湖集市：只读目录与报价
+在 Commerce 私有数据目录放入 `market-prices.txt`，重新启用 Commerce 后读取为候选，不会直接发布。文件不随发布包分发，也不写入仓库。行格式为 `itemId unitMinor observedPlayerUnitMinor auditedRecipeCeilingMinor`，字段用空格或制表符分隔；支持 `#` 注释。金额为每件最小货币单位。未知物品、重复行、不合规价格或过大的文件会关闭候选。售价必须高于玩家交易参考价、核验的合成回收上界及已知直接收购上界。
 
-在 Commerce 私有数据目录放入 `market-prices.txt`，重启 Commerce 后读取。本文件不随发布包分发，不写入仓库。行格式为 `itemId unitMinor observedPlayerUnitMinor auditedRecipeCeilingMinor`，字段分隔为空格或制表符，可用 `#` 注释。金额按每件最小货币单位填入。未配置不显示报价；任何未知物品、重复行或不合规价格会关闭整份目录，不影响其他 Commerce 路由。
+1. 服主核验**实际世界**启用的数据包及自定义配方，记录输入成本、配方链产出和回收上界。在候选注释中记入配方集版本或清单摘要；变更配方包前先撤回旧审批。本模块不自动读取或证明世界配方无套利。
+2. 服主运行 `invoke commerce market audit`，核对目前加载的候选指纹。
+3. 以 Core 已认证 Owner 运行 `invoke commerce market approve <SHA-256> <审计记录编号>`。代码绑定实际解析的完整候选字节及审核记录，并持久保存审批身份、请求、时间和决定；玩家不能自行审批或设置价格。
+4. `invoke commerce market revoke <SHA-256> <撤回记录编号>` 立即撤回有效审批。未支付旧报价不再可用；候选文件变化在下次重新启用时也会失效。即使再次批准同一文件，旧批准版本的报价也不转移。既有已付款包裹保留；若旧单扣款状态不明，冻结并核对原 Core 回执，不以新的报价重扣旧单。
 
-- `invoke commerce market`：列出有审核价的食肆、杂货铺、建材铺物资。
-- `invoke commerce market <itemId> <数量>`：查询 1–64 件的金额，不扣款、不生成交付单。
-- 售价必须高于正数的玩家交易参考价、运营者核验的合成回收上界和已知的直接收购上界。运营者应先核验自定义配方；代码不声称自动证明所有配方无套利。
-- 系统售货的扣款、库存和物品交付须等真实 Host 托管链及 BDS 验收，当前没有使用占位物品模拟正式发货。
+普通玩家用 `invoke commerce market` 浏览已批准目录，或用 `invoke commerce market <itemId> <数量>` 查询 1–64 件，查询不扣款。验证版生成与审批版本绑定的 60 秒报价单；买家确认后才向 Core 请求扣款。发货仍走原生验证与持久保存证据复核，不作生产可用承诺。
 
 ### 钱庄转账预览
 

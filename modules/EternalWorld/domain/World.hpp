@@ -31,7 +31,8 @@ public:
     // Only call from the owning game thread with authenticated, server-issued IDs.
     EcStatus observe(const EwObservation& event);
     EcStatus policy(const EwPolicyQuery& query);
-    EcStatus travel(const EwTravelAction& action, Time steadyMs);
+    using SocialCheck = bool (*)(EcPlayerId, EcPlayerId) noexcept;
+    EcStatus travel(const EwTravelAction& action, Time steadyMs, SocialCheck mayInvite);
     Result duel(EcPlayerId player, std::string_view args);
     Result land(EcPlayerId player, EcRequestId request, std::string_view args, Time now);
     Result homes(EcPlayerId player, std::string_view args);

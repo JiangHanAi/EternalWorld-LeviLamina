@@ -145,6 +145,12 @@ struct QuotedAcquisitionResult {
     std::optional<QuotedAcquisition> order;
 };
 
+struct MarketApproval {
+    Status status{Status::NotFound};
+    std::int64_t revision{};
+    std::string digest;
+    bool approved{};
+};
 struct SystemOrder {
     std::int64_t id{}, quantity{}, totalMinor{}, expiresAtMs{}, deliveryId{};
     std::string item;
@@ -255,12 +261,16 @@ class Commerce {
     Status attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
                                     std::string_view reference, std::int64_t at);
     std::int64_t acquisitionCustodyCount(std::int64_t order) const;
+    MarketApproval systemMarketApproval() const;
+    Status reviewSystemMarket(std::string_view digest,bool approve,std::string_view reviewer,
+                              std::string_view requestId,std::string_view evidenceRef,std::int64_t at);
     SystemOrderResult quoteSystemOrder(std::string_view buyer, std::string_view item,
-        std::int64_t quantity, std::int64_t total, std::int64_t nowMs);
+        std::int64_t quantity, std::int64_t total, std::int64_t nowMs, std::string_view candidateDigest);
     SystemOrderResult systemOrder(std::string_view buyer, std::int64_t id) const;
     // Callable only from the durable settlement transaction. Reverted together
     // with its parcel on rejection/unknown payment; never callable by Host.
-    Status stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t settlementTime);
+    Status stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t settlementTime,
+                            std::string_view candidateDigest);
     DeliveryResult createDelivery(std::string_view playerUuid, std::string_view item,
                                   std::string_view nbt, std::string_view source,
                                   std::int64_t nowMs);

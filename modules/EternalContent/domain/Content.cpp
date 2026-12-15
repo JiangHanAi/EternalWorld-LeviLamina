@@ -291,10 +291,21 @@ Result Content::change(const Write &w) {
                 const auto definition=commissionSpec(db,w.key,version);
                 if (!definition || !validCommission(*definition) || w.atMs>=definition->endsAt)
                     return {Status::Invalid};
-                if (definition->startsAt>w.atMs && w.expected>0) {
-                    const auto previous=commissionSpec(db,w.key,w.expected);
-                    if (previous && previous->startsAt<=w.atMs && previous->endsAt>w.atMs)
-                        return {Status::Conflict}; // No silent gap replacing an active task.
+                {
+                    Statement activeRule(db,"SELECT d.period,d.eventKind,d.goal,d.startsAt,d.endsAt "
+                                           "FROM commission_definitions d JOIN publication_audit a "
+                                           "USING(kind,key,version) WHERE d.kind=5 AND d.key=? "
+                                           "AND a.action=2 AND d.startsAt<=? AND d.endsAt>?");
+                    activeRule.text(1,w.key);activeRule.number(2,w.atMs);activeRule.number(3,w.atMs);
+                    // A published, not-yet-expired contract owns this key/window
+                    // even if withdrawn. A copy edit is fine; another rule needs
+                    // a distinct ID or the end of this cycle.
+                    while (activeRule.row()) {
+                        const Commission previous{static_cast<CommissionPeriod>(activeRule.number(0)),
+                            static_cast<CommissionEvent>(activeRule.number(1)),activeRule.number(2),
+                            activeRule.number(3),activeRule.number(4)};
+                        if (previous!=*definition) return {Status::Conflict};
+                    }
                 }
                 if (definition->period!=CommissionPeriod::Event) {
                     Statement cap(db,"SELECT count(*) FROM commission_definitions d "
