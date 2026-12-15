@@ -1,6 +1,6 @@
 #include "Content.hpp"
 #include "Schema.hpp"
-#include "EternalSDK/Content/content_abi.h"
+#include "EternalSDK/Content/commissions_abi.h"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -125,6 +125,113 @@ int main() {
             require(content.change(request).status==Status::Invalid,"Missing reason accepted");
             request.reason="review";
             require(content.change(request).status==Status::Ok,"Valid UTF8 rejected");
+        });
+        test("Content v1 upgrades without replacing published notices",[] {
+            Scratch tmp;
+            sqlite3 *db{};
+            require(sqlite3_open(tmp.file().c_str(),&db)==SQLITE_OK,"Open migration fixture");
+            const auto original=sqlite3_exec(db,detail::schemaV1.data(),nullptr,nullptr,nullptr);
+            const auto seeded=sqlite3_exec(db,
+                "INSERT INTO revisions VALUES(1,'current',1,'notice','preserved');"
+                "INSERT INTO published VALUES(1,'current',1,100);",nullptr,nullptr,nullptr);
+            sqlite3_close(db);
+            require(original==SQLITE_OK && seeded==SQLITE_OK,"Create v1 fixture");
+            Content upgraded(tmp.file());
+            const auto notice=upgraded.published(Kind::Notice,"current");
+            require(notice && notice->body=="preserved","Migration replaced existing content");
+            require(upgraded.listActiveCommissions(CommissionPeriod::Daily,{},20,100).empty(),
+                    "Migration preloaded definitions");
+            const auto file=fs::path(__FILE__).parent_path().parent_path().parent_path() /
+                "migrations/EternalContent/002_commissions.sql";
+            std::ifstream input(file,std::ios::binary);
+            const std::string actual{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
+            require(actual==detail::schemaV2,"Schema v2 mismatch");
+        });
+        test("commission draft suppressed; authorized publication binds immutable released revisions",[] {
+            Scratch tmp;
+            const std::string key="commission-synthetic";
+            auto task=draft(Kind::Activity,key,one);
+            task.commission=Commission{CommissionPeriod::Event,CommissionEvent::MatureCropHarvested,
+                                      12,300,700};
+            {
+                Content content(tmp.file());
+                require(content.change(draft(Kind::Activity,key,one)).status==Status::Invalid,
+                        "Reserved key accepted an unstructured activity");
+                require(content.change(task).version==1 && content.change(task).replayed,
+                        "Structured draft was not idempotent");
+                auto changed=task;
+                changed.commission->goal=13;
+                require(content.change(changed).status==Status::Conflict,"Changed goal replayed");
+                require(content.latestCommission(key)->definition.goal==12 &&
+                        !content.activeCommission(key,500) && !content.releasedCommission(key,1),
+                        "Private draft leaked");
+                require(content.change(release(Kind::Activity,key,two,1)).status==Status::Ok,
+                        "Commission publish failed");
+                require(!content.activeCommission(key,299) && content.activeCommission(key,300) &&
+                        !content.activeCommission(key,700),"Active inclusive/exclusive window wrong");
+            }
+            Content reopened(tmp.file());
+            require(reopened.listActiveCommissions(CommissionPeriod::Event,{},20,500).size()==1 &&
+                    reopened.listActiveCommissions(CommissionPeriod::Daily,{},20,500).empty(),
+                    "Commission was not persisted or leaked across periods");
+            task.request=three;
+            task.expected=1;
+            task.commission->goal=30;
+            require(reopened.change(task).version==2,"Commission revision 2");
+            auto republish=release(Kind::Activity,key,four,2,1);
+            republish.atMs=400;
+            require(reopened.change(republish).status==Status::Ok &&
+                    reopened.activeCommission(key,500)->definition.goal==30 &&
+                    reopened.releasedCommission(key,1)->definition.goal==12,
+                    "Historic definition changed or replacement failed");
+            auto withdraw=release(Kind::Activity,key,five,2,2);
+            withdraw.action=Action::Withdraw;
+            withdraw.atMs=410;
+            require(reopened.change(withdraw).status==Status::Ok &&
+                    !reopened.activeCommission(key,500) && reopened.releasedCommission(key,2),
+                    "Withdrawal erased the released identity or left it active");
+        });
+        test("daily commission cap and future replacement preserve the currently active set",[] {
+            constexpr std::int64_t day=86400000, start=72000000;
+            Scratch tmp;
+            Content content(tmp.file());
+            for (char suffix='a';suffix<='d';++suffix) {
+                const std::string key=std::string("commission-slot-")+suffix;
+                const std::string draftId=std::string(31,'1')+suffix;
+                const std::string publishId=std::string(31,'2')+suffix;
+                auto task=draft(Kind::Activity,key,draftId);
+                task.commission=Commission{CommissionPeriod::Daily,CommissionEvent::NaturalLogBroken,
+                                           10,start,start+day};
+                require(content.change(task).status==Status::Ok,"Daily task draft");
+                require(content.change(release(Kind::Activity,key,publishId,1)).status==
+                    (suffix=='d'?Status::Conflict:Status::Ok),"Daily cap differs");
+            }
+            auto future=draft(Kind::Activity,"commission-slot-a",one,1);
+            future.commission=Commission{CommissionPeriod::Daily,CommissionEvent::NaturalLogBroken,
+                                         15,start+day,start+2*day};
+            require(content.change(future).version==2,"Future draft rejected");
+            auto replace=release(Kind::Activity,"commission-slot-a",two,2,1);
+            replace.atMs=start+1;
+            require(content.change(replace).status==Status::Conflict &&
+                    content.listActiveCommissions(CommissionPeriod::Daily,{},20,start+1).size()==3,
+                    "Future publication replaced active tasks");
+        });
+        test("commission accepts only documented trusted event classes and Shanghai windows",[] {
+            constexpr std::int64_t hour=3600000, day=24*hour;
+            Commission definition{CommissionPeriod::Daily,CommissionEvent::NaturalLogBroken,
+                                  1,20*hour,20*hour+day};
+            require(validCommission(definition),"Daily window rejected");
+            definition.startsAt+=1;
+            require(!validCommission(definition),"Off-boundary daily window accepted");
+            definition.period=CommissionPeriod::Weekly;
+            definition.startsAt=3*day+20*hour;
+            definition.endsAt=definition.startsAt+7*day;
+            require(validCommission(definition),"Monday 04:00 BJT window rejected");
+            definition.event=static_cast<CommissionEvent>(42);
+            require(!validCommission(definition),"Arbitrary event class accepted");
+            definition.event=CommissionEvent::NaturalLogBroken;
+            definition.goal=0;
+            require(!validCommission(definition),"Zero goal accepted");
         });
         std::cout << "Content Domain: " << groups << " groups passed\n";
         return 0;

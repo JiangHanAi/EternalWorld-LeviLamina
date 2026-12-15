@@ -55,6 +55,17 @@ ConsignmentResult listFixture(Commerce &commerce, std::string_view seller, std::
     return commerce.listCustody(seller, reference, price, "list-" + reference, time);
 }
 
+// Synthetic fixtures reconstruct pre-custody schemas from the latest fresh DB.
+constexpr char downgradeBeforeCustody[] =
+    "DROP TABLE native_parcel_save_reviews;"
+    "DROP TABLE native_custody_save_reviews;"
+    "DROP TABLE acquisition_custody;"
+    "DROP TABLE system_market_orders;"
+    "DROP TABLE native_custody_reviews;"
+    "DROP TABLE native_custody_attempts;"
+    "DROP INDEX delivery_native_return;"
+    "DROP INDEX delivery_by_player;"
+    "DROP INDEX delivery_system_market;";
 std::string read(const fs::path &path) {
     std::ifstream stream(path, std::ios::binary);
     require(bool(stream), "Test file missing");
@@ -105,6 +116,8 @@ int main() {
                 "SQL and compiled schema v11 differ");
         require(read(sql5.parent_path() / "012_acquisition_custody.sql") == detail::schemaV12,
                 "SQL and compiled schema v12 differ");
+        require(read(sql5.parent_path() / "013_inventory_save_evidence.sql") == detail::schemaV13,
+                "SQL and compiled schema v13 differ");
     });
 
     test("upgrade a populated v5 database without replaying prior migrations", [&] {
@@ -115,7 +128,7 @@ int main() {
         }
         sqlite3 *db{};
         require(sqlite3_open(file.c_str(), &db) == SQLITE_OK, "Open upgrade fixture");
-        const auto code = sqlite3_exec(db, "DROP TABLE delivery_reviews;"
+        const auto sql = std::string(downgradeBeforeCustody) + "DROP TABLE delivery_reviews;"
                                            "DROP INDEX delivery_consignment;"
                                            "DROP TABLE consignment_custody;"
                                            "DROP TABLE commerce_events;"
@@ -123,7 +136,8 @@ int main() {
                                            "DROP TABLE acquisition_details;"
                                            "DROP TABLE settlements;"
                                            "DELETE FROM schema_migration WHERE version>=6;"
-                                           "PRAGMA user_version=5", nullptr, nullptr, nullptr);
+                                           "PRAGMA user_version=5";
+        const auto code=sqlite3_exec(db,sql.c_str(),nullptr,nullptr,nullptr);
         sqlite3_close(db);
         require(code == SQLITE_OK, "Prepare v5 fixture");
         Commerce upgraded(file);
@@ -677,17 +691,17 @@ int main() {
         }
         sqlite3 *db{};
         require(sqlite3_open(file.c_str(), &db) == SQLITE_OK, "Open v8 fixture");
-        const auto fixture = sqlite3_exec(db,
+        const auto sql = std::string(downgradeBeforeCustody) +
             "DROP TABLE delivery_reviews;DROP INDEX delivery_consignment;"
             "DROP TABLE consignment_custody;DROP TABLE commerce_events;"
-            "DELETE FROM schema_migration WHERE version=9;PRAGMA user_version=8;"
+            "DELETE FROM schema_migration WHERE version>=9;PRAGMA user_version=8;"
             "INSERT INTO delivery_requests(playerUuid,item,nbt,source,status,attemptCount,"
             "createdAtMs,updatedAtMs) VALUES('alice','outbox','{}','outbox:4','pending',0,1,1),"
             "('alice','gem','{}','consignment','delivering',1,2,2),"
             "('bob','gem','{}','consignment','delivered',1,2,2);"
             "INSERT INTO consignments(sellerUuid,item,nbt,displayName,priceMinor,listedAtMs,"
-            "expiresAtMs) VALUES('alice','gem','{}','gem',100,1,100);",
-            nullptr, nullptr, nullptr);
+            "expiresAtMs) VALUES('alice','gem','{}','gem',100,1,100);";
+        const auto fixture=sqlite3_exec(db,sql.c_str(),nullptr,nullptr,nullptr);
         sqlite3_close(db);
         require(fixture == SQLITE_OK, "Prepare v8 fixture");
         Commerce upgraded(file);

@@ -18,6 +18,30 @@ struct Record {
     std::string title, body;
     std::int64_t publishedAt{};
 };
+// These values are persistent and map directly to the Commissions SDK.
+enum class CommissionPeriod : std::uint32_t { Daily = 1, Weekly = 2, Event = 3 };
+enum class CommissionEvent : std::uint32_t {
+    NaturalLogBroken = 1, NaturalIronOreMined = 2, HostileMobDefeated = 3,
+    OverworldDistanceTravelled = 4, MatureCropHarvested = 5
+};
+struct Commission {
+    CommissionPeriod period{};
+    CommissionEvent event{};
+    std::int64_t goal{}, startsAt{}, endsAt{};
+    bool operator==(const Commission&) const = default;
+};
+struct CommissionRecord {
+    Record content;
+    Commission definition;
+};
+constexpr bool commissionKey(std::string_view key) {
+    return key.size()>11 && key.starts_with("commission-");
+}
+constexpr bool validPeriod(CommissionPeriod period) {
+    return period == CommissionPeriod::Daily || period == CommissionPeriod::Weekly ||
+           period == CommissionPeriod::Event;
+}
+bool validCommission(const Commission &definition);
 struct Write {
     Action action{};
     Kind kind{};
@@ -27,6 +51,7 @@ struct Write {
     std::int64_t version{}; // Publish/Withdraw only.
     std::string_view title, body;
     std::int64_t atMs{};
+    std::optional<Commission> commission{};
 };
 struct Result {
     Status status{Status::Invalid};
@@ -51,6 +76,12 @@ class Content {
     std::optional<Record> latest(Kind kind, std::string_view key) const;
     std::optional<Record> published(Kind kind, std::string_view key) const;
     std::vector<Record> listPublished(Kind kind, std::string_view after, std::size_t count) const;
+    std::optional<CommissionRecord> latestCommission(std::string_view key) const;
+    std::optional<CommissionRecord> activeCommission(std::string_view key, std::int64_t nowMs) const;
+    std::vector<CommissionRecord> listActiveCommissions(CommissionPeriod period, std::string_view after,
+                                                        std::size_t count, std::int64_t nowMs) const;
+    // Only previously published versions are visible here; never expose a draft.
+    std::optional<CommissionRecord> releasedCommission(std::string_view key, std::int64_t version) const;
 
   private:
     struct Impl;

@@ -365,13 +365,13 @@ int main(int argc, char **argv) {
         writeCommerceFixture(commerceDb, "UPDATE delivery_requests SET status='reconciling',"
                                          "attemptCount=1 WHERE source='consignment:1'");
         run.command(run.recipient, "invoke commerce delivery queue", false);
-        run.command(run.recipient, "invoke commerce delivery 1 1 delivered", false);
+        run.command(run.recipient, "invoke commerce delivery 1 1 delivered fixture.save-1", false);
         require(run.command(run.owner, "invoke commerce delivery queue").find("1:1 reconciling")
                     != std::string::npos, "Recovery queue missing");
         const EcId128 decision{112, 912};
-        run.command(run.owner, "invoke commerce delivery 1 1 delivered", true, decision);
-        run.command(run.owner, "invoke commerce delivery 1 1 delivered", true, decision);
-        run.command(run.owner, "invoke commerce delivery 1 1 not-delivered", false, decision);
+        run.command(run.owner, "invoke commerce delivery 1 1 delivered fixture.save-1", true, decision);
+        run.command(run.owner, "invoke commerce delivery 1 1 delivered fixture.save-1", true, decision);
+        run.command(run.owner, "invoke commerce delivery 1 1 not-delivered fixture.save-1", false, decision);
         require(scalar(commerceDb, "SELECT count(*) FROM delivery_reviews") == 1 &&
                 scalar(commerceDb, "SELECT count(*) FROM delivery_requests WHERE status='delivered'") == 1,
                 "Manual review was not authoritative or replay-safe");

@@ -539,15 +539,18 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
             return replyText(reply, summary.empty() ? "No inventory intake reviews" : summary, EC_OK);
         }
         if (args.starts_with("intake ")) {
-            auto review=args.substr(7);
-            const auto space=review.find(' ');
-            if (space==std::string_view::npos) return EC_INVALID_ARGUMENT;
-            const auto decision=review.substr(space+1);
+            const auto review=args.substr(7);
+            const auto first=review.find(' ');
+            const auto second=first==review.npos?review.npos:review.find(' ',first+1);
+            if (second==review.npos)
+                return replyText(reply,"usage: delivery intake <reference> taken|not-taken <saveEvidenceRef>",
+                                 EC_INVALID_ARGUMENT);
+            const auto decision=review.substr(first+1,second-first-1);
             if (decision!="taken" && decision!="not-taken") return EC_INVALID_ARGUMENT;
-            const auto result=commerce->reviewNativeCustody(review.substr(0,space),decision=="taken",
-                hex128(invocation->subject),hex128(invocation->request_id),wall());
-            return replyText(reply,result==Status::Ok ? "Intake review recorded" : "Intake review not recorded",
-                domainStatus(result));
+            const auto result=commerce->reviewNativeCustody(review.substr(0,first),decision=="taken",
+                hex128(invocation->subject),hex128(invocation->request_id),wall(),review.substr(second+1));
+            return replyText(reply,result==Status::Ok ? "Saved-inventory intake review recorded" :
+                             "Intake review not recorded",domainStatus(result));
         }
         if (args == "queue") {
             const auto sweep = commerce->returnDueConsignments(wall());
@@ -560,21 +563,21 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
             return replyText(reply, summary.empty() ? "No reviews pending" : summary, EC_OK);
         }
         const auto first = args.find(' ');
-        const auto second = first == std::string_view::npos ? first : args.find(' ', first + 1);
+        const auto second = first == args.npos ? args.npos : args.find(' ', first + 1);
+        const auto third = second == args.npos ? args.npos : args.find(' ', second + 1);
         std::int64_t id{}, attempt{};
-        if (second == std::string_view::npos || !parsePositive(args.substr(0, first), id) ||
+        if (third == args.npos || !parsePositive(args.substr(0, first), id) ||
             !parsePositive(args.substr(first + 1, second - first - 1), attempt))
-            return replyText(reply, "usage: delivery queue | delivery <id> <attempt> delivered|not-delivered",
+            return replyText(reply, "usage: delivery queue | delivery <id> <attempt> delivered|not-delivered <saveEvidenceRef>",
                              EC_INVALID_ARGUMENT);
-        const auto result = args.substr(second + 1);
-        if (result != "delivered" && result != "not-delivered")
-            return EC_INVALID_ARGUMENT;
+        const auto result = args.substr(second + 1,third - second - 1);
+        if (result != "delivered" && result != "not-delivered") return EC_INVALID_ARGUMENT;
         using eternal::commerce::DeliveryReview;
         const auto decision = result == "delivered" ? DeliveryReview::Delivered
                                                     : DeliveryReview::NotDelivered;
         const auto status = commerce->reviewDelivery(id, attempt, decision, hex128(invocation->subject),
-                                                     hex128(invocation->request_id), wall());
-        return replyText(reply, status == Status::Ok ? "Review recorded" : "Review rejected",
+            hex128(invocation->request_id),wall(),args.substr(third+1));
+        return replyText(reply,status==Status::Ok?"Saved-inventory parcel review recorded":"Review rejected",
                          domainStatus(status));
     } catch (...) {
         return EC_INTERNAL_ERROR;
@@ -595,19 +598,21 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
         const auto ref = "native:" + hex128(request);
         const auto seller = hex128(player);
         const auto started = wall();
+        if (apply(context, 0, item, nbt) != EC_COMMERCE_INVENTORY_APPLIED) return EC_NOT_READY;
         const auto saved = commerce->prepareNativeCustody(ref, seller, {item.data,item.length},
             {nbt.data,nbt.length}, {display.data,display.length}, static_cast<int>(slot), static_cast<int>(stackCount), started);
         if (saved != Status::Ok) return domainStatus(saved);
-        // A successful prepare is never repeated for the same request, even if the
-        // caller did not receive a reply. Unknown engine results remain held for review.
+        // The immutable intent survived first. A live inventory update is not a
+        // player-data commit; only the explicit saved-record review can promote it.
         const auto result = apply(context, 1, item, nbt);
-        if (result == EC_COMMERCE_INVENTORY_UNKNOWN) return EC_INTERNAL_ERROR;
-        if (result != EC_COMMERCE_INVENTORY_APPLIED && result != EC_COMMERCE_INVENTORY_UNCHANGED)
-            return EC_INTERNAL_ERROR;
-        const auto finished = commerce->finishNativeCustody(ref, seller,
-            result == EC_COMMERCE_INVENTORY_APPLIED, std::max(started,wall()));
-        if (finished != Status::Ok) return domainStatus(finished);
-        return result == EC_COMMERCE_INVENTORY_APPLIED ? replyText(out, ref, EC_OK) : EC_CONFLICT;
+        if (result==EC_COMMERCE_INVENTORY_UNCHANGED) {
+            const auto cancelled=commerce->cancelNativeCustody(ref,seller,std::max(started,wall()));
+            if (cancelled==Status::Ok) return EC_CONFLICT;
+        } else if (result==EC_COMMERCE_INVENTORY_APPLIED) {
+            (void)commerce->observeNativeCustody(ref,seller,std::max(started,wall()));
+        }
+        // Failure of a follow-up write still leaves the original intent on the queue.
+        return replyText(out,ref,EC_PENDING);
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
 EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
@@ -619,6 +624,7 @@ EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
         if (!delivery.delivery || delivery.delivery->playerUuid != hex128(player)) return EC_NOT_FOUND;
         const auto& row = *delivery.delivery;
         if (row.status == "delivered") return EC_OK;
+        if (row.status=="delivering"||row.status=="reconciling")return EC_PENDING;
         const bool custody=(row.source.starts_with("consignment:") ||
                             row.source.starts_with("custody-return:native:")) && row.nbt.starts_with("bds-le1:");
         const bool market=row.source.starts_with("market:") && row.nbt.starts_with("market-v1:") &&
@@ -632,11 +638,13 @@ EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
         const auto began = commerce->beginDelivery(row.id, started);
         if (began != Status::Ok) return domainStatus(began);
         const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
-        if (outcome != EC_COMMERCE_INVENTORY_APPLIED) {
-            (void)commerce->failDelivery(row.id, "Native inventory outcome not confirmed", std::max(started,wall()));
-            return EC_CONFLICT;
-        }
-        return domainStatus(commerce->completeDelivery(row.id, std::max(started,wall())));
+        const auto note=outcome==EC_COMMERCE_INVENTORY_APPLIED
+            ? "Inventory changed in memory; saved player data not verified"
+            : "Native inventory handoff uncertain; saved player data must be verified";
+        (void)commerce->failDelivery(row.id,note,std::max(started,wall()));
+        // Even if storing the observation fails, the pre-existing 'delivering'
+        // row prevents a second apply and moves to reconciliation on restart.
+        return EC_PENDING;
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
 const EcCommerceInventoryApi inventoryApi{sizeof(inventoryApi),

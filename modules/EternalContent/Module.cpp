@@ -1,4 +1,4 @@
-#include "EternalSDK/Content/content_abi.h"
+#include "EternalSDK/Content/commissions_abi.h"
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "domain/Content.hpp"
 #include <algorithm>
@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 
 namespace {
 using namespace eternal::sdk;
@@ -74,6 +75,32 @@ Kind kindOf(std::string_view label) {
     if (label == "activities") return Kind::Activity;
     return {};
 }
+CommissionPeriod periodOf(std::string_view name) {
+    if (name=="daily") return CommissionPeriod::Daily;
+    if (name=="weekly") return CommissionPeriod::Weekly;
+    if (name=="event") return CommissionPeriod::Event;
+    return {};
+}
+struct EventName { std::string_view name; CommissionEvent event; };
+constexpr EventName eventNames[]{
+    {"natural-log-broken",CommissionEvent::NaturalLogBroken},
+    {"natural-iron-ore-mined",CommissionEvent::NaturalIronOreMined},
+    {"hostile-mob-defeated",CommissionEvent::HostileMobDefeated},
+    {"overworld-distance-travelled",CommissionEvent::OverworldDistanceTravelled},
+    {"mature-crop-harvested",CommissionEvent::MatureCropHarvested}
+};
+CommissionEvent eventOf(std::string_view name) {
+    for (const auto &entry : eventNames)
+        if (entry.name==name)
+            return entry.event;
+    return {};
+}
+std::string_view eventLabel(CommissionEvent event) {
+    for (const auto &entry : eventNames)
+        if (entry.event==event)
+            return entry.name;
+    return {};
+}
 EcStatus reply(EcUtf8Buffer &out, std::string_view text, EcStatus status = EC_OK) {
     out.required = static_cast<std::uint32_t>(text.size() + 1);
     if (!out.data || out.capacity < out.required)
@@ -116,6 +143,32 @@ EcStatus show(EcUtf8Buffer &out, const std::optional<Record> &record) {
     std::replace(body.begin(), body.end(), '\n', ' ');
     return reply(out, "v" + std::to_string(record->version) + " " + record->title + " ｜ " + body);
 }
+std::string describeCommission(const CommissionRecord &row) {
+    return row.content.key+" v"+std::to_string(row.content.version)+" "+row.content.title+
+           " ["+std::string(eventLabel(row.definition.event))+" ×"+std::to_string(row.definition.goal)+"]";
+}
+EcStatus commissionCommand(std::string_view args, EcUtf8Buffer &out) {
+    const auto section=token(args);
+    const auto cursor=token(args);
+    if (section=="get") {
+        if (!args.empty() || !validKey(Kind::Activity,cursor) || !commissionKey(cursor))
+            return EC_INVALID_ARGUMENT;
+        const auto result=store->activeCommission(cursor,nowMs());
+        return result ? reply(out,describeCommission(*result)) : reply(out,"该悬赏当前未生效",EC_NOT_FOUND);
+    }
+    const auto period=periodOf(section);
+    if (!args.empty() || !validPeriod(period) ||
+        (!cursor.empty() && (!validKey(Kind::Activity,cursor) || !commissionKey(cursor))))
+        return reply(out,"用法：read commissions daily|weekly|event [游标] 或 read commissions get <条目>",
+                     EC_INVALID_ARGUMENT);
+    std::string listing;
+    for (const auto &row : store->listActiveCommissions(period,cursor,ETERNAL_CONTENT_MAX_PAGE,nowMs())) {
+        if (!listing.empty())
+            listing+=" ｜ ";
+        listing+=describeCommission(row);
+    }
+    return reply(out, listing.empty() ? "当前无已生效悬赏" : listing);
+}
 EcStatus EM_CALL readCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffer *out) noexcept {
     if (!enabled || !canHandle(call,out))
         return EC_NOT_READY;
@@ -123,7 +176,10 @@ EcStatus EM_CALL readCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
         std::string_view args(call->arguments.data ? call->arguments.data : "", call->arguments.length);
         if (args.empty())
             return reply(*out, "江湖告示：notice 江湖公告 ｜ rules 江湖规矩 ｜ guide 江湖须知 ｜ updates 更新纪要 ｜ activities 江湖活动");
-        const auto kind = kindOf(token(args));
+        const auto section=token(args);
+        if (section=="commissions")
+            return commissionCommand(args,*out);
+        const auto kind = kindOf(section);
         const auto key = token(args);
         if (!validKind(kind))
             return EC_INVALID_ARGUMENT;
@@ -164,6 +220,16 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
         if (operation == "inspect") {
             if (!args.empty())
                 return EC_INVALID_ARGUMENT;
+            if (kind==Kind::Activity && commissionKey(key)) {
+                const auto draft=store->latestCommission(key);
+                if (draft) {
+                    auto body=draft->content.body;
+                    std::replace(body.begin(),body.end(),'\n',' ');
+                    return reply(*out,describeCommission(*draft)+" starts="+
+                        std::to_string(draft->definition.startsAt)+" ends="+
+                        std::to_string(draft->definition.endsAt)+" ｜ "+body);
+                }
+            }
             return show(*out, store->latest(kind,key));
         }
         const auto actor = hex(call->subject);
@@ -175,10 +241,21 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
         action.request = request;
         action.atMs = nowMs();
         std::string body;
-        if (operation == "draft") {
+        if (operation == "draft" || operation == "commission-draft") {
             action.action = Action::Draft;
             if (!integer(token(args), action.expected))
                 return EC_INVALID_ARGUMENT;
+            if (operation=="commission-draft") {
+                if (kind!=Kind::Activity || !commissionKey(key))
+                    return EC_INVALID_ARGUMENT;
+                Commission definition{};
+                definition.period=periodOf(token(args));
+                definition.event=eventOf(token(args));
+                if (!integer(token(args),definition.goal) || !integer(token(args),definition.startsAt) ||
+                    !integer(token(args),definition.endsAt) || !validCommission(definition))
+                    return reply(*out,"悬赏需可信事件、目标和有效周期",EC_INVALID_ARGUMENT);
+                action.commission=definition;
+            }
             const auto titleEnd = args.find(" | ");
             const auto bodyEnd = titleEnd == std::string_view::npos ? titleEnd : args.find(" | ", titleEnd+3);
             if (bodyEnd == std::string_view::npos)
@@ -287,6 +364,84 @@ static_assert(maxKey+1==ETERNAL_CONTENT_KEY_CAP && maxTitle+1==ETERNAL_CONTENT_T
               maxBody+1==ETERNAL_CONTENT_BODY_CAP);
 constexpr EternalContentApi api{sizeof(EternalContentApi), EM_STRUCT_VERSION,
     ETERNAL_CONTENT_API_MAJOR, ETERNAL_CONTENT_API_MINOR, apiRead, apiList};
+bool fillCommission(const CommissionRecord &row, EwCommissionDefinition &out) {
+    out={};
+    if (!validCommission(row.definition) || !summary(row.content,out.content))
+        return false;
+    out.period=static_cast<std::uint32_t>(row.definition.period);
+    out.event_kind=static_cast<std::uint32_t>(row.definition.event);
+    out.goal=static_cast<std::uint64_t>(row.definition.goal);
+    out.starts_at_unix_ms=static_cast<std::uint64_t>(row.definition.startsAt);
+    out.ends_at_unix_ms=static_cast<std::uint64_t>(row.definition.endsAt);
+    return true;
+}
+bool abiCommissionKey(EmUtf8View key, bool optional=false) {
+    return !key.reserved && key.length<=maxKey &&
+           (key.length ? key.data && commissionKey(str(key)) && validKey(Kind::Activity,str(key))
+                       : optional);
+}
+EmStatus EM_CALL commissionActive(EmUtf8View key,EwCommissionDefinition *out) noexcept {
+    if (!enabled)
+        return EM_NOT_READY;
+    if (!out || !abiCommissionKey(key))
+        return EM_INVALID_ARGUMENT;
+    *out={};
+    try {
+        const auto result=store->activeCommission(str(key),nowMs());
+        if (!result)
+            return EM_NOT_FOUND;
+        return fillCommission(*result,*out) ? EM_OK : EM_INTERNAL_ERROR;
+    } catch (...) {
+        return EM_INTERNAL_ERROR;
+    }
+}
+EmStatus EM_CALL commissionList(std::uint32_t rawPeriod,EmUtf8View after,EwCommissionDefinition *rows,
+                                  std::uint32_t capacity,std::uint32_t *count) noexcept {
+    if (!enabled)
+        return EM_NOT_READY;
+    const auto period=static_cast<CommissionPeriod>(rawPeriod);
+    if (!rows || !count || !capacity || capacity>ETERNAL_CONTENT_MAX_PAGE ||
+        !abiCommissionKey(after,true) || !validPeriod(period))
+        return EM_INVALID_ARGUMENT;
+    *count=0;
+    try {
+        const auto values=store->listActiveCommissions(period,str(after),capacity,nowMs());
+        for (std::size_t i=0;i<values.size();++i)
+            if (!fillCommission(values[i],rows[i]))
+                return EM_INTERNAL_ERROR;
+        *count=static_cast<std::uint32_t>(values.size());
+        return EM_OK;
+    } catch (...) {
+        return EM_INTERNAL_ERROR;
+    }
+}
+EmStatus EM_CALL commissionReleased(EmUtf8View key,std::uint64_t version,EwCommissionDefinition *out) noexcept {
+    if (!enabled)
+        return EM_NOT_READY;
+    if (!out || !abiCommissionKey(key) || !version ||
+        version>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        return EM_INVALID_ARGUMENT;
+    *out={};
+    try {
+        const auto result=store->releasedCommission(str(key),static_cast<std::int64_t>(version));
+        if (!result)
+            return EM_NOT_FOUND;
+        return fillCommission(*result,*out) ? EM_OK : EM_INTERNAL_ERROR;
+    } catch (...) {
+        return EM_INTERNAL_ERROR;
+    }
+}
+static_assert(static_cast<std::uint32_t>(CommissionPeriod::Daily)==ETERNAL_COMMISSION_DAILY &&
+              static_cast<std::uint32_t>(CommissionPeriod::Weekly)==ETERNAL_COMMISSION_WEEKLY &&
+              static_cast<std::uint32_t>(CommissionPeriod::Event)==ETERNAL_COMMISSION_EVENT);
+static_assert(static_cast<std::uint32_t>(CommissionEvent::NaturalLogBroken)==ETERNAL_COMMISSION_NATURAL_LOG_BROKEN &&
+              static_cast<std::uint32_t>(CommissionEvent::NaturalIronOreMined)==ETERNAL_COMMISSION_NATURAL_IRON_ORE_MINED &&
+              static_cast<std::uint32_t>(CommissionEvent::HostileMobDefeated)==ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED &&
+              static_cast<std::uint32_t>(CommissionEvent::OverworldDistanceTravelled)==ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED &&
+              static_cast<std::uint32_t>(CommissionEvent::MatureCropHarvested)==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED);
+constexpr EternalCommissionsApi commissionsApi{sizeof(EternalCommissionsApi), EM_STRUCT_VERSION,
+    ETERNAL_COMMISSIONS_API_MAJOR, ETERNAL_COMMISSIONS_API_MINOR,
+    commissionActive,commissionList,commissionReleased};
 struct Route { const char *id; std::uint64_t mask; EcPhase2CommandCallback callback; };
 constexpr Route routes[]{
     {"read", UINT64_C(1) << (EC_P2_OP_ROLE_READ-1), readCommand},
@@ -352,6 +507,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if (published != EM_OK) {
             cleanup(registered);
             return published;
+        }
+        const EmServiceOffer commissions{sizeof(EmServiceOffer), EM_STRUCT_VERSION,
+            view(ETERNAL_COMMISSIONS_SERVICE_ID), ETERNAL_COMMISSIONS_API_MAJOR, ETERNAL_COMMISSIONS_API_MINOR,
+            0, &commissionsApi, sizeof(commissionsApi), 0};
+        const auto offered=host.publish_service(host.instance,&commissions);
+        if (offered!=EM_OK) {
+            cleanup(registered);
+            return offered;
         }
         enabled = true;
         return EM_OK;

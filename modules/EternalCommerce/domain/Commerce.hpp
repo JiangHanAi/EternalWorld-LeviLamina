@@ -217,15 +217,17 @@ class Commerce {
     Status prepareNativeCustody(std::string_view reference, std::string_view seller,
                                 std::string_view item, std::string_view nbt,
                                 std::string_view displayName, int slot, int stackCount, std::int64_t at);
-    Status finishNativeCustody(std::string_view reference, std::string_view seller,
-                               bool confirmedTaken, std::int64_t at);
+    // The Host can record a no-op or a live-memory observation, never a saved item.
+    Status cancelNativeCustody(std::string_view reference, std::string_view seller, std::int64_t at);
+    Status observeNativeCustody(std::string_view reference, std::string_view seller, std::int64_t at);
+
     DeliveryResult returnUnlistedNativeCustody(std::string_view reference,
                                                std::string_view seller, std::int64_t at);
     std::vector<Delivery> listNativeParcels(std::string_view player, std::size_t limit = 20) const;
     std::vector<std::string> uncertainNativeCustody(std::size_t limit = 20) const;
     Status reviewNativeCustody(std::string_view reference, bool confirmedTaken,
                                std::string_view reviewer, std::string_view requestId,
-                               std::int64_t at);
+                               std::int64_t at, std::string_view evidenceRef);
     ConsignmentResult listCustody(std::string_view sellerUuid, std::string_view reference,
                                   std::int64_t priceMinor, std::string_view requestId,
                                   std::int64_t nowMs);
@@ -271,7 +273,7 @@ class Commerce {
     // Run only on exclusive service startup, before accepting Host work.
     Status recoverInterruptedDeliveries(std::int64_t nowMs);
     Status reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryReview decision,
-                          std::string_view reviewer, std::string_view requestId, std::int64_t nowMs);
+                          std::string_view reviewer, std::string_view requestId, std::int64_t nowMs, std::string_view evidenceRef = {});
     std::vector<Delivery> pendingDeliveries(std::size_t limit = 100) const;
     // Exclude quarantined legacy rows from bounded, actionable review queues.
     std::vector<Delivery> reconcilingDeliveries(std::size_t limit = 100,
@@ -282,6 +284,8 @@ class Commerce {
     ConsignmentResult listConsignment(std::string_view sellerUuid, std::string_view item,
                                       std::string_view nbt, std::string_view displayName,
                                       std::int64_t priceMinor, std::int64_t nowMs);
+    Status finishNativeCustody(std::string_view reference, std::string_view seller,
+                               bool confirmedTaken, std::int64_t at);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

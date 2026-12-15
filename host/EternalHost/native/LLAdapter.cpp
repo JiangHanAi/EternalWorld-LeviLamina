@@ -134,6 +134,7 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
             if (encodeStack(inventory.getItem(slot)) != expected) return EC_COMMERCE_INVENTORY_UNKNOWN;
         }
         player.sendInventory(false);
+        // This only synchronizes live state. No durable save is acknowledged.
         return EC_COMMERCE_INVENTORY_APPLIED;
     } catch (...) {
         return touched ? EC_COMMERCE_INVENTORY_UNKNOWN : EC_COMMERCE_INVENTORY_UNCHANGED;
@@ -368,7 +369,8 @@ struct LLAdapter::Impl {
             }
             const auto* api=static_cast<const EcCommerceInventoryApi*>(reference.table);
             if (!api || api->struct_size<sizeof(*api) ||
-                api->api_major!=EC_COMMERCE_INVENTORY_MAJOR || !api->take || !api->claim) {
+                api->api_major!=EC_COMMERCE_INVENTORY_MAJOR || api->api_minor<EC_COMMERCE_INVENTORY_MINOR ||
+                api->reserved || !api->take || !api->claim) {
                 output.error("Commerce inventory bridge mismatch"); return;
             }
             const std::string_view args(params.request.mText);
@@ -388,11 +390,14 @@ struct LLAdapter::Impl {
                 EcUtf8Buffer reply{storage.data(),static_cast<uint32_t>(storage.size()),0};
                 const auto result=api->take(session->second.player,requestId(),
                     static_cast<uint32_t>(work.slot),stack.mCount,view(item),view(encoded),view(display),applyStack,&work,&reply);
-                if (result!=EC_OK || !reply.required || reply.required>storage.size()) {
-                    output.error("Deposit not confirmed; check inventory before retrying and report any missing item"); return;
+                if (result==EC_PENDING && reply.required>1 && reply.required<=storage.size()) {
+                    const std::string ref(storage.data(),reply.required-1);
+                    output.success("Deposit pending saved-inventory review: "+ref+" (not listable yet)");
+                } else if (result==EC_PENDING) {
+                    output.error("An inventory review is pending. Do not retry the handoff.");
+                } else {
+                    output.error("Deposit not confirmed. Check inventory before a new attempt.");
                 }
-                const std::string receipt(storage.data(),reply.required-1);
-                output.success("Custody received: "+receipt+" | /ecore native invoke commerce list "+receipt+" <priceMinor>");
                 return;
             }
             if (args.starts_with("claim ")) {
@@ -404,7 +409,9 @@ struct LLAdapter::Impl {
                 }
                 InventoryWork work{player,-1,false};
                 const auto result=api->claim(session->second.player,id,applyStack,&work);
-                if (result==EC_OK) output.success("Delivery received");
+                if (result==EC_OK) output.success("Delivery already reconciled");
+                else if (result==EC_PENDING)
+                    output.success("Delivery pending saved-inventory review; do not retry the handoff");
                 else if (result==EC_NOT_FOUND) output.error("Delivery not found");
                 else if (result==EC_NOT_READY) output.error("Delivery still pending; free an inventory slot before retrying");
                 else output.error("Delivery not confirmed; no automatic retry");

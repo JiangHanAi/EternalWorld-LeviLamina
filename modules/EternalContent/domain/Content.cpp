@@ -95,7 +95,47 @@ std::optional<Record> readRecord(sqlite3 *db, Kind kind, std::string_view key, b
         return {};
     return Record{kind, std::string(key), q.number(0), q.text(1), q.text(2), q.number(3)};
 }
+std::optional<Commission> commissionSpec(sqlite3 *db, std::string_view key, std::int64_t version) {
+    Statement q(db,"SELECT period,eventKind,goal,startsAt,endsAt FROM commission_definitions "
+                   "WHERE kind=5 AND key=? AND version=?");
+    q.text(1,key);
+    q.number(2,version);
+    if (!q.row())
+        return {};
+    return Commission{static_cast<CommissionPeriod>(q.number(0)),static_cast<CommissionEvent>(q.number(1)),
+                      q.number(2),q.number(3),q.number(4)};
+}
+CommissionRecord commissionResult(const Statement &q) {
+    return {{Kind::Activity,q.text(0),q.number(1),q.text(2),q.text(3),q.number(4)},
+            {static_cast<CommissionPeriod>(q.number(5)),static_cast<CommissionEvent>(q.number(6)),
+             q.number(7),q.number(8),q.number(9)}};
+}
 } // namespace
+
+bool validCommission(const Commission &definition) {
+    if (!validPeriod(definition.period) || definition.goal < 1 || definition.goal > 1000000 ||
+        definition.startsAt < 0 || definition.endsAt <= definition.startsAt)
+        return false;
+    switch (definition.event) {
+    case CommissionEvent::NaturalLogBroken:
+    case CommissionEvent::NaturalIronOreMined:
+    case CommissionEvent::HostileMobDefeated:
+    case CommissionEvent::OverworldDistanceTravelled:
+    case CommissionEvent::MatureCropHarvested:
+        break;
+    default:
+        return false;
+    }
+    if (definition.period==CommissionPeriod::Event)
+        return true;
+    constexpr std::int64_t day = 24LL*60*60*1000, boundary = 20LL*60*60*1000;
+    const auto length = definition.endsAt - definition.startsAt;
+    if (definition.startsAt % day != boundary)
+        return false;
+    // Epoch starts Thursday; Sunday 20:00 UTC is Monday 04:00 in Shanghai.
+    return definition.period==CommissionPeriod::Daily ? length==day
+        : length==7*day && (definition.startsAt/day)%7==3;
+}
 
 bool validKey(Kind kind, std::string_view value) {
     if (!validKind(kind) || value.empty() || value.size() > maxKey || value == "list")
@@ -164,10 +204,14 @@ struct Content::Impl {
             Transaction tx(db);
             const auto version = scalar(db, "PRAGMA user_version");
             const auto application = scalar(db, "PRAGMA application_id");
-            if (!version && !application && !scalar(db, "SELECT count(*) FROM sqlite_master"))
+            if (!version && !application && !scalar(db, "SELECT count(*) FROM sqlite_master")) {
                 execute(db, detail::schemaV1.data());
-            else if (version != 1 || application != 0x4557434e)
+                execute(db, detail::schemaV2.data());
+            } else if (application != 0x4557434e || version < 1 || version > 2) {
                 throw std::runtime_error("Unrecognized Content store schema");
+            } else if (version == 1) {
+                execute(db, detail::schemaV2.data());
+            }
             if (scalar(db, "SELECT count(*) FROM pragma_foreign_key_check"))
                 throw std::runtime_error("Foreign key failure in Content store");
             {
@@ -190,7 +234,9 @@ Content::~Content() = default;
 Result Content::change(const Write &w) {
     const bool draft = w.action == Action::Draft;
     const bool publish = w.action == Action::Publish;
-    if (!(draft || publish || w.action == Action::Withdraw) ||
+    const bool structured = w.kind == Kind::Activity && commissionKey(w.key);
+    if ((w.commission && (!draft || !structured || !validCommission(*w.commission))) ||
+        (draft && structured && !w.commission) || !(draft || publish || w.action == Action::Withdraw) ||
         !validKey(w.kind, w.key) || !validId(w.actor) || !validId(w.request) ||
         !validText(w.reason, maxReason) || w.atMs < 0 || w.expected < 0 ||
         (draft && (w.version || !validText(w.title, maxTitle) || !validText(w.body, maxBody, true))) ||
@@ -210,7 +256,8 @@ Result Content::change(const Write &w) {
             if (prior.row()) {
                 const auto same = prior.number(0) == num(w.action) && prior.number(1) == num(w.kind) &&
                     prior.text(2) == w.key && prior.number(3) == w.expected && prior.text(5) == w.reason &&
-                    (draft ? (prior.text(6) == w.title && prior.text(7) == w.body)
+                    (draft ? (prior.text(6) == w.title && prior.text(7) == w.body &&
+                              (!structured || commissionSpec(db,w.key,prior.number(4))==w.commission))
                            : prior.number(4) == w.version);
                 return same ? Result{Status::Ok, prior.number(4), true} : Result{Status::Conflict};
             }
@@ -226,11 +273,39 @@ Result Content::change(const Write &w) {
             Statement add(db, "INSERT INTO revisions(kind,key,version,title,body) VALUES(?,?,?,?,?)");
             add.number(1, num(w.kind)); add.text(2, w.key); add.number(3, version);
             add.text(4, w.title); add.text(5, w.body); add.done();
+            if (w.commission) {
+                const auto &d=*w.commission;
+                Statement typed(db,"INSERT INTO commission_definitions(key,version,period,eventKind,"
+                                   "goal,startsAt,endsAt) VALUES(?,?,?,?,?,?,?)");
+                typed.text(1,w.key); typed.number(2,version);
+                typed.number(3,static_cast<std::int64_t>(d.period));
+                typed.number(4,static_cast<std::int64_t>(d.event));
+                typed.number(5,d.goal); typed.number(6,d.startsAt); typed.number(7,d.endsAt); typed.done();
+            }
         } else if (publish) {
             if (!latest)
                 return {Status::NotFound};
             if (latest != version || version == w.expected)
                 return {Status::Conflict};
+            if (structured) {
+                const auto definition=commissionSpec(db,w.key,version);
+                if (!definition || !validCommission(*definition) || w.atMs>=definition->endsAt)
+                    return {Status::Invalid};
+                if (definition->startsAt>w.atMs && w.expected>0) {
+                    const auto previous=commissionSpec(db,w.key,w.expected);
+                    if (previous && previous->startsAt<=w.atMs && previous->endsAt>w.atMs)
+                        return {Status::Conflict}; // No silent gap replacing an active task.
+                }
+                if (definition->period!=CommissionPeriod::Event) {
+                    Statement cap(db,"SELECT count(*) FROM commission_definitions d "
+                                     "JOIN published p USING(kind,key,version) "
+                                     "WHERE d.period=? AND d.startsAt=? AND d.endsAt=? AND d.key<>?");
+                    cap.number(1,static_cast<std::int64_t>(definition->period));
+                    cap.number(2,definition->startsAt); cap.number(3,definition->endsAt); cap.text(4,w.key);
+                    if (!cap.row() || cap.number(0)>=3)
+                        return {Status::Conflict};
+                }
+            }
             Statement set(db, "INSERT INTO published(kind,key,version,publishedAt) VALUES(?,?,?,?) "
                               "ON CONFLICT(kind,key) DO UPDATE SET version=excluded.version,"
                               "publishedAt=excluded.publishedAt");
@@ -276,5 +351,59 @@ std::vector<Record> Content::listPublished(Kind kind, std::string_view after, st
     while (q.row())
         out.push_back({kind, q.text(0), q.number(1), q.text(2), {}, q.number(3)});
     return out;
+}
+std::optional<CommissionRecord> Content::latestCommission(std::string_view key) const {
+    if (!validKey(Kind::Activity,key) || !commissionKey(key))
+        return {};
+    std::lock_guard lock(impl_->mutex);
+    const auto latest=readRecord(impl_->db,Kind::Activity,key,false);
+    if (!latest)
+        return {};
+    const auto definition=commissionSpec(impl_->db,key,latest->version);
+    return definition ? std::optional{CommissionRecord{*latest,*definition}} : std::nullopt;
+}
+std::optional<CommissionRecord> Content::activeCommission(std::string_view key, std::int64_t nowMs) const {
+    if (!validKey(Kind::Activity,key) || !commissionKey(key) || nowMs<0)
+        return {};
+    std::lock_guard lock(impl_->mutex);
+    Statement q(impl_->db,"SELECT p.key,p.version,r.title,r.body,p.publishedAt,"
+                          "d.period,d.eventKind,d.goal,d.startsAt,d.endsAt "
+                          "FROM published p JOIN revisions r USING(kind,key,version) "
+                          "JOIN commission_definitions d USING(kind,key,version) "
+                          "WHERE p.kind=5 AND p.key=? AND p.publishedAt<=? AND d.startsAt<=? AND d.endsAt>?");
+    q.text(1,key); q.number(2,nowMs); q.number(3,nowMs); q.number(4,nowMs);
+    return q.row() ? std::optional{commissionResult(q)} : std::nullopt;
+}
+std::vector<CommissionRecord> Content::listActiveCommissions(CommissionPeriod period, std::string_view after,
+                                                               std::size_t count, std::int64_t nowMs) const {
+    if (!validPeriod(period) || (!after.empty() && (!validKey(Kind::Activity,after) || !commissionKey(after))) ||
+        !count || count>20 || nowMs<0)
+        throw std::invalid_argument("Invalid active commission page");
+    std::lock_guard lock(impl_->mutex);
+    Statement q(impl_->db,"SELECT p.key,p.version,r.title,'',p.publishedAt,"
+                          "d.period,d.eventKind,d.goal,d.startsAt,d.endsAt "
+                          "FROM published p JOIN revisions r USING(kind,key,version) "
+                          "JOIN commission_definitions d USING(kind,key,version) "
+                          "WHERE p.kind=5 AND p.key>? AND d.period=? AND p.publishedAt<=? "
+                          "AND d.startsAt<=? AND d.endsAt>? ORDER BY p.key LIMIT ?");
+    q.text(1,after); q.number(2,static_cast<std::int64_t>(period)); q.number(3,nowMs);
+    q.number(4,nowMs); q.number(5,nowMs); q.number(6,static_cast<std::int64_t>(count));
+    std::vector<CommissionRecord> results;
+    while (q.row())
+        results.push_back(commissionResult(q));
+    return results;
+}
+std::optional<CommissionRecord> Content::releasedCommission(std::string_view key, std::int64_t version) const {
+    if (!validKey(Kind::Activity,key) || !commissionKey(key) || version<=0)
+        return {};
+    std::lock_guard lock(impl_->mutex);
+    Statement q(impl_->db,"SELECT r.key,r.version,r.title,r.body,a.atMs,"
+                          "d.period,d.eventKind,d.goal,d.startsAt,d.endsAt "
+                          "FROM publication_audit a JOIN revisions r USING(kind,key,version) "
+                          "JOIN commission_definitions d USING(kind,key,version) "
+                          "WHERE r.kind=5 AND r.key=? AND r.version=? AND a.action=2 "
+                          "ORDER BY a.rowid LIMIT 1");
+    q.text(1,key); q.number(2,version);
+    return q.row() ? std::optional{commissionResult(q)} : std::nullopt;
 }
 } // namespace eternal::content
