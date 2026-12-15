@@ -19,7 +19,7 @@ namespace eternal::adapter::management_panel {
 namespace wire = eternal::management::panel_contract;
 enum class View { Home, Status, List, Case, Acknowledge, Appeal, Review, Decide };
 enum class Section : std::uint8_t { Mine, Alerts, Pending, Decisions };
-enum class Decision { None, Approve, Reject, Uphold, Dismiss };
+enum class Decision { None, Approve, Reject, Uphold, Dismiss, Withdraw };
 struct Page {
     View view;
     Section section{Section::Mine};
@@ -53,7 +53,8 @@ inline constexpr std::array verdicts{
     Verdict{Decision::Approve,Section::Pending,"approve","approved","通过申请"},
     Verdict{Decision::Reject,Section::Pending,"reject","rejected","驳回申请"},
     Verdict{Decision::Uphold,Section::Alerts,"uphold","upheld","维持警示"},
-    Verdict{Decision::Dismiss,Section::Alerts,"dismiss","dismissed","撤销警示"}};
+    Verdict{Decision::Dismiss,Section::Alerts,"dismiss","dismissed","撤销警示"},
+    Verdict{Decision::Withdraw,Section::Pending,"withdraw","withdrawn","撤回本人申请"}};
 inline const Verdict* verdictFor(Decision decision,Section section) {
     for (const auto& row:verdicts)
         if (row.decision==decision && row.section==section) return &row;
@@ -331,7 +332,7 @@ inline bool openAppeal(Player& player,Invoke read,std::int64_t id) noexcept {
     } catch (...) { return false; }
 }
 
-inline bool prepareOwnerDecision(Player& player,Invoke read,Section section,
+inline bool prepareDecision(Player& player,Invoke read,Section section,
                                  std::int64_t id,Decision decision) noexcept {
     try {
         const auto* selected=verdictFor(decision,section);
@@ -343,11 +344,14 @@ inline bool prepareOwnerDecision(Player& player,Invoke read,Section section,
         const auto title=label(*json,"label",160);
         const auto body=label(*json,"body",4096);
         if (!code || !validReviewCode(*code) || !title || !body) return false;
-        ll::form::CustomForm form(std::string("确认复核：")+selected->title);
+        const bool withdrawing=decision==Decision::Withdraw;
+        ll::form::CustomForm form(std::string(withdrawing?"确认撤回：":"确认复核：")+selected->title);
         form.appendLabel(*title+"\n\n"+*body);
-        form.appendLabel(std::string("即将记录「")+selected->title+
+        form.appendLabel(withdrawing?
+            "将撤回你提交且仍待审的申请。不会撤销已有审批，不会更改资产或处罚。此确认 60 秒内有效。":
+            std::string("即将记录「")+selected->title+
             "」。只记录决定，不执行处罚、资产变更或通知。此确认 60 秒内有效。");
-        form.appendInput("reason","请填写审核理由（最多 256 字节），不要填写账号等隐私信息。");
+        form.appendInput("reason","请填写理由（最多 256 字节），不要填写账号等隐私信息。");
         form.setSubmitButton(std::string("确认记录：")+selected->title);
         form.sendTo(player,[read=std::move(read),section,id,decision,code=*code](
             Player& sender,ll::form::CustomFormResult const& response,ll::form::FormCancelReason cancel) {
@@ -357,7 +361,7 @@ inline bool prepareOwnerDecision(Player& player,Invoke read,Section section,
                 const auto input=response->find("reason");
                 const auto* value=input!=response->end()?std::get_if<std::string>(&input->second):nullptr;
                 if (!verdict || !value || value->empty() || value->size()>wire::reasonMaxBytes) {
-                    sender.sendMessage("审核理由必填，且不能超过 256 字节。请重新发起复核。");
+                    sender.sendMessage("理由必填，且不能超过 256 字节。请重新打开该案。");
                     return;
                 }
                 const auto mirror=receipt(sender,{View::Decide,section,id,*value,decision,code},read,verdict->state);
@@ -377,7 +381,7 @@ inline bool detail(Player& player,Invoke read,Section section,std::int64_t id,st
         const auto actions=positiveOrZero(*json,"actions");
         const auto available=section==Section::Mine?wire::personalActions:
                              section==Section::Alerts?wire::canReviewWarning:
-                             section==Section::Pending?wire::canReviewRequest:0u;
+                             section==Section::Pending?(wire::canReviewRequest|wire::canWithdrawOwnRequest):0u;
         if (!actions || *actions>wire::allActions || (static_cast<uint32_t>(*actions)&~available)) return false;
         const auto title=label(*json,"label",160);
         const auto body=label(*json,"body",4096);
@@ -394,8 +398,10 @@ inline bool detail(Player& player,Invoke read,Section section,std::int64_t id,st
             form.appendButton(std::string("复核：")+verdictFor(accept,section)->title);
             form.appendButton(std::string("复核：")+verdictFor(refuse,section)->title);
         }
+        const bool canWithdraw=(*actions&wire::canWithdrawOwnRequest)!=0;
+        if (canWithdraw) form.appendButton("撤回本人申请");
         form.appendButton("返回案件列表");
-        form.sendTo(player,[read=std::move(read),section,cursor,id,canAcknowledge,canAppeal,canReview,accept,refuse](
+        form.sendTo(player,[read=std::move(read),section,cursor,id,canAcknowledge,canAppeal,canReview,canWithdraw,accept,refuse](
                 Player& sender,int selection,ll::form::FormCancelReason reason) {
             if (reason || selection<0) return;
             if (canAcknowledge) {
@@ -414,10 +420,17 @@ inline bool detail(Player& player,Invoke read,Section section,std::int64_t id,st
             }
             if (canReview) {
                 if (selection<2) {
-                    if (!prepareOwnerDecision(sender,read,section,id,selection==0?accept:refuse)) unavailable(sender);
+                    if (!prepareDecision(sender,read,section,id,selection==0?accept:refuse)) unavailable(sender);
                     return;
                 }
                 selection-=2;
+            }
+            if (canWithdraw) {
+                if (selection==0) {
+                    if (!prepareDecision(sender,read,section,id,Decision::Withdraw)) unavailable(sender);
+                    return;
+                }
+                --selection;
             }
             if (selection==0 && !list(sender,read,section,cursor)) unavailable(sender);
         });

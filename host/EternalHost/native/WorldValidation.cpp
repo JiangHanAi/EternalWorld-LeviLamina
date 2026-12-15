@@ -1,7 +1,9 @@
 #include "WorldValidation.hpp"
+#include "ParticlePreview.hpp"
 #include "ContentHandbook.hpp"
 #include "WorldContainerFootprint.hpp"
 #include "WorldHomeSafety.hpp"
+#include "EternalSDK/World/native_home_inspection_abi.h"
 #include "WorldDuelValidation.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
@@ -38,6 +40,7 @@ namespace {
 constexpr char configName[] = "world-validation.json";
 constexpr char markerName[] = ".eternalworld-validation-id";
 constexpr char claimsName[] = "world-claim-validation.json";
+constexpr char particlePreviewName[] = "presentation-particle-preview.id";
 constexpr char noticeBoardName[] = "content-notice-board-validation.json";
 constexpr std::string_view lecternType = "minecraft:lectern";
 constexpr auto noticeRepeatWindow = std::chrono::milliseconds(650);
@@ -141,6 +144,22 @@ bool homeOptIn(const fs::path& modDirectory,std::string_view id) {
 }
 
 struct HomeMarkArgs {CommandRawText slot;};
+
+bool particlePreviewOptIn(const fs::path& modDirectory,std::string_view instance) {
+    const auto file=modDirectory/"config"/particlePreviewName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return false;
+    if (error) throw std::runtime_error("Cannot inspect particle preview opt-in");
+    auto allowed=readBounded(file);
+    if (!allowed.empty() && allowed.back()=='\n') {
+        allowed.pop_back();
+        if (!allowed.empty() && allowed.back()=='\r') allowed.pop_back();
+    }
+    if (allowed!=instance) throw std::runtime_error("Particle preview opt-in does not match the isolated save");
+    return true;
+}
 
 struct PlotCenter {
     std::int32_t dimension, x, z;
@@ -312,6 +331,8 @@ struct WorldValidation::State {
         std::chrono::steady_clock::time_point until{};
     };
     std::array<RecentNotice,64> recentNotices{};
+    personal_particle::Preview particlePreview;
+    bool particlePreviewCommandRegistered{};
     ll::event::ListenerPtr use;
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_)
@@ -470,6 +491,43 @@ struct WorldValidation::State {
         } catch (...) { output.error("宅地未确认登记。"); }
     }
 
+    void renderParticlePreview(CommandOrigin const& origin,CommandOutput& output) noexcept {
+        try {
+            if (!active.load(std::memory_order_acquire) || !host.onBoundThread() ||
+                !particlePreview.available() || (!instance.low && !instance.high) ||
+                origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("此处未开放个人风华预览。");return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            auto* entity=origin.getEntity();
+            if (!dispatch || !entity || !entity->isPlayer()) {
+                output.error("个人风华预览需要已认证的玩家会话。");return;
+            }
+            auto& player=*static_cast<Player*>(entity);
+            if (player.isSimulated() || !player.isAlive() || !player.isInWorld() ||
+                !isBoundSave(player) || (player.getPlayerGameType()!=GameType::Survival &&
+                                         player.getPlayerGameType()!=GameType::Adventure)) {
+                output.error("请在已获准的隔离存档内以生存或冒险模式预览。");return;
+            }
+            const auto session=actor(player);
+            if (!session || !session->generation) {
+                output.error("个人风华预览需要已认证的玩家会话。");return;
+            }
+            switch (particlePreview.request(host,player,session->id)) {
+                case personal_particle::Result::Requested:
+                    output.success("已向你发送单次风华预览，不会解锁、装备或向其他玩家显示。");break;
+                case personal_particle::Result::Busy:
+                    output.error("预览次数受限，请稍后再试。");break;
+                case personal_particle::Result::LowTps:
+                    output.error("当前没有稳定的区块节拍，预览已跳过。");break;
+                case personal_particle::Result::Location:
+                    output.error("请在明亮开阔的主世界面向无障碍的空气再试。");break;
+                case personal_particle::Result::Disabled:
+                    output.error("此处未配置获准的风华资源或预览已关闭。");break;
+            }
+        } catch (...) { output.error("个人风华预览不受支持。"); }
+    }
+
     void openNoticeBoard(ll::event::PlayerInteractBlockEvent& event) noexcept {
         if (!active.load(std::memory_order_acquire) || event.isCancelled() || !host.onBoundThread()) return;
         try {
@@ -619,7 +677,66 @@ std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player
         return PrivateHomeLease{state.instance,provider};
     } catch (...) { return {}; }
 }
-void WorldValidation::onTravelTick(Level& level) noexcept { state_->travel.onTick(level); }
+EcStatus WorldValidation::inspectPrivateHomeSlot(Player& player,uint32_t slot,EcRequestId revision) noexcept {
+    try {
+        const auto scope=privateHomeLease(player);
+        if (!scope || slot<1 || slot>4 || (!revision.low && !revision.high)) return EC_DENIED;
+        auto& state=*state_;
+        auto dispatch=state.host.guardTrustedDispatch();
+        if (!dispatch) return EC_NOT_READY;
+        const auto session=state.actor(player);
+        if (!session || (player.getPlayerGameType()!=GameType::Survival &&
+                         player.getPlayerGameType()!=GameType::Adventure)) return EC_DENIED;
+        const EmServiceRequest lookup{sizeof(lookup),EM_STRUCT_VERSION,
+            {EW_HOME_INSPECTION_SERVICE,sizeof(EW_HOME_INSPECTION_SERVICE)-1,0},
+            EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (state.host.queryService(lookup,ref)!=EM_OK || !ref.table ||
+            ref.table_size<sizeof(EwHomeInspectionApi)) return EC_NOT_READY;
+        const auto* api=static_cast<const EwHomeInspectionApi*>(ref.table);
+        if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
+            api->struct_version!=EW_HOME_INSPECTION_VERSION ||
+            api->api_major!=EW_HOME_INSPECTION_MAJOR || !api->resolve) return EC_ABI_MISMATCH;
+        const EwPrivateHomeQuery query{sizeof(query),EW_HOME_INSPECTION_VERSION,
+            session->id,scope->world,revision,slot,0};
+        EwPrivateHomeLocation first{sizeof(first),EW_HOME_INSPECTION_VERSION,{},0};
+        const auto status=api->resolve(&query,&first);
+        if (status!=EC_OK) return status;
+        const auto& pos=first.candidate;
+        if (first.struct_size!=sizeof(first) || first.struct_version!=EW_HOME_INSPECTION_VERSION ||
+            first.reserved || pos.world_instance.low!=scope->world.low ||
+            pos.world_instance.high!=scope->world.high || !state.isBoundSave(player))
+            return EC_DENIED;
+        if (!inspectPrivateHomeLanding(player,pos.dimension,BlockPos{pos.x,pos.y,pos.z}))
+            return EC_NOT_READY;
+        // Use the service and candidate only in this dispatch. A second
+        // lookup fences a changed mark or land grant while reading the scene.
+        EwPrivateHomeLocation rechecked{sizeof(rechecked),EW_HOME_INSPECTION_VERSION,{},0};
+        const auto rc=api->resolve(&query,&rechecked);
+        if (rc!=EC_OK) return rc;
+        const auto& after=rechecked.candidate;
+        if (rechecked.struct_size!=sizeof(rechecked) || rechecked.struct_version!=EW_HOME_INSPECTION_VERSION ||
+            rechecked.reserved || after.world_instance.low!=pos.world_instance.low ||
+            after.world_instance.high!=pos.world_instance.high || after.dimension!=pos.dimension ||
+            after.x!=pos.x || after.y!=pos.y || after.z!=pos.z) return EC_CONFLICT;
+        if (!state.isBoundSave(player) || static_cast<int>(player.getDimensionId())!=pos.dimension)
+            return EC_NOT_READY;
+        return EC_OK; // No candidate position leaves this local check.
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+
+void WorldValidation::onTravelTick(Level& level) noexcept {
+    auto& state=*state_;
+    state.travel.onTick(level);
+    try {
+        // Reuse the authoritative level tick; never create a timer or send a
+        // particle from a tick. Only the exact bound save contributes samples.
+        if (state.active.load(std::memory_order_acquire) && state.host.onBoundThread() &&
+            state.particlePreview.available() && state.level==&level &&
+            level.getLevelStorage().getFullPath().value==state.rawStorage)
+            state.particlePreview.tick();
+    } catch (...) { state.particlePreview.reset(); }
+}
 void WorldValidation::onTravelDisconnect(WorldTravelSession session) noexcept {
     state_->travel.onDisconnect(session);
 }
@@ -651,6 +768,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.homeMarkEnabled=false;
         state.noticeBoard.reset();
         state.recentNotices={};
+        state.particlePreview.reset();
         state.containerProtection=false;
         try { state.containerProtection=containerOptIn(modDirectory,configured->instanceText); }
         catch (...) { state.log(EM_LOG_WARNING,"Isolated World container-validation identifier invalid; extension inactive"); }
@@ -707,6 +825,26 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             } catch (...) {
                 state.noticeBoard.reset();
                 state.log(EM_LOG_WARNING,"Isolated Content notice board inactive: validation configuration or listener unavailable");
+            }
+        }
+        if (identified) {
+            try {
+                if (particlePreviewOptIn(modDirectory,configured->instanceText)) {
+                    if (!state.particlePreviewCommandRegistered) {
+                        ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                            "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                            .overload().text("particle-preview")
+                            .execute([access](CommandOrigin const& origin,CommandOutput& output) {
+                                if (auto owner=access.lock()) owner->renderParticlePreview(origin,output);
+                                else output.error("个人风华预览暂不可用。");
+                            });
+                        state.particlePreviewCommandRegistered=true;
+                    }
+                    state.particlePreview.reset(true);
+                }
+            } catch (...) {
+                state.particlePreview.reset();
+                state.log(EM_LOG_WARNING,"Isolated particle preview inactive: missing verified opt-in");
             }
         }
         if (identified) state.configureHome(modDirectory,configured->instanceText,access);

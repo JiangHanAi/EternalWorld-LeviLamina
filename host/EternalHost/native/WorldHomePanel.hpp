@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -17,7 +18,7 @@
 #include <vector>
 
 namespace eternal::adapter::home_panel {
-enum class Action { Main, Private, Remove };
+enum class Action { Main, Private, Remove, Inspect };
 struct Slot {
     unsigned number{}, flags{};
     std::string revision;
@@ -40,6 +41,15 @@ inline std::string key(EcId128 id) {
     }
     return value;
 }
+inline std::optional<EcRequestId> decodeRevision(std::string_view source) {
+    if (!key(source)) return {};
+    EcRequestId id{};
+    const auto high=std::from_chars(source.data(),source.data()+16,id.high,16);
+    const auto low=std::from_chars(source.data()+16,source.data()+32,id.low,16);
+    if (high.ec!=std::errc{} || high.ptr!=source.data()+16 ||
+        low.ec!=std::errc{} || low.ptr!=source.data()+32 || (!id.high && !id.low)) return {};
+    return id;
+}
 inline std::string command(EcId128 savedWorld,const std::optional<Mutation>& edit) {
     const auto target=key(savedWorld);
     if (!key(target)) return {};
@@ -51,6 +61,7 @@ inline std::string command(EcId128 savedWorld,const std::optional<Mutation>& edi
     case Action::Main:result+=" main ";break;
     case Action::Private:result+=" private ";break;
     case Action::Remove:result+=" remove ";break;
+    case Action::Inspect:return {};
     default:return {};
     }
     return result+std::to_string(slot.number)+' '+slot.revision+' '+std::to_string(slot.flags);
@@ -96,6 +107,7 @@ inline void expired(Player& player) noexcept {
 inline bool open(Player&,Invoke) noexcept;
 inline bool detail(Player&,Invoke,Slot) noexcept;
 inline bool confirm(Player&,Invoke,Mutation) noexcept;
+inline bool inspect(Player&,Invoke,Slot) noexcept;
 
 inline bool open(Player& player,Invoke run) noexcept {
     try {
@@ -120,7 +132,7 @@ inline bool detail(Player& player,Invoke run,Slot slot) noexcept {
         const auto rows=read(player,run);
         if (!rows || std::find(rows->begin(),rows->end(),slot)==rows->end()) return false;
         ll::form::SimpleForm form(title(slot),"选择操作后，还会再请你明确确认。");
-        std::array<Action,3> actions{};
+        std::array<Action,4> actions{};
         std::size_t count{};
         if (!(slot.flags&1)) {
             form.appendButton("设为主居所");
@@ -130,6 +142,10 @@ inline bool detail(Player& player,Invoke run,Slot slot) noexcept {
             form.appendButton("撤下公开状态");
             actions[count++]=Action::Private;
         }
+        if (!(slot.flags&2)) {
+            form.appendButton("复查落点（不传送）");
+            actions[count++]=Action::Inspect;
+        }
         form.appendButton("移除居所标记");
         actions[count++]=Action::Remove;
         form.appendButton("返回我的居所");
@@ -138,12 +154,34 @@ inline bool detail(Player& player,Invoke run,Slot slot) noexcept {
             Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason || choice<0 || static_cast<std::size_t>(choice)>count || used->exchange(true)) return;
             const auto i=static_cast<std::size_t>(choice);
-            const bool shown=i==count ? open(sender,run) : confirm(sender,run,{actions[i],slot});
+            const bool shown=i==count ? open(sender,run) :
+                actions[i]==Action::Inspect ? inspect(sender,run,slot) : confirm(sender,run,{actions[i],slot});
             if (!shown) expired(sender);
         });
         return true;
     } catch (...) {return false;}
 }
+inline bool inspect(Player& player,Invoke run,Slot slot) noexcept {
+    try {
+        if ((slot.flags&2) || slot.number<1 || slot.number>4 || !key(slot.revision)) return false;
+        const auto result=run(player,Mutation{Action::Inspect,std::move(slot)});
+        if (!result) return false;
+        const char* message=result->status==EC_OK
+            ? "当前地形与宅地权限已通过复查。结果只反映此刻，不能用作传送许可。没有移动或扣费。"
+            : result->status==EC_CONFLICT
+            ? "标记已变更或不再可核验。请刷新后重新选择；没有移动或扣费。"
+            : "当前未能确认落点的加载状态、地形或权限。没有移动或扣费。";
+        ll::form::SimpleForm form("居所落点复查",message);
+        form.appendButton("返回我的居所");
+        auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[run=std::move(run),used=std::move(used)](
+            Player& sender,int choice,ll::form::FormCancelReason reason) {
+            if (!reason && choice==0 && !used->exchange(true) && !open(sender,run)) expired(sender);
+        });
+        return true;
+    } catch (...) {return false;}
+}
+
 inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
     try {
         const auto rows=read(player,run);
@@ -163,6 +201,7 @@ inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
             action="确认移除此标记";
             explanation="只移除选中的居所标记，不改动建筑、背包或银两。此标记不会自动恢复。";
             break;
+        case Action::Inspect:return false;
         }
         if (!action || !explanation) return false;
         ll::form::SimpleForm form(title(mutation.expected),explanation);

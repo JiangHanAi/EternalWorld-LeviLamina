@@ -104,6 +104,29 @@ constexpr std::array drops{
     Drop{"healing_potion",1,1}, Drop{"night_vision_potion",1,1}, Drop{"minecraft:paper",4,8},
     Drop{"minecraft:emerald",1,2},
 };
+bool ordinaryCheckinEligible(sqlite3* db,std::string_view player,I day,I now) {
+    Statement q(db,"SELECT requestedAt,coinMinor,xp,reputation,item,itemCount,extraCoinMinor FROM checkins "
+                   "WHERE player=? AND day=? AND settledAt IS NULL");
+    q.bind(1,player); q.bind(2,day);
+    if (!q.row() || q.integer(0)>now || shanghaiCycle(q.integer(0)).day!=day) return false;
+    const auto coin=q.integer(1);
+    if (coin<8000 || coin>16000 || coin%100 || q.integer(2)<60 || q.integer(2)>120 || q.integer(3)!=10)
+        return false;
+    const auto item=q.string(4);
+    const auto count=q.integer(5),extra=q.integer(6);
+    const auto rule=std::find_if(drops.begin(),drops.end(),[&](const auto& drop){return drop.id==item;});
+    if (rule==drops.end()) return false;
+    if (item.empty()) return count==1 && extra%100==0 && extra>=100*rule->min && extra<=100*rule->max;
+    return !extra && count>=rule->min && count<=rule->max;
+}
+std::string checkinReceipt(sqlite3* db,std::string_view player,I day) {
+    Statement q(db,"SELECT receipt FROM checkinClaims WHERE player=? AND day=?");
+    q.bind(1,player); q.bind(2,day);
+    if (!q.row()) return {};
+    auto receipt=q.string(0);
+    if (!hexKey(receipt)) throw std::runtime_error("Invalid check-in claim receipt");
+    return receipt;
+}
 constexpr std::array titleTable{
     Title{"初入江湖",0,0}, Title{"江湖新秀",100,30000}, Title{"小有名气",300,80000},
     Title{"一方侠客",800,200000}, Title{"名动江湖",1500,500000},
@@ -139,13 +162,14 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 5) || owner != appId) {
+            } else if ((version < 1 || version > 6) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
             if (version < 3) execute(db,detail::commissionSchema.data());
             if (version < 4) execute(db,detail::presenceSchema.data());
             if (version < 5) execute(db,detail::starterClaimSchema.data());
+            if (version < 6) execute(db,detail::checkinClaimSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -242,19 +266,57 @@ Checkin Life::requestCheckin(std::string_view player, I now) {
         auto db=impl_->db;
         Transaction tx(db);
         const auto existing=state(db,player,cycle.day);
-        if (existing!=CheckinState::Unrequested) { tx.commit(); return {Status::Ok,existing,true}; }
-        ensurePlayer(db,player);
+        if (existing==CheckinState::Settled) return {Status::Ok,existing,true};
+        if (auto receipt=checkinReceipt(db,player,cycle.day);!receipt.empty())
+            return {Status::Ok,CheckinState::AwaitingSettlement,true,std::move(receipt)};
         std::random_device rng;
-        const auto roll=[&](int lo,int hi){ return std::uniform_int_distribution<int>(lo,hi)(rng); };
-        const auto& drop=drops[roll(0,static_cast<int>(drops.size())-1)];
-        const auto count=roll(drop.min,drop.max);
-        Statement q(db, "INSERT INTO checkins(player,day,requestedAt,coinMinor,xp,reputation,item,itemCount,extraCoinMinor) "
-                        "VALUES(?,?,?,?,?,10,?,?,?)");
-        q.bind(1,player); q.bind(2,cycle.day); q.bind(3,now); q.bind(4,100*roll(80,160));
-        q.bind(5,roll(60,120)); q.bind(6,drop.id); q.bind(7,drop.id.empty()?1:count);
-        q.bind(8,drop.id.empty()?100*count:0); q.done(); tx.commit();
-        return {Status::Ok,CheckinState::AwaitingSettlement,false};
+        if (existing==CheckinState::Unrequested) {
+            ensurePlayer(db,player);
+            const auto roll=[&](int lo,int hi){ return std::uniform_int_distribution<int>(lo,hi)(rng); };
+            const auto& drop=drops[roll(0,static_cast<int>(drops.size())-1)];
+            const auto count=roll(drop.min,drop.max);
+            Statement q(db, "INSERT INTO checkins(player,day,requestedAt,coinMinor,xp,reputation,item,itemCount,extraCoinMinor) "
+                            "VALUES(?,?,?,?,?,10,?,?,?)");
+            q.bind(1,player); q.bind(2,cycle.day); q.bind(3,now); q.bind(4,100*roll(80,160));
+            q.bind(5,roll(60,120)); q.bind(6,drop.id); q.bind(7,drop.id.empty()?1:count);
+            q.bind(8,drop.id.empty()?100*count:0); q.done();
+        }
+        // The authoritative source is the validated, persisted ordinary check-in
+        // row, never an externally supplied reward or a prior-cycle makeup.
+        if (!ordinaryCheckinEligible(db,player,cycle.day,now)) return {Status::Conflict};
+        for (unsigned attempt=0;attempt<8;++attempt) {
+            auto receipt=randomHex(rng);
+            if (!hexKey(receipt)) continue;
+            Statement insert(db,"INSERT INTO checkinClaims(player,day,planVersion,receipt,requestedAt,submittedAt,"
+                                "coinMinor,xp,reputation,item,itemCount,extraCoinMinor) "
+                                "SELECT player,day,1,?,requestedAt,?,coinMinor,xp,reputation,item,itemCount,extraCoinMinor "
+                                "FROM checkins WHERE player=? AND day=? AND settledAt IS NULL "
+                                "ON CONFLICT(receipt) DO NOTHING");
+            insert.bind(1,receipt); insert.bind(2,now); insert.bind(3,player); insert.bind(4,cycle.day); insert.done();
+            if (sqlite3_changes(db)!=1) continue;
+            tx.commit();
+            return {Status::Ok,CheckinState::AwaitingSettlement,existing!=CheckinState::Unrequested,std::move(receipt)};
+        }
+        return {Status::StorageError};
     } catch (const std::runtime_error&) { return {Status::StorageError}; }
+}
+CheckinReceiptPage Life::recentCheckinReceipts(std::string_view player,I now) const {
+    const auto cycle=shanghaiCycle(now);
+    if (!hexKey(player)||cycle.day<0) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        CheckinReceiptPage out{Status::Ok,{}};
+        Statement q(impl_->db,"SELECT c.day,c.receipt,s.settledAt IS NOT NULL FROM checkinClaims c "
+                              "JOIN checkins s ON s.player=c.player AND s.day=c.day "
+                              "WHERE c.player=? AND c.day<=? ORDER BY c.day DESC LIMIT 14");
+        q.bind(1,player); q.bind(2,cycle.day);
+        while (q.row()) {
+            auto receipt=q.string(1);
+            if (!hexKey(receipt)) return {Status::StorageError,{}};
+            out.rows.push_back({q.integer(0),std::move(receipt),q.integer(2)!=0});
+        }
+        return out;
+    } catch (const std::runtime_error&) {return {Status::StorageError,{}};}
 }
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {
     const auto cycle=shanghaiCycle(now);

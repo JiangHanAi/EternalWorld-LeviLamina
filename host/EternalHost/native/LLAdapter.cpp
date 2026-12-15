@@ -642,6 +642,12 @@ struct LLAdapter::Impl {
                 if (!identity || !api || api->instance_epoch!=epoch ||
                     identity->value.trusted_xuid!=opened.xuid ||
                     std::memcmp(&identity->value.client_uuid,&opened.client,sizeof(EcUuid))) return {};
+                if (change && change->action==home_panel::Action::Inspect) {
+                    const auto revision=home_panel::decodeRevision(change->expected.revision);
+                    if (!revision || (change->expected.flags&2)) return {};
+                    return home_panel::Reply{self->worldValidation.inspectPrivateHomeSlot(
+                        sender,change->expected.number,*revision),{}};
+                }
                 const auto command=home_panel::command(scope.world,change);
                 if (command.empty() || command.size()>EC_NATIVE_MAX_COMMAND_UTF8_BYTES) return {};
                 identity->bindName();

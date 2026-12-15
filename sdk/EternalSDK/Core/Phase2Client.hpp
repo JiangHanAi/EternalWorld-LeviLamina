@@ -54,6 +54,8 @@ public:
            !api->submit_coin_gift))return EM_ABI_MISMATCH;
         if(api->api_minor>=6&&(reference.api_minor<6||api->struct_size<EC_PHASE2_API_V1_6_SIZE||
            !api->submit_market_debit))return EM_ABI_MISMATCH;
+        if(api->api_minor>=7&&(reference.api_minor<7||api->struct_size<EC_PHASE2_API_V1_7_SIZE||
+           !api->read_market_debit_receipt))return EM_ABI_MISMATCH;
         for(auto reserved:api->reserved)if(reserved)return EM_ABI_MISMATCH;
         for(auto reserved:api->v1_0.reserved)if(reserved)return EM_ABI_MISMATCH;
         out.api_=api;return EM_OK;
@@ -184,6 +186,35 @@ public:
            (out.flags&~EC_P2_SUBMISSION_REPLAYED)||!nonzero(out.receipt_id)||out.minor_units<=0)
             return EC_ABI_MISMATCH;
         return EC_OK;
+    }
+    EcStatus marketDebitReceipt(EcInvocationToken invocation,EcUtf8View item,int64_t quantity,
+                                int64_t total,EcPhase2MarketReceiptResult& out)const noexcept {
+        if(!api_||!nonzero(api_->caller_context))return EC_NOT_READY;
+        if(api_->api_minor<7)return EC_UNSUPPORTED;
+        if(!nonzero(invocation)||!item.data||!item.length||item.length>74||item.reserved||
+           quantity<1||quantity>64||total<1||total>1000000||total%quantity)return EC_INVALID_ARGUMENT;
+        EcPhase2FeatureInfo info{};
+        auto status=features(info);
+        if(status!=EC_OK)return status;
+        if(info.struct_size!=sizeof(info)||info.struct_version!=EC_PHASE2_STRUCT_VERSION||
+           info.instance_epoch!=api_->instance_epoch||info.reserved[0]||info.reserved[1])
+            return EC_ABI_MISMATCH;
+        if(info.lifecycle!=EC_LIFECYCLE_READY)return EC_NOT_READY;
+        constexpr auto feature=EC_P2_FEATURE_SYSTEM_MARKET_DEBIT;
+        if(!(info.enabled&feature)&&(!developmentValidation_||!(info.development_only&feature)))
+            return EC_UNSUPPORTED;
+        const EcPhase2MarketReceiptRequest request{sizeof(request),EC_PHASE2_STRUCT_VERSION,
+            api_->caller_context,invocation,item,quantity,total,0};
+        out=output<EcPhase2MarketReceiptResult>();
+        status=api_->read_market_debit_receipt(&request,&out);
+        if(status!=EC_OK)return status;
+        if(out.struct_size!=sizeof(out)||out.struct_version!=EC_PHASE2_STRUCT_VERSION||
+           !nonzero(out.receipt_id))return EC_ABI_MISMATCH;
+        if(out.state==EC_RECEIPT_COMMITTED)
+            return out.result==EC_OK&&out.minor_units==total?EC_OK:EC_ABI_MISMATCH;
+        if(out.state==EC_RECEIPT_REJECTED)
+            return out.result!=EC_OK&&out.minor_units==0?EC_OK:EC_ABI_MISMATCH;
+        return EC_ABI_MISMATCH;
     }
     EcStatus submit(EcPhase2MutationRequest request,EcPhase2Submission& out)const noexcept {
         const auto feature=(request.operation==EC_P2_OP_ROLE_GRANT||request.operation==EC_P2_OP_ROLE_REVOKE)?EC_P2_FEATURE_ROLES:EC_P2_FEATURE_ASSET_MUTATION;

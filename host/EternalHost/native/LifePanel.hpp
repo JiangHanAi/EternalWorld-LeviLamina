@@ -16,7 +16,7 @@
 #include <utility>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, ConfirmWelcome, StarterView, ClaimStarter, RegisterCheckin, Makeup, Progress, Contacts };
+enum class Action { Status, Profile, ConfirmWelcome, StarterView, ClaimStarter, RegisterCheckin, CheckinReceipts, Makeup, Progress, Contacts };
 struct Request { Action action; std::int64_t parameter{}; contacts_panel::Request contacts{}; };
 using Reply=contacts_panel::Reply;
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
@@ -41,6 +41,7 @@ inline std::string command(const Request& request) {
     case Action::ConfirmWelcome:return "invoke life welcome";
     case Action::StarterView:return "invoke life starter-status panel";
     case Action::ClaimStarter:return "invoke life starter-claim confirm";
+    case Action::CheckinReceipts:return "invoke life check-in-receipts";
     case Action::Progress:return "invoke life progress";
     default:return {};
     }
@@ -204,11 +205,13 @@ inline bool checkin(Player& player,Invoke invoke) noexcept {
         const auto self=status(player,invoke);
         if (!self) return false;
         if (self->checkin==1)
-            return show(player,std::move(invoke),"今日签到","今日签到已登记，但奖励尚未结算。");
+            return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},"今日签到",
+                           "当前周期已有签到记录。再次确认只读取或保存同一笔登记的回执，不重抽、不发奖。",
+                           "确认获取今日回执");
         if (self->checkin==2)
             return show(player,std::move(invoke),"今日签到","今日已签到，无需再次登记。");
         return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},"今日签到",
-                       "登记本周期签到。服务器每天北京时间 04:00 更新。\n这一步不发放银两、经验、声望或物品。",
+                       "登记本周期签到并保存待结算回执。服务器每天北京时间 04:00 更新。\n这一步不发放银两、经验、声望或物品。",
                        "确认登记今日签到");
     } catch (...) {return false;}
 }
@@ -251,6 +254,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("已核验悬赏进度");
         form.appendButton("知己名录");
         form.appendButton("新手行囊");
+        form.appendButton("签到登记回执");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason) return;
             bool opened=false;
@@ -262,6 +266,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 4:opened=readPage(sender,invoke,{Action::Progress},"已核验悬赏进度");break;
             case 5:opened=openContacts(sender,invoke);break;
             case 6:opened=starter(sender,invoke);break;
+            case 7:opened=readPage(sender,invoke,{Action::CheckinReceipts},"签到登记回执");break;
             default:return;
             }
             if (!opened) unavailable(sender);

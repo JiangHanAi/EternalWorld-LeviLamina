@@ -215,6 +215,13 @@ std::string_view checkinLabel(CheckinState state) {
 }
 
 
+std::string checkinDate(std::int64_t cycleDay) {
+    using namespace std::chrono;
+    const year_month_day date{sys_days{days{cycleDay}}};
+    const auto two=[](unsigned value){return (value<10?"0":"")+std::to_string(value);};
+    return std::to_string(static_cast<int>(date.year()))+"-"+two(static_cast<unsigned>(date.month()))+
+           "-"+two(static_cast<unsigned>(date.day()));
+}
 std::string starterLabel(const StarterClaim& row) {
     switch (row.state) {
     case StarterState::Unverified:return "当前没有已核验的新手行囊资格。";
@@ -404,7 +411,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide、presence。",EC_INVALID_ARGUMENT);
 }
 
-enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, Checkin, Makeup, Progress, Titles, Friends };
+enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, Checkin, CheckinReceipts, Makeup, Progress, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
@@ -476,7 +483,22 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             }
             const auto result=life->requestCheckin(player,now);
             status=ec(result.status);
-            return replyText(output,status==EC_OK?checkinLabel(result.state):"签到暂不可用",status);
+            if (status==EC_CONFLICT)
+                return replyText(output,"本周期的签到计划未通过核验；未登记新的申请或变更奖励。",status);
+            if (status!=EC_OK) return replyText(output,"签到暂不可用。",status);
+            if (result.state!=CheckinState::AwaitingSettlement) return replyText(output,checkinLabel(result.state));
+            if (result.receipt.empty()) return EC_STORAGE_FAILURE;
+            return replyText(output,checkinDate(shanghaiCycle(now).day)+" 签到申请已登记 ｜ 私密回执 "+
+                             result.receipt+" ｜ 奖励尚未结算。");
+        } else if constexpr(action==Action::CheckinReceipts) {
+            const auto page=life->recentCheckinReceipts(player,now);
+            status=ec(page.status);
+            if (status!=EC_OK) return replyText(output,"签到回执暂不可用。",status);
+            if (page.rows.empty()) return replyText(output,"暂无签到登记回执。");
+            std::string text="最近的签到登记回执；仅证明登记，不是到账凭证。";
+            for (const auto& row:page.rows)
+                text+=" ｜ "+checkinDate(row.day)+" · "+(row.settled?"原签到已标记结算":"奖励待结算")+" · "+row.receipt;
+            return replyText(output,text);
         } else if constexpr(action==Action::Makeup) {
             if (input->arguments.length!=1 || input->arguments.data[0]<'1' || input->arguments.data[0]>'7')
                 return replyText(output,"请输入 1 到 7，查看对应往日前的补签资格。",EC_INVALID_ARGUMENT);
@@ -553,7 +575,8 @@ constexpr Route routes[]{
     {"profile",identity,run<Action::Profile>}, {"panel-status",identity,run<Action::PanelStatus>},
     {"welcome",identity,run<Action::Welcome>}, {"starter-status",identity,run<Action::StarterView>},
     {"starter-claim",identity,run<Action::ClaimStarter>},
-    {"check-in",identity,run<Action::Checkin>}, {"makeup-window",identity,run<Action::Makeup>},
+    {"check-in",identity,run<Action::Checkin>}, {"check-in-receipts",identity,run<Action::CheckinReceipts>},
+    {"makeup-window",identity,run<Action::Makeup>},
     {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
     {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},
 };

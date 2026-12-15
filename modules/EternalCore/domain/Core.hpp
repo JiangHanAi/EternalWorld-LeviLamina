@@ -225,6 +225,10 @@ class Core {
     // Item/quantity belong to the receipt; Commerce owns catalog and delivery.
     Result marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,
                        const DomainRequestMetadata &metadata);
+    // Indexed read of the existing actor/order key; never calls mutation/replay.
+    // Canonical request must match the original market transaction byte for byte.
+    Result marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
+                              std::string_view canonicalRequest) const;
     // Only Runtime's validated Commerce invocation may call the player operations.
     // No caller-supplied debit target, claim beneficiary, payout or expiry amount.
     Result fundGift(const Actor &sender, std::int64_t shareMinor, unsigned slots,

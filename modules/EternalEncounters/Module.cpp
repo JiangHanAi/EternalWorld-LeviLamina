@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -276,13 +277,16 @@ std::string registeredAt(I unixMs) {
         pad(tod.minutes().count(),2)+":"+pad(tod.seconds().count(),2);
 }
 std::string pendingDescription(const PendingRewards& pending) {
-    if(!pending.total)return "首领奖励记录：暂无本人待授权记录。";
+    if(!pending.total)return "首领奖励记录：暂无本人已核验的待授权资格。";
     std::string reply="首领奖励记录 · 本人 "+std::to_string(pending.total)+
-        " 笔待授权（北京时间，均未发放）。";
+        " 笔核验通过（北京时间，均未发放）。";
     for(const auto& row:pending.latest) {
         reply+=" ｜ "+registeredAt(row.queuedAt)+"："+(row.mode==Mode::FinalHit?"末击资格":"伤害贡献资格")+
             "（本人已核验伤害 "+std::to_string(row.damageMilli/1000)+"."+pad(row.damageMilli%1000,3)+
-            "，模板版本 "+std::to_string(row.templateRevision)+"）；待授权：";
+            "，模板版本 "+std::to_string(row.templateRevision)+"）；";
+        if(row.confirmedAt)reply+="已确认申请，仍待授权（"+registeredAt(row.confirmedAt)+"）；";
+        else reply+="可确认申请；";
+        reply+="记录号 "+row.claimRef+"；计划：";
         std::string amounts;
         const auto append=[&](std::string text){if(!amounts.empty())amounts+="、";amounts+=text;};
         if(row.coinMinor)append("银两 "+std::to_string(row.coinMinor/100)+"."+pad(row.coinMinor%100,2)+" 两");
@@ -292,6 +296,7 @@ std::string pendingDescription(const PendingRewards& pending) {
     }
     if(pending.total>static_cast<I>(pending.latest.size()))
         reply+=" ｜ 仅显示最近 "+std::to_string(pending.latest.size())+" 笔。";
+    reply+=" ｜ 如要确认，使用 /ecore native invoke encounters request-reward <记录号> confirm。";
     return reply;
 }
 EcStatus pendingReply(EcUtf8Buffer& reply,std::string_view text,EcStatus result) {
@@ -300,28 +305,64 @@ EcStatus pendingReply(EcUtf8Buffer& reply,std::string_view text,EcStatus result)
     reply.required=static_cast<uint32_t>(text.size()+1);
     return result;
 }
+EcStatus selfIdentity(const EcPhase2Invocation& input,EcPhase2InvocationGrant& grant) {
+    if(input.struct_size!=sizeof(input)||input.struct_version!=EC_PHASE2_STRUCT_VERSION)
+        return EC_ABI_MISMATCH;
+    EcPhase2InvocationAuthorization ask{};
+    ask.invocation=input.invocation;ask.target=input.subject;ask.operation=EC_P2_OP_IDENTITY_READ;
+    if(const auto permission=client.authorize(ask,grant);permission!=EC_OK)return permission;
+    if(zero(grant.subject)||grant.subject.low!=input.subject.low||grant.subject.high!=input.subject.high)
+        return EC_DENIED;
+    return EC_OK;
+}
 EcStatus EM_CALL onPending(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
     try {
-        if (!input||!reply||!enabled||!repository)return EC_NOT_READY;
-        if(input->struct_size!=sizeof(*input)||input->struct_version!=EC_PHASE2_STRUCT_VERSION)
-            return EC_ABI_MISMATCH;
+        if(!input||!reply||!enabled||!repository)return EC_NOT_READY;
+        EcPhase2InvocationGrant grant{};
+        if(const auto status=selfIdentity(*input,grant);status!=EC_OK)return status;
         if(input->arguments.length)
             return pendingReply(*reply,"只可查询本人首领奖励，不接受玩家参数。",EC_INVALID_ARGUMENT);
-        EcPhase2InvocationAuthorization ask{};
-        ask.invocation=input->invocation;ask.target=input->subject;ask.operation=EC_P2_OP_IDENTITY_READ;
-        EcPhase2InvocationGrant grant{};
-        if (const auto permission=client.authorize(ask,grant);permission!=EC_OK)return permission;
-        if (grant.subject.low!=input->subject.low||grant.subject.high!=input->subject.high)return EC_DENIED;
         const auto result=repository->pending(hex128(grant.subject));
         if(result.status!=Result::Ok)
             return pendingReply(*reply,"首领奖励记录暂不可核验。",ec(result.status));
         return pendingReply(*reply,pendingDescription(result),EC_OK);
-    } catch (...) {return EC_INTERNAL_ERROR;}
+    } catch(...) {return EC_INTERNAL_ERROR;}
 }
-void removeRoute() noexcept {
-    EcPhase2RouteRemovalRequest removal{};
-    removal.route_id={"pending-rewards",15,0};
-    (void)client.unregisterRoute(removal);
+EcStatus EM_CALL onRequestReward(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
+    try {
+        if(!input||!reply||!enabled||!repository)return EC_NOT_READY;
+        EcPhase2InvocationGrant grant{};
+        if(const auto status=selfIdentity(*input,grant);status!=EC_OK)return status;
+        constexpr std::string_view confirmation=" confirm";
+        if(!input->arguments.data||input->arguments.length!=32+confirmation.size())
+            return pendingReply(*reply,"请使用 request-reward <本人记录号> confirm 明确确认申请。",EC_INVALID_ARGUMENT);
+        const std::string_view args(input->arguments.data,input->arguments.length),ref=args.substr(0,32);
+        if(args.substr(32)!=confirmation||ref.find_first_not_of("0123456789abcdef")!=ref.npos||zero(input->request_id))
+            return pendingReply(*reply,"未识别本人记录号及确认指令。",EC_INVALID_ARGUMENT);
+        const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto outcome=repository->confirmReward(hex128(grant.subject),ref,hex128(input->request_id),now);
+        if(outcome.status==Result::NotFound)
+            return pendingReply(*reply,"未找到这笔本人可申请的首领奖励。",EC_NOT_FOUND);
+        if(outcome.status!=Result::Ok)
+            return pendingReply(*reply,"首领奖励申请确认未保存。",ec(outcome.status));
+        const auto text=std::string(outcome.replayed?"已确认过此申请：":"已确认申请：")+
+            registeredAt(outcome.confirmedAt)+"（北京时间）。仍待授权，未发放银两、声望或物品。";
+        return pendingReply(*reply,text,EC_OK);
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+struct RewardRoute {std::string_view name;EcPhase2CommandCallback callback;};
+constexpr RewardRoute rewardRoutes[]{
+    {"pending-rewards",onPending},
+    {"request-reward",onRequestReward},
+};
+void removeRoutes(std::size_t count) noexcept {
+    while(count) {
+        EcPhase2RouteRemovalRequest removal{};
+        const auto name=rewardRoutes[--count].name;
+        removal.route_id={name.data(),static_cast<uint32_t>(name.size()),0};
+        (void)client.unregisterRoute(removal);
+    }
 }
 } // namespace
 
@@ -337,7 +378,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Load(const EmHostContext* va
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
     if (!loaded)return EM_NOT_READY;
     if (enabled)return EM_CONFLICT;
-    bool routeRegistered=false;
+    std::size_t registered{};
     try {
         const auto discovered=Phase2Client::discover(host,caps,client);
         if (discovered!=EM_OK)return discovered;
@@ -348,38 +389,42 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const auto path=(data/"encounters.sqlite3").u8string();
         repository=std::make_unique<Encounters>(std::string(reinterpret_cast<const char*>(path.data()),path.size()),policies);
         inbox=std::make_unique<Inbox>();
-        EcPhase2CommandRouteRequest route{};
-        route.route_id={"pending-rewards",15,0};route.operation_mask=UINT64_C(1)<<(EC_P2_OP_IDENTITY_READ-1);
-        route.callback=onPending;
-        const auto registered=client.registerRoute(route);
-        if (registered!=EC_OK){inbox.reset();repository.reset();client.reset();return EM_UNSUPPORTED;}
-        routeRegistered=true;
+        for(const auto& spec:rewardRoutes) {
+            EcPhase2CommandRouteRequest route{};
+            route.route_id={spec.name.data(),static_cast<uint32_t>(spec.name.size()),0};
+            route.operation_mask=UINT64_C(1)<<(EC_P2_OP_IDENTITY_READ-1);
+            route.callback=spec.callback;
+            if(client.registerRoute(route)!=EC_OK) {
+                removeRoutes(registered);inbox.reset();repository.reset();client.reset();return EM_UNSUPPORTED;
+            }
+            ++registered;
+        }
         const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SERVICE_ID),
                                     EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&native,sizeof(native),0};
         if (const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
-            removeRoute();inbox.reset();repository.reset();client.reset();return status;
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         const EmServiceOffer spawnOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&isolatedSpawn,sizeof(isolatedSpawn),0};
         if(const auto status=host.publish_service(host.instance,&spawnOffer);status!=EM_OK) {
-            removeRoute();inbox.reset();repository.reset();client.reset();return status;
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         const EmServiceOffer operatorOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_OPERATOR_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&operatorApi,sizeof(operatorApi),0};
         if(const auto status=host.publish_service(host.instance,&operatorOffer);status!=EM_OK) {
-            removeRoute();inbox.reset();repository.reset();client.reset();return status;
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         enabled=true;nativeOwner.store(&thisThread,std::memory_order_release);
         host.log(host.instance,EM_LOG_INFO,view("Encounters ready; rewards require future authorization"));
         return EM_OK;
     } catch (...) {
-        if (routeRegistered)removeRoute();
+        removeRoutes(registered);
         inbox.reset();repository.reset();client.reset();return EM_INTERNAL_ERROR;
     }
 }
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
     nativeOwner.store(nullptr,std::memory_order_release);
-    if (enabled)removeRoute();
+    if (enabled)removeRoutes(std::size(rewardRoutes));
     enabled=false;inbox.reset();repository.reset();client.reset();return EM_OK;
 }
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Unload() noexcept {

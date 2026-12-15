@@ -3,6 +3,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sqlite3.h>
 #include <stdexcept>
 #include <utility>
@@ -136,9 +137,10 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if ((version<1||version>3) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version<1||version>4) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
             if(version<2)exec(db,detail::isolatedSpawnSchema.data());
             if(version<3)exec(db,detail::operatorAbortSchema.data());
+            if(version<4)exec(db,detail::rewardConsentSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -303,6 +305,8 @@ Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::s
                 award.bind(1,roundKey);award.bind(2,player);award.bind(3,round.key);award.bind(4,event.observedAt);
                 award.bind(5,policy.reward.coinMinor);award.bind(6,policy.reward.reputation);
                 award.bind(7,policy.reward.itemKey);award.bind(8,policy.reward.itemCount);award.done();
+                Query ref(db,"INSERT INTO rewardClaimRefs VALUES(?,?,lower(hex(randomblob(16))))");
+                ref.bind(1,roundKey);ref.bind(2,player);ref.done();
             }
             Query terminal(db,"UPDATE rounds SET terminalKey=?,endedAt=?,state=1,fatalHit=? WHERE roundKey=?");
             terminal.bind(1,event.eventKey);terminal.bind(2,event.observedAt);
@@ -361,6 +365,49 @@ EncounterAudit Encounters::audit(std::string_view roundKey) const {
         return {Result::Ok,state,reservedAt,round.start,round.end,revision,policy.entityType};
     } catch(const std::runtime_error&) {return {};}
 }
+namespace {
+// Keep the listing and the write decision on the same authoritative evidence.
+// LEFT JOINs deliberately expose a broken relation as failure rather than
+// silently treating a row as absent or as confirmed.
+constexpr const char* pendingFacts=
+    "SELECT rr.queuedAt, r.endedAt, r.revision, t.mode, t.minDamage, t.minShare,"
+    " p.damage, r.totalDamage, rr.coinMinor, rr.reputation, rr.itemCount,"
+    " r.state=1 AND r.templateKey=rr.templateKey AND p.player IS NOT NULL AND h.eventKey IS NOT NULL,"
+    " rr.coinMinor=t.coinMinor AND rr.reputation=t.reputation AND rr.itemKey=t.itemKey AND rr.itemCount=t.itemCount,"
+    " h.player=rr.player, refs.claimRef, consent.confirmedAt, rr.roundKey"
+    " FROM rewardRequests rr"
+    " LEFT JOIN rounds r ON r.roundKey=rr.roundKey"
+    " LEFT JOIN bossTemplates t ON t.templateKey=r.templateKey AND t.revision=r.revision"
+    " LEFT JOIN participants p ON p.roundKey=r.roundKey AND p.player=rr.player"
+    " LEFT JOIN hits h ON h.eventKey=r.fatalHit AND h.roundKey=r.roundKey"
+    " AND h.observedAt BETWEEN r.startedAt AND r.endedAt AND h.source IN (1,2)"
+    " LEFT JOIN rewardClaimRefs refs ON refs.roundKey=rr.roundKey AND refs.player=rr.player"
+    " LEFT JOIN rewardConsent consent ON consent.roundKey=rr.roundKey AND consent.player=rr.player"
+    " WHERE rr.player=? AND rr.state='pending_authorization' AND (?='' OR refs.claimRef=?)"
+    " ORDER BY rr.queuedAt DESC,rr.roundKey ASC LIMIT ?";
+void arguments(Query& q,std::string_view player,std::string_view ref,I limit) {
+    q.bind(1,player);q.bind(2,ref);q.bind(3,ref);q.bind(4,limit);
+}
+std::optional<PendingRewardView> verifiedReward(Query& rows) {
+    const auto mode=static_cast<Mode>(rows.integer(3));
+    const auto at=rows.integer(0),revision=rows.integer(2),damage=rows.integer(6),allDamage=rows.integer(7);
+    const auto minimumDamage=rows.integer(4),minimumShare=rows.integer(5);
+    const auto coin=rows.integer(8),rep=rows.integer(9),items=rows.integer(10);
+    const auto ref=rows.text(14);
+    const auto confirmed=rows.integer(15);
+    if(!rows.integer(11)||!rows.integer(12)||!timeValid(at)||at!=rows.integer(1)||revision<=0||
+       minimumDamage<=0||damage<minimumDamage||allDamage<damage||allDamage>safeDamage||
+       coin<0||rep<0||items<0||(!coin&&!rep&&!items)||!id(ref)||
+       (confirmed&&(!timeValid(confirmed)||confirmed<at)))return {};
+    if(mode==Mode::FinalHit) {
+        if(minimumShare!=0||!rows.integer(13))return {};
+    } else if(mode==Mode::DamageShare) {
+        if(minimumShare<1||minimumShare>1000||damage*1000<allDamage*minimumShare)return {};
+    } else return {};
+    return PendingRewardView{at,revision,damage,mode,coin,rep,items,ref,confirmed};
+}
+} // namespace
+
 PendingRewards Encounters::pending(std::string_view player) const {
     if(!id(player))return {Result::Invalid,0,{}};
     std::lock_guard lock(impl_->mutex);
@@ -374,45 +421,60 @@ PendingRewards Encounters::pending(std::string_view player) const {
             result.total=total.integer(0);
         }
         if(!result.total)return result;
-        // These LEFT JOINs deliberately retain any orphaned pending row: the
-        // checks below fail closed instead of calling corrupt evidence verified.
-        // Player ID is only the authenticated WHERE operand. No peer ID,
-        // balance, template key, event key or fatal-hitter ID leaves this DTO.
-        Query rows(db,
-            "SELECT rr.queuedAt, r.endedAt, r.revision, t.mode, t.minDamage, t.minShare,"
-            " p.damage, r.totalDamage, rr.coinMinor, rr.reputation, rr.itemCount,"
-            " r.state=1 AND r.templateKey=rr.templateKey AND p.player IS NOT NULL AND h.eventKey IS NOT NULL,"
-            " rr.coinMinor=t.coinMinor AND rr.reputation=t.reputation AND rr.itemKey=t.itemKey AND rr.itemCount=t.itemCount,"
-            " h.player=rr.player"
-            " FROM rewardRequests rr"
-            " LEFT JOIN rounds r ON r.roundKey=rr.roundKey"
-            " LEFT JOIN bossTemplates t ON t.templateKey=r.templateKey AND t.revision=r.revision"
-            " LEFT JOIN participants p ON p.roundKey=r.roundKey AND p.player=rr.player"
-            " LEFT JOIN hits h ON h.eventKey=r.fatalHit AND h.roundKey=r.roundKey"
-            " AND h.observedAt BETWEEN r.startedAt AND r.endedAt AND h.source IN (1,2)"
-            " WHERE rr.player=? AND rr.state='pending_authorization'"
-            " ORDER BY rr.queuedAt DESC,rr.roundKey ASC LIMIT ?");
-        rows.bind(1,player);rows.bind(2,static_cast<I>(pendingRewardLimit));
+        Query rows(db,pendingFacts);
+        arguments(rows,player,"",static_cast<I>(pendingRewardLimit));
         result.latest.reserve(pendingRewardLimit);
         while(rows.row()) {
-            const auto mode=static_cast<Mode>(rows.integer(3));
-            const auto at=rows.integer(0),revision=rows.integer(2),damage=rows.integer(6),allDamage=rows.integer(7);
-            const auto minimumDamage=rows.integer(4),minimumShare=rows.integer(5);
-            const auto coin=rows.integer(8),rep=rows.integer(9),items=rows.integer(10);
-            if(!rows.integer(11)||!rows.integer(12)||!timeValid(at)||at!=rows.integer(1)||revision<=0||
-               minimumDamage<=0||damage<minimumDamage||allDamage<damage||allDamage>safeDamage||
-               coin<0||rep<0||items<0||(!coin&&!rep&&!items))return {};
-            if(mode==Mode::FinalHit) {
-                if(minimumShare!=0||!rows.integer(13))return {};
-            } else if(mode==Mode::DamageShare) {
-                if(minimumShare<1||minimumShare>1000||damage*1000<allDamage*minimumShare)return {};
-            } else return {};
-            result.latest.push_back({at,revision,damage,mode,coin,rep,items});
+            auto candidate=verifiedReward(rows);
+            if(!candidate)return {};
+            result.latest.push_back(std::move(*candidate));
         }
         const auto expected=result.total<static_cast<I>(pendingRewardLimit)?
             result.total:static_cast<I>(pendingRewardLimit);
         if(static_cast<I>(result.latest.size())!=expected)return {};
         return result;
+    } catch(const std::runtime_error&) {return {};}
+}
+RewardConsent Encounters::confirmReward(std::string_view player,std::string_view ref,
+                                        std::string_view requestKey,I now) {
+    if(!id(player)||!id(ref)||!id(requestKey)||!timeValid(now))return {Result::Invalid,0,false};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);
+        std::string roundKey;
+        PendingRewardView qualified;
+        {
+            Query rows(db,pendingFacts);
+            arguments(rows,player,ref,1);
+            // A missing code and someone else's code give exactly the same result.
+            if(!rows.row())return {Result::NotFound,0,false};
+            auto candidate=verifiedReward(rows);
+            if(!candidate||candidate->claimRef!=ref)return {};
+            qualified=std::move(*candidate);
+            roundKey=rows.text(16);
+            if(!id(roundKey))return {};
+        }
+        {
+            Query replay(db,"SELECT roundKey FROM rewardConsentActions WHERE player=? AND requestKey=?");
+            replay.bind(1,player);replay.bind(2,requestKey);
+            if(replay.row()) {
+                if(replay.text(0)!=roundKey)return {Result::Conflict,0,false};
+                if(!qualified.confirmedAt)return {};
+                return {Result::Ok,qualified.confirmedAt,true};
+            }
+        }
+        // Per qualified record, a fresh invocation confirming the same record
+        // still returns the original receipt; remember what this key selected.
+        const bool confirmed=qualified.confirmedAt!=0;
+        if(!confirmed) {
+            if(now<qualified.queuedAt)return {Result::Conflict,0,false};
+            Query save(db,"INSERT INTO rewardConsent VALUES(?,?,?,?)");
+            save.bind(1,roundKey);save.bind(2,player);save.bind(3,requestKey);save.bind(4,now);save.done();
+        }
+        Query request(db,"INSERT INTO rewardConsentActions VALUES(?,?,?)");
+        request.bind(1,player);request.bind(2,requestKey);request.bind(3,roundKey);request.done();
+        tx.commit();
+        return {Result::Ok,confirmed?qualified.confirmedAt:now,confirmed};
     } catch(const std::runtime_error&) {return {};}
 }
 } // namespace eternal::encounters

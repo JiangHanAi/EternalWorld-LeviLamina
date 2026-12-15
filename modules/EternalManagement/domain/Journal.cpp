@@ -187,13 +187,15 @@ std::vector<Case> Journal::inbox(Inbox view, std::string_view subject, Number be
     while (q.row()) result.push_back(readCase(q));
     return result;
 }
-std::string Journal::history(Number id) const {
+std::string Journal::history(Number id,std::string_view viewer) const {
     Query q(db_,"SELECT verb,actor,reason,"
                 "strftime('%Y-%m-%d %H:%M:%S',recordedAt/1000.0,'unixepoch','+8 hours') "
                 "FROM case_events WHERE caseId=? AND verb<>'open' ORDER BY seq LIMIT 8");
     q.bind(1,id);
     std::string timeline;
-    while (q.row()) timeline+=" ｜ "+q.text(3)+" "+q.text(0)+" player_"+q.text(1)+"："+q.text(2);
+    while (q.row()) {
+        timeline+=" ｜ "+q.text(3)+" "+q.text(0)+(q.text(1)==viewer?"（本人）":"")+"："+q.text(2);
+    }
     return timeline;
 }
 QueueHealth Journal::queueHealth() const {

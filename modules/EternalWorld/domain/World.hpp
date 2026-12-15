@@ -1,5 +1,6 @@
 #pragma once
 #include "EternalSDK/World/native_world_abi.h"
+#include "EternalSDK/World/native_home_inspection_abi.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,6 +37,7 @@ public:
     Result duel(EcPlayerId player, std::string_view args);
     Result land(EcPlayerId player, EcRequestId request, std::string_view args, Time now);
     Result homes(EcPlayerId player, std::string_view args);
+    EcStatus resolvePrivateHome(const EwPrivateHomeQuery&,EwBlock& candidate);
     Result deaths(EcPlayerId player);
 };
 } // namespace eternal::world

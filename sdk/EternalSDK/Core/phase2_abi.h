@@ -3,7 +3,7 @@
 
 #include "core_abi.h"
 
-/* Independent 1.6 service; the complete 1.1 through 1.5 prefixes are unchanged. Never replace or extend the stored 1.0 table in
+/* Independent 1.7 service; the complete 1.1 through 1.6 prefixes are unchanged. Never replace or extend the stored 1.0 table in
  * place. Its complete 96-byte prefix and all original DTO layouts remain fixed.
  * Caller/context/capability values are Core-issued opaque, unpredictable IDs.
  * No public function issues trusted player identity, module scope or Owner.
@@ -14,7 +14,7 @@
  */
 #define EC_PHASE2_SERVICE_ID "EternalCore.Phase2Api"
 #define EC_PHASE2_API_MAJOR UINT32_C(1)
-#define EC_PHASE2_API_MINOR UINT32_C(6)
+#define EC_PHASE2_API_MINOR UINT32_C(7)
 #define EC_PHASE2_CLIENT_MIN_MINOR UINT32_C(3)
 #define EC_PHASE2_STRUCT_VERSION UINT32_C(1)
 #define EC_PHASE2_API_V1_1_SIZE UINT32_C(240)
@@ -23,6 +23,7 @@
 #define EC_PHASE2_API_V1_4_SIZE UINT32_C(312)
 #define EC_PHASE2_API_V1_5_SIZE UINT32_C(320)
 #define EC_PHASE2_API_V1_6_SIZE UINT32_C(328)
+#define EC_PHASE2_API_V1_7_SIZE UINT32_C(336)
 #define EC_PHASE2_BANK_PAGE_SIZE UINT32_C(10)
 #define EC_PHASE2_PRODUCTION_FEATURES UINT64_C(0)
 #define EC_PHASE2_OUTBOX_TOPIC "core.outbox.changed"
@@ -594,6 +595,27 @@ typedef struct EcPhase2MarketDebitResult {
     uint32_t flags,reserved;
 } EcPhase2MarketDebitResult;
 typedef EcStatus (EC_CALL *EcSubmitMarketDebitFn)(const EcPhase2MarketDebitRequest*,EcPhase2MarketDebitResult*) EC_NOEXCEPT;
+/* 1.7 reads only the original transaction for a live Commerce "market receipt
+ * <orderId>" invocation. The account and order come from the Core ticket.
+ * The expected quote data are checked against that exact stored request; they
+ * cannot authorize a mutation. EC_NOT_FOUND means no transaction on that key;
+ * EC_OK returns a durable COMMITTED or REJECTED result, never a queued receipt. */
+typedef struct EcPhase2MarketReceiptRequest {
+    uint32_t struct_size,struct_version;
+    EcCallerContext caller_context;
+    EcInvocationToken invocation;
+    EcUtf8View expected_item;
+    int64_t expected_quantity,expected_total_minor;
+    uint64_t reserved;
+} EcPhase2MarketReceiptRequest;
+typedef struct EcPhase2MarketReceiptResult {
+    uint32_t struct_size,struct_version;
+    EcReceiptId receipt_id;
+    int64_t minor_units; /* Actual deduction magnitude; zero for REJECTED. */
+    uint32_t state;
+    EcStatus result; /* EC_OK for committed, original Core rejection otherwise. */
+} EcPhase2MarketReceiptResult;
+typedef EcStatus (EC_CALL *EcReadMarketDebitReceiptFn)(const EcPhase2MarketReceiptRequest*,EcPhase2MarketReceiptResult*) EC_NOEXCEPT;
 typedef struct EternalCorePhase2Api {
     EternalCoreApi v1_0; /* Unmodified 96-byte legacy table, including features=0. */
     uint32_t struct_size;
@@ -623,6 +645,7 @@ typedef struct EternalCorePhase2Api {
     EcReadPhase2CoinLedgerFn read_coin_ledger;
     EcSubmitCoinGiftFn submit_coin_gift;
     EcSubmitMarketDebitFn submit_market_debit;
+    EcReadMarketDebitReceiptFn read_market_debit_receipt;
 } EternalCorePhase2Api;
 
 /* Core owns a scoped table until that module binding is revoked/disabled or Core
@@ -652,7 +675,10 @@ EC_STATIC_ASSERT(sizeof(EcPhase2OutboxNotice)==32, "Phase2 outbox notice layout"
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_1)==240, "Phase2 1.1 prefix layout");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_2)==264, "Phase2 1.2 prefix layout");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_3)==296, "Phase2 1.3 prefix layout");
-EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==328, "Phase2 1.6 independent table layout");
+EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==EC_PHASE2_API_V1_7_SIZE, "Phase2 1.7 independent table layout");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_market_debit_receipt)==EC_PHASE2_API_V1_6_SIZE, "Phase2 1.7 appends after full 1.6 prefix");
+EC_STATIC_ASSERT(sizeof(EcPhase2MarketReceiptRequest)==80, "System market receipt request");
+EC_STATIC_ASSERT(sizeof(EcPhase2MarketReceiptResult)==40, "System market receipt result");
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,submit_coin_gift)==312, "Phase2 1.5 appends after full 1.4 prefix");
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,submit_market_debit)==320, "Phase2 1.6 appends after full 1.5 prefix");
 EC_STATIC_ASSERT(sizeof(EcPhase2MarketDebitRequest)==48, "System market debit request");

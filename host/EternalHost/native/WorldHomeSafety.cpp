@@ -65,6 +65,22 @@ bool fullSupport(const BlockSource& source,const BlockPos& position) {
     // support. Reject short slabs, outliers, and degenerate shapes.
     return cubeAt(shape,0,0,0) || cubeAt(shape,position.x,position.y,position.z);
 }
+bool platform(const BlockSource& source,const BlockPos& at) {
+    if (std::abs(static_cast<double>(at.x))>=preciseLimit-2.0 ||
+        std::abs(static_cast<double>(at.z))>=preciseLimit-2.0 ||
+        static_cast<double>(at.y)-1.0<source.getMinHeight() ||
+        static_cast<double>(at.y)+1.0>=source.getMaxHeight()) return false;
+    // Read a complete loaded 3x3 platform and its two-block-high empty volume.
+    // This is present geometry, not a permission to teleport later.
+    for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
+        const BlockPos base{at.x+dx,at.y-1,at.z+dz};
+        const BlockPos above{base.x,at.y,base.z};
+        const BlockPos head{base.x,at.y+1,base.z};
+        if (!loaded(source,base) || !fullSupport(source,base) ||
+            !empty(source,above) || !empty(source,head)) return false;
+    }
+    return true;
+}
 } // namespace
 
 std::optional<BlockPos> inspectPrivateHome(const Player& player) {
@@ -82,17 +98,11 @@ std::optional<BlockPos> inspectPrivateHome(const Player& player) {
     const BlockPos at{static_cast<int>(std::floor(feet.x)),static_cast<int>(y),
                       static_cast<int>(std::floor(feet.z))};
 
-    // Require the complete 3x3 platform and its two-block-high empty volume,
-    // so a landing marker isn't next to a local uninspected drop or hazard.
-    // No block is modified, and a favorable reading is not saved as a future
-    // permission to teleport: terrain can change after this observation.
-    for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
-        const BlockPos base{at.x+dx,at.y-1,at.z+dz};
-        const BlockPos above{base.x,at.y,base.z};
-        const BlockPos head{base.x,at.y+1,base.z};
-        if (!loaded(source,base) || !fullSupport(source,base) ||
-            !empty(source,above) || !empty(source,head)) return {};
-    }
-    return at;
+    return platform(source,at) ? std::optional<BlockPos>{at} : std::nullopt;
+}
+
+bool inspectPrivateHomeLanding(const Player& player,int dimension,const BlockPos& candidate) {
+    return dimension==0 && static_cast<int>(player.getDimensionId())==dimension &&
+        platform(player.getDimensionBlockSourceConst(),candidate);
 }
 } // namespace eternal::adapter

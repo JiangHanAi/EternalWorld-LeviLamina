@@ -76,6 +76,22 @@ const EwNativeApi service{
     sizeof(EwNativeApi),EW_NATIVE_STRUCT_VERSION,EW_NATIVE_MAJOR,EW_NATIVE_MINOR,observe,checkPolicy,travel
 };
 
+EcStatus EC_CALL inspectHome(const EwPrivateHomeQuery* request,EwPrivateHomeLocation* out) noexcept {
+    if (const auto active=gate();active!=EC_OK) return active;
+    if (!request || !out || request->struct_size!=sizeof(*request) ||
+        request->struct_version!=EW_HOME_INSPECTION_VERSION || request->reserved ||
+        out->struct_size!=sizeof(*out) || out->struct_version!=EW_HOME_INSPECTION_VERSION || out->reserved)
+        return EC_ABI_MISMATCH;
+    try {
+        EwPrivateHomeLocation safe{sizeof(safe),EW_HOME_INSPECTION_VERSION,{},0};
+        const auto result=world->resolvePrivateHome(*request,safe.candidate);
+        if (result==EC_OK) *out=safe;
+        return result;
+    } catch (...) {return EC_STORAGE_FAILURE;}
+}
+const EwHomeInspectionApi homeInspection{sizeof(homeInspection),EW_HOME_INSPECTION_VERSION,
+    EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_MINOR,inspectHome};
+
 enum class Route { Land, Homes, Deaths, Duel };
 template<Route action>
 EcStatus EC_CALL invoke(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
@@ -164,6 +180,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EW_NATIVE_SERVICE),
             EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,&service,sizeof(service),0};
         if (const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+            release(count); return status;
+        }
+        const EmServiceOffer inspectionOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EW_HOME_INSPECTION_SERVICE),EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_MINOR,
+            0,&homeInspection,sizeof(homeInspection),0};
+        if (const auto status=host.publish_service(host.instance,&inspectionOffer);status!=EM_OK) {
             release(count); return status;
         }
         activeThread.store(&threadCookie,std::memory_order_release);

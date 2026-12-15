@@ -1172,6 +1172,40 @@ Result Core::marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t 
                               "Confirmed system market purchase", marketOrderKey(orderId), metadata,
                               Impl::AssetAuthority::ConfirmedSelfPurchase);
 }
+Result Core::marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
+                                std::string_view canonicalRequest) const {
+    if(orderId<=0||!textValid(canonicalRequest,16384))
+        return {Status::Invalid,{},false,"Invalid market receipt query"};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!impl_->permits(buyer,Permission::MoneyRead))
+            return {Status::PermissionDenied,{},false,"Caller cannot read the account"};
+        const auto key=marketOrderKey(orderId);
+        // LEFT JOIN distinguishes a genuinely absent transaction from a broken
+        // or missing receipt on a transaction that does exist.
+        Statement q(impl_->db,
+            "SELECT t.operation,t.moduleId,t.status,t.resultCode,t.payload,t.requestHash,"
+            "r.requestHash,r.payload,json_extract(r.payload,'$.transactionId'),t.transactionId "
+            "FROM transactions t LEFT JOIN receipts r ON r.transactionId=t.transactionId "
+            "WHERE t.executorScope=? AND t.actorUuid=? AND t.idempotencyKey=?");
+        q.text(1,requestScope({"commerce"}));q.text(2,buyer.uuid());q.text(3,key);
+        if(!q.row())return {Status::NotFound,{},false,"No original market transaction"};
+        if(q.string(0)!="market_debit"||q.string(1)!="commerce"||q.string(4)!=canonicalRequest)
+            return {Status::Conflict,{},false,"Stored market transaction differs from the original order"};
+        const auto transactionState=q.string(2);
+        const auto resultCode=q.integer(3);
+        auto payload=q.string(7);
+        if(payload.empty()||q.string(5)!=detail::sha256(canonicalRequest)||q.string(6)!=q.string(5)||
+           q.string(8)!=q.string(9)||resultCode<static_cast<int64_t>(Status::Ok)||
+           resultCode>static_cast<int64_t>(Status::StorageError)||
+           transactionState!=(resultCode==0?"committed":"rejected"))
+            return {Status::StorageError,{},false,"Original market receipt failed consistency checks"};
+        const auto result=static_cast<Status>(resultCode);
+        return {result,std::move(payload),true,{}};
+    } catch(const SqlError& error) {
+        return {sqlStatus(error),{},false,error.what()};
+    }
+}
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,
                       std::string_view reason, std::string_view key,
                       const DomainRequestMetadata &metadata, std::int64_t taxMinor) {

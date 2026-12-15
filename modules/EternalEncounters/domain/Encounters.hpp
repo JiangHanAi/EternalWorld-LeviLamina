@@ -53,6 +53,13 @@ struct PendingRewardView {
     std::int64_t queuedAt{},templateRevision{},damageMilli{};
     Mode mode{};
     std::int64_t coinMinor{},reputation{},itemCount{};
+    std::string claimRef; // Opaque caller-scoped selector, not a round ID.
+    std::int64_t confirmedAt{};
+};
+struct RewardConsent {
+    Result status{Result::StorageError};
+    std::int64_t confirmedAt{};
+    bool replayed{};
 };
 struct PendingRewards {
     Result status{Result::StorageError};
@@ -79,6 +86,8 @@ public:
     Result finish(std::string_view roundKey,const Terminal&,std::string_view expectedOperatorSpawn={});
     EncounterAudit audit(std::string_view roundKey) const;
     PendingRewards pending(std::string_view player) const;
+    RewardConsent confirmReward(std::string_view authenticatedPlayer,std::string_view claimRef,
+                                std::string_view requestKey,std::int64_t now);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

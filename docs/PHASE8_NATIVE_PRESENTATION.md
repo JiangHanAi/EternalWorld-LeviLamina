@@ -22,4 +22,12 @@
 - 沿实际 ServerLevel tick 分片刷新，每 300ms 一片、每片最多 8 人，最多 32 个会话。无订阅时不遍历引擎玩家；实际渲染前重新验证本人会话和 Core 实例。关闭、断线、会话替换或 Host 停用时注销；重登必须本人重新开启。关闭时不发送全屏清除包，最后一条提示由客户端自然消失，不干扰别的标题。
 - 不写配置、私有存档或玩家库，不广播，也不触及真实服务器列表/MOTD。桌面与手机实际显示、占用其他 ActionBar 信息的体验、负载与停用仍需隔离服验收。
 
-使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。游戏数据 HUD、首登展示和持久去重、真实 MOTD 热更新，以及风华资产与粒子发送仍不在此适配器内；配置示例仍默认关闭。
+使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。游戏数据 HUD、首登展示和持久去重、真实 MOTD 热更新，以及风华持久资产与全服装备仍不在此适配器内；配置示例仍默认关闭。
+
+## 单次个人风华预览（仅隔离测试存档）
+
+这是视觉验证入口，不是购买、解锁、装备或多人可见的风华系统。默认不会注册；在已经通过 WorldValidation **实际路径及标记**核验的隔离存档，运营者可在私有 `config/presentation-particle-preview.id` 放入同一存档标记。程序不会生成该文件。Presentation 也须显式启用，并在其 `presentation.json` 中开启粒子、将 `ink` 样式绑定到确切的 `minecraft:basic_portal_particle`（五阶数量字段沿用既有规范；此入口一律只申请一粒）。任何其他标识均不发送。
+
+在经过认证的生存/冒险模式玩家本人输入 `/ecore particle-preview` 时，仅向该玩家发送一次固定版本 [SpawnParticleEffectPacket](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SpawnParticleEffectPacketPayload.h)。允许的粒子来自 [Mojang 原版样例的单粒子发射器](https://github.com/Mojang/bedrock-samples/blob/main/resource_pack/particles/basic_portal.json)，不需要添加新资源或定制 Molang。不会生成服务器实体、添加属性或扣减银两。
+
+同一世界观察 20 个真实 tick 间隔；样本过旧或低于 16 TPS 时跳过。仅在主世界白昼、不被遮挡且亮度与区块状态通过核验时允许发送。每次最多一粒，每人五秒、全服一秒限额。没有持续监听玩家位置、循环发包或向其他玩家广播。未构建、启动或在手机端验收，未实际配置或发送。

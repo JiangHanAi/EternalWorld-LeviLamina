@@ -52,6 +52,7 @@ struct Provider {
         api.read_coin_leaders=leaders;api.read_coin_ledger=ledger;
         api.submit_coin_gift=[](const EcPhase2CoinGiftRequest*,EcPhase2CoinGiftResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
         api.submit_market_debit=[](const EcPhase2MarketDebitRequest*,EcPhase2MarketDebitResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
+        api.read_market_debit_receipt=[](const EcPhase2MarketReceiptRequest*,EcPhase2MarketReceiptResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
         host=output<EmHostContext>();host.abi_major=EM_ABI_MAJOR;host.abi_minor=EM_ABI_MINOR;
         host.instance=this;host.query_service=query;
     }

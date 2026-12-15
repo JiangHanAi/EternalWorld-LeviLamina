@@ -15,13 +15,14 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace eternal::management;
 using namespace eternal::sdk;
 using View = std::string_view;
 namespace wire = eternal::management::panel_contract;
-static_assert(wire::version==4, "Update Management panel JSON when its wire version changes");
+static_assert(wire::version==5, "Update Management panel JSON when its wire version changes");
 constexpr uint64_t caps=EC_MODULE_CAP_PLAYER_READ;
 const EmDependency dependencies[]{
     {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0},
@@ -45,6 +46,13 @@ struct Review {
 struct ReviewExpired {};
 // At most one live Owner review; issuing another preview invalidates the old one.
 std::optional<Review> review;
+struct WithdrawalReview {
+    Number id;
+    std::string actor, code;
+    uint64_t session, permission, identity, module;
+    std::chrono::steady_clock::time_point expires;
+};
+std::vector<WithdrawalReview> withdrawalReviews;
 
 EcUtf8View bytes(View s) { return {s.data(),static_cast<uint32_t>(s.size()),0}; }
 bool equal(EcId128 a,EcId128 b) { return a.low==b.low && a.high==b.high; }
@@ -120,15 +128,14 @@ uint64_t targetRevision(const EcPhase2Invocation& inv,EcPlayerId target,bool own
         throw Fault::Forbidden;
     return result.role_revision;
 }
-std::string summary(const Case& c,bool staff) {
+std::string summary(const Case& c) {
     std::string value="#"+std::to_string(c.id)+" "+c.kind+" ["+c.state+"]";
-    if (staff) value+=" player_"+c.player;
     if (c.delta) value+=" "+std::to_string(c.delta)+(c.kind=="coin"?" 分":" 点");
     return value;
 }
-std::string details(const Case& c) {
-    auto text=summary(c,true)+" ｜ 提交人 player_"+c.requester+" ｜ 原因："+c.reason;
-    return text+journal->history(c.id);
+std::string details(const Case& c,View viewer) {
+    auto text=summary(c)+" ｜ "+(c.requester==viewer?"本人提交":"他人提交")+" ｜ 原因："+c.reason;
+    return text+journal->history(c.id,viewer);
 }
 std::string confirmationCode() {
     static_assert(wire::reviewCodeLength%2==0);
@@ -325,7 +332,7 @@ EcStatus statusPanel(EcUtf8Buffer* out) {
         body+="\n案件与审计状态暂不可读取。";
     }
     body+="\n达到显示上限时仅显示下限，不统计玩家余额、身份或处罚执行。";
-    return reply(out,"{\"v\":4,\"view\":\"status\",\"body\":"+jsonText(body)+"}");
+    return reply(out,"{\"v\":5,\"view\":\"status\",\"body\":"+jsonText(body)+"}");
 }
 
 EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
@@ -333,8 +340,8 @@ EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
     if (action=="home") {
         if (!args.empty()) throw Fault::Invalid;
         return reply(out,staff ?
-          R"JSON({"v":4,"view":"home","sections":["mine","alerts","pending","decisions"],"status":true})JSON" :
-          R"JSON({"v":4,"view":"home","sections":["mine"],"status":false})JSON");
+          R"JSON({"v":5,"view":"home","sections":["mine","alerts","pending","decisions"],"status":true})JSON" :
+          R"JSON({"v":5,"view":"home","sections":["mine"],"status":false})JSON");
     }
     if (action=="status") {
         if (!args.empty()) throw Fault::Invalid;
@@ -354,7 +361,7 @@ EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
         const auto rows=journal->inbox(selected->inbox,actor,before,9);
         const auto displayed=std::min<size_t>(8,rows.size());
         const auto next=rows.size()>8?rows[7].id:0;
-        std::string body="{\"v\":4,\"view\":\"list\",\"section\":"+section+
+        std::string body="{\"v\":5,\"view\":\"list\",\"section\":"+section+
                          ",\"next\":"+std::to_string(next)+",\"items\":[";
         for (size_t i=0;i<displayed;++i) {
             if (i) body+=',';
@@ -371,17 +378,18 @@ EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
     auto label=panelLabel(c);
     std::string description="原因："+c.reason;
     if (!personal) {
-        description+="\n\n目标 player_"+c.player+"\n提交者 player_"+c.requester;
+        description+=c.requester==actor?"\n\n本人提交":"\n\n他人提交";
         if (c.delta) description+="\n申请差值："+std::to_string(c.delta)+(c.kind=="coin"?" 分":" 点");
-        auto history=journal->history(c.id);
+        auto history=journal->history(c.id,actor);
         if (!history.empty()) description+="\n\n处理记录："+history;
     }
     uint32_t actions=0;
     if (personal && c.state=="unread") actions|=wire::canAcknowledge|wire::canAppeal;
     if (personal && c.state=="acknowledged") actions|=wire::canAppeal;
     if (owner && selected->inbox==Inbox::Pending) actions|=wire::canReviewRequest;
+    if (staff && selected->inbox==Inbox::Pending && c.requester==actor) actions|=wire::canWithdrawOwnRequest;
     if (owner && selected->inbox==Inbox::Alerts) actions|=wire::canReviewWarning;
-    return reply(out,"{\"v\":4,\"view\":\"case\",\"section\":"+section+
+    return reply(out,"{\"v\":5,\"view\":\"case\",\"section\":"+section+
         ",\"id\":"+std::to_string(c.id)+",\"label\":"+jsonText(label)+
         ",\"body\":"+jsonText(description)+",\"actions\":"+std::to_string(actions)+"}");
 }
@@ -413,7 +421,7 @@ std::string decodedReason(View hex) {
 
 EcStatus panelReceipt(const Change& result,EcUtf8Buffer* out) {
     const bool mirrored=mirrorChange(result);
-    return reply(out,"{\"v\":4,\"view\":\"receipt\",\"id\":"+std::to_string(result.id)+
+    return reply(out,"{\"v\":5,\"view\":\"receipt\",\"id\":"+std::to_string(result.id)+
                      ",\"state\":"+jsonText(result.state)+",\"mirrorPending\":"+
                      (mirrored?"false":"true")+"}");
 }
@@ -456,10 +464,44 @@ Change consumeReview(const EcPhase2Invocation& inv,Number id,View code,ReviewCha
     return journal->transition(event,id,ticket.state);
 }
 
-EcStatus reviewSnapshot(const Case& c,View verdict,EcUtf8Buffer* out) {
-    return reply(out,"{\"v\":4,\"view\":\"review\",\"id\":"+std::to_string(c.id)+
-        ",\"decision\":"+jsonText(verdict)+",\"code\":"+jsonText(review->code)+
-        ",\"label\":"+jsonText(panelLabel(c))+",\"body\":"+jsonText(details(c))+"}");
+EcStatus reviewSnapshot(const Case& c,View verdict,View code,View viewer,EcUtf8Buffer* out) {
+    return reply(out,"{\"v\":5,\"view\":\"review\",\"id\":"+std::to_string(c.id)+
+        ",\"decision\":"+jsonText(verdict)+",\"code\":"+jsonText(code)+
+        ",\"label\":"+jsonText(panelLabel(c))+",\"body\":"+jsonText(details(c,viewer))+"}");
+}
+
+void expireWithdrawals() {
+    const auto now=std::chrono::steady_clock::now();
+    std::erase_if(withdrawalReviews,[&](const auto& row){return row.expires<=now;});
+}
+EcStatus beginWithdrawal(const EcPhase2Invocation& inv,View actor,Number id,EcUtf8Buffer* out) {
+    const auto c=journal->get(id);
+    if (c.requester!=actor) throw Fault::Forbidden;
+    if (c.kind=="warning" || c.state!="pending") throw Fault::Conflict;
+    expireWithdrawals();
+    std::erase_if(withdrawalReviews,[&](const auto& row){return row.actor==actor;});
+    if (withdrawalReviews.size()>=64)
+        return reply(out,"待确认请求太多，请稍后重新打开",EC_LIMIT_EXCEEDED);
+    withdrawalReviews.push_back({id,std::string(actor),confirmationCode(),inv.session_generation,
+        inv.permission_revision,inv.identity_revision,inv.module_generation,
+        std::chrono::steady_clock::now()+std::chrono::seconds(60)});
+    return reviewSnapshot(c,"withdraw",withdrawalReviews.back().code,actor,out);
+}
+
+Change consumeWithdrawal(const EcPhase2Invocation& inv,Number id,View code,const Event& event) {
+    expireWithdrawals();
+    const auto found=std::find_if(withdrawalReviews.begin(),withdrawalReviews.end(),
+        [&](const auto& row){return row.actor==event.actor && row.code==code;});
+    if (found==withdrawalReviews.end()) throw ReviewExpired{};
+    const auto ticket=std::move(*found);
+    withdrawalReviews.erase(found);
+    if (ticket.id!=id || ticket.session!=inv.session_generation ||
+        ticket.permission!=inv.permission_revision || ticket.identity!=inv.identity_revision ||
+        ticket.module!=inv.module_generation || ticket.expires<=std::chrono::steady_clock::now() ||
+        event.verb!="withdraw") throw ReviewExpired{};
+    // The same transaction still requires a pending row and the original
+    // requester. If an Owner decision already committed, there is no undo.
+    return journal->transition(event,id,"pending");
 }
 EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     const auto access=roles(inv,inv.subject);
@@ -482,20 +524,25 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
             return panelReceipt(ownWarning(id,event(action,reason)),out);
         }
         if (args.starts_with("review ") || args.starts_with("decide ")) {
-            if (!owner) throw Fault::Forbidden;
+            if (!staff) throw Fault::Forbidden;
             const auto action=word(args);
             const auto id=number(word(args));
             if (action=="review") {
                 const auto verdict=word(args);
                 if (!args.empty()) throw Fault::Invalid;
+                if (verdict=="withdraw") return beginWithdrawal(inv,actor,id,out);
+                if (!owner) throw Fault::Forbidden;
                 const auto row=beginReview(inv,actor,id,ReviewChannel::Panel,verdict);
-                return reviewSnapshot(row,verdict,out);
+                return reviewSnapshot(row,verdict,review->code,actor,out);
             }
             const auto code=word(args);
             const auto verdict=word(args);
             if (code.size()!=wire::reviewCodeLength) throw Fault::Invalid;
+            if (verdict!="withdraw" && !owner) throw Fault::Forbidden;
             const auto reason=decodedReason(args);
-            return panelReceipt(consumeReview(inv,id,code,ReviewChannel::Panel,event(verdict,reason)),out);
+            const auto change=event(verdict,reason);
+            return panelReceipt(verdict=="withdraw"?consumeWithdrawal(inv,id,code,change):
+                consumeReview(inv,id,code,ReviewChannel::Panel,change),out);
         }
         return panel(args,staff,owner,actor,out);
     }
@@ -516,7 +563,7 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
         std::string result;
         for (const auto& c:list) {
             if (!result.empty()) result+=" ｜ ";
-            result+=summary(c,!personal);
+            result+=summary(c);
             if (personal) result+=" 原因："+c.reason;
         }
         if (list.size()==8) result+=" ｜ 更早记录："+std::string(verb)+" "+std::to_string(list.back().id);
@@ -541,11 +588,11 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
         const auto id=number(word(args));
         return changed(journal->transition(event(verb,args),id,"pending"),out);
     }
-    if (verb=="show") return reply(out,details(journal->get(number(args))));
+    if (verb=="show") return reply(out,details(journal->get(number(args)),actor));
     if (!owner) throw Fault::Forbidden;
     if (verb=="review") {
         const auto c=beginReview(inv,actor,number(args),ReviewChannel::Command);
-        return reply(out,details(c)+" ｜ "+(c.kind=="warning"?"dismiss/uphold":"approve/reject")+
+        return reply(out,details(c,actor)+" ｜ "+(c.kind=="warning"?"dismiss/uphold":"approve/reject")+
             " ｜ 60 秒内确认：confirm "+std::to_string(c.id)+" "+review->code+" <决定> <理由>");
     }
     if (verb=="confirm") {
@@ -636,6 +683,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
         enabled=false;
     }
     review.reset();
+    withdrawalReviews.clear();
     if (journal && !journal->flushAudit()) host.log(host.instance,EM_LOG_WARNING,view("Management audit mirror pending"));
     journal.reset(); core.reset();
     return EM_OK;

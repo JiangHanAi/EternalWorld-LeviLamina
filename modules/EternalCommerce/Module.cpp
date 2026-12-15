@@ -902,6 +902,39 @@ EcStatus marketReviewCommand(const EcPhase2Invocation &invocation,EcUtf8Buffer *
     return replyText(reply,approving?"集市审批已记录":"集市撤回已记录",EC_OK);
 }
 
+EcStatus marketReceiptCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,
+                              std::string_view args) {
+    std::int64_t orderId{};
+    if(args.starts_with("0")||!parsePositive(args,orderId))
+        return replyText(reply,"用法：market receipt <原报价单编号>",EC_INVALID_ARGUMENT);
+    const auto order=commerce->systemOrder(hex128(invocation.subject),orderId);
+    if(!order.order){
+        if(order.status==Status::NotFound)
+            return replyText(reply,"当前账号没有这张报价单",EC_NOT_FOUND);
+        return replyText(reply,"暂时无法读取原报价单",domainStatus(order.status));
+    }
+    const auto& original=*order.order;
+    EcPhase2MarketReceiptResult receipt{};
+    const auto found=client.marketDebitReceipt(invocation.invocation,ecView(original.item),
+        original.quantity,original.totalMinor,receipt);
+    if(found==EC_NOT_FOUND)
+        return replyText(reply,"Core 没有找到这张原单的扣款回执。查询没有扣款或补发。",EC_NOT_FOUND);
+    if(found==EC_CONFLICT)
+        return replyText(reply,"原报价与 Core 记录不一致，需人工核对。",EC_CONFLICT);
+    if(found!=EC_OK)
+        return replyText(reply,"暂无法核对 Core 回执，不能据此判断是否扣款。",found);
+    const auto reference=hex128(receipt.receipt_id);
+    if(receipt.state==EC_RECEIPT_REJECTED)
+        return replyText(reply,"Core 已拒绝该单，本单未扣款。回执："+reference,EC_OK);
+    auto message="Core 已确认原单扣款 "+std::to_string(receipt.minor_units)+
+                 "（最小货币单位）。回执："+reference;
+    if(original.deliveryId)
+        message+="。原取件编号："+std::to_string(original.deliveryId);
+    else
+        message+="。尚未生成取件单，需人工核对；本查询不发货。";
+    return replyText(reply,message,EC_OK);
+}
+
 EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
                                EcUtf8Buffer *reply) noexcept {
     try {
@@ -914,6 +947,10 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
         EcPhase2AssetSnapshot snapshot{};
         const auto access=readBalance(*invocation,snapshot);
         if(access!=EC_OK)return access;
+        // Historical evidence remains readable even after approval changes or
+        // quote expiry. Do not enter the current pricing or checkout flow here.
+        if(args=="receipt"||args.starts_with("receipt "))
+            return marketReceiptCommand(*invocation,reply,args.size()>8?args.substr(8):std::string_view{});
         const auto active=commerce->systemMarketApproval();
         if(active.status!=Status::Ok&&active.status!=Status::NotFound)return domainStatus(active.status);
         if(marketCandidateDigest.empty()||!active.approved||active.digest!=marketCandidateDigest)
@@ -1002,7 +1039,9 @@ EcStatus EM_CALL onMarketBuy(void*, const EcPhase2Invocation* invocation, EcUtf8
             return replyText(reply,"购买已记账，取件：/ecore custody claim "+
                              std::to_string(closed.order->deliveryId),EC_OK);
         }
-        if (status==Status::Busy) return replyText(reply,"扣款结果待核验，请用原报价单重试",EC_PENDING);
+        if (status==Status::Busy)
+            return replyText(reply,"扣款结果待核验。先用 /ecore native invoke commerce market receipt "+
+                             std::to_string(id)+" 查询原单，不要重复确认。",EC_PENDING);
         if (stageStatus==Status::Expired) return replyText(reply,"报价已过期，请重新报价",EC_EXPIRED);
         if (stageStatus==Status::Conflict || stageStatus==Status::NotFound)
             return replyText(reply,"原审批已失效，请重新查询报价",EC_CONFLICT);

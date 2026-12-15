@@ -91,7 +91,9 @@ struct Query {
 struct Tx {
     sqlite3* db;
     bool active{true};
-    explicit Tx(sqlite3* database):db(database) { exec(db,"BEGIN IMMEDIATE"); }
+    explicit Tx(sqlite3* database,bool write=true):db(database) {
+        exec(db,write ? "BEGIN IMMEDIATE" : "BEGIN");
+    }
     Tx(const Tx&)=delete;
     Tx& operator=(const Tx&)=delete;
     ~Tx() { if (active) sqlite3_exec(db,"ROLLBACK",nullptr,nullptr,nullptr); }
@@ -563,6 +565,39 @@ Result World::homes(EcPlayerId player,Text args) {
     } else return {EC_INVALID_ARGUMENT,"可设置主居所、撤销公开或拆除标记。"};
     tx.commit();
     return {EC_OK,"居所已更新。"};
+}
+
+EcStatus World::resolvePrivateHome(const EwPrivateHomeQuery& input,EwBlock& candidate) {
+    if (!nonzero(input.actor) || !nonzero(input.world_instance) || !nonzero(input.expected_revision) ||
+        input.slot<1 || input.slot>4 || input.reserved) return EC_INVALID_ARGUMENT;
+    const auto owner=key(input.actor);
+    const auto world=key(input.world_instance);
+    const auto revision=key(input.expected_revision);
+    Tx read(state->db,false); // Consistent read snapshot, no writer reservation.
+    int x{},y{},z{};
+    {
+        Query exact(state->db,"SELECT dimension,x,y,z FROM homes WHERE owner=? AND world=? "
+                            "AND slot=? AND revision=? AND shared=0");
+        exact.put(1,owner); exact.put(2,world); exact.put(3,input.slot); exact.put(4,revision);
+        if (!exact.row()) return EC_CONFLICT; // Stale, missing, public or not this owner's slot.
+        if (exact.num(0)!=0) return EC_DENIED; // Isolated inspection supports only the Overworld.
+        const auto rx=exact.num(1), ry=exact.num(2), rz=exact.num(3);
+        if (rx<=-blockLimit || rx>=blockLimit-1 || rz<=-blockLimit || rz>=blockLimit-1 ||
+            ry<=std::numeric_limits<int32_t>::min() || ry>=std::numeric_limits<int32_t>::max())
+            return EC_DENIED;
+        x=static_cast<int>(rx); y=static_cast<int>(ry); z=static_cast<int>(rz);
+    }
+    // A once-valid marker is not authority for today's parcel permissions.
+    // Resolve the complete safe-walking footprint against current World land.
+    for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
+        const EwBlock foot{input.world_instance,0,x+dx,y,z+dz};
+        if (!valid(foot)) return EC_DENIED;
+        const auto parcel=findLand(state->db,foot);
+        if (parcel.id && role(state->db,parcel,owner)==Visitor) return EC_DENIED;
+    }
+    read.commit();
+    candidate=EwBlock{input.world_instance,0,x,y,z};
+    return EC_OK;
 }
 
 Result World::deaths(EcPlayerId player) {

@@ -29,6 +29,7 @@ public:
     bool enable(const std::filesystem::path& modDirectory);
     void disable() noexcept;
     std::optional<PrivateHomeLease> privateHomeLease(Player&) noexcept;
+    EcStatus inspectPrivateHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
     void onTravelTick(Level&) noexcept;
     void onTravelDisconnect(WorldTravelSession) noexcept;
 };

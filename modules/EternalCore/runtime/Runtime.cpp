@@ -158,6 +158,7 @@ struct Runtime::Impl {
         shared.register_consumer=registerConsumer;shared.query_consumer=queryConsumer;shared.ack_consumer_event=ackConsumer;shared.retry_consumer_event=retryConsumer;
         shared.read_coin_leaders=readCoinLeaders;shared.read_coin_ledger=readCoinLedger;shared.submit_coin_gift=submitCoinGift;
         shared.submit_market_debit=submitMarketDebit;
+        shared.read_market_debit_receipt=readMarketDebitReceipt;
         ingress={sizeof(ingress),1,EC_NATIVE_INGRESS_MAJOR,EC_NATIVE_INGRESS_MINOR,randomId(),epoch,bindModule,revokeModule,authenticate,disconnect,command,complete,tick,{}};
     }
     EmStatus enable(const EmHostContext& value){
@@ -460,7 +461,8 @@ struct Runtime::Impl {
     }
     EcStatus checkedCommerceInvocation(EcCallerContext caller,EcInvocationToken token,
                                        std::uint64_t feature,Binding*& binding,
-                                       Invocation*& ticket,Session*& session) {
+                                       Invocation*& ticket,Session*& session,
+                                       std::uint64_t routeOperations=UINT64_C(1)<<(EC_P2_OP_ASSET_READ-1)) {
         auto code=gate();
         if(code!=EC_OK)return code;
         if(!core || (!(productionFeatures()&feature)&&!developmentAvailable()))return EC_UNSUPPORTED;
@@ -472,8 +474,8 @@ struct Runtime::Impl {
         binding=b->second.get();
         ticket=&i->second;
         if(ticket->expires<=now())return EC_EXPIRED;
-        constexpr auto read=UINT64_C(1)<<(EC_P2_OP_ASSET_READ-1);
-        if(!(binding->caps&EC_MODULE_CAP_MONEY)||!(binding->permissions&read)||ticket->operations!=read)
+        if(!(binding->caps&EC_MODULE_CAP_MONEY)||
+           (binding->permissions&routeOperations)!=routeOperations||ticket->operations!=routeOperations)
             return EC_DENIED;
         if(!(productionFeatures()&feature)&&!ticket->developmentOnly)return EC_UNSUPPORTED;
         auto s=sessions.find(ticket->actorUuid);
@@ -559,6 +561,24 @@ struct Runtime::Impl {
             return EC_OK;
         });
     }
+    static bool marketPositive(std::string_view value,std::int64_t& amount) {
+        if(value.empty()||value.front()<'1'||value.front()>'9')return false;
+        const auto end=std::from_chars(value.data(),value.data()+value.size(),amount);
+        return end.ec==std::errc{}&&end.ptr==value.data()+value.size()&&amount>0;
+    }
+    static bool marketItem(std::string_view item) {
+        return item.starts_with("minecraft:")&&item.size()>10&&item.size()<=74&&
+               std::all_of(item.begin()+10,item.end(),[](char c){
+                   return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_';
+               });
+    }
+    static Json marketDebitPayload(const Actor& actor,std::int64_t order,std::string_view item,
+                                   std::int64_t quantity,std::int64_t total) {
+        return {{"operation",EC_P2_OP_ASSET_DEDUCT},{"asset",EC_P2_ASSET_MONEY},
+                {"target",id(playerId(actor.playerId()))},{"recipient",id({})},
+                {"minorUnits",total},{"roleMask",0},{"expectedRevision",0},
+                {"orderId",order},{"item",item},{"quantity",quantity}};
+    }
     static EcStatus EC_CALL submitMarketDebit(const EcPhase2MarketDebitRequest* request,
                                                EcPhase2MarketDebitResult* out) noexcept {
         return call([&](Impl& self)->EcStatus{
@@ -581,29 +601,18 @@ struct Runtime::Impl {
                 if(fields[i].empty())return EC_INVALID_ARGUMENT;
                 if(split!=remainder.npos)remainder.remove_prefix(split+1);
             }
-            const auto positive=[](std::string_view value,std::int64_t& amount){
-                if(value.empty()||value.front()<'1'||value.front()>'9')return false;
-                auto end=std::from_chars(value.data(),value.data()+value.size(),amount);
-                return end.ec==std::errc{}&&end.ptr==value.data()+value.size()&&amount>0;
-            };
             const auto item=fields[1];
-            if(!item.starts_with("minecraft:")||item.size()<=10||item.size()>74||
-               !std::all_of(item.begin()+10,item.end(),[](char c){
-                   return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_';
-               }))return EC_INVALID_ARGUMENT;
             int64_t order{},quantity{},total{};
-            if(!positive(fields[0],order)||!positive(fields[2],quantity)||quantity>64||
-               !positive(fields[3],total)||total%quantity)return EC_INVALID_ARGUMENT;
+            if(!marketItem(item)||!marketPositive(fields[0],order)||
+               !marketPositive(fields[2],quantity)||quantity>64||
+               !marketPositive(fields[3],total)||total%quantity)return EC_INVALID_ARGUMENT;
             // The buyer and order id scope the durable key. A fresh Native request
             // id is merely attribution, so resuming this order cannot charge twice.
             const auto key=marketOrderKey(order);
             const auto& actor=session->actor;
             code=self.authorizeCommerceDebit(*binding,actor,key,total);
             if(code!=EC_OK)return code;
-            Json payload{{"operation",EC_P2_OP_ASSET_DEDUCT},{"asset",EC_P2_ASSET_MONEY},
-                         {"target",id(playerId(actor.playerId()))},{"recipient",id({})},
-                         {"minorUnits",total},{"roleMask",0},{"expectedRevision",0},
-                         {"orderId",order},{"item",item},{"quantity",quantity}};
+            const auto payload=marketDebitPayload(actor,order,item,quantity,total);
             const auto debit=self.core->marketDebit(actor,order,total,
                 {"commerce","market.debit",ticket->requestId,ticket->roleRevision,payload.dump()});
             *out=dto<EcPhase2MarketDebitResult>();
@@ -619,6 +628,55 @@ struct Runtime::Impl {
             out->minor_units=total;
             if(debit.replayed)out->flags=EC_P2_SUBMISSION_REPLAYED;
             return EC_OK;
+        });
+    }
+    static EcStatus EC_CALL readMarketDebitReceipt(const EcPhase2MarketReceiptRequest* request,
+                                                   EcPhase2MarketReceiptResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus{
+            if(!valid(request)||!valid(out)||request->reserved)return EC_INVALID_ARGUMENT;
+            Binding* binding=nullptr;
+            Invocation* ticket=nullptr;
+            Session* session=nullptr;
+            constexpr auto reads=(UINT64_C(1)<<(EC_P2_OP_ASSET_READ-1))|
+                                 (UINT64_C(1)<<(EC_P2_OP_ROLE_READ-1));
+            const auto access=self.checkedCommerceInvocation(request->caller_context,request->invocation,
+                EC_P2_FEATURE_SYSTEM_MARKET_DEBIT,binding,ticket,session,reads);
+            if(access!=EC_OK)return access;
+            if(ticket->route!="market"||!ticket->arguments.starts_with("receipt "))return EC_DENIED;
+            int64_t order{};
+            const auto quantity=request->expected_quantity,total=request->expected_total_minor;
+            const auto item=text(request->expected_item,74);
+            if(!marketPositive(std::string_view(ticket->arguments).substr(8),order)||!item||!marketItem(*item)||
+               quantity<1||quantity>64||total<1||total>1000000||total%quantity)return EC_INVALID_ARGUMENT;
+            const auto& actor=session->actor;
+            const auto expected=marketDebitPayload(actor,order,*item,quantity,total);
+            const auto canonical=expected.dump();
+            // Never call replay or mutation: the presence of a transaction and
+            // its original outcome are established by a single Core-owned SELECT.
+            const auto lookup=self.core->marketDebitReceipt(actor,order,canonical);
+            if(lookup.receipt.empty())return lookup.status==Status::Ok?EC_STORAGE_FAILURE:status(lookup.status);
+            const bool committed=lookup.status==Status::Ok;
+            try {
+                const auto receipt=Json::parse(lookup.receipt);
+                const auto tx=receipt.at("transactionId").get<std::string>();
+                if(tx.size()!=35||!tx.starts_with("tx_")||receipt.at("operation")!="market_debit"||
+                   receipt.at("moduleId")!="commerce"||receipt.at("idempotencyKey")!=marketOrderKey(order)||
+                   receipt.at("targetUuid")!=actor.uuid()||receipt.at("request")!=expected||
+                   receipt.at("requestHash")!=detail::sha256(canonical)||
+                   receipt.at("status")!=(committed?"committed":"rejected")||
+                   (committed&&(receipt.at("asset")!="coin"||!receipt.at("amount").is_number_integer()||
+                               receipt.at("amount").get<int64_t>()!=-total))||
+                   (!committed&&receipt.at("result")!=name(lookup.status)))
+                    return EC_STORAGE_FAILURE;
+                auto result=dto<EcPhase2MarketReceiptResult>();
+                result.receipt_id=parseId(std::string_view(tx).substr(3));
+                if(zero(result.receipt_id))return EC_STORAGE_FAILURE;
+                result.state=committed?EC_RECEIPT_COMMITTED:EC_RECEIPT_REJECTED;
+                result.result=status(lookup.status);
+                result.minor_units=committed?total:0;
+                *out=result;
+                return EC_OK;
+            } catch(const Json::exception&) { return EC_STORAGE_FAILURE; }
         });
     }
     static EcStatus EC_CALL submitMutation(const EcPhase2MutationRequest* request,EcPhase2Submission* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out))return EC_INVALID_ARGUMENT;auto code=self.gate();if(code!=EC_OK)return code;if(!self.core)return EC_UNSUPPORTED;auto result=self.mutate(*request,false,code);self.submission(result,code,*request,*out);return code;});}

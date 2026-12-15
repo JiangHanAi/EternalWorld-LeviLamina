@@ -48,6 +48,16 @@ struct Checkin {
     Status status{Status::StorageError};
     CheckinState state{CheckinState::Unrequested};
     bool replayed{};
+    std::string receipt; // Returned only for the authenticated owner's pending claim.
+};
+struct CheckinReceipt {
+    std::int64_t day{};
+    std::string receipt;
+    bool settled{};
+};
+struct CheckinReceiptPage {
+    Status status{Status::StorageError};
+    std::vector<CheckinReceipt> rows;
 };
 struct PlayerSummary {
     Status status{Status::StorageError};
@@ -103,6 +113,7 @@ public:
     StarterClaim requestStarterClaim(std::string_view player, std::int64_t now);
     PlayerSummary summary(std::string_view player, std::int64_t now) const;
     Checkin requestCheckin(std::string_view player, std::int64_t now);
+    CheckinReceiptPage recentCheckinReceipts(std::string_view player,std::int64_t now) const;
     // Uses days in the server's current UTC+8/04:00 cycle; no deduction or reward.
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently
