@@ -371,6 +371,38 @@ struct LLAdapter::Impl {
             } else output.success(payload);
         } catch (...) { output.error("Core native adapter failed safely"); }
     }
+    static bool inventoryMode(Player& player) {
+        return player.getPlayerGameType()==GameType::Survival||
+               player.getPlayerGameType()==GameType::Adventure;
+    }
+    const EcCommerceInventoryApi* inventoryService(bool withAttempt=false) {
+        if(!active||!host.onBoundThread())return nullptr;
+        // Only the isolated Commerce validation build publishes this Host-only service.
+        const auto minor=withAttempt?EC_COMMERCE_INVENTORY_MINOR:EC_COMMERCE_INVENTORY_BASE_MINOR;
+        const auto size=withAttempt?sizeof(EcCommerceInventoryApi):EC_COMMERCE_INVENTORY_V1_1_SIZE;
+        const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+            {EC_COMMERCE_INVENTORY_SERVICE,sizeof(EC_COMMERCE_INVENTORY_SERVICE)-1,0},
+            EC_COMMERCE_INVENTORY_MAJOR,minor,0,0};
+        EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
+        if(host.queryService(request,reference)!=EM_OK||reference.table_size<size)return nullptr;
+        const auto* api=static_cast<const EcCommerceInventoryApi*>(reference.table);
+        if(!api||api->struct_size<size||api->struct_size>reference.table_size||
+           api->api_major!=EC_COMMERCE_INVENTORY_MAJOR||api->api_minor<minor||
+           api->reserved||!api->take||!api->claim||(withAttempt&&!api->claim_if_attempt))
+            return nullptr;
+        return api;
+    }
+    EcStatus claimInventory(Player& player,EcPlayerId actor,std::uint64_t id,
+                            std::optional<std::int64_t> expectedAttempt={}) {
+        if(!inventoryMode(player))return EC_DENIED;
+        const auto* api=inventoryService(expectedAttempt.has_value());
+        if(!api)return EC_NOT_READY;
+        InventoryWork work{&player,-1,false};
+        // Do not capture the provider or the stack callback across form events.
+        if(expectedAttempt)
+            return api->claim_if_attempt(actor,id,static_cast<std::uint64_t>(*expectedAttempt),applyStack,&work);
+        return api->claim(actor,id,applyStack,&work);
+    }
     void inventoryCommand(CommandOrigin const& origin, CommandOutput& output, const NativeParams& params) {
         try {
             auto dispatch = host.guardTrustedDispatch();
@@ -380,30 +412,13 @@ struct LLAdapter::Impl {
             auto* entity=origin.getEntity();
             if (!entity || !entity->isPlayer()) { output.error("Player required"); return; }
             auto* player=static_cast<Player*>(entity);
-            const auto identity=authenticated(*player);
-            const auto session=sessions.find(player);
-            if (!identity || session==sessions.end() ||
-                std::memcmp(&session->second.client,&identity->value.client_uuid,sizeof(EcUuid))) {
-                output.error("Core session required"); return;
+            const auto actor=liveActor(*player);
+            if(!actor){output.error("Core session required");return;}
+            if(!inventoryMode(*player)){
+                output.error("Commerce inventory requires survival or adventure mode");return;
             }
-            if (player->getPlayerGameType()!=GameType::Survival &&
-                player->getPlayerGameType()!=GameType::Adventure) {
-                output.error("Commerce inventory requires survival or adventure mode"); return;
-            }
-            const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
-                {EC_COMMERCE_INVENTORY_SERVICE,sizeof(EC_COMMERCE_INVENTORY_SERVICE)-1,0},
-                EC_COMMERCE_INVENTORY_MAJOR,EC_COMMERCE_INVENTORY_MINOR,0,0};
-            EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
-            if (host.queryService(request,reference)!=EM_OK ||
-                reference.table_size<sizeof(EcCommerceInventoryApi)) {
-                output.error("Commerce inventory is not enabled"); return;
-            }
-            const auto* api=static_cast<const EcCommerceInventoryApi*>(reference.table);
-            if (!api || api->struct_size<sizeof(*api) ||
-                api->api_major!=EC_COMMERCE_INVENTORY_MAJOR || api->api_minor<EC_COMMERCE_INVENTORY_MINOR ||
-                api->reserved || !api->take || !api->claim) {
-                output.error("Commerce inventory bridge mismatch"); return;
-            }
+            const auto* api=inventoryService();
+            if(!api){output.error("Commerce inventory is not enabled");return;}
             const std::string_view args(params.request.mText);
             if (args=="deposit") {
                 InventoryWork work{player,player->getSelectedItemSlot(),true};
@@ -419,7 +434,7 @@ struct LLAdapter::Impl {
                     std::string_view(item) : std::string_view(name);
                 std::array<char,80> storage{};
                 EcUtf8Buffer reply{storage.data(),static_cast<uint32_t>(storage.size()),0};
-                const auto result=api->take(session->second.player,requestId(),
+                const auto result=api->take(*actor,requestId(),
                     static_cast<uint32_t>(work.slot),stack.mCount,view(item),view(encoded),view(display),applyStack,&work,&reply);
                 if (result==EC_PENDING && reply.required>1 && reply.required<=storage.size()) {
                     const std::string ref(storage.data(),reply.required-1);
@@ -438,8 +453,7 @@ struct LLAdapter::Impl {
                 if (parsed.ec!=std::errc{} || parsed.ptr!=idText.data()+idText.size() || !id) {
                     output.error("Usage: /ecore custody claim <deliveryId>"); return;
                 }
-                InventoryWork work{player,-1,false};
-                const auto result=api->claim(session->second.player,id,applyStack,&work);
+                const auto result=claimInventory(*player,*actor,id);
                 if (result==EC_OK) output.success("Delivery already reconciled");
                 else if (result==EC_PENDING)
                     output.success("Delivery pending saved-inventory review; do not retry the handoff");
@@ -546,7 +560,11 @@ struct LLAdapter::Impl {
                 if (!identity || !api || api->instance_epoch!=epoch ||
                     identity->value.trusted_xuid!=session.xuid ||
                     std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
-                // Only fixed, self-scoped Life commands and a bounded form parameter.
+                // A local UI lease verifies the current connection without
+                // submitting a Core command. Actions still use fresh protected
+                // Core invocations; this never confers action authority.
+                if (life_panel::leaseOnly(page)) return life_panel::Reply{EC_OK,{}};
+                // Only fixed, self-scoped Life commands and bounded form parameters.
                 const auto command=life_panel::command(page);
                 if (command.empty()) return {};
                 identity->bindName();
@@ -574,7 +592,7 @@ struct LLAdapter::Impl {
     }
     std::optional<std::string> readCommerceInbox(Player& player,const Session& opened,
         std::uint64_t coreEpoch,std::chrono::steady_clock::time_point deadline,
-        commerce_inbox::Section section,std::int64_t before) {
+        std::string_view command) {
         auto dispatch=host.guardTrustedDispatch();
         if(!dispatch||!active||std::chrono::steady_clock::now()>=deadline)return {};
         const auto session=sessions.find(&player);
@@ -586,7 +604,6 @@ struct LLAdapter::Impl {
            opened.player.low!=session->second.player.low||opened.player.high!=session->second.player.high||
            std::memcmp(&opened.client,&session->second.client,sizeof(EcUuid))||
            std::memcmp(&opened.client,&identity->value.client_uuid,sizeof(EcUuid)))return {};
-        const auto command=commerce_inbox::nativeReadCommand(section,before);
         if(command.empty())return {};
         identity->bindName();
         EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
@@ -602,6 +619,19 @@ struct LLAdapter::Impl {
            text.data!=storage.data()||!text.required||text.required>storage.size()||
            storage[text.required-1]!=0)return {};
         return std::string(storage.data(),text.required-1);
+    }
+    EcStatus confirmCommercePickup(Player& player,const Session& opened,std::uint64_t coreEpoch,
+        std::chrono::steady_clock::time_point deadline,const commerce_inbox::PickupTarget& expected) {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!active||std::chrono::steady_clock::now()>=deadline)return EC_EXPIRED;
+        if(!inventoryMode(player)||!inventoryService(true))return EC_NOT_READY;
+        // Re-authorize the exact self-owned pending parcel on a fresh Core invocation,
+        // then ask the same custody allocator to compare its durable attempt number.
+        const auto bytes=readCommerceInbox(player,opened,coreEpoch,deadline,
+                                             commerce_inbox::nativePickupRead(expected.id));
+        const auto current=bytes?commerce_inbox::pickupTarget(*bytes,expected.id):std::nullopt;
+        if(!current||*current!=expected)return EC_CONFLICT;
+        return claimInventory(player,opened.player,static_cast<std::uint64_t>(expected.id),expected.attempt);
     }
     void openCommerceInbox(CommandOrigin const& origin,CommandOutput& output) {
         try {
@@ -626,9 +656,31 @@ struct LLAdapter::Impl {
                 if(!lease)return {};
                 std::lock_guard lock(lease->mutex);
                 if(!lease->owner)return {};
-                return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,section,before);
+                return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,
+                    commerce_inbox::nativeReadCommand(section,before));
             };
-            if(commerce_inbox::open(*player,std::move(read)))output.success("个人商贸记录已打开。");
+            commerce_inbox::PickupActions pickup;
+            if(inventoryMode(*player)&&inventoryService(true)){
+                pickup.inspect=[weak,opened,epoch,deadline](Player& sender,std::int64_t id)
+                               ->std::optional<std::string> {
+                    auto lease=weak.lock();
+                    if(!lease)return {};
+                    std::lock_guard lock(lease->mutex);
+                    if(!lease->owner||!inventoryMode(sender)||!lease->owner->inventoryService(true))return {};
+                    return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,
+                                                             commerce_inbox::nativePickupRead(id));
+                };
+                pickup.submit=[weak,opened,epoch,deadline](
+                    Player& sender,const commerce_inbox::PickupTarget& expected)->EcStatus {
+                    auto lease=weak.lock();
+                    if(!lease)return EC_REVOKED;
+                    std::lock_guard lock(lease->mutex);
+                    if(!lease->owner)return EC_REVOKED;
+                    return lease->owner->confirmCommercePickup(sender,opened,epoch,deadline,expected);
+                };
+            }
+            if(commerce_inbox::open(*player,std::move(read),{},std::move(pickup)))
+                output.success("个人商贸记录已打开。");
             else output.error("个人商贸记录暂不可用。");
         } catch(...) { output.error("个人商贸记录暂不可用。"); }
     }
@@ -645,6 +697,7 @@ struct LLAdapter::Impl {
                     commissionHooks.onTick(event.level());
                 }
                 worldValidation.onTravelTick(event.level());
+                if(active)encountersValidation.pollConsoleSpawn();
             });
             if (!joins || !disconnects || !ticks) {
                 active = false;
@@ -687,6 +740,24 @@ struct LLAdapter::Impl {
                     std::lock_guard lock(lease->mutex);
                     if(lease->owner)lease->owner->openCommerceInbox(origin,output);
                     else output.error("个人商贸记录暂不可用。");
+                });
+            const std::weak_ptr<PanelAccess> weakEncounter=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("encounter-spawn")
+                .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output) {
+                    if(origin.getOriginType()!=CommandOriginType::DedicatedServer||origin.getEntity()) {
+                        output.error("隔离首领演练仅允许专用服务器控制台。");return;
+                    }
+                    const auto lease=weakEncounter.lock();
+                    if(!lease){output.error("隔离首领演练不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    try {
+                        if(self&&self->active&&self->encountersValidation.requestConsoleSpawn())
+                            output.success("隔离演练已提交模板和一次性生成权限核验。尚未生成，请查看后续服务端日志。");
+                        else output.error("未满足隔离存档、模板服务、场地标记或单次操作要求。");
+                    } catch(...) {output.error("隔离首领演练未能开始。");}
                 });
             registered = true;
         }

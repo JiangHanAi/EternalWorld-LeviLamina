@@ -618,8 +618,8 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
         return replyText(out,ref,EC_PENDING);
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
-EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
-    EcCommerceApplyStack apply, void* context) noexcept {
+EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack apply,
+    void* context,std::optional<std::int64_t> expectedAttempt) noexcept {
     try {
         if (!enabled || !commerce) return EC_NOT_READY;
         if (!id || id > INT64_MAX || zero(player) || !apply) return EC_INVALID_ARGUMENT;
@@ -628,6 +628,7 @@ EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
         const auto& row = *delivery.delivery;
         if (row.status == "delivered") return EC_OK;
         if (row.status=="delivering"||row.status=="reconciling")return EC_PENDING;
+        if (expectedAttempt&&row.attemptCount!=*expectedAttempt)return EC_CONFLICT;
         const bool custody=(row.source.starts_with("consignment:") ||
                             row.source.starts_with("custody-return:native:")) && row.nbt.starts_with("bds-le1:");
         const bool market=row.source.starts_with("market:") && row.nbt.starts_with("market-v1:") &&
@@ -638,7 +639,7 @@ EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
         if (apply(context, 0, ecView(row.item), ecView(row.nbt)) != EC_COMMERCE_INVENTORY_APPLIED)
             return EC_NOT_READY; // full/offline: no mutation, preserve Pending
         const auto started = wall();
-        const auto began = commerce->beginDelivery(row.id, started);
+        const auto began = commerce->beginDelivery(row.id,started,expectedAttempt);
         if (began != Status::Ok) return domainStatus(began);
         const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
         const auto note=outcome==EC_COMMERCE_INVENTORY_APPLIED
@@ -650,9 +651,23 @@ EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
         return EC_PENDING;
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
+EcStatus EC_CALL nativeClaim(EcPlayerId player,uint64_t id,EcCommerceApplyStack apply,
+                             void* context) noexcept {
+    return nativeClaimImpl(player,id,apply,context,std::nullopt);
+}
+EcStatus EC_CALL nativeClaimIfAttempt(EcPlayerId player,uint64_t id,uint64_t expectedAttempt,
+                                      EcCommerceApplyStack apply,void* context) noexcept {
+    if(expectedAttempt>INT64_MAX)return EC_INVALID_ARGUMENT;
+    return nativeClaimImpl(player,id,apply,context,static_cast<std::int64_t>(expectedAttempt));
+}
 const EcCommerceInventoryApi inventoryApi{sizeof(inventoryApi),
-    EC_COMMERCE_INVENTORY_MAJOR, EC_COMMERCE_INVENTORY_MINOR, 0, nativeTake, nativeClaim};
+    EC_COMMERCE_INVENTORY_MAJOR, EC_COMMERCE_INVENTORY_MINOR, 0,
+    nativeTake,nativeClaim,nativeClaimIfAttempt};
 
+bool inboxSafeToken(std::string_view value) {
+    return !value.empty()&&value.size()<=96&&
+           value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")==value.npos;
+}
 // This payload is a private, bounded projection sent through a normal authenticated
 // invocation. It is never an action DTO and contains no identity or executable command.
 EcStatus inboxPage(const EcPhase2Invocation &invocation,EcUtf8Buffer *reply,
@@ -663,6 +678,16 @@ EcStatus inboxPage(const EcPhase2Invocation &invocation,EcUtf8Buffer *reply,
     if(split==args.npos||split+1==args.size())return EC_INVALID_ARGUMENT;
     const auto viewName=args.substr(0,split);
     const auto cursor=args.substr(split+1);
+    if(viewName=="pickup"){
+        std::int64_t id{};
+        if(cursor.starts_with("0")||!parsePositive(cursor,id))return EC_INVALID_ARGUMENT;
+        const auto ready=commerce->pendingNativeParcel(hex128(invocation.subject),id);
+        if(!ready.delivery)return domainStatus(ready.status);
+        const auto& row=*ready.delivery;
+        const auto item=inboxSafeToken(row.item)?std::string_view(row.item):std::string_view("unknown");
+        return replyText(reply,"{\"v\":1,\"view\":\"pickup\",\"id\":"+std::to_string(row.id)+
+            ",\"item\":\""+std::string(item)+"\",\"attempt\":"+std::to_string(row.attemptCount)+"}",EC_OK);
+    }
     InboxKind kind;
     if(viewName=="parcels")kind=InboxKind::Parcels;
     else if(viewName=="orders")kind=InboxKind::MarketOrders;
@@ -679,12 +704,8 @@ EcStatus inboxPage(const EcPhase2Invocation &invocation,EcUtf8Buffer *reply,
     for(const auto &row:page.rows) {
         // Only namespaced resource IDs survive. No item display/NBT text or
         // formatting codes can be copied from the engine or a seller.
-        const auto valid=[](std::string_view value){
-            return !value.empty()&&value.size()<=96&&
-                   value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")==value.npos;
-        };
-        const auto item=valid(row.item)?std::string_view(row.item):std::string_view("unknown");
-        if(!valid(row.state))return EC_STORAGE_FAILURE;
+        const auto item=inboxSafeToken(row.item)?std::string_view(row.item):std::string_view("unknown");
+        if(!inboxSafeToken(row.state))return EC_STORAGE_FAILURE;
         if(!first)out+=',';
         first=false;
         out+="{\"id\":"+std::to_string(row.id)+",\"item\":\""+std::string(item)+

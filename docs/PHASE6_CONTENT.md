@@ -27,9 +27,21 @@
 
 通过 SDK Content/content_abi.h 查询 EternalContent.Published（1.0）。按分类与 key 读取，按 key 游标分页；读到的是已发布版本、标题、正文与发布时间，没有草稿、审核人、内部身份或数据库指针。启动和停用沿用 Host 生命周期；停用后的旧表调用返回 EM_NOT_READY。将来主城牌、手册和管理时钟均应走这一权威，禁止另外保存一份已发布文案。
 
-Host 现在提供只读 `/eternal handbook`。其五栏表单查询同一已发布服务，按 8 条分页，打开正文前重新查询；不向玩家显示草稿、角色数据或编辑指令。Content 默认关闭时不弹出空手册。此轮未接入物品/方块触发，不声称完成手机客户端实测。
+Host 现在提供只读 `/eternal handbook`。其五栏表单查询同一已发布服务，按 8 条分页，打开正文前重新查询；不向玩家显示草稿、角色数据或编辑指令。Content 默认关闭时不弹出空手册。可选的实体入口仅在明确绑定的隔离存档开放。
 
-未完成：实体告示牌与管理时钟、编辑表单、其余四类可信进度、自动轮换及客户端验收。
+未完成：管理时钟、编辑表单、其余四类可信进度、自动轮换及客户端验收。
+
+## 隔离存档实体告示入口
+
+维护人员可在已经由 `world-validation.json` 绑定、且根目录的 `.eternalworld-validation-id` 已与当前世界匹配的隔离测试存档中，额外放置私有 `config/content-notice-board-validation.json`。该文件由维护人员配置，源码、构建和启动都不会创建它。只接受以下键：
+
+- `schema_version`：整数 `1`。
+- `world_instance_id`：与已验证的同一存档标记完全相同。
+- `notice_board`：单个整数元组 `[维度编号, x, y, z]`。只允许原生维度 0～2，运行时另以实际维度高度和已载入区块校验。
+
+在配置点位放置原版讲台（`minecraft:lectern`），使用生存或冒险模式的已认证玩家靠近并用空手正常交互，不潜行。Host 通过固定 LeviLamina 版本的 [PlayerInteractBlockEvent](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerInteractBlockEvent.h) 核对游戏线程、玩家会话、真实存档、维度、距离、准确位置以及当前方块类型。它打开和 `/eternal handbook` 相同的五栏只读表单；江湖公告仍固定读取已发布的 `notice/current`。讲台的玩家文字、书本、命名、物品 NBT 不参与身份、文章选择或指令执行。
+
+仅在 Host 接受了打开请求时接管该次原版交互，并在极短窗口内抑制同一会话的重复空手点击。配置缺失或不匹配、玩家不符合条件、位置或方块不同、Content 不可用时不接管原版互动。未向服务器/存档写入配置、未改动板书，未在固定版本的 BDS 与手机端验收交互；命令仍可独立使用。
 
 ## 结构化悬赏定义（002）
 

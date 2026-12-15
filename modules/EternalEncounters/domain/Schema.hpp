@@ -56,4 +56,16 @@ CREATE INDEX reward_player_template_time ON rewardRequests(player,templateKey,qu
 PRAGMA application_id=1163349061;
 PRAGMA user_version=1;
 )sql";
+inline constexpr std::string_view isolatedSpawnSchema = R"sql(
+CREATE TABLE isolatedSpawnAttempts(
+    roundKey TEXT PRIMARY KEY,
+    spawnKey TEXT NOT NULL UNIQUE,
+    templateKey TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    entityType TEXT NOT NULL,
+    reservedAt INTEGER NOT NULL CHECK(reservedAt>0),
+    FOREIGN KEY(templateKey,revision) REFERENCES bossTemplates(templateKey,revision)
+) STRICT;
+PRAGMA user_version=2;
+)sql";
 }

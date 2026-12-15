@@ -244,6 +244,7 @@ class Commerce {
                                                std::string_view seller, std::int64_t at);
     // Viewer is the Core-derived subject. The read model never contains owner IDs,
     // counterparty data, NBT, evidence refs, staff notes or financial receipt payloads.
+    DeliveryResult pendingNativeParcel(std::string_view player,std::int64_t id) const;
     InboxPage personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
                            std::int64_t nowMs,std::string_view candidateDigest) const;
     std::vector<Delivery> listNativeParcels(std::string_view player, std::size_t limit = 20) const;
@@ -293,7 +294,8 @@ class Commerce {
                                   std::int64_t nowMs);
     DeliveryResult delivery(std::int64_t id) const;
     DeliveryResult deliveryBySource(std::string_view source) const;
-    Status beginDelivery(std::int64_t id, std::int64_t nowMs);
+    Status beginDelivery(std::int64_t id,std::int64_t nowMs,
+                         std::optional<std::int64_t> expectedAttempt={});
     Status completeDelivery(std::int64_t id, std::int64_t nowMs);
     Status failDelivery(std::int64_t id, std::string_view error, std::int64_t nowMs);
     Status recordCoreEvent(std::uint64_t eventId, std::string_view receiptId, std::int64_t nowMs);

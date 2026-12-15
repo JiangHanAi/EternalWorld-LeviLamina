@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 class Player;
 
@@ -22,5 +23,9 @@ public:
     // Encounters service: no listeners and no damage hook.
     bool enable(const std::filesystem::path& modDirectory);
     void disable() noexcept;
+    // These entry points are usable only by LLAdapter's dedicated-console
+    // route / bound tick, not from a player Invocation.
+    bool requestConsoleSpawn();
+    void pollConsoleSpawn() noexcept;
 };
 } // namespace eternal::adapter

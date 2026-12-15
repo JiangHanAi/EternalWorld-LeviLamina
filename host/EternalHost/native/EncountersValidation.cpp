@@ -5,6 +5,7 @@
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/world/actor/ActorDefinitionIdentifier.h"
 #include "mc/world/actor/ActorHurtResult.h"
 #include "mc/world/actor/HurtParameters.h"
 #include "mc/world/actor/Mob.h"
@@ -12,7 +13,10 @@
 #include "mc/world/attribute/AttributeInstance.h"
 #include "mc/world/attribute/AttributeInstanceConstRef.h"
 #include "mc/world/attribute/SharedAttributes.h"
+#include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/Spawner.h"
+#include "mc/deps/core/math/Vec3.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
 #include <array>
@@ -39,6 +43,7 @@ struct Settings {
     EcId128 round{};
     ActorUniqueID entity{};
     int64_t revision{};
+    bool consoleSpawn{};
 };
 bool same(EcId128 a,EcId128 b){return a.low==b.low&&a.high==b.high;}
 bool zero(EcId128 a){return !a.low&&!a.high;}
@@ -87,15 +92,20 @@ std::optional<Settings> readSettings(const fs::path& config) {
             const auto& name=key.get_ref<const std::string&>();
             std::size_t i=0;
             while(i<keys.size()&&keys[i]!=name)++i;
+            if(name=="spawn_anchor_unique_id")i=4;
             if(depth!=1||i==keys.size()||seen[i])malformed=true;
             else seen[i]=true;
         }
         return true;
     };
     const auto j=nlohmann::json::parse(readBounded(file),onKey);
-    if(malformed||!j.is_object()||j.size()!=keys.size()||j.at("mode")!="isolated-test")
+    if(malformed||!j.is_object()||j.size()!=keys.size())
         throw std::runtime_error("Invalid Encounters validation configuration");
     Settings out;
+    const auto mode=j.at("mode").get<std::string>();
+    if(mode!="isolated-test"&&mode!="isolated-spawn-test")
+        throw std::runtime_error("Invalid Encounters validation mode");
+    out.consoleSpawn=mode=="isolated-spawn-test";
     const auto path=j.at("storage_path").get<std::string>();
     if(path.empty()||path.size()>1024||path.find('\0')!=path.npos)
         throw std::runtime_error("Invalid Encounters validation path");
@@ -106,7 +116,7 @@ std::optional<Settings> readSettings(const fs::path& config) {
     const auto worldId=id(out.marker);
     out.round=id(j.at("round_key").get<std::string>());
     if(same(out.round,worldId))throw std::runtime_error("Round must not alias the save marker");
-    out.entity.rawID=integer(j.at("actor_unique_id").get<std::string>());
+    out.entity.rawID=integer(j.at(out.consoleSpawn?"spawn_anchor_unique_id":"actor_unique_id").get<std::string>());
     out.revision=integer(j.at("template_revision").get<std::string>());
     out.definition=j.at("template_key").get<std::string>();
     out.entityType=j.at("entity_type").get<std::string>();
@@ -131,17 +141,56 @@ bool matchesMarker(const Settings& config) {
     }
     return marker==config.marker;
 }
-const EeNativeApi* service(eternal::host::Host& host) noexcept {
+const EeNativeApi* service(eternal::host::Host& host,uint64_t& generation) noexcept {
     const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
         {EE_NATIVE_SERVICE_ID,sizeof(EE_NATIVE_SERVICE_ID)-1,0},EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,0};
     EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
     if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(EeNativeApi)||
-       ref.api_major!=EE_NATIVE_MAJOR)return nullptr;
+       ref.api_major!=EE_NATIVE_MAJOR||!ref.generation)return nullptr;
     const auto* api=static_cast<const EeNativeApi*>(ref.table);
     if(api->struct_size<sizeof(*api)||api->struct_size>ref.table_size||
        api->struct_version!=EE_NATIVE_VERSION||api->api_major!=EE_NATIVE_MAJOR||
        !api->spawn||!api->hits||!api->finish||!api->poll)return nullptr;
+    generation=ref.generation;
     return api;
+}
+const EeNativeIsolatedSpawnApi* isolatedService(eternal::host::Host& host,uint64_t& generation) noexcept {
+    const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        {EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID,sizeof(EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID)-1,0},
+        EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(EeNativeIsolatedSpawnApi)||
+       ref.api_major!=EE_NATIVE_MAJOR||!ref.generation)return nullptr;
+    const auto* api=static_cast<const EeNativeIsolatedSpawnApi*>(ref.table);
+    if(api->struct_size<sizeof(*api)||api->struct_size>ref.table_size||
+       api->struct_version!=EE_NATIVE_VERSION||api->api_major!=EE_NATIVE_MAJOR||!api->reserve||!api->bind)
+        return nullptr;
+    generation=ref.generation;
+    return api;
+}
+struct Anchor {
+    Level* level{};
+    BlockSource* region{};
+    uint64_t runtime{};
+    Vec3 position{};
+    std::string storage;
+    bool matches(const Anchor& other) const {
+        return level==other.level&&region==other.region&&runtime==other.runtime&&storage==other.storage&&
+               position.x==other.position.x&&position.y==other.position.y&&position.z==other.position.z;
+    }
+};
+std::optional<Anchor> anchorInVerifiedSave(const Settings& settings) {
+    auto live=ll::service::getLevel();
+    if(!live)return {};
+    const auto raw=live->getLevelStorage().getFullPath().value;
+    if(raw.empty()||!fs::equivalent(settings.storage,fs::canonical(fs::u8path(raw)))||
+       !matchesMarker(settings))return {};
+    auto* anchor=live->fetchEntity(settings.entity,false);
+    if(!anchor||!anchor->isInWorld()||anchor->isDead()||&anchor->getLevel()!=&*live||
+       anchor->getTypeName()!="minecraft:armor_stand"||!anchor->getRuntimeID().rawID)return {};
+    const Vec3 position=anchor->getPosition();
+    if(!std::isfinite(position.x)||!std::isfinite(position.y)||!std::isfinite(position.z))return {};
+    return Anchor{&*live,&anchor->getDimensionBlockSource(),anchor->getRuntimeID().rawID,position,raw};
 }
 std::optional<float> health(Actor& mob) {
     const auto ref=mob.getAttribute(SharedAttributes::HEALTH());
@@ -167,7 +216,7 @@ struct Run final {
     Settings settings;
     Level* const level;
     const std::string storage;
-    const uint64_t runtimeId;
+    const uint64_t runtimeId,ingressGeneration;
     float expectedHp;
     const int64_t startedAt{unixMs()};
     int64_t lastAt{startedAt};
@@ -269,17 +318,18 @@ struct Run final {
         if(status!=EC_PENDING||!pending)return false;
         ticket=pending;work=type;sentAt=Clock::now();return true;
     }
-    bool spawn(const EeNativeApi& api) {
+    bool spawn(EeSpawnFn submit) {
         const EeNativeSpawn spawn{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,settings.round,key(1),
             view(settings.definition),view(settings.entityType),settings.revision,startedAt,0};
         uint64_t pending{};
-        const auto status=api.spawn(&spawn,&pending);
+        const auto status=submit(&spawn,&pending);
         return request(Work::Spawn,status,pending);
     }
     void tick() {
         if(closed||!host.onBoundThread())return;
-        const auto* api=service(host);
-        if(!api){closed=true;return;}
+        uint64_t generation{};
+        const auto* api=service(host,generation);
+        if(!api||generation!=ingressGeneration){closed=true;return;}
         if(work!=Work::None) {
             EcStatus result=EC_INTERNAL_ERROR;
             const auto polled=api->poll(ticket,&result);
@@ -359,11 +409,18 @@ struct EncountersValidation::Impl {
     eternal::host::LogSink log;
     ResolveActor resolve;
     std::shared_ptr<Run> run;
+    std::optional<Settings> spawnSettings;
+    std::optional<Anchor> pendingAnchor;
+    Clock::time_point reserveAt{};
+    uint64_t reserveTicket{}, pendingIngressGeneration{}, pendingSpawnGeneration{};
+    bool spawnRequested{};
     ll::event::ListenerPtr death,tick;
     bool hooked{};
     Impl(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup)
         :host(h),log(std::move(sink)),resolve(std::move(lookup)){}
     void stop() noexcept {
+        reserveTicket=0;pendingIngressGeneration=pendingSpawnGeneration=0;
+        pendingAnchor.reset();spawnSettings.reset();spawnRequested=false;
         if(run) {
             run->closed.store(true,std::memory_order_release);
             auto expected=run;
@@ -377,33 +434,16 @@ struct EncountersValidation::Impl {
         } catch(...) {}
         death.reset();tick.reset();run.reset();
     }
-};
-EncountersValidation::EncountersValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor resolve)
-    :impl_(std::make_unique<Impl>(host,std::move(log),std::move(resolve))){}
-EncountersValidation::~EncountersValidation(){disable();}
-void EncountersValidation::disable() noexcept {impl_->stop();}
-bool EncountersValidation::enable(const fs::path& root) {
-    disable();
-    auto& self=*impl_;
-    try {
-        auto config=readSettings(root);
-        if(!config||!self.host.onBoundThread())return true;
-        auto live=ll::service::getLevel();
-        if(!live)return true;
-        const auto raw=live->getLevelStorage().getFullPath().value;
-        if(raw.empty()||!fs::equivalent(config->storage,fs::canonical(fs::u8path(raw))))return true;
-        if(!matchesMarker(*config))return true;
-        // Low 16 bits define the per-round namespace for immutable event keys.
-        if(config->round.low&0xffffu)throw std::runtime_error("Round key suffix must be 0000");
-        auto* entity=live->fetchEntity(config->entity,false);
-        const auto* api=service(self.host);
-        if(!api||!entity||!entity->isInWorld()||!entity->isAlive()||entity->isDead()||entity->isPlayer()||
-           &entity->getLevel()!=&*live||!entity->hasCategory(ActorCategory::Monster)||
-           entity->getTypeName()!=config->entityType||!entity->getRuntimeID().rawID)return true;
-        const auto initial=health(*entity);
-        if(!initial||*initial<=0)return true;
-        self.run=std::make_shared<Run>(self.host,self.log,self.resolve,std::move(*config),*live,raw,
-                                       entity->getRuntimeID().rawID,*initial);
+    void arm(Settings settings,Level& level,std::string raw,Actor& entity,uint64_t generation,EeSpawnFn submit) {
+        auto& self=*this;
+        if(!entity.isInWorld()||!entity.isAlive()||entity.isDead()||entity.isPlayer()||
+           &entity.getLevel()!=&level||!entity.hasCategory(ActorCategory::Monster)||
+           entity.getTypeName()!=settings.entityType||!entity.getRuntimeID().rawID)
+            throw std::runtime_error("Encounter target did not match the approved template");
+        const auto initial=health(entity);
+        if(!initial||*initial<=0)throw std::runtime_error("Encounter target has no measurable live health");
+        self.run=std::make_shared<Run>(self.host,self.log,self.resolve,std::move(settings),level,raw,
+                                       entity.getRuntimeID().rawID,generation,*initial);
         const std::weak_ptr<Run> weak=self.run;
         auto& events=ll::event::EventBus::getInstance();
         self.death=events.emplaceListener<ll::event::MobDieEvent>([weak](auto& event) {
@@ -421,12 +461,102 @@ bool EncountersValidation::enable(const fs::path& root) {
         if(EncounterObservedMobHurt::hook()!=0)throw std::runtime_error("Could not attach Encounters validation damage hook");
         self.hooked=true;
         activeRun.store(self.run,std::memory_order_release);
-        if(!self.run->spawn(*api))throw std::runtime_error("Could not queue the verified encounter registration");
-        self.log(EM_LOG_INFO,"Isolated encounter validation armed for one existing hostile entity");
+        if(!self.run->spawn(submit))throw std::runtime_error("Could not queue the verified encounter registration");
+    }
+
+};
+EncountersValidation::EncountersValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor resolve)
+    :impl_(std::make_unique<Impl>(host,std::move(log),std::move(resolve))){}
+EncountersValidation::~EncountersValidation(){disable();}
+void EncountersValidation::disable() noexcept {impl_->stop();}
+bool EncountersValidation::enable(const fs::path& root) {
+    disable();
+    auto& self=*impl_;
+    try {
+        auto config=readSettings(root);
+        if(!config||!self.host.onBoundThread())return true;
+        // Low 16 bits define the per-round namespace for immutable event keys.
+        if(config->round.low&0xffffu)throw std::runtime_error("Round key suffix must be 0000");
+        if(config->consoleSpawn) {
+            // No metadata lookup, hooks or engine effect until the explicit
+            // dedicated-console action rechecks the actual cloned save.
+            self.spawnSettings=std::move(config);
+            return true;
+        }
+        auto live=ll::service::getLevel();
+        if(!live)return true;
+        const auto raw=live->getLevelStorage().getFullPath().value;
+        if(raw.empty()||!fs::equivalent(config->storage,fs::canonical(fs::u8path(raw)))||
+           !matchesMarker(*config))return true;
+        auto* entity=live->fetchEntity(config->entity,false);
+        uint64_t generation{};
+        const auto* api=service(self.host,generation);
+        if(!api||!entity)return true;
+        self.arm(std::move(*config),*live,raw,*entity,generation,api->spawn);
+        self.log(EM_LOG_INFO,"Isolated existing encounter registration queued");
     } catch(...) {
         self.stop();
         self.log(EM_LOG_WARNING,"Isolated encounter validation was not armed");
     }
-    return true; // Optional and fail closed; never disrupt unrelated server play.
+    return true;
+}
+bool EncountersValidation::requestConsoleSpawn() {
+    auto& self=*impl_;
+    if(!self.host.onBoundThread()||!self.spawnSettings||self.spawnRequested||self.run)return false;
+    auto anchor=anchorInVerifiedSave(*self.spawnSettings);
+    uint64_t spawnGeneration{},ingressGeneration{};
+    const auto* spawn=isolatedService(self.host,spawnGeneration);
+    if(!anchor||!spawn||!service(self.host,ingressGeneration))return false;
+    const auto& config=*self.spawnSettings;
+    const EeNativeSpawn request{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,config.round,
+       {config.round.low|1,config.round.high},view(config.definition),view(config.entityType),config.revision,unixMs(),0};
+    uint64_t pending{};
+    if(spawn->reserve(&request,&pending)!=EC_PENDING||!pending)return false;
+    self.pendingAnchor=std::move(anchor);
+    self.reserveTicket=pending;self.reserveAt=Clock::now();
+    self.pendingIngressGeneration=ingressGeneration;self.pendingSpawnGeneration=spawnGeneration;
+    self.spawnRequested=true;
+    return true;
+}
+void EncountersValidation::pollConsoleSpawn() noexcept {
+    auto& self=*impl_;
+    if(!self.host.onBoundThread()||!self.reserveTicket||!self.spawnSettings||!self.pendingAnchor)return;
+    try {
+        uint64_t ingressGeneration{},spawnGeneration{};
+        const auto* api=service(self.host,ingressGeneration);
+        const auto* lease=isolatedService(self.host,spawnGeneration);
+        if(!api||!lease||ingressGeneration!=self.pendingIngressGeneration||spawnGeneration!=self.pendingSpawnGeneration)
+            throw std::runtime_error("Isolated spawn service revoked or changed generation");
+        EcStatus result=EC_INTERNAL_ERROR;
+        const auto polled=api->poll(self.reserveTicket,&result);
+        if(polled==EC_PENDING&&Clock::now()-self.reserveAt<=workDeadline)return;
+        // Consume the in-process action before any call that could touch BDS.
+        self.reserveTicket=0;
+        if(polled!=EC_OK||result!=EC_OK)throw std::runtime_error("No fresh durable spawn reservation");
+        auto anchor=anchorInVerifiedSave(*self.spawnSettings);
+        if(!anchor||!anchor->matches(*self.pendingAnchor))throw std::runtime_error("Isolated spawn anchor moved or disappeared");
+        auto settings=*self.spawnSettings;
+        const ActorDefinitionIdentifier type(settings.entityType);
+        // Only the approved entity type and the actual, unchanged anchor
+        // coordinates. No generated offset, admin/player input or auto retry.
+        auto* mob=anchor->level->getSpawner().spawnMob(*anchor->region,type,nullptr,anchor->position,false,false,false);
+        if(!mob)throw std::runtime_error("Engine did not confirm the requested entity");
+        settings.entity=mob->getOrCreateUniqueID();
+        if(!settings.entity.rawID||settings.entity.rawID==self.spawnSettings->entity.rawID||
+           anchor->level->fetchEntity(settings.entity,false)!=mob)
+            throw std::runtime_error("Engine did not register a distinct live entity");
+        const auto rechecked=anchorInVerifiedSave(*self.spawnSettings);
+        if(!rechecked||!rechecked->matches(*anchor))throw std::runtime_error("Isolated save changed during engine action");
+        // Engine callbacks can invalidate a provider; never reuse its old table.
+        const auto* binding=isolatedService(self.host,spawnGeneration);
+        if(!binding||spawnGeneration!=self.pendingSpawnGeneration||!service(self.host,ingressGeneration)||
+           ingressGeneration!=self.pendingIngressGeneration)
+            throw std::runtime_error("Isolated spawn provider changed during engine action");
+        self.arm(std::move(settings),*anchor->level,anchor->storage,*mob,ingressGeneration,binding->bind);
+        self.log(EM_LOG_INFO,"Isolated engine entity confirmed; encounter registration queued");
+    } catch(...) {
+        self.stop(); // A committed reservation still prevents replay after restart.
+        self.log(EM_LOG_WARNING,"Isolated spawn not fully confirmed; will not retry. Inspect the test save and reservation.");
+    }
 }
 } // namespace eternal::adapter

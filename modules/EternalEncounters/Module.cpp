@@ -158,6 +158,8 @@ std::vector<Template> configuration(const std::filesystem::path& file) {
     return out;
 }
 
+enum class SpawnWork { Existing, Reserve, Bind };
+template<SpawnWork operation>
 EcStatus EC_CALL queueSpawn(const EeNativeSpawn* input,uint64_t* ticket) noexcept {
     if (const auto access=owner();access!=EC_OK)return access;
     if (!ticket||!valid(input)||input->reserved||!validText(input->template_key)||!validText(input->entity_type))
@@ -169,7 +171,9 @@ EcStatus EC_CALL queueSpawn(const EeNativeSpawn* input,uint64_t* ticket) noexcep
              key=std::string(in.template_key.data,in.template_key.length),
              type=std::string(in.entity_type.data,in.entity_type.length),
              rev=in.template_revision,stamp=in.observed_at_unix_ms]{
-             return ec(db->spawn({round,entity,key,type,rev,stamp}));
+             const Spawn fact{round,entity,key,type,rev,stamp};
+             if constexpr(operation==SpawnWork::Reserve)return ec(db->reserveIsolatedSpawn(fact));
+             else return ec(db->spawn(fact,operation==SpawnWork::Bind));
         },ticket);
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
@@ -214,7 +218,9 @@ EcStatus EC_CALL poll(uint64_t ticket,EcStatus* result) noexcept {
     try {return inbox->poll(ticket,result);} catch (...) {return EC_INTERNAL_ERROR;}
 }
 const EeNativeApi native{sizeof(EeNativeApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
-                         queueSpawn,queueHits,queueFinish,poll};
+                         queueSpawn<SpawnWork::Existing>,queueHits,queueFinish,poll};
+const EeNativeIsolatedSpawnApi isolatedSpawn{sizeof(EeNativeIsolatedSpawnApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
+                                            queueSpawn<SpawnWork::Reserve>,queueSpawn<SpawnWork::Bind>};
 
 std::string pad(I n,unsigned width) {
     auto value=std::to_string(n);
@@ -313,6 +319,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SERVICE_ID),
                                     EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&native,sizeof(native),0};
         if (const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+            removeRoute();inbox.reset();repository.reset();client.reset();return status;
+        }
+        const EmServiceOffer spawnOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID),
+            EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&isolatedSpawn,sizeof(isolatedSpawn),0};
+        if(const auto status=host.publish_service(host.instance,&spawnOffer);status!=EM_OK) {
             removeRoute();inbox.reset();repository.reset();client.reset();return status;
         }
         enabled=true;nativeOwner.store(&thisThread,std::memory_order_release);

@@ -62,7 +62,10 @@ public:
     // Only the trusted Host verification bridge may invoke these writes. A
     // game-thread hook must assemble observations; an ordered worker flushes
     // batches and only then applies the corresponding terminal observation.
-    Result spawn(const Spawn&);
+    // A fresh reservation returns OK exactly once. On unknown result NEVER
+    // repeat the engine effect. Only a verified live entity can bind a lease.
+    Result reserveIsolatedSpawn(const Spawn&);
+    Result spawn(const Spawn&,bool reservedIsolatedSpawn=false);
     Result hits(std::string_view roundKey, std::span<const Hit>);
     Result finish(std::string_view roundKey,const Terminal&);
     PendingRewards pending(std::string_view player) const;

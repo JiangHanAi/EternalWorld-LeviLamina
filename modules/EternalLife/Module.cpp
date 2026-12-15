@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace eternal::sdk;
@@ -230,6 +231,59 @@ constexpr FriendVerb socialVerbs[]{
     {"unfriend",FriendAction::Remove},{"block",FriendAction::Block},{"unblock",FriendAction::Unblock},
     {"hide",FriendAction::Hide},
 };
+std::string_view friendToken(std::string_view& rest) {
+    const auto space=rest.find(' ');
+    const auto result=rest.substr(0,space);
+    rest=space==rest.npos?std::string_view{}:rest.substr(space+1);
+    return result;
+}
+const std::vector<std::int64_t>* friendSection(const FriendPage& page,std::string_view section) {
+    if (section=="incoming") return &page.incoming;
+    if (section=="outgoing") return &page.outgoing;
+    if (section=="connected") return &page.connected;
+    if (section=="blocked") return &page.blocked;
+    return nullptr;
+}
+EcStatus friendPanel(std::string_view player,std::string_view args,EcUtf8Buffer* output) {
+    if (args.size()>80) return EC_INVALID_ARGUMENT;
+    const auto view=friendToken(args);
+    const auto page=life->friends(player);
+    if (page.status!=FriendStatus::Ok) return friendStatus(page.status);
+    if (view=="home" && args.empty()) {
+        return replyText(output,std::string("{\"v\":1,\"view\":\"home\",\"hidden\":")+
+            (page.hidden?"true":"false")+",\"incoming\":"+std::to_string(page.incoming.size())+
+            ",\"outgoing\":"+std::to_string(page.outgoing.size())+
+            ",\"connected\":"+std::to_string(page.connected.size())+
+            ",\"blocked\":"+std::to_string(page.blocked.size())+"}");
+    }
+    if (view!="list" && view!="detail") return EC_INVALID_ARGUMENT;
+    const auto section=friendToken(args);
+    const auto* rows=friendSection(page,section);
+    const auto cursorText=friendToken(args);
+    if (!rows || !args.empty() || cursorText.empty() || cursorText.size()>19 ||
+        cursorText.find_first_not_of("0123456789")!=cursorText.npos) return EC_INVALID_ARGUMENT;
+    std::int64_t cursor{};
+    const auto parsed=std::from_chars(cursorText.data(),cursorText.data()+cursorText.size(),cursor);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=cursorText.data()+cursorText.size()) return EC_INVALID_ARGUMENT;
+    // Both indexes preserve ASC IDs. Only a current entry in the caller's own
+    // section may render a detail. Mutations re-check permissions and state.
+    if (view=="detail") {
+        if (!cursor || !std::binary_search(rows->begin(),rows->end(),cursor)) return EC_NOT_FOUND;
+        return replyText(output,"{\"v\":1,\"view\":\"detail\",\"section\":\""+std::string(section)+
+                         "\",\"id\":"+std::to_string(cursor)+"}");
+    }
+    constexpr std::size_t pageSize=8;
+    auto position=cursor?std::lower_bound(rows->begin(),rows->end(),cursor):rows->end();
+    std::string ids;
+    std::int64_t last{};
+    for (std::size_t count=0;count<pageSize && position!=rows->begin();++count) {
+        if (!ids.empty()) ids+=',';
+        last=*--position;
+        ids+=std::to_string(last);
+    }
+    return replyText(output,"{\"v\":1,\"view\":\"list\",\"section\":\""+std::string(section)+
+                     "\",\"next\":"+std::to_string(position!=rows->begin()?last:0)+",\"ids\":["+ids+"]}");
+}
 EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::int64_t now,EcUtf8Buffer* output) {
     const auto args=in.arguments.length?std::string_view(in.arguments.data,in.arguments.length):std::string_view{};
     if(args.empty()) {
@@ -252,6 +306,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     const auto split=args.find(' ');
     const auto verb=args.substr(0,split);
     const auto operand=split==args.npos?std::string_view{}:args.substr(split+1);
+    if (verb=="panel") return friendPanel(player,operand,output);
     for(const auto& command:socialVerbs) {
         if(command.name!=verb)continue;
         unsigned capacity=friendCapacity(0);

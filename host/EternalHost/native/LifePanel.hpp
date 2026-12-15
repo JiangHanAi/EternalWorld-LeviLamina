@@ -1,4 +1,5 @@
 #pragma once
+#include "ContactsPanel.hpp"
 #include "EternalSDK/Core/phase2_abi.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
@@ -15,12 +16,19 @@
 #include <utility>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, ConfirmWelcome, RegisterCheckin, Makeup, Progress };
-struct Request { Action action; std::int64_t parameter{}; };
-struct Reply { EcStatus result; std::string text; };
+enum class Action { Status, Profile, ConfirmWelcome, RegisterCheckin, Makeup, Progress, Contacts };
+struct Request { Action action; std::int64_t parameter{}; contacts_panel::Request contacts{}; };
+using Reply=contacts_panel::Reply;
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
 
-inline std::string command(Request request) {
+inline bool leaseOnly(const Request& request) {
+    return request.action==Action::Contacts && !request.parameter &&
+           request.contacts.action==contacts_panel::Action::Lease &&
+           !request.contacts.number && request.contacts.code.empty();
+}
+inline std::string command(const Request& request) {
+    if (request.action==Action::Contacts)
+        return !request.parameter?contacts_panel::command(request.contacts):std::string{};
     if (request.action==Action::RegisterCheckin)
         return request.parameter>0 ? "invoke life check-in "+std::to_string(request.parameter):std::string{};
     if (request.action==Action::Makeup)
@@ -174,6 +182,16 @@ inline bool makeup(Player& player,Invoke invoke) noexcept {
         return true;
     } catch (...) {return false;}
 }
+inline bool openContacts(Player& player,const Invoke& invoke) noexcept {
+    try {
+        return contacts_panel::open(player,{
+            [invoke](Player& sender,contacts_panel::Request request) {
+                return invoke(sender,{Action::Contacts,0,std::move(request)});
+            },
+            [invoke](Player& sender) {return open(sender,invoke);}
+        });
+    } catch (...) {return false;}
+}
 inline bool open(Player& player,Invoke invoke) noexcept {
     try {
         const auto self=status(player,invoke);
@@ -187,6 +205,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("今日签到");
         form.appendButton("补签资格查询");
         form.appendButton("已核验悬赏进度");
+        form.appendButton("知己名录");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason) return;
             bool opened=false;
@@ -196,6 +215,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 2:opened=checkin(sender,invoke);break;
             case 3:opened=makeup(sender,invoke);break;
             case 4:opened=readPage(sender,invoke,{Action::Progress},"已核验悬赏进度");break;
+            case 5:opened=openContacts(sender,invoke);break;
             default:return;
             }
             if (!opened) unavailable(sender);

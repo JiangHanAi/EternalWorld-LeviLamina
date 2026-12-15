@@ -17,13 +17,16 @@
 
 namespace eternal::adapter::management_panel {
 namespace wire = eternal::management::panel_contract;
-enum class View { Home, List, Case, Acknowledge, Appeal };
+enum class View { Home, List, Case, Acknowledge, Appeal, Review, Decide };
 enum class Section : std::uint8_t { Mine, Alerts, Pending, Decisions };
+enum class Decision { None, Approve, Reject, Uphold, Dismiss };
 struct Page {
     View view;
     Section section{Section::Mine};
     std::int64_t id{};
     std::string_view reason{}; // Borrowed only for the synchronous native request.
+    Decision decision{Decision::None};
+    std::string_view code{}; // Kept in server form callback, never exposed as form content.
 };
 using Invoke = std::function<std::optional<std::string>(Player&,Page)>;
 
@@ -40,25 +43,67 @@ inline std::optional<Section> asSection(std::string_view id) {
     return {};
 }
 
+struct Verdict {
+    Decision decision;
+    Section section;
+    std::string_view verb, state;
+    const char* title;
+};
+inline constexpr std::array verdicts{
+    Verdict{Decision::Approve,Section::Pending,"approve","approved","通过申请"},
+    Verdict{Decision::Reject,Section::Pending,"reject","rejected","驳回申请"},
+    Verdict{Decision::Uphold,Section::Alerts,"uphold","upheld","维持警示"},
+    Verdict{Decision::Dismiss,Section::Alerts,"dismiss","dismissed","撤销警示"}};
+inline const Verdict* verdictFor(Decision decision,Section section) {
+    for (const auto& row:verdicts)
+        if (row.decision==decision && row.section==section) return &row;
+    return nullptr;
+}
+inline bool validReviewCode(std::string_view code) {
+    return code.size()==wire::reviewCodeLength && code.find_first_not_of("0123456789abcdef")==code.npos;
+}
+inline bool appendReason(std::string& command,std::string_view reason) {
+    if (reason.empty() || reason.size()>wire::reasonMaxBytes || reason.front()==' ' ||
+        reason.back()==' ') return false;
+    static constexpr char hex[]="0123456789abcdef";
+    command+=' ';
+    for (unsigned char c:reason) {
+        if (c<32 || c==127) return false;
+        command+=hex[c>>4];
+        command+=hex[c&15];
+    }
+    return true;
+}
+
 // Do not convert arbitrary JSON/button labels to commands. Reports and any
 // rendered text stay presentation data. These typed requests use fixed verbs;
-// an appeal reason is encoded as a single bounded data token.
+// each reason is encoded as a single bounded data token.
 inline std::string nativeCommand(Page page) {
     std::string command="invoke management cases panel ";
+    if (page.view==View::Review || page.view==View::Decide) {
+        const auto* verdict=verdictFor(page.decision,page.section);
+        if (page.id<=0 || !verdict) return {};
+        if (page.view==View::Review) {
+            if (!page.code.empty() || !page.reason.empty()) return {};
+            command+="review "+std::to_string(page.id)+" ";
+            command+=verdict->verb;
+            return command;
+        }
+        if (!validReviewCode(page.code)) return {};
+        command+="decide "+std::to_string(page.id)+" ";
+        command+=page.code;
+        command+=' ';
+        command+=verdict->verb;
+        if (!appendReason(command,page.reason)) return {};
+        return command;
+    }
+    if (!page.code.empty() || page.decision!=Decision::None) return {};
     if (page.view==View::Acknowledge || page.view==View::Appeal) {
         if (page.id<=0 || page.section!=Section::Mine) return {};
         if (page.view==View::Acknowledge)
             return page.reason.empty()?command+"ack "+std::to_string(page.id):std::string{};
-        const auto reason=page.reason;
-        if (reason.empty() || reason.size()>wire::reasonMaxBytes || reason.front()==' ' ||
-            reason.back()==' ') return {};
-        command+="appeal "+std::to_string(page.id)+" ";
-        constexpr char hex[]="0123456789abcdef";
-        for (unsigned char c:reason) {
-            if (c<32 || c==127) return {};
-            command+=hex[c>>4];
-            command+=hex[c&15];
-        }
+        command+="appeal "+std::to_string(page.id);
+        if (!appendReason(command,page.reason)) return {};
         return command;
     }
     if (!page.reason.empty()) return {};
@@ -130,7 +175,7 @@ inline bool open(Player& player,Invoke read) noexcept {
         const auto sections=json->find("sections");
         if (sections==json->end() || !sections->is_array() || sections->empty() || sections->size()>entries.size())
             return false;
-        ll::form::SimpleForm form("江湖管理台","可处理自己的警示。管理审批在此仅供查看，不代表资产变更或处罚已执行。");
+        ll::form::SimpleForm form("江湖管理台","可处理自己的警示。服主可记录审批决定；案件台不会执行处罚或变更资产。");
         std::array<Section,entries.size()> navigation{};
         std::array<bool,entries.size()> seen{};
         size_t count=0;
@@ -193,20 +238,28 @@ inline bool list(Player& player,Invoke read,Section section,std::int64_t cursor)
     } catch (...) { return false; }
 }
 
+inline std::optional<bool> receipt(Player& player,Page request,const Invoke& invoke,std::string_view state) {
+    const auto json=readPage(player,request,invoke,"receipt");
+    if (!json || json->size()!=5 || positiveOrZero(*json,"id")!=request.id || !stringField(*json,"state",state))
+        return {};
+    const auto mirror=json->find("mirrorPending");
+    if (mirror==json->end() || !mirror->is_boolean()) return {};
+    return mirror->get<bool>();
+}
+
+inline void showReceipt(Player& player,std::string message,bool mirrorPending) {
+    if (mirrorPending) message+=" 记录已保存，审计文件待同步，请勿重复提交。";
+    try { player.sendMessage(message); } catch (...) {}
+}
+
 inline bool submit(Player& player,const Invoke& read,View action,std::int64_t id,
                    std::string_view reason={}) noexcept {
     try {
         if (action!=View::Acknowledge && action!=View::Appeal) return false;
-        const auto json=readPage(player,{action,Section::Mine,id,reason},read,"receipt");
-        const auto expected=action==View::Acknowledge?"acknowledged":"appealed";
-        if (!json || json->size()!=5 || positiveOrZero(*json,"id")!=id || !stringField(*json,"state",expected))
-            return false;
-        const auto mirrored=json->find("mirrorPending");
-        if (mirrored==json->end() || !mirrored->is_boolean()) return false;
-        std::string message=action==View::Acknowledge
-            ?"警示已签收；如有异议，仍可提交申诉。":"申诉已记录，等待人工复核。";
-        if (mirrored->get<bool>()) message+=" 记录已保存，审计文件待同步，请勿重复提交。";
-        try { player.sendMessage(message); } catch (...) {}
+        const bool ack=action==View::Acknowledge;
+        const auto mirror=receipt(player,{action,Section::Mine,id,reason},read,ack?"acknowledged":"appealed");
+        if (!mirror) return false;
+        showReceipt(player,ack?"警示已签收；如有异议，仍可提交申诉。":"申诉已记录，等待人工复核。",*mirror);
         return true;
     } catch (...) { return false; }
 }
@@ -254,13 +307,54 @@ inline bool openAppeal(Player& player,Invoke read,std::int64_t id) noexcept {
     } catch (...) { return false; }
 }
 
+inline bool prepareOwnerDecision(Player& player,Invoke read,Section section,
+                                 std::int64_t id,Decision decision) noexcept {
+    try {
+        const auto* selected=verdictFor(decision,section);
+        if (!selected) return false;
+        const auto json=readPage(player,{View::Review,section,id,{},decision},read,"review");
+        if (!json || json->size()!=7 || positiveOrZero(*json,"id")!=id ||
+            !stringField(*json,"decision",selected->verb)) return false;
+        const auto code=label(*json,"code",wire::reviewCodeLength);
+        const auto title=label(*json,"label",160);
+        const auto body=label(*json,"body",4096);
+        if (!code || !validReviewCode(*code) || !title || !body) return false;
+        ll::form::CustomForm form(std::string("确认复核：")+selected->title);
+        form.appendLabel(*title+"\n\n"+*body);
+        form.appendLabel(std::string("即将记录「")+selected->title+
+            "」。只记录决定，不执行处罚、资产变更或通知。此确认 60 秒内有效。");
+        form.appendInput("reason","请填写审核理由（最多 256 字节），不要填写账号等隐私信息。");
+        form.setSubmitButton(std::string("确认记录：")+selected->title);
+        form.sendTo(player,[read=std::move(read),section,id,decision,code=*code](
+            Player& sender,ll::form::CustomFormResult const& response,ll::form::FormCancelReason cancel) {
+            try {
+                if (cancel || !response) return;
+                const auto* verdict=verdictFor(decision,section);
+                const auto input=response->find("reason");
+                const auto* value=input!=response->end()?std::get_if<std::string>(&input->second):nullptr;
+                if (!verdict || !value || value->empty() || value->size()>wire::reasonMaxBytes) {
+                    sender.sendMessage("审核理由必填，且不能超过 256 字节。请重新发起复核。");
+                    return;
+                }
+                const auto mirror=receipt(sender,{View::Decide,section,id,*value,decision,code},read,verdict->state);
+                if (!mirror) { submissionUnknown(sender); return; }
+                showReceipt(sender,std::string("已记录「")+verdict->title+"」；没有执行处罚或资产变更。",*mirror);
+            } catch (...) {}
+        });
+        return true;
+    } catch (...) { return false; }
+}
+
 inline bool detail(Player& player,Invoke read,Section section,std::int64_t id,std::int64_t cursor) noexcept {
     try {
         const auto json=readPage(player,{View::Case,section,id},read,"case");
         if (!json || json->size()!=7 || !stringField(*json,"section",entry(section).id) ||
             positiveOrZero(*json,"id")!=id) return false;
         const auto actions=positiveOrZero(*json,"actions");
-        if (!actions || *actions>wire::allActions || (*actions && section!=Section::Mine)) return false;
+        const auto available=section==Section::Mine?wire::personalActions:
+                             section==Section::Alerts?wire::canReviewWarning:
+                             section==Section::Pending?wire::canReviewRequest:0u;
+        if (!actions || *actions>wire::allActions || (static_cast<uint32_t>(*actions)&~available)) return false;
         const auto title=label(*json,"label",160);
         const auto body=label(*json,"body",4096);
         if (!title || !body) return false;
@@ -269,8 +363,15 @@ inline bool detail(Player& player,Invoke read,Section section,std::int64_t id,st
         const bool canAppeal=(*actions&wire::canAppeal)!=0;
         if (canAcknowledge) form.appendButton("签收警示");
         if (canAppeal) form.appendButton("提交申诉");
+        const bool canReview=(*actions&wire::reviewActions)!=0;
+        const auto accept=section==Section::Alerts?Decision::Uphold:Decision::Approve;
+        const auto refuse=section==Section::Alerts?Decision::Dismiss:Decision::Reject;
+        if (canReview) {
+            form.appendButton(std::string("复核：")+verdictFor(accept,section)->title);
+            form.appendButton(std::string("复核：")+verdictFor(refuse,section)->title);
+        }
         form.appendButton("返回案件列表");
-        form.sendTo(player,[read=std::move(read),section,cursor,id,canAcknowledge,canAppeal](
+        form.sendTo(player,[read=std::move(read),section,cursor,id,canAcknowledge,canAppeal,canReview,accept,refuse](
                 Player& sender,int selection,ll::form::FormCancelReason reason) {
             if (reason || selection<0) return;
             if (canAcknowledge) {
@@ -286,6 +387,13 @@ inline bool detail(Player& player,Invoke read,Section section,std::int64_t id,st
                     return;
                 }
                 --selection;
+            }
+            if (canReview) {
+                if (selection<2) {
+                    if (!prepareOwnerDecision(sender,read,section,id,selection==0?accept:refuse)) unavailable(sender);
+                    return;
+                }
+                selection-=2;
             }
             if (selection==0 && !list(sender,read,section,cursor)) unavailable(sender);
         });

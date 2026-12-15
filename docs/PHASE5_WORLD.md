@@ -96,3 +96,30 @@
   能接受书帖不代表通过真实传送验收。未运行构建、客户端或实服验证。
 
 采样源：[LeviLamina v26.51.6 ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/world/ServerLevelTickEvent.cpp)。
+
+## 隔离存档：箱柜右击与拆除保护
+
+这项验证需要已有隔离存档路径和私有存档标记，并由操作者另外放置
+`config/world-container-validation.id`，一行填写同一存档 ID。文件不进发布包；
+缺少此配置时保留现有破坏/放置规则，不额外管制箱柜。配置正确但隔离存档
+实体标记或信任策略不可确认时，已覆盖的箱柜操作会拒绝而不是放行。
+
+锁定版 LeviLamina 的 `PlayerInteractBlockEvent` 发生于
+`GameMode::$useItemOn` 执行之前，取消会跳过该次原生操作。Host 从游戏线程
+读取真实方块位置与维度，确认载入状态，以 Core 认证身份查询宅地的
+`EW_OPEN`。已识别储物方块的破坏除 `EW_BREAK` 外还要求 `EW_TAKE`；
+因此仅有建造权限不会绕过箱柜限制而从破坏中取走内容。
+
+- 引擎已配对的双箱要求双方实体在同层水平相邻、已载入且互认；按两个位置
+  分别检查权限。跨宅地或边界处只准一半，不允许打开或以拆除代替取物。
+- 没有实时配对指针时检查四个可能相邻的箱体；有未载入、状态不明或未完成
+  配对恢复的半边则保守拒绝。相邻但未合并的不同权属箱柜也可能暂时被阻止，
+  此处的选择优先于对开箱边界做未经验证的推断。
+- 普通已确认非储物方块的右击不因这条规则变更。公告讲台由独立适配器处理，
+  不把其书本保护计入本批。未涵盖实体载具箱、漏斗/活塞等自动转移、已打开
+  界面中后续写入、其他插件或命令直接打开容器、自定义多方块储物拓扑。
+  未运行构建、BDS 或客户端测试。
+
+固定版本证据：[LL 可取消右击路径](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerInteractBlockEvent.cpp)、
+[原生箱体配对字段](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/actor/ChestBlockActor.h)、
+[上游按 Chest 类型解析另一半](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/actor/BlockActor.cpp)。

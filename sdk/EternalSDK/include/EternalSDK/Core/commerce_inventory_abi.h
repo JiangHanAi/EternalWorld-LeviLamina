@@ -3,7 +3,8 @@
 
 #define EC_COMMERCE_INVENTORY_SERVICE "commerce.native.inventory"
 #define EC_COMMERCE_INVENTORY_MAJOR 1u
-#define EC_COMMERCE_INVENTORY_MINOR 1u
+#define EC_COMMERCE_INVENTORY_MINOR 2u
+#define EC_COMMERCE_INVENTORY_BASE_MINOR 1u
 #define EC_COMMERCE_INVENTORY_MAX_NBT 1048576u
 #define EC_COMMERCE_INVENTORY_UNCHANGED 0u
 #define EC_COMMERCE_INVENTORY_APPLIED 1u
@@ -27,6 +28,12 @@ typedef EcStatus (EC_CALL *EcCommerceTakeStack)(
 typedef EcStatus (EC_CALL *EcCommerceClaimStack)(
     EcPlayerId, uint64_t delivery_id, EcCommerceApplyStack, void*) EC_NOEXCEPT;
 
+/* The confirmed form may only act on the exact pending attempt it observed.
+ * This uses the same custody checks and engine callback as claim, not a second
+ * delivery path. A changed attempt never triggers another engine mutation. */
+typedef EcStatus (EC_CALL *EcCommerceClaimIfAttempt)(
+    EcPlayerId, uint64_t delivery_id, uint64_t expected_attempt, EcCommerceApplyStack, void*) EC_NOEXCEPT;
+
 typedef struct EcCommerceInventoryApi {
     uint32_t struct_size;
     uint32_t api_major;
@@ -34,4 +41,6 @@ typedef struct EcCommerceInventoryApi {
     uint32_t reserved;
     EcCommerceTakeStack take;
     EcCommerceClaimStack claim;
+    EcCommerceClaimIfAttempt claim_if_attempt;
 } EcCommerceInventoryApi;
+#define EC_COMMERCE_INVENTORY_V1_1_SIZE offsetof(EcCommerceInventoryApi,claim_if_attempt)

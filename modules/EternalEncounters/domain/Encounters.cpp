@@ -136,7 +136,8 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if (version!=1 || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version!=1&&version!=2) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            if(version<2)exec(db,detail::isolatedSpawnSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -155,12 +156,45 @@ Encounters::Encounters(const std::string& filename,std::span<const Template> tem
     :impl_(std::make_unique<Impl>(filename,templates)){}
 Encounters::~Encounters()=default;
 
-Result Encounters::spawn(const Spawn& s) {
-    if (!id(s.roundKey)||!id(s.spawnKey)||!resourceKey(s.templateKey)||!resourceKey(s.entityType,true)||
-        s.templateRevision<=0||!timeValid(s.observedAt)) return Result::Invalid;
+namespace {
+bool validSpawn(const Spawn& s) {
+    return id(s.roundKey)&&id(s.spawnKey)&&s.roundKey!=s.spawnKey&&resourceKey(s.templateKey)&&
+           resourceKey(s.entityType,true)&&s.templateRevision>0&&timeValid(s.observedAt);
+}
+}
+Result Encounters::reserveIsolatedSpawn(const Spawn& s) {
+    if(!validSpawn(s))return Result::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);
+        const auto t=impl_->active.find({std::string(s.templateKey),s.templateRevision});
+        if(t==impl_->active.end()||t->second.entityType!=s.entityType)return Result::Denied;
+        Query prior(db,"SELECT 1 FROM isolatedSpawnAttempts WHERE roundKey IN (?,?) OR spawnKey IN (?,?) "
+                       "UNION ALL SELECT 1 FROM rounds WHERE roundKey IN (?,?) OR spawnKey IN (?,?) LIMIT 1");
+        for(int i=1;i<=8;++i)prior.bind(i,i%2?s.roundKey:s.spawnKey);
+        if(prior.row())return Result::Conflict;
+        Query capacity(db,"SELECT count(*) FROM rounds WHERE state=0");
+        if(!capacity.row())return Result::StorageError;
+        if(capacity.integer(0)>=maxOpenRounds)return Result::Limit;
+        Query lease(db,"INSERT INTO isolatedSpawnAttempts VALUES(?,?,?,?,?,?)");
+        lease.bind(1,s.roundKey);lease.bind(2,s.spawnKey);lease.bind(3,s.templateKey);
+        lease.bind(4,s.templateRevision);lease.bind(5,s.entityType);lease.bind(6,s.observedAt);
+        lease.done();tx.commit();return Result::Ok;
+    } catch(const std::runtime_error&) {return Result::StorageError;}
+}
+Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn) {
+    if(!validSpawn(s)) return Result::Invalid;
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;Tx tx(db);Round stored;
+        Query lease(db,"SELECT roundKey,spawnKey,templateKey,revision,entityType,reservedAt FROM isolatedSpawnAttempts "
+                       "WHERE roundKey IN (?,?) OR spawnKey IN (?,?)");
+        lease.bind(1,s.roundKey);lease.bind(2,s.spawnKey);lease.bind(3,s.roundKey);lease.bind(4,s.spawnKey);
+        const bool reserved=lease.row();
+        if(reserved!=reservedIsolatedSpawn)return Result::Denied;
+        if(reserved&&(lease.text(0)!=s.roundKey||lease.text(1)!=s.spawnKey||lease.text(2)!=s.templateKey||
+            lease.integer(3)!=s.templateRevision||lease.text(4)!=s.entityType||lease.integer(5)>s.observedAt))
+            return Result::Conflict;
         if (find(db,s.roundKey,stored)) {
             if (stored.spawn!=s.spawnKey||stored.key!=s.templateKey||stored.rev!=s.templateRevision||
                 stored.start!=s.observedAt||loadTemplate(db,stored.key,stored.rev).entityType!=s.entityType)

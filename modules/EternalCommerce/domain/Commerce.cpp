@@ -914,6 +914,22 @@ DeliveryResult Commerce::returnUnlistedNativeCustody(std::string_view reference,
     } catch (const SqlError &e) { return {sqlStatus(e), {}, "Return unavailable"}; }
 }
 
+DeliveryResult Commerce::pendingNativeParcel(std::string_view player,std::int64_t id) const {
+    std::lock_guard lock(impl_->mutex);
+    if(!textValid(player,64)||id<=0)return {Status::Invalid,{},"Invalid parcel"};
+    try {
+        auto row=delivery(id);
+        if(!row.delivery)return row;
+        const auto& item=*row.delivery;
+        if(item.playerUuid!=player||!isNativeParcel(item.source,item.nbt))
+            return {Status::NotFound,{},"Parcel not found"};
+        if(item.status!="pending"||!parcelHasVerifiedSource(impl_->db,item)||
+           inventoryReviewPending(impl_->db,player))
+            return {Status::Conflict,{},"Parcel not ready for confirmation"};
+        return row;
+    } catch(const SqlError& e) {return {sqlStatus(e),{},"Parcel not available"};}
+}
+
 InboxPage Commerce::personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
                                   std::int64_t nowMs,std::string_view candidateDigest) const {
     if(!textValid(player,64)||before<0||nowMs<0)return {Status::Invalid,0,{}};
@@ -1814,10 +1830,11 @@ DeliveryResult Commerce::deliveryBySource(std::string_view source) const {
     }
 }
 
-Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs) {
+Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
+                               std::optional<std::int64_t> expectedAttempt) {
     std::lock_guard lock(impl_->mutex);
     try {
-        if (id <= 0 || nowMs < 0)
+        if (id<=0||nowMs<0||(expectedAttempt&&*expectedAttempt<0))
             return Status::Invalid;
         Transaction tx(impl_->db);
         const auto row=delivery(id);
@@ -1829,9 +1846,11 @@ Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs) {
         Statement update(impl_->db,
                          "UPDATE delivery_requests SET status='delivering',"
                          "attemptCount=attemptCount+1,updatedAtMs=? WHERE id=? AND "
-                         "status='pending'");
+                         "status='pending' AND (?3<0 OR attemptCount=?3) AND attemptCount<?4");
         update.number(1, nowMs);
         update.number(2, id);
+        update.number(3,expectedAttempt.value_or(-1));
+        update.number(4,std::numeric_limits<std::int64_t>::max());
         update.done();
         if (sqlite3_changes(impl_->db) != 1)
             return Status::Conflict;

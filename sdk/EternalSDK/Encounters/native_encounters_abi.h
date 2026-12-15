@@ -9,6 +9,7 @@ extern "C" {
  * to ordinary module contexts. Not callable from a user command. Observations MUST
  * originate from actual BDS entity and authenticated-hostile damage/death evidence. */
 #define EE_NATIVE_SERVICE_ID "encounters.native.ingress.v1"
+#define EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID "encounters.native.isolated-spawn.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -56,12 +57,22 @@ typedef struct EeNativeApi {
     EeFinishFn finish;
     EePollFn poll;
 } EeNativeApi;
+/* Distinct Host-only table; the ingress prefix stays unchanged.
+ * reserve returns fresh EC_OK through ingress.poll at most once per run.
+ * An unknown/rejected reservation never permits an engine effect. bind must
+ * forward only a verified newly created entity and the identical lease tuple. */
+typedef struct EeNativeIsolatedSpawnApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeSpawnFn reserve;
+    EeSpawnFn bind;
+} EeNativeIsolatedSpawnApi;
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(EeNativeSpawn)==96, "Boss spawn layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHit)==56, "Boss hit layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHitBatch)==40, "Boss batch layout");
 EC_STATIC_ASSERT(sizeof(EeNativeTerminal)==72, "Boss terminal layout");
 EC_STATIC_ASSERT(sizeof(EeNativeApi)==48, "Boss Host API layout");
+EC_STATIC_ASSERT(sizeof(EeNativeIsolatedSpawnApi)==32, "Isolated Boss spawn Host API layout");
 #ifdef __cplusplus
 }
 #endif

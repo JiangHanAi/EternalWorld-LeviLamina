@@ -29,8 +29,17 @@
 
 ## 隔离 LL 适配器（仅源码，未在 BDS 启用）
 
-`EncountersValidation` 是独立 Host 适配器，不安装默认钩子、不召唤实体、不改变伤害或死亡逻辑、不发奖励。启用需运营者在 Host 私有 `config/encounters-validation.json` 放入完整的 `mode="isolated-test"`、绝对 `storage_path`、`world_instance_id`、`round_key`、`actor_unique_id`、`template_key`、`template_revision` 和 `entity_type`。标识及版本必须使用十进制字符串，唯 `world_instance_id` 与 `round_key` 为 32 位小写十六进制；每个验证实例使用新的 `round_key`，末 4 位必须为 `0000`（给其不可变的事实键预留空间）。该回合键和世界标记不得相同。目标必须是已在隔离测试副本中真实加载的指定敌对实体，类型、唯一 ID、运行 ID 与当前 Level 都匹配；仅配置名称不会生成实体。适配器要求世界根目录已有普通文件 `.eternalworld-encounters-validation-id` 与配置精确一致，且实际 BDS 存储路径指向该测试副本。此处没有示例坐标、预设生物或生产配置。
+`EncountersValidation` 不安装默认钩子，不改变伤害或死亡逻辑，也不发奖励。此处的既有实体观察模式不召唤实体。启用该模式需运营者在 Host 私有 `config/encounters-validation.json` 放入完整的 `mode="isolated-test"`、绝对 `storage_path`、`world_instance_id`、`round_key`、`actor_unique_id`、`template_key`、`template_revision` 和 `entity_type`。标识及版本必须使用十进制字符串，唯 `world_instance_id` 与 `round_key` 为 32 位小写十六进制；每个验证实例使用新的 `round_key`，末 4 位必须为 `0000`（给其不可变的事实键预留空间）。该回合键和世界标记不得相同。目标必须是已在隔离测试副本中真实加载的指定敌对实体，类型、唯一 ID、运行 ID 与当前 Level 都匹配；仅配置名称不会生成实体。适配器要求世界根目录已有普通文件 `.eternalworld-encounters-validation-id` 与配置精确一致，且实际 BDS 存储路径指向该测试副本。此处没有示例坐标、预设生物或生产配置。
 
 该适配器使用 LeviLamina [v26.51.6 固定源](https://github.com/LiteLDev/LeviLamina/tree/32fcaa02baa38371b705358801c7d185c284233e) 的 `Mob::$_hurt`，测量原生调用前后生命属性实际下降，不采用可取消的 `ActorHurtEvent::damage()` 名义数值。`MobDieEvent` 发生在原生死亡方法之前，仅记录同一伤害调用内的死亡线索；原方法返回后仍须能重新核验同一实体、看到实际死亡标志及正向生命损失，且直接伤害来源一致，才允许转发终态。只追踪 Core 已接受的真人连接来源；投射物、假人、环境、未归因伤害、原生调用丢失对象、嵌套归因不明确、不可靠时钟/缓冲或队列失败会保守放弃，不使用单独的事件或零生命当作死亡。该轮到达后仍须逐条等待持久化回执；已失去世界或模块绑定的实例不会自动恢复、复制或发奖。
 
 宿主已用现有 `LLAdapter::liveActor(Player&)` 注入身份，并随宿主启停。未构建/验收或无法满足隔离条件时，不得称首领玩法可用。真实资产结算及非隔离部署不在此切片。
+
+## 控制台隔离召唤（仅源码）
+
+独立的 `mode="isolated-spawn-test"` 使用相同的精确测试存档和标记规则，但用 `spawn_anchor_unique_id` 替代 `actor_unique_id`。该 ID 必须指向运营者在克隆存档里明确选定、已加载的真实盔甲架。引擎使用该标记实际、有限且在核验期间未变化的坐标和维度；仓库不包含实际标记、坐标、可运行部署配置或默认首领。
+
+- 仅 BDS 专用服务器控制台可显式执行 `ecore encounter-spawn`；玩家、命令方块和非专用控制台来源不接受。此命令只能提交请求，不能替代后续原生引擎确认。普通启动、玩家加入、重载配置和后台轮询均不自行发起召唤。
+- Encounters 私有迁移 002 为 `round_key` / 生成键和当前启用的模板键、版本及实体类型保留一次性名额。必须收到一个**新的、已持久化**的成功回执后才调用引擎；重放、结果不明、服务撤销或代次变化、锚点移动和存档标记变化不允许继续。预留永久消耗同一验证键，即使没有成功生成或注册，也不会自动改键重试。
+- 原生调用为固定 LeviLamina 源码的 [Level::getSpawner](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/Level.h#L471) 与 [Spawner::spawnMob](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/Spawner.h#L69)。仅在 BDS 返回真实可查询的不同实体、环境仍吻合、且符合已批准的非玩家敌对模板后，才提交该实体的验证绑定。若引擎效果和持久绑定无法同时确认，保留预留，由运营者检查隔离存档；不猜测删除实体、不重发、不发奖励。
+- 普通已存在实体模式不能抢占已经为隔离召唤预留的标识。Host 权限只用于校验测试演练；不放开 Core 资产、不会调整生命值、生成配置不含任何生产默认值，本批未运行任何构建、引擎生成或客户端验证。

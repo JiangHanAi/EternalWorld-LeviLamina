@@ -1,8 +1,11 @@
 #include "WorldValidation.hpp"
+#include "ContentHandbook.hpp"
+#include "WorldContainerFootprint.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/player/PlayerDestroyBlockEvent.h"
+#include "ll/api/event/player/PlayerInteractBlockEvent.h"
 #include "ll/api/event/player/PlayerPlaceBlockEvent.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
@@ -32,6 +35,10 @@ namespace {
 constexpr char configName[] = "world-validation.json";
 constexpr char markerName[] = ".eternalworld-validation-id";
 constexpr char claimsName[] = "world-claim-validation.json";
+constexpr char noticeBoardName[] = "content-notice-board-validation.json";
+constexpr std::string_view lecternType = "minecraft:lectern";
+constexpr auto noticeRepeatWindow = std::chrono::milliseconds(650);
+constexpr char containerName[] = "world-container-validation.id";
 constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
 namespace fs = std::filesystem;
 
@@ -96,13 +103,26 @@ std::optional<Settings> settings(const fs::path& modDirectory) {
     return out;
 }
 
-bool matchesMarker(const fs::path& storage,std::string_view id) {
-    auto marker=readBounded(storage/markerName);
+bool matchesMarkerFile(const fs::path& file,std::string_view id) {
+    auto marker=readBounded(file);
     if (!marker.empty() && marker.back()=='\n') {
         marker.pop_back();
         if (!marker.empty() && marker.back()=='\r') marker.pop_back();
     }
     return marker==id;
+}
+bool matchesMarker(const fs::path& storage,std::string_view id) {
+    return matchesMarkerFile(storage/markerName,id);
+}
+bool containerOptIn(const fs::path& modDirectory,std::string_view id) {
+    const auto file=modDirectory/"config"/containerName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return false;
+    if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
+        throw std::runtime_error("Container-validation opt-in does not match configured save");
+    return true;
 }
 
 struct PlotCenter {
@@ -191,6 +211,48 @@ std::optional<ClaimPolicy> claimSettings(const fs::path& modDirectory,std::strin
     return policy;
 }
 
+struct NoticeBoard {
+    int dimension;
+    BlockPos position;
+};
+
+std::optional<NoticeBoard> noticeBoardSettings(const fs::path& modDirectory, std::string_view instance) {
+    const auto file=modDirectory/"config"/noticeBoardName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return {};
+    if (error) throw std::runtime_error("Cannot inspect isolated notice board configuration");
+    constexpr std::array<std::string_view,3> keys{"schema_version","world_instance_id","notice_board"};
+    std::array<bool,3> seen{};
+    auto inspect=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& value) {
+        if (depth>3) throw std::runtime_error("Notice board configuration is too deeply nested");
+        if (event==nlohmann::json::parse_event_t::key) {
+            const auto& key=value.get_ref<const std::string&>();
+            const auto it=std::find(keys.begin(),keys.end(),key);
+            if (it==keys.end() || depth!=1 || seen[static_cast<size_t>(it-keys.begin())])
+                throw std::runtime_error("Unknown or duplicate notice board configuration key");
+            seen[static_cast<size_t>(it-keys.begin())]=true;
+        }
+        return true;
+    };
+    const auto json=nlohmann::json::parse(readBounded(file),inspect);
+    if (!json.is_object() || json.size()!=keys.size() ||
+        !std::all_of(seen.begin(),seen.end(),[](bool present) { return present; }) ||
+        !json["schema_version"].is_number_integer() || json["schema_version"]!=1 ||
+        !json["world_instance_id"].is_string() ||
+        std::string_view(json["world_instance_id"].get_ref<const std::string&>())!=instance)
+        throw std::runtime_error("Notice board is not bound to this save marker");
+    const auto& location=json["notice_board"];
+    if (!location.is_array() || location.size()!=4)
+        throw std::runtime_error("Invalid notice board location tuple");
+    const auto dimension=boundedInteger(location[0]);
+    const auto y=boundedInteger(location[2]);
+    if (dimension<0 || dimension>2 || y < -2048 || y > 2047)
+        throw std::runtime_error("Unsupported notice board dimension or height");
+    return NoticeBoard{dimension,BlockPos{boundedInteger(location[1]),y,boundedInteger(location[3])}};
+}
+
 const EwNativeApi* findPolicy(eternal::host::Host& host) noexcept {
     const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
         {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,0};
@@ -219,8 +281,18 @@ struct WorldValidation::State {
     EcId128 instance{};
     std::optional<ClaimPolicy> claims;
     bool claimCommandRegistered{};
+    bool containerProtection{};
+    std::chrono::steady_clock::time_point nextContainerNotice{};
     ll::event::ListenerPtr destroy;
     ll::event::ListenerPtr place;
+    std::optional<NoticeBoard> noticeBoard;
+    ll::event::ListenerPtr noticeInteract;
+    struct RecentNotice {
+        WorldTravelSession session{};
+        std::chrono::steady_clock::time_point until{};
+    };
+    std::array<RecentNotice,64> recentNotices{};
+    ll::event::ListenerPtr use;
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
@@ -306,6 +378,100 @@ struct WorldValidation::State {
         } catch (...) { output.error("宅地未确认登记。"); }
     }
 
+    void openNoticeBoard(ll::event::PlayerInteractBlockEvent& event) noexcept {
+        if (!active.load(std::memory_order_acquire) || event.isCancelled() || !host.onBoundThread()) return;
+        try {
+            if (!noticeBoard || (!instance.low && !instance.high)) return;
+            const auto& position=event.blockPos();
+            const auto& board=noticeBoard->position;
+            if (position.x!=board.x || position.y!=board.y || position.z!=board.z) return;
+            auto& player=event.self();
+            if (player.isSimulated() || !player.isInWorld() || !player.isAlive() ||
+                player.isSneaking() || !event.item().isNull() || !isBoundSave(player) ||
+                static_cast<int>(player.getDimensionId())!=noticeBoard->dimension ||
+                (player.getPlayerGameType()!=GameType::Survival &&
+                 player.getPlayerGameType()!=GameType::Adventure)) return;
+            const auto& feet=player.getPosition();
+            const double dx=static_cast<double>(feet.x)-board.x-0.5;
+            const double dy=static_cast<double>(feet.y)-board.y-0.5;
+            const double dz=static_cast<double>(feet.z)-board.z-0.5;
+            const double distance=dx*dx+dy*dy+dz*dz;
+            if (!std::isfinite(distance) || distance>36.0) return;
+            const auto& source=player.getDimensionBlockSourceConst();
+            if (position.y<source.getMinHeight() || position.y>=source.getMaxHeight() ||
+                !source.getChunkAt(position) || source.getBlock(position).getTypeName()!=lecternType) return;
+            if (const auto hit=event.block(); hit && hit->getTypeName()!=lecternType) return;
+
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch) return;
+            const auto playerSession=actor(player);
+            if (!playerSession || !playerSession->generation) return;
+            const auto now=std::chrono::steady_clock::now();
+            const auto sameSession=std::find_if(recentNotices.begin(),recentNotices.end(),
+                [&](const RecentNotice& recent) {
+                    return recent.until>now && recent.session.generation==playerSession->generation &&
+                        recent.session.id.low==playerSession->id.low && recent.session.id.high==playerSession->id.high;
+                });
+            // One validated gesture may be emitted more than once by the engine.
+            // Preserve the first form rather than also opening the vanilla lectern.
+            if (sameSession!=recentNotices.end()) {
+                if (handbook::readApi(host)) event.cancel();
+                return;
+            }
+            // All board gestures lead to the same Published Content service as
+            // the command. No sign/book text, block-entity NBT or user-supplied key.
+            if (!handbook::home(host,player)) return;
+            auto oldest=std::min_element(recentNotices.begin(),recentNotices.end(),
+                [](const RecentNotice& a,const RecentNotice& b) { return a.until<b.until; });
+            *oldest={*playerSession,now+noticeRepeatWindow};
+            event.cancel();
+        } catch (...) { /* Optional read-only view fails without disrupting vanilla. */ }
+    }
+
+    bool allowed(const EwNativeApi& api,EcPlayerId id,int dimension,
+                 std::uint32_t action,const BlockPos& target) const {
+        EwPolicyQuery query{};
+        query.struct_size=sizeof(query);
+        query.struct_version=EW_NATIVE_STRUCT_VERSION;
+        query.action=action;
+        query.actor=id;
+        query.at={instance,dimension,target.x,target.y,target.z};
+        return api.check(&query)==EC_OK;
+    }
+
+    void containerNotice(Player& player) noexcept {
+        const auto now=std::chrono::steady_clock::now();
+        if (now<nextContainerNotice) return;
+        nextContainerNotice=now+std::chrono::seconds(2);
+        try { player.sendMessage("此处箱柜受保护，或暂无法确认使用权限。"); } catch (...) {}
+    }
+
+    void enforceUse(ll::event::PlayerInteractBlockEvent& event) noexcept {
+        if (!active.load(std::memory_order_acquire) || event.isCancelled() ||
+            !host.onBoundThread() || !containerProtection) return;
+        bool matched=false;
+        try {
+            auto& player=event.self();
+            if (!isBoundSave(player)) return;
+            matched=true;
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch) { event.cancel(); return; }
+            const auto footprint=inspectWorldContainer(player.getDimensionBlockSourceConst(),
+                event.blockPos(),event.block().as_ptr());
+            if (footprint.evidence==ContainerEvidence::NotStorage) return;
+            const auto actorSession=actor(player);
+            const auto* api=findPolicy(host);
+            const auto dimension=static_cast<int>(player.getDimensionId());
+            if (footprint.evidence!=ContainerEvidence::Verified || !actorSession || !api ||
+                (!instance.low && !instance.high) ||
+                std::any_of(footprint.cells.begin(),footprint.cells.begin()+footprint.count,
+                    [&](const BlockPos& at) {return !allowed(*api,actorSession->id,dimension,EW_OPEN,at);})) {
+                event.cancel();
+                containerNotice(player);
+            }
+        } catch (...) { if (matched) event.cancel(); }
+    }
+
     template<class Event>
     void enforce(Event& event,uint32_t action) noexcept {
         if (!active.load(std::memory_order_acquire) || event.isCancelled() || !host.onBoundThread()) return;
@@ -323,13 +489,20 @@ struct WorldValidation::State {
             const auto* api=findPolicy(host);
             if (!live || !api) { event.cancel(); return; }
             const auto& target=event.pos();
-            EwPolicyQuery query{};
-            query.struct_size=sizeof(query);
-            query.struct_version=EW_NATIVE_STRUCT_VERSION;
-            query.action=action;
-            query.actor=live->id;
-            query.at={instance,static_cast<int>(player.getDimensionId()),target.x,target.y,target.z};
-            if (api->check(&query)!=EC_OK) event.cancel();
+            const auto dimension=static_cast<int>(player.getDimensionId());
+            if (!allowed(*api,live->id,dimension,action,target)) { event.cancel(); return; }
+            if (action==EW_BREAK && containerProtection) {
+                const auto footprint=inspectWorldContainer(player.getDimensionBlockSourceConst(),target);
+                if (footprint.evidence==ContainerEvidence::NotStorage) return;
+                // Breaking a chest is also a path to its contents. Build rights
+                // alone do not grant access to either half of that inventory.
+                if (footprint.evidence!=ContainerEvidence::Verified ||
+                    std::any_of(footprint.cells.begin(),footprint.cells.begin()+footprint.count,
+                        [&](const BlockPos& at) {return !allowed(*api,live->id,dimension,EW_TAKE,at);})) {
+                    event.cancel();
+                    containerNotice(player);
+                }
+            }
         } catch (...) { if (matched) event.cancel(); }
     }
 };
@@ -370,6 +543,11 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
+        state.noticeBoard.reset();
+        state.recentNotices={};
+        state.containerProtection=false;
+        try { state.containerProtection=containerOptIn(modDirectory,configured->instanceText); }
+        catch (...) { state.log(EM_LOG_WARNING,"Isolated World container-validation identifier invalid; extension inactive"); }
         try {
             if (matchesMarker(storage,configured->instanceText)) state.instance=configured->instance;
         } catch (...) {
@@ -387,7 +565,12 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.place=bus.emplaceListener<ll::event::PlayerPlacingBlockEvent>(
                 [access](auto& event) { if (auto owner=access.lock()) owner->enforce(event,EW_PLACE); },
                 ll::event::EventPriority::Highest);
-        if (!state.destroy || !state.place) throw std::runtime_error("World validation listener registration failed");
+        if (state.containerProtection && !state.use)
+            state.use=bus.emplaceListener<ll::event::PlayerInteractBlockEvent>(
+                [access](auto& event) { if (auto owner=access.lock()) owner->enforceUse(event); },
+                ll::event::EventPriority::Highest);
+        if (!state.destroy || !state.place || (state.containerProtection && !state.use))
+            throw std::runtime_error("World validation listener registration failed");
         const bool identified=(state.instance.low || state.instance.high);
         if (identified) {
             try {
@@ -405,6 +588,19 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             } catch (...) {
                 state.claims.reset();
                 state.log(EM_LOG_WARNING,"Isolated World first-plot command inactive: verified geometry unavailable");
+            }
+        }
+        if (identified) {
+            try {
+                state.noticeBoard=noticeBoardSettings(modDirectory,configured->instanceText);
+                if (state.noticeBoard && !state.noticeInteract)
+                    state.noticeInteract=bus.emplaceListener<ll::event::PlayerInteractBlockEvent>(
+                        [access](auto& event) { if (auto owner=access.lock()) owner->openNoticeBoard(event); });
+                if (state.noticeBoard && !state.noticeInteract)
+                    throw std::runtime_error("Isolated Content notice board listener unavailable");
+            } catch (...) {
+                state.noticeBoard.reset();
+                state.log(EM_LOG_WARNING,"Isolated Content notice board inactive: validation configuration or listener unavailable");
             }
         }
         if (identified && findPolicy(state.host))

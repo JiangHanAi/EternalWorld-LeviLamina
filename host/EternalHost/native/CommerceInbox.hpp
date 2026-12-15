@@ -1,11 +1,13 @@
 #pragma once
 
+#include "EternalSDK/Core/core_abi.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
 #include <nlohmann/json.hpp>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -21,6 +23,16 @@ inline constexpr std::array<std::string_view,3> names{"parcels","orders","acquis
 inline constexpr std::array<const char*,3> titles{"我的取件箱","我的购买单","我的收购单"};
 inline constexpr std::size_t pageSize=6, historyLimit=16;
 using Read=std::function<std::optional<std::string>(Player&,Section,std::int64_t)>;
+struct PickupTarget {
+    std::int64_t id{},attempt{};
+    std::string item;
+    bool operator==(const PickupTarget&) const = default;
+};
+struct PickupActions {
+    std::function<std::optional<std::string>(Player&,std::int64_t)> inspect;
+    std::function<EcStatus(Player&,const PickupTarget&)> submit;
+    explicit operator bool() const {return inspect&&submit;}
+};
 using Json=nlohmann::json;
 struct Page {
     Section section{Section::Parcels};
@@ -74,7 +86,56 @@ inline void unavailable(Player& player) noexcept {
     catch (...) {}
 }
 
-inline bool open(Player& player,Read read,Page requested={}) noexcept {
+inline std::string nativePickupRead(std::int64_t id) {
+    if(id<=0)return {};
+    return "invoke commerce parcels ui pickup "+std::to_string(id);
+}
+inline std::optional<PickupTarget> pickupTarget(std::string_view bytes,std::int64_t id) {
+    if(bytes.empty()||bytes.size()>1024)return {};
+    const auto json=Json::parse(bytes,nullptr,false);
+    if(!json.is_object()||json.size()!=5||count(json,"v")!=1||
+       string(json,"view")!=std::string_view("pickup")||count(json,"id")!=id)return {};
+    const auto attempt=count(json,"attempt");
+    const auto item=string(json,"item");
+    if(!attempt||!item||item->empty()||*item=="unknown"||item->size()>96||
+       item->find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")!=item->npos)return {};
+    return PickupTarget{id,*attempt,std::string(*item)};
+}
+inline void pickupResult(Player& player,EcStatus status) {
+    switch(status) {
+    case EC_OK: player.sendMessage("这件包裹已完成复核，没有重复发放。");break;
+    case EC_PENDING: player.sendMessage("包裹交割待存档复核。未确认到账，请勿重领。");break;
+    case EC_NOT_READY: player.sendMessage("暂不能领取，请确认验证服务可用、背包有空位。");break;
+    case EC_EXPIRED: case EC_REVOKED: case EC_CONFLICT: case EC_NOT_FOUND:
+        player.sendMessage("会话、包裹状态或领取尝试已变，请重新打开取件箱确认。");break;
+    default: player.sendMessage("未确认领取结果。请先查取件箱，不要重复提交。");break;
+    }
+}
+inline void confirmPickup(Player& player,const PickupActions& pickup,std::int64_t id) noexcept {
+    try {
+        if(!pickup||player.isSimulated())return;
+        const auto bytes=pickup.inspect(player,id);
+        const auto target=bytes?pickupTarget(*bytes,id):std::nullopt;
+        if(!target){pickupResult(player,EC_CONFLICT);return;}
+        ll::form::SimpleForm form("确认领取包裹",
+            "包裹 #"+std::to_string(target->id)+"："+target->item+
+            "\n仅尝试放入你本人的背包，需有空位。交割结果仍须存档复核。");
+        form.appendButton("是，确认领取");
+        form.appendButton("否，取消");
+        const auto expires=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+        auto accepted=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[submit=pickup.submit,expected=*target,expires,accepted](
+                         Player& sender,int selected,ll::form::FormCancelReason cancelled){
+            if(accepted->exchange(true)||cancelled||selected!=0)return;
+            try {
+                if(std::chrono::steady_clock::now()>=expires){pickupResult(sender,EC_EXPIRED);return;}
+                pickupResult(sender,submit(sender,expected));
+            } catch(...) { unavailable(sender); }
+        });
+    } catch(...) { unavailable(player); }
+}
+
+inline bool open(Player& player,Read read,Page requested={},PickupActions pickup={}) noexcept {
     try {
         const auto index=static_cast<std::size_t>(requested.section);
         if(index>=names.size()||requested.before<0||player.isSimulated()||!read)return false;
@@ -87,6 +148,7 @@ inline bool open(Player& player,Read read,Page requested={}) noexcept {
         const auto rows=json.find("rows");
         if(!next||rows==json.end()||!rows->is_array()||rows->size()>pageSize)return false;
         std::string content;
+        std::vector<std::int64_t> eligible;
         std::int64_t previous=requested.before;
         for(const auto& row:*rows) {
             if(!row.is_object()||row.size()!=6)return false;
@@ -103,6 +165,7 @@ inline bool open(Player& player,Read read,Page requested={}) noexcept {
             if(requested.section!=Section::Parcels&&(!*qty||!*amount))return false;
             if(requested.section==Section::Acquisitions&&*parcel)return false;
             previous=*id;
+            if(pickup&&requested.section==Section::Parcels&&*state=="available")eligible.push_back(*id);
             content+="#"+std::to_string(*id)+" "+std::string(*item);
             if(*qty)content+=" × "+std::to_string(*qty)+" ｜ "+silver(*amount);
             content+="\n"+std::string(status);
@@ -111,8 +174,10 @@ inline bool open(Player& player,Read read,Page requested={}) noexcept {
         }
         if(*next&&(rows->size()!=pageSize||*next!=previous))return false;
         if(content.empty())content="本页暂无记录。\n\n";
-        content+="只读视图，不扣款、不发货。待领取请使用 /ecore custody claim <编号>。";
+        content+=pickup?"浏览不产生交割；取件需单独确认，结果仍须复核。":
+                        "此处仅查看；可用时请使用 /ecore custody claim <编号>。";
         ll::form::SimpleForm form(titles[index],content);
+        for(const auto id:eligible)form.appendButton("领取包裹 #"+std::to_string(id));
         std::vector<Page> buttons;
         for(std::size_t i=0;i<titles.size();++i) {
             if(i==index)continue;
@@ -143,11 +208,17 @@ inline bool open(Player& player,Read read,Page requested={}) noexcept {
         }
         form.appendButton("关闭");
         auto claimed=std::make_shared<std::atomic_bool>(false);
-        form.sendTo(player,[read=std::move(read),buttons=std::move(buttons),claimed](
+        form.sendTo(player,[read=std::move(read),buttons=std::move(buttons),
+                            pickup=std::move(pickup),eligible=std::move(eligible),claimed](
                 Player& sender,int selected,ll::form::FormCancelReason cancelled) {
-            if(claimed->exchange(true)||cancelled||selected<0||
-               static_cast<std::size_t>(selected)>=buttons.size())return;
-            if(!open(sender,read,buttons[static_cast<std::size_t>(selected)]))unavailable(sender);
+            if(claimed->exchange(true)||cancelled||selected<0)return;
+            const auto chosen=static_cast<std::size_t>(selected);
+            if(chosen<eligible.size()){
+                confirmPickup(sender,pickup,eligible[chosen]);
+                return;
+            }
+            const auto navigation=chosen-eligible.size();
+            if(navigation<buttons.size()&&!open(sender,read,buttons[navigation],pickup))unavailable(sender);
         });
         return true;
     } catch(...) { return false; }

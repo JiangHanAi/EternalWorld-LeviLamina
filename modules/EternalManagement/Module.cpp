@@ -17,7 +17,7 @@ using namespace eternal::management;
 using namespace eternal::sdk;
 using View = std::string_view;
 namespace wire = eternal::management::panel_contract;
-static_assert(wire::version==2, "Update Management panel JSON when its wire version changes");
+static_assert(wire::version==3, "Update Management panel JSON when its wire version changes");
 constexpr uint64_t caps=EC_MODULE_CAP_PLAYER_READ;
 const EmDependency dependencies[]{
     {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0}};
@@ -29,12 +29,15 @@ Phase2Client core;
 std::unique_ptr<Journal> journal;
 bool loaded{}, enabled{};
 constexpr View routeName="cases";
+enum class ReviewChannel { Command, Panel };
 struct Review {
     Number id;
-    std::string state, owner, code;
-    uint64_t session, permissionRevision, identityRevision, targetRoleRevision;
+    std::string state, owner, code, verdict;
+    uint64_t session, permissionRevision, identityRevision, targetRoleRevision, moduleGeneration;
     std::chrono::steady_clock::time_point expires;
+    ReviewChannel channel;
 };
+struct ReviewExpired {};
 // At most one live Owner review; issuing another preview invalidates the old one.
 std::optional<Review> review;
 
@@ -123,7 +126,8 @@ std::string details(const Case& c) {
     return text+journal->history(c.id);
 }
 std::string confirmationCode() {
-    std::array<unsigned char,8> random{};
+    static_assert(wire::reviewCodeLength%2==0);
+    std::array<unsigned char,wire::reviewCodeLength/2> random{};
     sqlite3_randomness(static_cast<int>(random.size()),random.data());
     if (std::all_of(random.begin(),random.end(),[](auto c){return c==0;})) throw Fault::Storage;
     constexpr char digits[]="0123456789abcdef";
@@ -205,13 +209,13 @@ std::string panelLabel(const Case& row) {
     return value;
 }
 
-EcStatus panel(View args,bool staff,View actor,EcUtf8Buffer* out) {
+EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
     const auto action=word(args);
     if (action=="home") {
         if (!args.empty()) throw Fault::Invalid;
         return reply(out,staff ?
-          R"JSON({"v":2,"view":"home","sections":["mine","alerts","pending","decisions"]})JSON" :
-          R"JSON({"v":2,"view":"home","sections":["mine"]})JSON");
+          R"JSON({"v":3,"view":"home","sections":["mine","alerts","pending","decisions"]})JSON" :
+          R"JSON({"v":3,"view":"home","sections":["mine"]})JSON");
     }
     if (action!="list" && action!="detail") throw Fault::Invalid;
     const auto rawSection=word(args);
@@ -226,7 +230,7 @@ EcStatus panel(View args,bool staff,View actor,EcUtf8Buffer* out) {
         const auto rows=journal->inbox(selected->inbox,actor,before,9);
         const auto displayed=std::min<size_t>(8,rows.size());
         const auto next=rows.size()>8?rows[7].id:0;
-        std::string body="{\"v\":2,\"view\":\"list\",\"section\":"+section+
+        std::string body="{\"v\":3,\"view\":\"list\",\"section\":"+section+
                          ",\"next\":"+std::to_string(next)+",\"items\":[";
         for (size_t i=0;i<displayed;++i) {
             if (i) body+=',';
@@ -251,7 +255,9 @@ EcStatus panel(View args,bool staff,View actor,EcUtf8Buffer* out) {
     uint32_t actions=0;
     if (personal && c.state=="unread") actions|=wire::canAcknowledge|wire::canAppeal;
     if (personal && c.state=="acknowledged") actions|=wire::canAppeal;
-    return reply(out,"{\"v\":2,\"view\":\"case\",\"section\":"+section+
+    if (owner && selected->inbox==Inbox::Pending) actions|=wire::canReviewRequest;
+    if (owner && selected->inbox==Inbox::Alerts) actions|=wire::canReviewWarning;
+    return reply(out,"{\"v\":3,\"view\":\"case\",\"section\":"+section+
         ",\"id\":"+std::to_string(c.id)+",\"label\":"+jsonText(label)+
         ",\"body\":"+jsonText(description)+",\"actions\":"+std::to_string(actions)+"}");
 }
@@ -266,7 +272,7 @@ Change ownWarning(Number id,const Event& event) {
     return journal->transition(event,id,row.state);
 }
 
-std::string decodedAppeal(View hex) {
+std::string decodedReason(View hex) {
     if (hex.empty() || hex.size()>2*wire::reasonMaxBytes || hex.size()%2) throw Fault::Invalid;
     auto digit=[](char c) {
         if (c>='0' && c<='9') return c-'0';
@@ -283,9 +289,53 @@ std::string decodedAppeal(View hex) {
 
 EcStatus panelReceipt(const Change& result,EcUtf8Buffer* out) {
     const bool mirrored=mirrorChange(result);
-    return reply(out,"{\"v\":2,\"view\":\"receipt\",\"id\":"+std::to_string(result.id)+
+    return reply(out,"{\"v\":3,\"view\":\"receipt\",\"id\":"+std::to_string(result.id)+
                      ",\"state\":"+jsonText(result.state)+",\"mirrorPending\":"+
                      (mirrored?"false":"true")+"}");
+}
+bool correctVerdict(View verdict,bool warning) {
+    return warning?(verdict=="uphold" || verdict=="dismiss"):(verdict=="approve" || verdict=="reject");
+}
+
+Case beginReview(const EcPhase2Invocation& inv,View actor,Number id,ReviewChannel channel,View verdict={}) {
+    const auto row=journal->get(id);
+    const bool warning=row.kind=="warning";
+    if (warning ? !panelAllows(Inbox::Alerts,row,actor) : row.state!="pending")
+        throw Fault::Conflict;
+    if (channel==ReviewChannel::Panel && !correctVerdict(verdict,warning))
+        throw Fault::Invalid;
+    const auto targetVersion=targetRevision(inv,playerId(row.player),true);
+    review=Review{row.id,row.state,std::string(actor),confirmationCode(),std::string(verdict),
+        inv.session_generation,inv.permission_revision,inv.identity_revision,targetVersion,
+        inv.module_generation,std::chrono::steady_clock::now()+std::chrono::seconds(60),channel};
+    return row;
+}
+
+Change consumeReview(const EcPhase2Invocation& inv,Number id,View code,ReviewChannel channel,
+                     const Event& event) {
+    // A stale confirmation must not silently clear a newer review, and panel
+    // and command tokens are never interchangeable.
+    if (!review || review->owner!=event.actor || review->channel!=channel ||
+        review->code!=code) throw ReviewExpired{};
+    const auto ticket=std::move(*review);
+    review.reset();
+    if (ticket.id!=id || ticket.session!=inv.session_generation ||
+        ticket.permissionRevision!=inv.permission_revision || ticket.identityRevision!=inv.identity_revision ||
+        ticket.moduleGeneration!=inv.module_generation || ticket.expires<=std::chrono::steady_clock::now() ||
+        (channel==ReviewChannel::Panel && ticket.verdict!=event.verb)) throw ReviewExpired{};
+    const auto c=journal->get(id);
+    if (c.state!=ticket.state || targetRevision(inv,playerId(c.player),true)!=ticket.targetRoleRevision)
+        throw Fault::Conflict;
+    if (!correctVerdict(event.verb,c.kind=="warning")) throw Fault::Invalid;
+    // Commits the decision to the journal only. No sanction or asset path is
+    // registered or reachable via this review token.
+    return journal->transition(event,id,ticket.state);
+}
+
+EcStatus reviewSnapshot(const Case& c,View verdict,EcUtf8Buffer* out) {
+    return reply(out,"{\"v\":3,\"view\":\"review\",\"id\":"+std::to_string(c.id)+
+        ",\"decision\":"+jsonText(verdict)+",\"code\":"+jsonText(review->code)+
+        ",\"label\":"+jsonText(panelLabel(c))+",\"body\":"+jsonText(details(c))+"}");
 }
 EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     const auto access=roles(inv,inv.subject);
@@ -304,10 +354,26 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
             const auto action=word(args);
             const auto id=number(word(args));
             if (action=="ack" && !args.empty()) throw Fault::Invalid;
-            const auto reason=action=="ack"?std::string("read"):decodedAppeal(args);
+            const auto reason=action=="ack"?std::string("read"):decodedReason(args);
             return panelReceipt(ownWarning(id,event(action,reason)),out);
         }
-        return panel(args,staff,actor,out);
+        if (args.starts_with("review ") || args.starts_with("decide ")) {
+            if (!owner) throw Fault::Forbidden;
+            const auto action=word(args);
+            const auto id=number(word(args));
+            if (action=="review") {
+                const auto verdict=word(args);
+                if (!args.empty()) throw Fault::Invalid;
+                const auto row=beginReview(inv,actor,id,ReviewChannel::Panel,verdict);
+                return reviewSnapshot(row,verdict,out);
+            }
+            const auto code=word(args);
+            const auto verdict=word(args);
+            if (code.size()!=wire::reviewCodeLength) throw Fault::Invalid;
+            const auto reason=decodedReason(args);
+            return panelReceipt(consumeReview(inv,id,code,ReviewChannel::Panel,event(verdict,reason)),out);
+        }
+        return panel(args,staff,owner,actor,out);
     }
     if (verb=="clock") {
         if (!args.empty()) throw Fault::Invalid;
@@ -354,13 +420,7 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     if (verb=="show") return reply(out,details(journal->get(number(args))));
     if (!owner) throw Fault::Forbidden;
     if (verb=="review") {
-        const auto c=journal->get(number(args));
-        if (c.state!="pending" && c.state!="unread" && c.state!="acknowledged" && c.state!="appealed")
-            throw Fault::Conflict;
-        const auto revision=targetRevision(inv,playerId(c.player),true);
-        review=Review{c.id,c.state,actor,confirmationCode(),inv.session_generation,
-                      inv.permission_revision,inv.identity_revision,revision,
-                      std::chrono::steady_clock::now()+std::chrono::seconds(60)};
+        const auto c=beginReview(inv,actor,number(args),ReviewChannel::Command);
         return reply(out,details(c)+" ｜ "+(c.kind=="warning"?"dismiss/uphold":"approve/reject")+
             " ｜ 60 秒内确认：confirm "+std::to_string(c.id)+" "+review->code+" <决定> <理由>");
     }
@@ -368,23 +428,8 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
         const auto id=number(word(args));
         const auto code=word(args);
         const auto verdict=word(args);
-        if (verdict!="approve" && verdict!="reject" && verdict!="dismiss" && verdict!="uphold")
-            throw Fault::Invalid;
         if (!validReason(args)) throw Fault::Invalid;
-        if (!review || review->id!=id || review->owner!=actor || review->session!=inv.session_generation ||
-            review->permissionRevision!=inv.permission_revision || review->identityRevision!=inv.identity_revision ||
-            review->expires<=std::chrono::steady_clock::now() || review->code!=code) {
-            review.reset();
-            return reply(out,"确认已失效，请重新复核",EC_EXPIRED);
-        }
-        const auto confirmed=*review;
-        review.reset();
-        const auto c=journal->get(id);
-        const auto revision=targetRevision(inv,playerId(c.player),true);
-        if (revision!=confirmed.targetRoleRevision) throw Fault::Conflict;
-        // Approval is a journal decision only. It must never be treated as a
-        // balance, a ban, or a reusable token for a later Core operation.
-        return changed(journal->transition(event(verdict,args),id,confirmed.state),out);
+        return changed(consumeReview(inv,id,code,ReviewChannel::Command,event(verdict,args)),out);
     }
     throw Fault::Invalid;
 }
@@ -397,6 +442,8 @@ EcStatus EM_CALL onCases(void*,const EcPhase2Invocation* inv,EcUtf8Buffer* out) 
             inv->arguments.length>1800 || (!inv->arguments.data && inv->arguments.length)) return EC_INVALID_ARGUMENT;
         if (!out || !out->data || out->capacity<256) return EC_BUFFER_TOO_SMALL;
         return dispatch(*inv,out);
+    } catch (ReviewExpired) {
+        return reply(out,"确认已失效，请重新复核",EC_EXPIRED);
     } catch (AuthFailure failure) {
         return reply(out,"Core 未授予本次查询，无法操作",failure.status);
     } catch (Fault failure) {
