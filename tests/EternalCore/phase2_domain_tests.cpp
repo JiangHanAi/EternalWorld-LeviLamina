@@ -162,10 +162,60 @@ int main(int argc, char **argv) {
         const fs::path root = fs::temp_directory_path() / ("EternalCorePhase2Tests-" + suffix);
         fs::create_directories(root);
         std::cout << "TEST_DIRECTORY " << root.string() << '\n';
-        test("002 migration source exactly equals embedded SQL", [&] {
+        test("002 and 003 migration sources exactly equal embedded SQL", [&] {
             const auto sql = fs::path(__FILE__).parent_path().parent_path().parent_path() /
                              "migrations/EternalCore/002_identity_permissions_delivery.sql";
             require(read(sql) == detail::schemaV2, "002 SQL differs from embedded schema");
+            require(read(sql.parent_path()/"003_coin_gift_escrow.sql")==detail::schemaV3,
+                    "003 SQL differs from embedded schema");
+        });
+        test("coin gift escrow conserves principal and excludes fee from restart refund", [&] {
+            const auto path=root/"gift-escrow.sqlite";
+            std::string giftId;
+            {
+                Core core(path.string(),"1000");
+                const auto owner=actor(core,ownerIdentity), sender=actor(core,aliceIdentity),
+                           recipient=actor(core,bobIdentity);
+                equal(core.ownerGrant(owner,sender.uuid(),Asset::Coin,20000,"Synthetic seed","seed").status,
+                      Status::Ok);
+                require(!core.hasPermission(sender,Permission::MoneyAdjust),"Unexpected adjust privilege");
+                const auto gift=core.fundGift(sender,1000,3,"gift",1);
+                equal(gift.status,Status::Ok);
+                const auto replay=core.fundGift(sender,1000,3,"gift",1);
+                require(replay.replayed && replay.receipt==gift.receipt,"Gift fund replay mismatch");
+                equal(core.fundGift(sender,1001,3,"gift",1).status,Status::Conflict);
+                {
+                    Db db(path);
+                    giftId=db.query("SELECT giftId FROM coin_gift_escrow");
+                }
+                const auto claim=core.claimGift(recipient,giftId,"claim",1);
+                equal(claim.status,Status::Ok);
+                require(core.claimGift(recipient,giftId,"claim",1).receipt==claim.receipt,
+                        "Gift claim replay mismatch");
+                equal(core.claimGift(recipient,giftId,"duplicate",1).status,Status::Conflict);
+                equal(core.expireGifts(8),Status::Ok);
+                require(core.balance(sender.uuid()).amount==16940 &&
+                        core.balance(recipient.uuid()).amount==1000,"Incorrect gift debit or claim");
+            }
+            {
+                Db fixture(path,true);
+                // Move only this synthetic fixture's deadline into the past. The
+                // production API never accepts caller-supplied wall-clock time.
+                fixture.exec("UPDATE coin_gift_escrow SET expiresAt=0");
+            }
+            Core core(path.string(),"1000");
+            equal(core.expireGifts(8),Status::Ok);
+            equal(core.expireGifts(8),Status::Ok);
+            require(core.balance(aliceIdentity.uuid).amount==18940 &&
+                    core.balance(bobIdentity.uuid).amount==1000,
+                    "Refund altered reserved share/fee or repeated");
+            const auto restored=core.restoreActor(bobIdentity.uuid);
+            require(restored.actor.has_value(),"Synthetic recipient vanished");
+            equal(core.claimGift(*restored.actor,giftId,"after-expiry",1).status,Status::Conflict);
+            require(core.selfcheck().value.ledgerConsistent,"Escrow reconciliation failed");
+            Db db(path);
+            require(db.query("SELECT count(*) FROM transactions WHERE operation='gift_refund' "
+                             "AND actorUuid IS NULL")=="1","Refund not attributed to trusted system");
         });
         test("stable private identity and display metadata survive restart", [&] {
             const auto path = root / "identity.sqlite";

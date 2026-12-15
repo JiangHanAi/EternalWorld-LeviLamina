@@ -50,6 +50,8 @@ struct Provider {
         api.register_command_route=registerRoute;api.unregister_command_route=unregisterRoute;api.authorize_invocation=invocation;
         api.register_consumer=registerConsumer;api.query_consumer=queryConsumer;api.ack_consumer_event=ackConsumer;api.retry_consumer_event=retryConsumer;
         api.read_coin_leaders=leaders;api.read_coin_ledger=ledger;
+        api.submit_coin_gift=[](const EcPhase2CoinGiftRequest*,EcPhase2CoinGiftResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
+        api.submit_market_debit=[](const EcPhase2MarketDebitRequest*,EcPhase2MarketDebitResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
         host=output<EmHostContext>();host.abi_major=EM_ABI_MAJOR;host.abi_minor=EM_ABI_MINOR;
         host.instance=this;host.query_service=query;
     }

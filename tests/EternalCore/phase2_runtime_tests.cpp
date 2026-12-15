@@ -53,7 +53,7 @@ struct Fixture {
     ~Fixture(){runtime.reset();fs::remove_all(root);}
     void writeConfig(bool development){
         const auto caps=Json::array({EC_MODULE_CAP_PLAYER_READ_NAME,EC_MODULE_CAP_PERMISSION_CHECK_NAME,EC_MODULE_CAP_MONEY_NAME,EC_MODULE_CAP_REPUTATION_NAME,EC_MODULE_CAP_AUDIT_NAME,EC_MODULE_CAP_EVENTS_NAME});
-        std::ofstream(root/"config"/"core.json")<<Json{{"ownerXuid","1000"},{"developmentValidation",development},{"validatedAssets",false},{"moduleCapabilities",{{"core",caps},{"test",caps},{"reader",Json::array({EC_MODULE_CAP_PLAYER_READ_NAME})}}}}.dump();
+        std::ofstream(root/"config"/"core.json")<<Json{{"ownerXuid","1000"},{"developmentValidation",development},{"validatedAssets",false},{"moduleCapabilities",{{"core",caps},{"test",caps},{"content",caps},{"reader",Json::array({EC_MODULE_CAP_PLAYER_READ_NAME})}}}}.dump();
     }
     static EcNativePlayerIdentity identity(uint8_t byte,uint64_t xuid,const char* name){auto value=dto<EcNativePlayerIdentity>();for(auto& b:value.trusted_uuid.bytes)b=byte;value.client_uuid=value.trusted_uuid;value.trusted_xuid=xuid;value.display_name={name,static_cast<uint32_t>(std::strlen(name)),0};value.is_fully_authenticated=1;return value;}
     const EcNativeIngressApi* api()const{return runtime->nativeApi();}
@@ -83,7 +83,9 @@ struct RouteHarness {
     std::function<EcStatus(RouteHarness&)> action;
     std::string failure;
     unsigned calls{};
-    explicit RouteHarness(Fixture& f,std::uint64_t operations=EC_P2_PERMISSION_ALL):fixture(f),binding(f.bind("test")){
+    std::string module;
+    explicit RouteHarness(Fixture& f,std::uint64_t operations=EC_P2_PERMISSION_ALL,
+                          std::string id="test"):fixture(f),binding(f.bind(id)),module(std::move(id)){
         auto host=f.host;host.instance=this;host.query_service=[](void* instance,const EmServiceRequest* request,EmServiceReference* out)noexcept->EmStatus{
             auto& h=*static_cast<RouteHarness*>(instance);if(!request->required_capabilities)return EM_INVALID_ARGUMENT;
             *out=dto<EmServiceReference>();out->table=h.binding.scoped_api;out->table_size=h.binding.table_size;out->api_major=1;out->api_minor=EC_PHASE2_API_MINOR;return EM_OK;
@@ -106,7 +108,7 @@ struct RouteHarness {
     }
     EcPhase2MutationRequest mutation(std::int64_t amount=100){EcPhase2MutationRequest request{};request.meta.capability=grant.capability;request.meta.request_id=last.request_id;request.meta.idempotency_key={111,222};request.target=last.subject;request.operation=EC_P2_OP_ASSET_ADD;request.asset=EC_P2_ASSET_MONEY;request.minor_units=amount;request.reason={"sdk-route-test",14,0};return request;}
     EcStatus unregister(){auto request=dto<EcPhase2RouteRemovalRequest>();request.route_id={"check",5,0};return client.unregisterRoute(request);}
-    Reply invoke(const EcNativePlayerIdentity* actor=nullptr,EcRequestId request={}){auto reply=fixture.send("invoke test check arguments",actor?actor:&fixture.owner,request);if(!failure.empty())throw std::runtime_error(failure);return reply;}
+    Reply invoke(const EcNativePlayerIdentity* actor=nullptr,EcRequestId request={}){auto reply=fixture.send("invoke "+module+" check arguments",actor?actor:&fixture.owner,request);if(!failure.empty())throw std::runtime_error(failure);return reply;}
 };
 struct ConsumerHarness {
     Fixture& fixture;
@@ -158,6 +160,29 @@ int main(){try{unsigned groups=0;
             return route.client.authorize(auth,route.grant);
         };
         require(h.invoke().status==EC_DENIED,"Foreign module requested withholding");
+    },groups);
+    test("Content edit requires trusted module and current management permission",[]{
+        Fixture f(true,false);
+        auto authorize=[](RouteHarness& h, EcPlayerId target){
+            EcPhase2InvocationAuthorization request{};
+            request.invocation=h.last.invocation;
+            request.target=target;
+            request.operation=EC_P2_OP_PERMISSION_CHECK;
+            request.reserved[1]=EC_P2_CONTENT_MANAGE_V1;
+            return h.client.authorize(request,h.grant);
+        };
+        RouteHarness content(f,UINT64_C(1)<<(EC_P2_OP_PERMISSION_CHECK-1),"content");
+        content.action=[&](RouteHarness& h){return authorize(h,h.last.subject);};
+        require(content.invoke().status==EC_OK,"Authenticated Owner could not edit with asset bits closed");
+        require(content.invoke(&f.alice).status==EC_DENIED,"Ordinary player can edit");
+        content.action=[&](RouteHarness& h){return authorize(h,f.aliceJoin.player_id);};
+        require(content.invoke().status==EC_DENIED,"A Content grant is self-only");
+        RouteHarness foreign(f);
+        foreign.action=[&](RouteHarness& h){return authorize(h,h.last.subject);};
+        require(foreign.invoke().status==EC_DENIED,"Wrong module can request Content authorization");
+        EcPhase2FeatureInfo features{};
+        require(content.client.features(features)==EC_OK && !features.enabled &&
+                !features.development_only,"Content changed production or validation feature bits");
     },groups);
     test("health-only boot and console isolation",[]{Fixture f(false);require(Json::parse(f.send("status",nullptr).text).at("healthOnly")==true,"Health-only");auto output=dto<EcNativeJoinResult>();require(f.api()->authenticated_player(f.api()->bridge_nonce,&f.owner,&output)==EC_UNSUPPORTED,"No identity bootstrap without config");require(f.send("asset self money 100 key reason",nullptr).status==EC_UNSUPPORTED,"No console assets");},groups);
     test("configuration fails closed",[]{Fixture f(true,true,false);std::ofstream(f.root/"config"/"core.json")<<"{\"ownerXuid\":\"1000\",\"validatedAssets\":true}";require(f.runtime->load(),"Validation artifact accepts its explicit configuration");Fixture duplicate(true,true,false);std::ofstream(duplicate.root/"config"/"core.json")<<"{\"ownerXuid\":\"1000\",\"ownerXuid\":\"1001\"}";require(!duplicate.runtime->load(),"Duplicate config field");},groups);

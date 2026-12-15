@@ -1,5 +1,9 @@
 #include "LLAdapter.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Core/commerce_inventory_abi.h"
+#include "EternalSDK/Life/native_life_abi.h"
+#include "EternalSDK/World/native_world_abi.h"
+#include <algorithm>
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -14,6 +18,10 @@
 #include "mc/server/commands/CommandOutput.h"
 #include "mc/server/commands/CommandRawText.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/actor/player/Inventory.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/item/SaveContext.h"
+#include "mc/deps/nbt/CompoundTag.h"
 #include <nlohmann/json.hpp>
 #include <array>
 #include <atomic>
@@ -38,6 +46,97 @@ bool uuid(std::string_view text, EcUuid& out) {
         out.bytes[byte++] = static_cast<uint8_t>(value); i += 2;
     }
     return byte == 16;
+}
+constexpr std::string_view stackPrefix = "bds-le1:";
+std::string encodeStack(const ItemStack& stack) {
+    if (stack.isNull() || !stack.mCount || stack.mCount > stack.getMaxStackSize()) return {};
+    const auto tag = stack.save(SaveContext{SaveContext::SaveUseCase::SaveToDisk});
+    if (!tag) return {};
+    const auto binary = tag->toBinaryNbt();
+    if (binary.empty() || binary.size() > (EC_COMMERCE_INVENTORY_MAX_NBT-stackPrefix.size())/2) return {};
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result(stackPrefix);
+    result.reserve(stackPrefix.size()+binary.size()*2);
+    for (unsigned char b : binary) {
+        result.push_back(hex[b >> 4]);
+        result.push_back(hex[b & 15]);
+    }
+    return result;
+}
+std::optional<ItemStack> decodeStack(std::string_view value) {
+    if (!value.starts_with(stackPrefix) || value.size() > EC_COMMERCE_INVENTORY_MAX_NBT) return {};
+    value.remove_prefix(stackPrefix.size());
+    if (value.empty() || value.size()%2) return {};
+    std::string binary;
+    binary.reserve(value.size()/2);
+    auto digit=[](char c)->int { return c >= '0' && c <= '9' ? c-'0' :
+                                c >= 'a' && c <= 'f' ? c-'a'+10 : -1; };
+    for (size_t i = 0; i < value.size(); i += 2) {
+        const int a = digit(value[i]), b = digit(value[i+1]);
+        if (a < 0 || b < 0) return {};
+        binary.push_back(static_cast<char>((a<<4)|b));
+    }
+    auto tag = CompoundTag::fromBinaryNbt(binary);
+    if (!tag) return {};
+    auto stack = ItemStack::fromTag(*tag);
+    if (stack.isNull() || !stack.mCount || stack.mCount > stack.getMaxStackSize()) return {};
+    return stack;
+}
+struct InventoryWork { Player* player; int slot{-1}; bool take; };
+uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUtf8View nbt) noexcept {
+    bool touched = false;
+    try {
+        if (!context || !item.data || !nbt.data) return EC_COMMERCE_INVENTORY_UNCHANGED;
+        auto& work = *static_cast<InventoryWork*>(context);
+        auto& player = *work.player;
+        auto& inventory = player.getInventory();
+        const std::string_view encoded(nbt.data,nbt.length);
+        if (work.take) {
+            if (work.slot < 0 || work.slot > 8 || work.slot != player.getSelectedItemSlot() ||
+                work.slot >= inventory.getContainerSize() ||
+                encodeStack(player.getSelectedItem()) != encoded) return EC_COMMERCE_INVENTORY_UNCHANGED;
+            if (!apply) return EC_COMMERCE_INVENTORY_APPLIED;
+            touched = true;
+            player.setSelectedItem(ItemStack::EMPTY_ITEM());
+            if (!inventory.getItem(work.slot).isNull()) return EC_COMMERCE_INVENTORY_UNKNOWN;
+        } else {
+            constexpr std::string_view marketPrefix="market-v1:";
+            const std::string_view itemId(item.data,item.length);
+            std::optional<ItemStack> stack;
+            std::string expected(encoded);
+            if (encoded.starts_with(marketPrefix)) {
+                const auto amount=encoded.substr(marketPrefix.size());
+                int count{};
+                const auto number=std::from_chars(amount.data(),amount.data()+amount.size(),count);
+                if (number.ec!=std::errc{} || number.ptr!=amount.data()+amount.size() || count<1 || count>64)
+                    return EC_COMMERCE_INVENTORY_UNCHANGED;
+                stack.emplace();
+                stack->reinit(itemId,count,0);
+                if (stack->isNull() || stack->mCount!=count) return EC_COMMERCE_INVENTORY_UNCHANGED;
+                expected=encodeStack(*stack);
+                if (expected.empty()) return EC_COMMERCE_INVENTORY_UNCHANGED;
+            } else {
+                const auto decoded=decodeStack(encoded);
+                if (!decoded) return EC_COMMERCE_INVENTORY_UNCHANGED;
+                stack.emplace(*decoded);
+            }
+            if (stack->getTypeName()!=itemId) return EC_COMMERCE_INVENTORY_UNCHANGED;
+            int slot = -1;
+            const int size = inventory.getContainerSize();
+            for (int i=0; i < size && i < 36; ++i) {
+                if (inventory.getItem(i).isNull()) { slot=i; break; }
+            }
+            if (slot<0) return EC_COMMERCE_INVENTORY_UNCHANGED;
+            if (!apply) return EC_COMMERCE_INVENTORY_APPLIED;
+            touched = true;
+            inventory.setItem(slot,*stack);
+            if (encodeStack(inventory.getItem(slot)) != expected) return EC_COMMERCE_INVENTORY_UNKNOWN;
+        }
+        player.sendInventory(false);
+        return EC_COMMERCE_INVENTORY_APPLIED;
+    } catch (...) {
+        return touched ? EC_COMMERCE_INVENTORY_UNKNOWN : EC_COMMERCE_INVENTORY_UNCHANGED;
+    }
 }
 struct Identity {
     EcNativePlayerIdentity value{sizeof(EcNativePlayerIdentity), EC_NATIVE_INGRESS_STRUCT_VERSION};
@@ -71,7 +170,7 @@ struct LLAdapter::Impl {
     std::atomic_bool active{false};
     bool registered{};
     uint64_t sequence{};
-    struct Session { EcUuid client; uint64_t generation; };
+    struct Session { EcUuid client; uint64_t generation; EcPlayerId player; };
     // Associate the accepted generation with this actual engine connection.
     // A late disconnect from an earlier connection must not revoke a new one.
     std::unordered_map<Player*, Session> sessions;
@@ -93,6 +192,37 @@ struct LLAdapter::Impl {
     EcRequestId requestId() {
         return {++sequence, static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())};
     }
+    void lifeJoin(const EcNativeJoinResult& authenticated) {
+        auto dispatch = host.guardTrustedDispatch();
+        if (!dispatch) return;
+        const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+            {EL_NATIVE_SERVICE_ID,sizeof(EL_NATIVE_SERVICE_ID)-1,0}, EL_NATIVE_MAJOR,EL_NATIVE_MINOR,0,0};
+        EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
+        if (host.queryService(request,reference)!=EM_OK || reference.table_size<sizeof(ElNativeApi)) return;
+        const auto* api=static_cast<const ElNativeApi*>(reference.table);
+        if (!api || api->struct_size<sizeof(*api) || api->struct_version!=EL_NATIVE_VERSION ||
+            api->api_major!=EL_NATIVE_MAJOR || !api->on_authenticated_join) return;
+        const ElNativeJoin join{sizeof(join),EL_NATIVE_VERSION,authenticated.player_id,authenticated.created,0};
+        if (api->on_authenticated_join(&join)!=EC_OK)
+            log(EM_LOG_WARNING,"Life onboarding record not confirmed");
+    }
+    void worldJoin(const EcNativeJoinResult& authenticated) {
+        auto dispatch=host.guardTrustedDispatch();
+        if (!dispatch) return;
+        const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+            {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,0};
+        EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
+        if (host.queryService(request,reference)!=EM_OK || reference.table_size<sizeof(EwNativeApi)) return;
+        const auto* api=static_cast<const EwNativeApi*>(reference.table);
+        if (!api || api->struct_size<sizeof(*api) || api->struct_version!=EW_NATIVE_STRUCT_VERSION ||
+            api->api_major!=EW_NATIVE_MAJOR || !api->observe) return;
+        EwObservation joined{};
+        joined.struct_size=sizeof(joined);
+        joined.struct_version=EW_NATIVE_STRUCT_VERSION;
+        joined.operation=EW_OBS_JOIN;
+        joined.actor=authenticated.player_id;
+        if (api->observe(&joined)!=EC_OK) log(EM_LOG_WARNING,"World membership record not confirmed");
+    }
     void join(Player& player) {
         try {
             const auto* api = ingress(); auto identity = authenticated(player);
@@ -100,7 +230,15 @@ struct LLAdapter::Impl {
             identity->bindName();
             EcNativeJoinResult result{sizeof(result), EC_NATIVE_INGRESS_STRUCT_VERSION};
             const auto status = api->authenticated_player(api->bridge_nonce, &identity->value, &result);
-            if (status == EC_OK) { sessions[&player] = {identity->value.client_uuid, result.session_generation}; log(EM_LOG_INFO, "Core authenticated online player accepted"); }
+            if (status == EC_OK) {
+                std::erase_if(sessions, [&](const auto& entry) {
+                    return std::memcmp(&entry.second.client,&identity->value.client_uuid,sizeof(EcUuid)) == 0;
+                });
+                sessions[&player] = {identity->value.client_uuid, result.session_generation, result.player_id};
+                log(EM_LOG_INFO, "Core authenticated online player accepted");
+                lifeJoin(result);
+                worldJoin(result);
+            }
             else log(EM_LOG_WARNING, "Core refused authenticated identity; no authority was granted");
         } catch (...) { log(EM_LOG_ERROR, "Core identity adapter failed safely"); }
     }
@@ -185,6 +323,80 @@ struct LLAdapter::Impl {
             } else output.success(payload);
         } catch (...) { output.error("Core native adapter failed safely"); }
     }
+    void inventoryCommand(CommandOrigin const& origin, CommandOutput& output, const NativeParams& params) {
+        try {
+            auto dispatch = host.guardTrustedDispatch();
+            if (!dispatch || !active || origin.getOriginType() != CommandOriginType::Player) {
+                output.error("Commerce inventory requires an authenticated player"); return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) { output.error("Player required"); return; }
+            auto* player=static_cast<Player*>(entity);
+            const auto identity=authenticated(*player);
+            const auto session=sessions.find(player);
+            if (!identity || session==sessions.end() ||
+                std::memcmp(&session->second.client,&identity->value.client_uuid,sizeof(EcUuid))) {
+                output.error("Core session required"); return;
+            }
+            if (player->getPlayerGameType()!=GameType::Survival &&
+                player->getPlayerGameType()!=GameType::Adventure) {
+                output.error("Commerce inventory requires survival or adventure mode"); return;
+            }
+            const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+                {EC_COMMERCE_INVENTORY_SERVICE,sizeof(EC_COMMERCE_INVENTORY_SERVICE)-1,0},
+                EC_COMMERCE_INVENTORY_MAJOR,EC_COMMERCE_INVENTORY_MINOR,0,0};
+            EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
+            if (host.queryService(request,reference)!=EM_OK ||
+                reference.table_size<sizeof(EcCommerceInventoryApi)) {
+                output.error("Commerce inventory is not enabled"); return;
+            }
+            const auto* api=static_cast<const EcCommerceInventoryApi*>(reference.table);
+            if (!api || api->struct_size<sizeof(*api) ||
+                api->api_major!=EC_COMMERCE_INVENTORY_MAJOR || !api->take || !api->claim) {
+                output.error("Commerce inventory bridge mismatch"); return;
+            }
+            const std::string_view args(params.request.mText);
+            if (args=="deposit") {
+                InventoryWork work{player,player->getSelectedItemSlot(),true};
+                const auto& stack=player->getSelectedItem();
+                const auto encoded=encodeStack(stack);
+                if (encoded.empty() || work.slot<0 || work.slot>8) { output.error("Select a supported item stack"); return; }
+                const auto item=stack.getTypeName();
+                const auto restored=decodeStack(encoded);
+                // No intake for engine data the current release cannot restore exactly.
+                if (!restored || encodeStack(*restored)!=encoded) { output.error("This item cannot be stored faithfully"); return; }
+                const auto name=stack.getDescriptionName();
+                const std::string_view display=name.empty() || name.size()>256 ?
+                    std::string_view(item) : std::string_view(name);
+                std::array<char,80> storage{};
+                EcUtf8Buffer reply{storage.data(),static_cast<uint32_t>(storage.size()),0};
+                const auto result=api->take(session->second.player,requestId(),
+                    static_cast<uint32_t>(work.slot),stack.mCount,view(item),view(encoded),view(display),applyStack,&work,&reply);
+                if (result!=EC_OK || !reply.required || reply.required>storage.size()) {
+                    output.error("Deposit not confirmed; check inventory before retrying and report any missing item"); return;
+                }
+                const std::string receipt(storage.data(),reply.required-1);
+                output.success("Custody received: "+receipt+" | /ecore native invoke commerce list "+receipt+" <priceMinor>");
+                return;
+            }
+            if (args.starts_with("claim ")) {
+                const auto idText=args.substr(6);
+                uint64_t id{};
+                const auto parsed=std::from_chars(idText.data(),idText.data()+idText.size(),id);
+                if (parsed.ec!=std::errc{} || parsed.ptr!=idText.data()+idText.size() || !id) {
+                    output.error("Usage: /ecore custody claim <deliveryId>"); return;
+                }
+                InventoryWork work{player,-1,false};
+                const auto result=api->claim(session->second.player,id,applyStack,&work);
+                if (result==EC_OK) output.success("Delivery received");
+                else if (result==EC_NOT_FOUND) output.error("Delivery not found");
+                else if (result==EC_NOT_READY) output.error("Delivery still pending; free an inventory slot before retrying");
+                else output.error("Delivery not confirmed; no automatic retry");
+                return;
+            }
+            output.error("Usage: /ecore custody deposit | claim <deliveryId>");
+        } catch (...) { output.error("Commerce inventory action not confirmed"); }
+    }
     bool enable() {
         active = true;
         if (!registered) {
@@ -209,6 +421,12 @@ struct LLAdapter::Impl {
                 "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("native").required("request")
                 .execute([this](CommandOrigin const& origin, CommandOutput& output, NativeParams const& params) { command(origin, output, params); });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("custody").required("request")
+                .execute([this](CommandOrigin const& origin, CommandOutput& output, NativeParams const& params) {
+                    inventoryCommand(origin, output, params);
+                });
             registered = true;
         }
         sessions.clear();

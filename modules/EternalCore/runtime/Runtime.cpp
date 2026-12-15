@@ -71,7 +71,7 @@ struct Runtime::Impl {
     struct Binding{EternalCorePhase2Api table{};std::string module;std::uint64_t caps{},permissions{},generation{},period{60000},window{},issuedAt{};std::int64_t moneyLimit{},repLimit{},moneyBudget{},repBudget{},moneySpent{},repSpent{};bool active{true};};
     struct Capability{EcCapability token;std::string binding,actorUuid,target,recipient;std::uint64_t identityRevision{},roleRevision{},session{},issuedAt{},expires{};std::uint32_t operation{},asset{};std::int64_t amount{};std::uint64_t roleMask{},expectedRevision{};bool developmentOnly{};std::uint64_t taxMinor{};};
     struct Route{std::string binding,name;std::uint64_t operations{};EcPhase2CommandCallback callback{};void* user{};unsigned active{};};
-    struct Invocation{std::string binding,actorUuid;std::uint64_t identityRevision{},roleRevision{},session{},generation{},issuedAt{},expires{},operations{};bool developmentOnly{};std::string requestId;};
+    struct Invocation{std::string binding,actorUuid;std::uint64_t identityRevision{},roleRevision{},session{},generation{},issuedAt{},expires{},operations{};bool developmentOnly{};std::string requestId,route,arguments;};
     struct Consumer{EcConsumerHandle handle;std::string binding,localKey,persistentName;};
     struct Delivery{EcDeliveryToken token;std::string consumer;std::uint64_t event{},expires{};bool acknowledged{};};
     struct Pending{EcPhase2MutationRequest request{};std::string reason;std::string actorUuid;std::uint64_t expires{};std::optional<Actor> attributedActor;std::string module;std::uint64_t roleRevision{},accountRevision{};};
@@ -156,7 +156,8 @@ struct Runtime::Impl {
         shared.read_asset=readAsset;shared.submit_mutation=submitMutation;shared.poll_receipt_v2=pollReceipt;shared.read_outbox=readOutbox;
         shared.register_command_route=registerRoute;shared.unregister_command_route=unregisterRoute;shared.authorize_invocation=authorizeInvocation;
         shared.register_consumer=registerConsumer;shared.query_consumer=queryConsumer;shared.ack_consumer_event=ackConsumer;shared.retry_consumer_event=retryConsumer;
-        shared.read_coin_leaders=readCoinLeaders;shared.read_coin_ledger=readCoinLedger;
+        shared.read_coin_leaders=readCoinLeaders;shared.read_coin_ledger=readCoinLedger;shared.submit_coin_gift=submitCoinGift;
+        shared.submit_market_debit=submitMarketDebit;
         ingress={sizeof(ingress),1,EC_NATIVE_INGRESS_MAJOR,EC_NATIVE_INGRESS_MINOR,randomId(),epoch,bindModule,revokeModule,authenticate,disconnect,command,complete,tick,{}};
     }
     EmStatus enable(const EmHostContext& value){
@@ -321,9 +322,12 @@ struct Runtime::Impl {
             auto cap=moduleCap(op,EC_P2_ASSET_MONEY);if(op==EC_P2_OP_ASSET_READ||op==EC_P2_OP_ASSET_ADD||op==EC_P2_OP_ASSET_DEDUCT)cap|=EC_MODULE_CAP_REPUTATION;
             if(!(b->second->caps&cap))return EC_DENIED;
         }
+        if(*name=="market-buy"&&b->second->module=="commerce"&&
+           request->operation_mask!=permissionBit(EC_P2_OP_ASSET_READ))return EC_DENIED;
         auto key=b->first+"/"+*name;if(self.routes.contains(key))return EC_CONFLICT;
         auto count=std::count_if(self.routes.begin(),self.routes.end(),[&](const auto& row){return row.second.binding==b->first;});
-        if(count>=16||self.routes.size()>=128)return EC_LIMIT_EXCEEDED;
+        const auto limit=b->second->module=="commerce"?18:16;
+        if(count>=limit||self.routes.size()>=128)return EC_LIMIT_EXCEEDED;
         self.routes.emplace(key,Route{b->first,*name,request->operation_mask,request->callback,request->user,0});return EC_OK;
     });}
     static EcStatus EC_CALL unregisterRoute(const EcPhase2RouteRemovalRequest* request)noexcept{return call([&](Impl& self)->EcStatus{
@@ -336,14 +340,23 @@ struct Runtime::Impl {
     static EcStatus EC_CALL authorizeInvocation(const EcPhase2InvocationAuthorization* request,EcPhase2InvocationGrant* out)noexcept{return call([&](Impl& self)->EcStatus{
         auto run=[&]()->EcStatus{
         auto code=self.gate();if(code!=EC_OK)return code;if(!self.core)return EC_UNSUPPORTED;
-        if(!valid(request)||!valid(out)||!validWithholding(*request)||!permissionBit(request->operation))return EC_INVALID_ARGUMENT;
+        if(!valid(request)||!valid(out)||!permissionBit(request->operation))return EC_INVALID_ARGUMENT;
+        const bool contentManage=request->reserved[1]==EC_P2_CONTENT_MANAGE_V1;
+        if(contentManage){
+            if(request->reserved[0]||request->asset||request->role_mask||request->minor_units||
+               request->expected_revision||request->operation!=EC_P2_OP_PERMISSION_CHECK||
+               !zero(request->recipient))return EC_INVALID_ARGUMENT;
+        }else if(!validWithholding(*request))return EC_INVALID_ARGUMENT;
         auto inv=self.invocations.find(id(request->invocation));if(inv==self.invocations.end())return EC_REVOKED;
         auto b=self.bindings.find(id(request->caller_context));if(b==self.bindings.end()||!b->second->active||inv->second.binding!=b->first)return EC_DENIED;
         if(request->reserved[0]&&b->second->module!="commerce")return EC_DENIED;
+        if(contentManage&&b->second->module!="content")return EC_DENIED;
         auto& ticket=inv->second;if(ticket.expires<=self.now())return EC_EXPIRED;
         auto s=self.sessions.find(ticket.actorUuid);if(s==self.sessions.end()||!s->second.online||s->second.generation!=ticket.session)return EC_REVOKED;
         auto actor=self.core->player(s->second.actor.playerId());if(!actor.player||actor.player->identityVersion!=ticket.identityRevision||actor.player->permissionRevision!=ticket.roleRevision||b->second->generation!=ticket.generation)return EC_REVOKED;
         if(!(ticket.operations&permissionBit(request->operation)))return EC_DENIED;
+        if(contentManage&&(!equal(request->target,playerId(s->second.actor.playerId()))||
+                           !self.core->hasPermission(s->second.actor,Permission::ContentManage)))return EC_DENIED;
         auto target=self.core->player(playerKey(request->target));if(!target.player)return EC_NOT_FOUND;
         auto op=request->operation;bool mutation=op==EC_P2_OP_ASSET_ADD||op==EC_P2_OP_ASSET_DEDUCT||op==EC_P2_OP_TRANSFER;
         bool roles=op==EC_P2_OP_ROLE_GRANT||op==EC_P2_OP_ROLE_REVOKE;
@@ -442,6 +455,172 @@ struct Runtime::Impl {
         });
     }
     void submission(const Result& result,EcStatus code,const EcPhase2MutationRequest& request,EcPhase2Submission& out){out=dto<EcPhase2Submission>();out.request_id=request.meta.request_id;out.result=code;out.state=code==EC_OK?EC_RECEIPT_COMMITTED:EC_RECEIPT_REJECTED;out.accepted_at_unix_ms=wall();if(result.replayed)out.flags|=EC_P2_SUBMISSION_REPLAYED;if(!result.receipt.empty()){auto json=Json::parse(result.receipt);auto tx=json.value("transactionId","");if(tx.starts_with("tx_"))out.receipt_id=parseId(std::string_view(tx).substr(3));}}
+    bool giftEscrowAvailable() const {
+        return (productionFeatures()&EC_P2_FEATURE_COIN_GIFT_ESCROW) || developmentAvailable();
+    }
+    EcStatus checkedCommerceInvocation(EcCallerContext caller,EcInvocationToken token,
+                                       std::uint64_t feature,Binding*& binding,
+                                       Invocation*& ticket,Session*& session) {
+        auto code=gate();
+        if(code!=EC_OK)return code;
+        if(!core || (!(productionFeatures()&feature)&&!developmentAvailable()))return EC_UNSUPPORTED;
+        auto b=bindings.find(id(caller));
+        auto i=invocations.find(id(token));
+        if(b==bindings.end()||!b->second->active||b->second->module!="commerce"||
+           i==invocations.end()||i->second.binding!=b->first)
+            return EC_DENIED;
+        binding=b->second.get();
+        ticket=&i->second;
+        if(ticket->expires<=now())return EC_EXPIRED;
+        constexpr auto read=UINT64_C(1)<<(EC_P2_OP_ASSET_READ-1);
+        if(!(binding->caps&EC_MODULE_CAP_MONEY)||!(binding->permissions&read)||ticket->operations!=read)
+            return EC_DENIED;
+        if(!(productionFeatures()&feature)&&!ticket->developmentOnly)return EC_UNSUPPORTED;
+        auto s=sessions.find(ticket->actorUuid);
+        if(s==sessions.end()||!s->second.online||s->second.generation!=ticket->session||
+           ticket->generation!=binding->generation)
+            return EC_REVOKED;
+        auto snapshot=core->player(s->second.actor.playerId());
+        if(!snapshot.player||snapshot.player->identityVersion!=ticket->identityRevision||
+           snapshot.player->permissionRevision!=ticket->roleRevision)
+            return EC_REVOKED;
+        session=&s->second;
+        return EC_OK;
+    }
+
+    EcStatus authorizeCommerceDebit(Binding& binding,const Actor& actor,
+                                     std::string_view key,int64_t debit) {
+        const auto existing=core->receipt(actor,key,{"commerce"});
+        if(existing.status==Status::StorageError||existing.status==Status::Busy)
+            return status(existing.status);
+        // Existing keys must reach the canonical Core replay/conflict check even if
+        // the current budget is exhausted. Only an entirely new spend uses budget.
+        if(existing.status!=Status::NotFound)return EC_OK;
+        if(now()-binding.window>=binding.period){
+            binding.window=now();binding.moneySpent=binding.repSpent=0;
+        }
+        if(debit>binding.moneyLimit||debit>binding.moneyBudget-binding.moneySpent)
+            return EC_BUDGET_EXCEEDED;
+        return EC_OK;
+    }
+    static EcStatus EC_CALL submitCoinGift(const EcPhase2CoinGiftRequest* request,
+                                          EcPhase2CoinGiftResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus{
+            if(!valid(request)||!valid(out)||request->reserved)return EC_INVALID_ARGUMENT;
+            Binding* b=nullptr;
+            Invocation* i=nullptr;
+            Session* session=nullptr;
+            auto code=self.checkedCommerceInvocation(request->caller_context,request->invocation,
+                EC_P2_FEATURE_COIN_GIFT_ESCROW,b,i,session);
+            if(code!=EC_OK)return code;
+            if(i->route!="gift"&&i->route!="gift-claim")return EC_DENIED;
+            auto& binding=*b;
+            const auto& ticket=*i;
+            const auto& actor=session->actor;
+            const std::string_view args=ticket.arguments;
+            Result result;
+            if(ticket.route=="gift"){
+                const auto split=args.find(' ');
+                if(split==std::string_view::npos)return EC_INVALID_ARGUMENT;
+                auto shares=args.substr(0,split), slotsText=args.substr(split+1);
+                int64_t share{};
+                unsigned slots{};
+                const auto a=std::from_chars(shares.data(),shares.data()+shares.size(),share);
+                const auto n=std::from_chars(slotsText.data(),slotsText.data()+slotsText.size(),slots);
+                if(a.ec!=std::errc{}||a.ptr!=shares.data()+shares.size()||
+                   n.ec!=std::errc{}||n.ptr!=slotsText.data()+slotsText.size()||
+                   slots<giftMinSlots||slots>giftMaxSlots||share<giftMinShareMinor||share>giftMaxTotalMinor/slots)
+                    return EC_INVALID_ARGUMENT;
+                const auto principal=share*slots;
+                const auto debit=principal+principal*giftFeePermille/1000;
+                code=self.authorizeCommerceDebit(binding,actor,ticket.requestId,debit);
+                if(code!=EC_OK)return code;
+                result=self.core->fundGift(actor,share,slots,ticket.requestId,ticket.roleRevision);
+                if(result.status==Status::Ok&&!result.replayed)binding.moneySpent+=debit;
+            } else {
+                if(args.size()!=32||zero(parseId(args)))return EC_INVALID_ARGUMENT;
+                // Canonicalize the opaque token. Recipient is the very same authenticated actor.
+                result=self.core->claimGift(actor,"tx_"+id(parseId(args)),ticket.requestId,ticket.roleRevision);
+            }
+            *out=dto<EcPhase2CoinGiftResult>();
+            if(result.status!=Status::Ok)return status(result.status);
+            auto receipt=Json::parse(result.receipt);
+            const auto tx=receipt.at("transactionId").get<std::string>();
+            const auto gift=receipt.at("giftId").get<std::string>();
+            if(tx.size()!=35||gift.size()!=35||!tx.starts_with("tx_")||!gift.starts_with("tx_"))
+                return EC_STORAGE_FAILURE;
+            out->gift_id=parseId(std::string_view(gift).substr(3));
+            out->receipt_id=parseId(std::string_view(tx).substr(3));
+            if(zero(out->gift_id)||zero(out->receipt_id))return EC_STORAGE_FAILURE;
+            out->principal_minor=receipt.at("minorUnits").get<int64_t>();
+            out->fee_minor=receipt.at("feeMinor").get<int64_t>();
+            out->expires_at_unix_ms=receipt.at("expiresAt").get<uint64_t>();
+            if(result.replayed)out->flags=EC_P2_SUBMISSION_REPLAYED;
+            return EC_OK;
+        });
+    }
+    static EcStatus EC_CALL submitMarketDebit(const EcPhase2MarketDebitRequest* request,
+                                               EcPhase2MarketDebitResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus{
+            if(!valid(request)||!valid(out)||request->reserved)return EC_INVALID_ARGUMENT;
+            Binding* binding=nullptr;
+            Invocation* ticket=nullptr;
+            Session* session=nullptr;
+            auto code=self.checkedCommerceInvocation(request->caller_context,request->invocation,
+                EC_P2_FEATURE_SYSTEM_MARKET_DEBIT,binding,ticket,session);
+            if(code!=EC_OK)return code;
+            if(ticket->route!="market-buy")return EC_DENIED;
+            // The command copied by Core is the maximum authority. The module cannot
+            // substitute a different quote, SKU or quantity in the debit request.
+            std::array<std::string_view,4> fields{};
+            std::string_view remainder=ticket->arguments;
+            for(std::size_t i=0;i<fields.size();++i){
+                const auto split=remainder.find(' ');
+                if((i+1==fields.size())!=(split==remainder.npos))return EC_INVALID_ARGUMENT;
+                fields[i]=remainder.substr(0,split);
+                if(fields[i].empty())return EC_INVALID_ARGUMENT;
+                if(split!=remainder.npos)remainder.remove_prefix(split+1);
+            }
+            const auto positive=[](std::string_view value,std::int64_t& amount){
+                if(value.empty()||value.front()<'1'||value.front()>'9')return false;
+                auto end=std::from_chars(value.data(),value.data()+value.size(),amount);
+                return end.ec==std::errc{}&&end.ptr==value.data()+value.size()&&amount>0;
+            };
+            const auto item=fields[1];
+            if(!item.starts_with("minecraft:")||item.size()<=10||item.size()>74||
+               !std::all_of(item.begin()+10,item.end(),[](char c){
+                   return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_';
+               }))return EC_INVALID_ARGUMENT;
+            int64_t order{},quantity{},total{};
+            if(!positive(fields[0],order)||!positive(fields[2],quantity)||quantity>64||
+               !positive(fields[3],total)||total%quantity)return EC_INVALID_ARGUMENT;
+            // The buyer and order id scope the durable key. A fresh Native request
+            // id is merely attribution, so resuming this order cannot charge twice.
+            const auto key=marketOrderKey(order);
+            const auto& actor=session->actor;
+            code=self.authorizeCommerceDebit(*binding,actor,key,total);
+            if(code!=EC_OK)return code;
+            Json payload{{"operation",EC_P2_OP_ASSET_DEDUCT},{"asset",EC_P2_ASSET_MONEY},
+                         {"target",id(playerId(actor.playerId()))},{"recipient",id({})},
+                         {"minorUnits",total},{"roleMask",0},{"expectedRevision",0},
+                         {"orderId",order},{"item",item},{"quantity",quantity}};
+            const auto debit=self.core->marketDebit(actor,order,total,
+                {"commerce","market.debit",ticket->requestId,ticket->roleRevision,payload.dump()});
+            *out=dto<EcPhase2MarketDebitResult>();
+            if(debit.status!=Status::Ok)return status(debit.status);
+            if(!debit.replayed)binding->moneySpent+=total;
+            const auto receipt=Json::parse(debit.receipt);
+            const auto tx=receipt.at("transactionId").get<std::string>();
+            if(tx.size()!=35||!tx.starts_with("tx_")||
+               receipt.at("request").at("minorUnits").get<int64_t>()!=total)
+                return EC_STORAGE_FAILURE;
+            out->receipt_id=parseId(std::string_view(tx).substr(3));
+            if(zero(out->receipt_id))return EC_STORAGE_FAILURE;
+            out->minor_units=total;
+            if(debit.replayed)out->flags=EC_P2_SUBMISSION_REPLAYED;
+            return EC_OK;
+        });
+    }
     static EcStatus EC_CALL submitMutation(const EcPhase2MutationRequest* request,EcPhase2Submission* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out))return EC_INVALID_ARGUMENT;auto code=self.gate();if(code!=EC_OK)return code;if(!self.core)return EC_UNSUPPORTED;auto result=self.mutate(*request,false,code);self.submission(result,code,*request,*out);return code;});}
     EcStatus receiptValue(const Result& receipt,EcPhase2Receipt& out){
         if(receipt.receipt.empty())return status(receipt.status);
@@ -503,7 +682,7 @@ struct Runtime::Impl {
             auto key=b->first+"/"+route;auto registered=routes.find(key);if(registered==routes.end())return result(EC_NOT_FOUND,"Module route is unavailable");
             if(activeCallbacks>=16||invocations.size()>=128||now()>UINT64_MAX-60000)return result(EC_LIMIT_EXCEEDED,"Invocation capacity reached");
             auto snapshot=registered->second;auto token=randomId();auto issued=now();auto revision=core->permissionRevision(session->actor.uuid()).value_or(0);
-            invocations.emplace(id(token),Invocation{b->first,session->actor.uuid(),session->actor.identityVersion(),revision,session->generation,b->second->generation,issued,issued+60000,snapshot.operations,developmentAvailable(),id(request.request_id)});
+            invocations.emplace(id(token),Invocation{b->first,session->actor.uuid(),session->actor.identityVersion(),revision,session->generation,b->second->generation,issued,issued+60000,snapshot.operations,developmentAvailable(),id(request.request_id),route,args});
             ++registered->second.active;++activeCallbacks;
             struct Cleanup{Impl& self;std::string key,token;~Cleanup(){self.invocations.erase(token);auto route=self.routes.find(key);if(route!=self.routes.end()&&route->second.active)--route->second.active;--self.activeCallbacks;}} cleanup{*this,key,id(token)};
             auto invocation=dto<EcPhase2Invocation>();invocation.invocation=token;invocation.caller_context=b->second->table.caller_context;invocation.subject=playerId(session->actor.playerId());invocation.request_id=request.request_id;invocation.identity_revision=session->actor.identityVersion();invocation.permission_revision=revision;invocation.session_generation=session->generation;invocation.module_generation=b->second->generation;invocation.issued_at_steady_ms=issued;invocation.expires_at_steady_ms=issued+60000;invocation.arguments={args.data(),static_cast<uint32_t>(args.size()),0};if(developmentAvailable())invocation.flags=EC_P2_INVOCATION_DEVELOPMENT_ONLY;
@@ -598,7 +777,12 @@ struct Runtime::Impl {
         });});
 #endif
     }
-    static EcStatus EC_CALL tick(EcNativeBridgeToken nonce,std::uint64_t)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(self.noticePolled&&self.now()-self.lastNoticePoll<1000)return EC_OK;self.noticePolled=true;self.lastNoticePoll=self.now();self.purge();if(!self.host.publish_event)return EC_UNSUPPORTED;for(const auto& row:self.core->outboxFor("core.notice",100)){auto notice=dto<EcPhase2OutboxNotice>();notice.event_cursor=static_cast<uint64_t>(row.id);notice.instance_epoch=self.epoch;const std::string topic=EC_PHASE2_OUTBOX_TOPIC;EmEvent event{sizeof(event),1,{topic.data(),static_cast<uint32_t>(topic.size()),0},&notice,sizeof(notice),1,0};auto sent=self.host.publish_event(self.host.instance,&event);
+    static EcStatus EC_CALL tick(EcNativeBridgeToken nonce,std::uint64_t)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(self.noticePolled&&self.now()-self.lastNoticePoll<1000)return EC_OK;self.noticePolled=true;self.lastNoticePoll=self.now();self.purge();
+        if(self.giftEscrowAvailable()){
+            const auto expired=self.core->expireGifts(8);
+            if(expired!=Status::Ok)return status(expired);
+        }
+        if(!self.host.publish_event)return EC_UNSUPPORTED;for(const auto& row:self.core->outboxFor("core.notice",100)){auto notice=dto<EcPhase2OutboxNotice>();notice.event_cursor=static_cast<uint64_t>(row.id);notice.instance_epoch=self.epoch;const std::string topic=EC_PHASE2_OUTBOX_TOPIC;EmEvent event{sizeof(event),1,{topic.data(),static_cast<uint32_t>(topic.size()),0},&notice,sizeof(notice),1,0};auto sent=self.host.publish_event(self.host.instance,&event);
             // Publishing is not an acknowledgement or delivery guarantee.
             auto retry=std::min<int64_t>(60000,INT64_C(1000)<<std::min<std::uint64_t>(row.retryCount,6));auto saved=self.core->recordOutboxAttempt("core.notice",row.id,sent==EM_OK?"Published advisory notice; consumer acknowledgement pending":"Host event publication failed",retry);if(saved!=Status::Ok)return status(saved);}
         return EC_OK;});}

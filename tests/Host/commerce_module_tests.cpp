@@ -241,7 +241,7 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
     const bool listed = scalar(db, "SELECT count(*) FROM consignments WHERE status='listed'") == 1 &&
                         scalar(db, "SELECT count(*) FROM delivery_requests") == 0;
     run.command(run.owner, "invoke commerce gift 1000 3", false);
-    const bool closed = scalar(db, "SELECT count(*) FROM gifts WHERE status='open'") == 0;
+    const bool closed = scalar(accounts, "SELECT count(*) FROM coin_gift_escrow") == 0;
     run.command(run.owner, transfer, false);
     const bool exempt = scalar(db, "SELECT coalesce(sum(exemptUsedMinor),0) FROM transfer_allowance") == 0 &&
                         scalar(db, "SELECT count(*) FROM transfers") == 0;
@@ -284,31 +284,27 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
             "Funded retry did not settle exactly once");
     pass("REAL_DLL Failed purchase remains listed and can be bought once after funding");
     const EcId128 gift{102, 902};
-    run.command(run.owner, "invoke commerce gift 1000 3", true, gift);
-    run.command(run.owner, "invoke commerce gift 1000 3", true, gift);
-    require(scalar(db, "SELECT count(*) FROM gifts WHERE status='open'") == 1 &&
-            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 1690,
-            "Gift must open once after payment including fee");
-    pass("REAL_DLL Failed gift stays closed; paid gift replay does not duplicate");
-    const auto ticketText = run.command(run.recipient, "invoke commerce gift-claim 1");
-    const auto ticket = std::to_string(scalar(db, "SELECT id FROM gift_receipts WHERE kind='claim'"));
-    require(ticketText.ends_with("Ticket " + ticket), "Missing gift reservation ticket");
-    run.command(run.recipient, "invoke commerce gift-claim 1", false);
-    run.command(run.owner, "invoke commerce gift-settle 1 refund", false);
-    const auto credit = "invoke commerce gift-settle 1 " + ticket;
-    run.command(run.recipient, credit, false);
-    require(run.command(run.owner, "invoke commerce gift-settle").ends_with(credit),
-            "Gift queue lost reservation");
+    constexpr std::string_view label="Commerce gift accepted ";
+    const auto sent=run.command(run.recipient, "invoke commerce gift 1000 3", true, gift);
+    require(sent.starts_with(label) && sent.size()==label.size()+32,"Gift identifier invalid");
+    require(run.command(run.recipient, "invoke commerce gift 1000 3", true, gift)==sent,
+            "Gift debit returned a different receipt");
+    run.command(run.recipient, "invoke commerce gift 1001 3", false, gift);
+    require(scalar(accounts, "SELECT count(*) FROM coin_gift_escrow WHERE remaining=3") == 1 &&
+            scalar(db, "SELECT count(*) FROM gift_receipts") == 0,
+            "New player-funded gift must use Core escrow exclusively");
+    const auto credit = "invoke commerce gift-claim " + sent.substr(label.size());
     const auto prior = scalar(accounts, "SELECT sum(balance) FROM accounts WHERE asset='coin'");
     const EcId128 payout{104, 904};
-    run.command(run.owner, credit, true, payout);
+    require(run.command(run.owner, credit, true, payout).starts_with("Gift credited 1000 "),
+            "Gift credit receipt unavailable");
     run.command(run.owner, credit, true, payout);
     run.command(run.owner, credit, false);
     require(scalar(accounts, "SELECT sum(balance) FROM accounts WHERE asset='coin'") == prior + 1000 &&
-            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 1690 &&
-            scalar(db, "SELECT count(*) FROM gift_receipts WHERE kind='pay'") == 1,
+            scalar(accounts, "SELECT count(*) FROM coin_gift_escrow WHERE remaining=2") == 1 &&
+            scalar(accounts, "SELECT count(*) FROM coin_gift_claims") == 1,
             "Wrong gift beneficiary or duplicate credit");
-    pass("REAL_DLL Gift ticket requires Owner and credits claimant exactly once");
+    pass("REAL_DLL Ordinary player funds self-only gift; authenticated claim credits exactly once");
     auto quote=run.command(run.recipient,"invoke commerce acquire minecraft:iron_ingot 8");
     const auto sep=quote.find(' ');
     require(sep!=std::string::npos && quote.substr(sep+1)=="3500 open","Wrong server quote");

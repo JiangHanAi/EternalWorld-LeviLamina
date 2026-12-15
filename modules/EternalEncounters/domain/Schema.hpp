@@ -1,0 +1,59 @@
+#pragma once
+#include <string_view>
+namespace eternal::encounters::detail {
+// Keep this embedded copy byte-identical to migrations/EternalEncounters/001_initial.sql.
+inline constexpr std::string_view initialSchema = R"sql(
+CREATE TABLE bossTemplates(
+    templateKey TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),
+    entityType TEXT NOT NULL,mode INTEGER NOT NULL CHECK(mode IN (1,2)),
+    minDamage INTEGER NOT NULL CHECK(minDamage>0),
+    minShare INTEGER NOT NULL CHECK(minShare BETWEEN 0 AND 1000),
+    cooldown INTEGER NOT NULL CHECK(cooldown>=0),
+    claimWindow INTEGER NOT NULL CHECK(claimWindow>0),
+    maxClaims INTEGER NOT NULL CHECK(maxClaims>0),
+    coinMinor INTEGER NOT NULL CHECK(coinMinor>=0),
+    reputation INTEGER NOT NULL CHECK(reputation>=0),
+    itemKey TEXT NOT NULL,itemCount INTEGER NOT NULL CHECK(itemCount>=0),
+    UNIQUE(templateKey,revision)
+) STRICT;
+CREATE TABLE rounds(
+    roundKey TEXT PRIMARY KEY,
+    spawnKey TEXT NOT NULL UNIQUE,
+    templateKey TEXT NOT NULL,revision INTEGER NOT NULL,
+    startedAt INTEGER NOT NULL,endedAt INTEGER,
+    state INTEGER NOT NULL CHECK(state IN (0,1,2)),
+    terminalKey TEXT UNIQUE, fatalHit TEXT,
+    totalDamage INTEGER NOT NULL DEFAULT 0 CHECK(totalDamage>=0),
+    CHECK((state=0 AND endedAt IS NULL AND terminalKey IS NULL AND fatalHit IS NULL) OR
+          (state=1 AND endedAt>=startedAt AND terminalKey IS NOT NULL AND fatalHit IS NOT NULL) OR
+          (state=2 AND endedAt>=startedAt AND terminalKey IS NOT NULL AND fatalHit IS NULL)),
+    FOREIGN KEY(templateKey,revision) REFERENCES bossTemplates(templateKey,revision)
+) STRICT;
+CREATE INDEX active_rounds ON rounds(roundKey) WHERE state=0;
+CREATE TABLE hits(
+    eventKey TEXT PRIMARY KEY,roundKey TEXT NOT NULL REFERENCES rounds(roundKey),
+    player TEXT NOT NULL,observedAt INTEGER NOT NULL,
+    damage INTEGER NOT NULL CHECK(damage>0),
+    source INTEGER NOT NULL CHECK(source IN (1,2))
+) STRICT;
+CREATE INDEX hits_round_clock ON hits(roundKey,observedAt DESC);
+CREATE TABLE participants(
+    roundKey TEXT NOT NULL REFERENCES rounds(roundKey),player TEXT NOT NULL,
+    damage INTEGER NOT NULL CHECK(damage>0),
+    PRIMARY KEY(roundKey,player)
+) STRICT;
+CREATE TABLE rewardRequests(
+    roundKey TEXT NOT NULL REFERENCES rounds(roundKey),
+    player TEXT NOT NULL,templateKey TEXT NOT NULL,
+    queuedAt INTEGER NOT NULL,
+    coinMinor INTEGER NOT NULL CHECK(coinMinor>=0),
+    reputation INTEGER NOT NULL CHECK(reputation>=0),
+    itemKey TEXT NOT NULL,itemCount INTEGER NOT NULL CHECK(itemCount>=0),
+    state TEXT NOT NULL CHECK(state='pending_authorization'),
+    PRIMARY KEY(roundKey,player)
+) STRICT;
+CREATE INDEX reward_player_template_time ON rewardRequests(player,templateKey,queuedAt DESC);
+PRAGMA application_id=1163349061;
+PRAGMA user_version=1;
+)sql";
+}

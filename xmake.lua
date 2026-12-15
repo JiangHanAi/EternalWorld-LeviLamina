@@ -57,6 +57,26 @@ target("CommerceDomain")
     add_deps("EternalSQLite")
 target_end()
 
+target("ContentDomain")
+    set_kind("static")
+    set_default(false)
+    common()
+    add_files("modules/EternalContent/domain/Content.cpp")
+    add_includedirs("modules/EternalContent/domain", sqlite)
+    add_deps("EternalSQLite")
+target_end()
+
+target("ContentDomainTests")
+    set_kind("binary")
+    set_default(false)
+    common()
+    add_undefines("NDEBUG")
+    add_files("tests/EternalContent/content_tests.cpp")
+    add_includedirs("modules/EternalContent/domain", sqlite)
+    add_deps("ContentDomain")
+    set_targetdir("bin/tests")
+target_end()
+
 target("EternalHost")
     set_kind("shared")
     common()
@@ -77,6 +97,11 @@ for _, name in ipairs(modules) do
         add_defines("ETERNAL_MODULE_BUILD")
         add_files("modules/" .. name .. "/Module.cpp")
         set_targetdir("bin/Eternal/modules")
+        if name == "EternalManagement" then
+            add_files("modules/EternalManagement/domain/Journal.cpp")
+            add_includedirs(sqlite)
+            add_deps("EternalSQLite")
+        end
         if name == "EternalCore" then
             add_defines("ETERNAL_CORE_BUILD")
             add_files("modules/EternalCore/api/ApiService.cpp")
@@ -89,9 +114,33 @@ for _, name in ipairs(modules) do
             add_syslinks("bcrypt")
             add_deps("EternalDomain")
         end
+        if name == "EternalLife" then
+            add_files("modules/EternalLife/domain/Life.cpp")
+            add_includedirs("modules/EternalLife/domain", sqlite)
+            add_deps("EternalSQLite")
+        end
+        if name == "EternalWorld" then
+            add_files("modules/EternalWorld/domain/World.cpp")
+            add_includedirs(sqlite)
+            add_deps("EternalSQLite")
+        end
+        if name == "EternalPresentation" then
+            add_packages("nlohmann_json")
+            add_files("modules/EternalPresentation/domain/Presentation.cpp")
+        end
+        if name == "EternalEncounters" then
+            add_files("modules/EternalEncounters/domain/Encounters.cpp")
+            add_includedirs("modules/EternalEncounters/domain", sqlite)
+            add_packages("nlohmann_json")
+            add_deps("EternalSQLite")
+        end
         if name == "EternalCommerce" then
             add_includedirs("modules/EternalCommerce/domain", sqlite)
             add_deps("CommerceDomain")
+        end
+        if name == "EternalContent" then
+            add_includedirs("modules/EternalContent/domain", sqlite)
+            add_deps("ContentDomain")
         end
     target_end()
 end
@@ -344,5 +393,29 @@ target("ProductionIsolationTests")
     common()
     add_undefines("NDEBUG")
     add_files("tests/Host/production_isolation_tests.cpp")
+    set_targetdir("bin/tests")
+target_end()
+
+-- Explicit off-by-default target; never put a validation module in the release ZIP.
+target("EternalManagementValidation")
+    set_kind("shared")
+    set_default(false)
+    common()
+    add_defines("ETERNAL_MODULE_BUILD", "ETERNAL_MANAGEMENT_VALIDATION_BUILD")
+    add_files("modules/EternalManagement/Module.cpp", "modules/EternalManagement/domain/Journal.cpp")
+    add_includedirs(sqlite)
+    add_deps("EternalSQLite")
+    set_targetdir("bin/validation")
+target_end()
+
+target("PresentationTests")
+    set_kind("binary")
+    set_default(false)
+    common()
+    add_undefines("NDEBUG")
+    add_defines("ETERNAL_MODULE_BUILD")
+    add_packages("nlohmann_json")
+    add_files("tests/EternalPresentation/presentation_tests.cpp", "modules/EternalPresentation/Module.cpp",
+              "modules/EternalPresentation/domain/Presentation.cpp")
     set_targetdir("bin/tests")
 target_end()

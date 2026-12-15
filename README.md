@@ -4,7 +4,7 @@
 
 以 Minecraft Bedrock Dedicated Server 与 LeviLamina 为运行环境的原生 C++ 服务器工程。目标架构是一个薄加载插件 **EternalHost**、八个内部原生模块，以及面向开发者的 EternalSDK C/C++ 接口。Host 接触引擎；模块按业务职责拆分，通过版本化接口协作。
 
-Phase 1.5 工程化验收已完成，原 [Windows 云 CI](https://github.com/JiangHanl/EternalWorld-LeviLamina/actions/runs/37199429155) 和真实 BDS 记录保留。Phase 2 已标记 **DEVELOPMENT COMPLETE**：身份、权限、Capability、Money/Reputation、拒绝回执、审计与正式消费者接口（独立 Core API 1.3）；范围见 [独立报告](docs/PHASE2_TEST_REPORT.md)。Phase 3（Commerce：钱庄/税/伴礼/收购/寄售/交付）正在实施，五个业务域与 Core 授权写入闭环已落地，见 [计划](docs/PHASE3_PLAN.md) 与 [交接](docs/HANDOFF.md)。正式资产 feature bits 保持 0，`EternalCommerce` 已是真实模块（默认仍关闭），其余六个业务模块仍为 PLANNED；完整生存玩法尚未交付。日常开发采用 [七类测试](TESTING.md)，人工客户端缺项集中 [开服前验收](PRE_RELEASE_CHECKLIST.md)。
+Phase 1.5 工程化验收已完成，原 [Windows 云 CI](https://github.com/JiangHanl/EternalWorld-LeviLamina/actions/runs/37199429155) 和真实 BDS 记录保留。Phase 2 已标记 **DEVELOPMENT COMPLETE**：身份、权限、Capability、Money/Reputation、拒绝回执、审计与正式消费者接口（独立 Core API 1.3）；范围见 [独立报告](docs/PHASE2_TEST_REPORT.md)。Phase 3（Commerce：钱庄/税/伴礼/收购/寄售/交付）正在实施，五个业务域与 Core 授权写入闭环已落地，见 [计划](docs/PHASE3_PLAN.md) 与 [交接](docs/HANDOFF.md)。正式资产 feature bits 保持 0；[功能整合状态](docs/FUNCTIONAL_INTEGRATION.md) 单独区分新代码与旧验收证据，非 Core 模块仍默认关闭。完整生存玩法尚未交付。日常开发采用 [七类测试](TESTING.md)，人工客户端缺项集中 [开服前验收](PRE_RELEASE_CHECKLIST.md)。
 
 Phase 2 SDK 1.3 的云 CI 已通过：SDK/域/合成集成、真实 DLL 消费者/崩溃重放与生产隔离全部覆盖；两个 Artifact 已下载核验，云正式 DLL 完成两轮真实 BDS 启停回归。真实玩家身份、权限与资产验收单独记录，不能由 CI 替代。
 
@@ -44,7 +44,7 @@ Host 只负责发现、依赖解析、ABI/能力检查、生命周期、Service 
 | EternalPresentation | UI、主题、HUD、MOTD、诗笺与粒子 |
 | EternalEncounters | Boss、战斗归因与奖励请求 |
 
-Core 当前提供 Phase 2 基础设施及开发验收入口，生产资产 API 尚未开放。`EternalCommerce` 已进入 Phase 3 实施（含转账税、伴礼、寄售、收购与交付域），默认仍关闭；其余六项均为 **PLANNED / NOT IMPLEMENTED**。
+Core 当前提供 Phase 2 基础设施及开发验收入口，生产资产 API 尚未开放。`EternalCommerce` 已进入 Phase 3 实施（含转账税、伴礼、寄售、收购与交付域），默认仍关闭；P4–P9 的阶段切片和待接入事项见 [功能整合状态](docs/FUNCTIONAL_INTEGRATION.md)。
 
 ## SDK 与开发
 

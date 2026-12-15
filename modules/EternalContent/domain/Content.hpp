@@ -1,0 +1,59 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace eternal::content {
+enum class Kind : std::uint32_t { Notice = 1, Rule = 2, Guide = 3, Changelog = 4, Activity = 5 };
+enum class Status { Ok, Invalid, NotFound, Conflict, Busy, StorageError };
+enum class Action : std::uint32_t { Draft = 1, Publish = 2, Withdraw = 3 };
+inline constexpr std::size_t maxKey = 48, maxTitle = 120, maxBody = 1350, maxReason = 180;
+struct Record {
+    Kind kind{};
+    std::string key;
+    std::int64_t version{};
+    std::string title, body;
+    std::int64_t publishedAt{};
+};
+struct Write {
+    Action action{};
+    Kind kind{};
+    std::string_view key, actor, request, reason;
+    // Draft: expected latest revision. Publish/Withdraw: expected live revision.
+    std::int64_t expected{};
+    std::int64_t version{}; // Publish/Withdraw only.
+    std::string_view title, body;
+    std::int64_t atMs{};
+};
+struct Result {
+    Status status{Status::Invalid};
+    std::int64_t version{};
+    bool replayed{};
+};
+constexpr bool validKind(Kind kind) {
+    return kind == Kind::Notice || kind == Kind::Rule || kind == Kind::Guide ||
+           kind == Kind::Changelog || kind == Kind::Activity;
+}
+bool validKey(Kind kind, std::string_view value);
+bool validText(std::string_view value, std::size_t maximum, bool allowNewline = false);
+class Content {
+  public:
+    explicit Content(const std::string &filename);
+    ~Content();
+    Content(const Content &) = delete;
+    Content &operator=(const Content &) = delete;
+
+    // Caller is the authorized Content command service, never an untrusted player.
+    Result change(const Write &write);
+    std::optional<Record> latest(Kind kind, std::string_view key) const;
+    std::optional<Record> published(Kind kind, std::string_view key) const;
+    std::vector<Record> listPublished(Kind kind, std::string_view after, std::size_t count) const;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+}

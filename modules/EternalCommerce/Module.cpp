@@ -1,6 +1,8 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
+#include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "domain/Commerce.hpp"
 #include "domain/SystemMarket.hpp"
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstring>
@@ -232,27 +234,11 @@ EcStatus EM_CALL onGift(void *, const EcPhase2Invocation *invocation,
             return EC_INVALID_ARGUMENT;
         if (!commerce)
             return replyText(reply, "Commerce not ready", EC_NOT_READY);
-        const std::string_view args(invocation->arguments.data, invocation->arguments.length);
-        const auto space = args.find(' ');
-        if (space == std::string_view::npos)
-            return replyText(reply, "usage: gift <shareMinor> <recipients>", EC_INVALID_ARGUMENT);
-        std::int64_t shareMinor = 0, recipients = 0;
-        const auto first = std::from_chars(args.data(), args.data() + space, shareMinor);
-        const auto rest = args.substr(space + 1);
-        const auto second =
-            std::from_chars(rest.data(), rest.data() + rest.size(), recipients);
-        if (first.ec != std::errc{} || first.ptr != args.data() + space || second.ec != std::errc{} ||
-            second.ptr != rest.data() + rest.size())
-            return replyText(reply, "invalid gift parameters", EC_INVALID_ARGUMENT);
-        const auto senderUuid = hex128(invocation->subject);
-        const auto key = hex128(invocation->request_id);
-        Charge charge{*invocation};
-        const auto result = commerce->fundGift(senderUuid, key, shareMinor, recipients, wall(),
-            [&](std::int64_t amount) {
-                return charge.submit(EC_P2_OP_ASSET_DEDUCT, {}, amount, "Commerce gift");
-            });
-        return charge.result(reply, result.status,
-                             "Commerce gift accepted " + std::to_string(result.giftId));
+        EcPhase2CoinGiftResult gift{};
+        const auto status=client.coinGift(invocation->invocation,gift);
+        if(status!=EC_OK)
+            return replyText(reply,"Gift funding rejected; usage: gift <shareMinor> <recipients>",status);
+        return replyText(reply,"Commerce gift accepted " + hex128(gift.gift_id),EC_OK);
     } catch (...) {
         return EC_INTERNAL_ERROR;
     }
@@ -359,6 +345,17 @@ EcStatus EM_CALL onGiftClaim(void *, const EcPhase2Invocation *invocation,
     try {
         if (!invocation || !reply || !commerce)
             return EC_NOT_READY;
+        const std::string_view args(invocation->arguments.data,invocation->arguments.length);
+        if(args.size()==32){
+            EcPhase2CoinGiftResult gift{};
+            const auto status=client.coinGift(invocation->invocation,gift);
+            if(status!=EC_OK)
+                return replyText(reply,"Gift unavailable, expired or already claimed",status);
+            return replyText(reply,"Gift credited " + std::to_string(gift.principal_minor) +
+                                   " minor; receipt " + hex128(gift.receipt_id),EC_OK);
+        }
+        // Numbered migration-008 gifts had different custody. Their manual
+        // review process is never handed to the new Core worker.
         std::int64_t id{};
         if (!parsePositive({invocation->arguments.data, invocation->arguments.length}, id))
             return replyText(reply, "usage: gift-claim <giftId>", EC_INVALID_ARGUMENT);
@@ -489,13 +486,19 @@ EcStatus EM_CALL onList(void *, const EcPhase2Invocation *invocation, EcUtf8Buff
         if (access != EC_OK)
             return access;
         const std::string_view args(invocation->arguments.data, invocation->arguments.length);
+        const auto seller = hex128(invocation->subject);
+        const auto time = wall();
+        if (args.starts_with("withdraw ")) {
+            const auto parcel=commerce->returnUnlistedNativeCustody(args.substr(9),seller,time);
+            return parcel.delivery
+                ? replyText(reply,"Return queued: /ecore custody claim "+std::to_string(parcel.delivery->id),EC_OK)
+                : replyText(reply,"No unlisted custody to return",domainStatus(parcel.status));
+        }
         const auto space = args.find(' ');
         std::int64_t value{};
         if (space == std::string_view::npos || !space || !parsePositive(args.substr(space + 1), value))
-            return replyText(reply, "usage: list <custodyRef> <priceMinor> | list cancel <id>",
+            return replyText(reply, "usage: list <custodyRef> <priceMinor> | list cancel <id> | list withdraw <custodyRef>",
                              EC_INVALID_ARGUMENT);
-        const auto seller = hex128(invocation->subject);
-        const auto time = wall();
         const auto sweep = commerce->returnDueConsignments(time);
         if (sweep != Status::Ok)
             return domainStatus(sweep);
@@ -526,6 +529,25 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
         if (access != EC_OK)
             return access;
         const std::string_view args(invocation->arguments.data, invocation->arguments.length);
+        if (args=="intake") {
+            std::string summary;
+            for (const auto& line:commerce->uncertainNativeCustody(10)) {
+                if (summary.size()+line.size()+1>1600) break;
+                summary+=line+"\n";
+            }
+            return replyText(reply, summary.empty() ? "No inventory intake reviews" : summary, EC_OK);
+        }
+        if (args.starts_with("intake ")) {
+            auto review=args.substr(7);
+            const auto space=review.find(' ');
+            if (space==std::string_view::npos) return EC_INVALID_ARGUMENT;
+            const auto decision=review.substr(space+1);
+            if (decision!="taken" && decision!="not-taken") return EC_INVALID_ARGUMENT;
+            const auto result=commerce->reviewNativeCustody(review.substr(0,space),decision=="taken",
+                hex128(invocation->subject),hex128(invocation->request_id),wall());
+            return replyText(reply,result==Status::Ok ? "Intake review recorded" : "Intake review not recorded",
+                domainStatus(result));
+        }
         if (args == "queue") {
             const auto sweep = commerce->returnDueConsignments(wall());
             if (sweep != Status::Ok)
@@ -556,6 +578,87 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
     } catch (...) {
         return EC_INTERNAL_ERROR;
     }
+}
+
+// No command can inject this payload or call the engine table. Only Host's
+// live authenticated connection can start a take or claim for its Core ID.
+EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slot, uint32_t stackCount,
+    EcUtf8View item, EcUtf8View nbt, EcUtf8View display, EcCommerceApplyStack apply,
+    void* context, EcUtf8Buffer* out) noexcept {
+    try {
+        if (!enabled || !commerce) return EC_NOT_READY;
+        if (zero(player) || zero(request) || !apply || !out || !out->data || out->capacity < 40 ||
+            !item.data || !item.length || item.length > 256 ||
+            !nbt.data || !nbt.length || nbt.length > EC_COMMERCE_INVENTORY_MAX_NBT ||
+            !display.data || !display.length || display.length > 256 || slot > 8 || !stackCount || stackCount > 64) return EC_INVALID_ARGUMENT;
+        const auto ref = "native:" + hex128(request);
+        const auto seller = hex128(player);
+        const auto started = wall();
+        const auto saved = commerce->prepareNativeCustody(ref, seller, {item.data,item.length},
+            {nbt.data,nbt.length}, {display.data,display.length}, static_cast<int>(slot), static_cast<int>(stackCount), started);
+        if (saved != Status::Ok) return domainStatus(saved);
+        // A successful prepare is never repeated for the same request, even if the
+        // caller did not receive a reply. Unknown engine results remain held for review.
+        const auto result = apply(context, 1, item, nbt);
+        if (result == EC_COMMERCE_INVENTORY_UNKNOWN) return EC_INTERNAL_ERROR;
+        if (result != EC_COMMERCE_INVENTORY_APPLIED && result != EC_COMMERCE_INVENTORY_UNCHANGED)
+            return EC_INTERNAL_ERROR;
+        const auto finished = commerce->finishNativeCustody(ref, seller,
+            result == EC_COMMERCE_INVENTORY_APPLIED, std::max(started,wall()));
+        if (finished != Status::Ok) return domainStatus(finished);
+        return result == EC_COMMERCE_INVENTORY_APPLIED ? replyText(out, ref, EC_OK) : EC_CONFLICT;
+    } catch (...) { return EC_INTERNAL_ERROR; }
+}
+EcStatus EC_CALL nativeClaim(EcPlayerId player, uint64_t id,
+    EcCommerceApplyStack apply, void* context) noexcept {
+    try {
+        if (!enabled || !commerce) return EC_NOT_READY;
+        if (!id || id > INT64_MAX || zero(player) || !apply) return EC_INVALID_ARGUMENT;
+        const auto delivery = commerce->delivery(static_cast<int64_t>(id));
+        if (!delivery.delivery || delivery.delivery->playerUuid != hex128(player)) return EC_NOT_FOUND;
+        const auto& row = *delivery.delivery;
+        if (row.status == "delivered") return EC_OK;
+        const bool custody=(row.source.starts_with("consignment:") ||
+                            row.source.starts_with("custody-return:native:")) && row.nbt.starts_with("bds-le1:");
+        const bool market=row.source.starts_with("market:") && row.nbt.starts_with("market-v1:") &&
+            std::any_of(eternal::commerce::marketItems.begin(),eternal::commerce::marketItems.end(),
+                [&](const auto& item){ return item.id==row.item; });
+        if (row.status != "pending" || (!custody && !market) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
+            return EC_CONFLICT;
+        if (apply(context, 0, ecView(row.item), ecView(row.nbt)) != EC_COMMERCE_INVENTORY_APPLIED)
+            return EC_NOT_READY; // full/offline: no mutation, preserve Pending
+        const auto started = wall();
+        const auto began = commerce->beginDelivery(row.id, started);
+        if (began != Status::Ok) return domainStatus(began);
+        const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
+        if (outcome != EC_COMMERCE_INVENTORY_APPLIED) {
+            (void)commerce->failDelivery(row.id, "Native inventory outcome not confirmed", std::max(started,wall()));
+            return EC_CONFLICT;
+        }
+        return domainStatus(commerce->completeDelivery(row.id, std::max(started,wall())));
+    } catch (...) { return EC_INTERNAL_ERROR; }
+}
+const EcCommerceInventoryApi inventoryApi{sizeof(inventoryApi),
+    EC_COMMERCE_INVENTORY_MAJOR, EC_COMMERCE_INVENTORY_MINOR, 0, nativeTake, nativeClaim};
+
+EcStatus EM_CALL onParcels(void*,const EcPhase2Invocation* invocation,EcUtf8Buffer* reply) noexcept {
+    try {
+        if (!invocation || !reply || invocation->arguments.length || !commerce) return EC_INVALID_ARGUMENT;
+        EcPhase2AssetSnapshot own{};
+        const auto auth=readBalance(*invocation,own);
+        if (auth!=EC_OK) return auth;
+        const auto sweep=commerce->returnDueConsignments(wall());
+        if (sweep!=Status::Ok) return domainStatus(sweep);
+        std::string result;
+        for (const auto& row:commerce->listNativeParcels(hex128(invocation->subject),10)) {
+            const auto line=std::to_string(row.id)+" "+row.item+" "+
+                (row.status=="pending" ? "(待领) /ecore custody claim "+std::to_string(row.id) :
+                 "(待核验)")+"\n";
+            if (result.size()+line.size()>1600) break;
+            result+=line;
+        }
+        return replyText(reply,result.empty() ? "取件箱暂无物品" : result,EC_OK);
+    } catch (...) { return EC_INTERNAL_ERROR; }
 }
 
 EcStatus EM_CALL onBalance(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
@@ -610,7 +713,11 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
         if (access != EC_OK) return access;
         const auto length = invocation->arguments.length;
         if (!length) {
-            std::string out = "江湖集市（仅报价，尚不扣款或发货）";
+            #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+            std::string out = "江湖集市（隔离验证）";
+#else
+            std::string out = "江湖集市（仅报价，尚未开放扣款或发货）";
+#endif
             const auto startSize = out.size();
             for (const auto& item : eternal::commerce::marketItems) {
                 const auto offer = systemMarket.quote(item.id, 1);
@@ -629,14 +736,90 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
             return replyText(reply,"用法：market <itemId> <数量 1–64>",EC_INVALID_ARGUMENT);
         const auto quote = systemMarket.quote(args.substr(0,split), quantity);
         if (!quote) return replyText(reply,"无已审核报价",EC_NOT_FOUND);
-        return replyText(reply,std::string(quote.item->label)+" × "+std::to_string(quantity)
-            +"，报价 "+std::to_string(quote.totalMinor)+"（最小货币单位，未扣款）",EC_OK);
+        auto message=std::string(quote.item->label)+" × "+std::to_string(quantity)
+            +"，报价 "+std::to_string(quote.totalMinor)+"（最小货币单位，未扣款）";
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        const auto order=commerce->quoteSystemOrder(hex128(invocation->subject),quote.item->id,
+            quantity,quote.totalMinor,wall());
+        if (!order.order) return replyText(reply,"暂不能创建购买单",domainStatus(order.status));
+        message+="。60 秒内确认：/ecore native invoke commerce market-buy "
+            +std::to_string(order.order->id)+" "+std::string(quote.item->id)+" "
+            +std::to_string(quantity)+" "+std::to_string(quote.totalMinor);
+#endif
+        return replyText(reply,message,EC_OK);
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus EM_CALL onMarketBuy(void*, const EcPhase2Invocation* invocation, EcUtf8Buffer* reply) noexcept {
+    try {
+        if (!invocation || !reply || !commerce || !invocation->arguments.data) return EC_INVALID_ARGUMENT;
+        std::string_view args(invocation->arguments.data,invocation->arguments.length);
+        std::array<std::string_view,4> fields{};
+        for (std::size_t i=0;i<fields.size();++i) {
+            const auto split=args.find(' ');
+            if (i+1<fields.size()) {
+                if (!split || split==args.npos) return EC_INVALID_ARGUMENT;
+                fields[i]=args.substr(0,split); args.remove_prefix(split+1);
+            } else {
+                if (split!=args.npos || args.empty()) return EC_INVALID_ARGUMENT;
+                fields[i]=args;
+            }
+        }
+        std::int64_t id{}, count{}, total{};
+        if (fields[0].starts_with("0") || fields[2].starts_with("0") || fields[3].starts_with("0") ||
+            !parsePositive(fields[0],id) || !parsePositive(fields[2],count) ||
+            !parsePositive(fields[3],total) || count>64)
+            return replyText(reply,"用法：market-buy <报价单> <物品> <数量> <报价>",EC_INVALID_ARGUMENT);
+        const auto buyer=hex128(invocation->subject);
+        const auto order=commerce->systemOrder(buyer,id);
+        if (!order.order || order.order->item!=fields[1] ||
+            order.order->quantity!=count || order.order->totalMinor!=total)
+            return replyText(reply,"报价单不存在或明细不符",EC_NOT_FOUND);
+        if (order.order->deliveryId)
+            return replyText(reply,"取件编号："+std::to_string(order.order->deliveryId),EC_OK);
+        const auto key="market:"+std::to_string(id);
+        const auto payload=std::string(fields[1])+" "+std::to_string(count)+" "+std::to_string(total);
+        EcStatus debitStatus=EC_DENIED;
+        auto stageStatus=Status::Invalid;
+        const auto status=commerce->settle(buyer,key,key,payload,wall(),[&](std::int64_t settledAt) {
+            stageStatus=commerce->stageSystemOrder(buyer,id,settledAt);
+            if (stageStatus!=Status::Ok) return Payment::Rejected;
+            EcPhase2MarketDebitResult debit{};
+            debitStatus=client.marketDebit(invocation->invocation,debit);
+            if (debitStatus==EC_OK && !zero(debit.receipt_id) && debit.minor_units==total)
+                return Payment::Committed;
+            if (debitStatus==EC_OK || debitStatus==EC_PENDING ||
+                debitStatus==EC_STORAGE_FAILURE || debitStatus==EC_INTERNAL_ERROR) return Payment::Unknown;
+            return Payment::Rejected;
+        });
+        if (status==Status::Ok) {
+            const auto closed=commerce->systemOrder(buyer,id);
+            if (!closed.order || !closed.order->deliveryId) return EC_STORAGE_FAILURE;
+            return replyText(reply,"购买已记账，取件：/ecore custody claim "+
+                             std::to_string(closed.order->deliveryId),EC_OK);
+        }
+        if (status==Status::Busy) return replyText(reply,"扣款结果待核验，请用原报价单重试",EC_PENDING);
+        if (stageStatus==Status::Expired) return replyText(reply,"报价已过期，请重新报价",EC_EXPIRED);
+        return replyText(reply,"购买未完成",debitStatus==EC_OK ? domainStatus(status) : debitStatus);
+    } catch (...) { return EC_INTERNAL_ERROR; }
+}
+#endif
 EcStatus EM_CALL onAcquire(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
     try {
         if(!invocation||!reply||!commerce) return EC_NOT_READY;
         const std::string_view args(invocation->arguments.data,invocation->arguments.length);
+        if (args.starts_with("attach ")) {
+            const auto rest=args.substr(7);
+            const auto space=rest.find(' ');
+            std::int64_t order{};
+            if (space==rest.npos || !parsePositive(rest.substr(0,space),order)) return EC_INVALID_ARGUMENT;
+            EcPhase2AssetSnapshot snapshot{};
+            const auto access=readBalance(*invocation,snapshot);
+            if (access!=EC_OK) return access;
+            const auto status=commerce->attachAcquisitionCustody(order,hex128(invocation->subject),rest.substr(space+1),wall());
+            if (status!=Status::Ok) return replyText(reply,"该托管凭证无法用于此收购单",domainStatus(status));
+            return replyText(reply,"收货已登记 "+std::to_string(commerce->acquisitionCustodyCount(order)),EC_OK);
+        }
         auto space=args.find(' ');std::int64_t count{};
         if(space==std::string_view::npos||!parsePositive(args.substr(space+1),count))
             return replyText(reply,"usage: acquire <itemId> <quantity>",EC_INVALID_ARGUMENT);
@@ -676,9 +859,10 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         if(access!=EC_OK) return access;
         const std::string_view args(invocation->arguments.data,invocation->arguments.length);
         const auto split=args.find(' ');std::int64_t id{};
-        if(split==std::string_view::npos||args.substr(split+1)!="items-received"||
-            !parsePositive(args.substr(0,split),id))
-            return replyText(reply,"usage: acquire-approve <id> items-received",EC_INVALID_ARGUMENT);
+        if(split==std::string_view::npos||!parsePositive(args.substr(0,split),id)||
+            (args.substr(split+1)!="items-received" && args.substr(split+1)!="custody"))
+            return replyText(reply,"usage: acquire-approve <id> custody|items-received",EC_INVALID_ARGUMENT);
+        const bool requireCustody=args.substr(split+1)=="custody";
         const auto order=commerce->quotedAcquisition(id);
         if(order.status!=Status::Ok||!order.order) return domainStatus(order.status);
         const auto target=parse128(order.order->requesterUuid);
@@ -686,7 +870,7 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         Charge charge{*invocation};
         const auto outcome=commerce->settle(hex128(invocation->subject),hex128(invocation->request_id),
             "acquisition:"+std::to_string(id),args,wall(),[&](std::int64_t) {
-                if(commerce->fulfillQuotedAcquisition(id)!=Status::Ok) return Payment::Rejected;
+                if(commerce->fulfillQuotedAcquisition(id,requireCustody)!=Status::Ok) return Payment::Rejected;
                 return charge.submit(EC_P2_OP_ASSET_ADD,{},order.order->amountMinor,
                     "Commerce acquisition approved",0,target);
             });
@@ -698,14 +882,18 @@ constexpr uint64_t op(uint32_t code){return UINT64_C(1)<<(code-1);}
 constexpr RouteSpec routes[]{
     {"transfer",op(EC_P2_OP_TRANSFER),onTransfer},
     {"transfer-quote",op(EC_P2_OP_ASSET_READ),onTransferQuote},
-    {"gift",op(EC_P2_OP_ASSET_DEDUCT),onGift},
+    {"gift",op(EC_P2_OP_ASSET_READ),onGift},
     {"gift-claim",op(EC_P2_OP_ASSET_READ),onGiftClaim},
     {"gift-settle",op(EC_P2_OP_ROLE_READ)|op(EC_P2_OP_ASSET_ADD),onGiftSettle},
     {"list",op(EC_P2_OP_ASSET_READ),onList},
     {"delivery",op(EC_P2_OP_ROLE_READ),onDelivery},
+    {"parcels",op(EC_P2_OP_ASSET_READ),onParcels},
     {"buy",op(EC_P2_OP_TRANSFER),onBuy},
     {"balance",op(EC_P2_OP_ASSET_READ),onBalance},
     {"market",op(EC_P2_OP_ASSET_READ),onSystemMarket},
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+    {"market-buy",op(EC_P2_OP_ASSET_READ),onMarketBuy},
+#endif
     {"stalls",op(EC_P2_OP_ASSET_READ),onConsignmentShelf},
     {"rich-list",op(EC_P2_OP_ASSET_READ),onRichList},
     {"ledger",op(EC_P2_OP_ASSET_READ),onLedger},
@@ -729,7 +917,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Load(const EmHostContext *co
     if (loaded)
         return EM_CONFLICT;
     if (!context || !accepts(*context) || !context->instance || !context->query_service ||
-        !context->log)
+        !context->log || !context->publish_service)
         return EM_ABI_MISMATCH;
     if ((context->capabilities & descriptor.required_host_capabilities) !=
         descriptor.required_host_capabilities)
@@ -806,6 +994,17 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             commerce.reset();
             client.reset();
             return EM_UNSUPPORTED;
+        }
+#endif
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        const EmServiceOffer inventoryOffer{sizeof(EmServiceOffer), EM_STRUCT_VERSION,
+            view(EC_COMMERCE_INVENTORY_SERVICE), EC_COMMERCE_INVENTORY_MAJOR,
+            EC_COMMERCE_INVENTORY_MINOR, 0, &inventoryApi, sizeof(inventoryApi), 0};
+        if (host.publish_service(host.instance, &inventoryOffer) != EM_OK) {
+            removeRoutes(registered);
+            commerce.reset();
+            client.reset();
+            return EM_INTERNAL_ERROR;
         }
 #endif
         enabled = true;

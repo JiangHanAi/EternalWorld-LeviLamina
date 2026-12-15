@@ -400,6 +400,11 @@ struct Core::Impl {
                     if (!q.row() || q.string(0) != detail::sha256(detail::schemaV2))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if (version >= 3) {
+                    Statement q(db, "SELECT checksum FROM schema_migration WHERE version=3");
+                    if (!q.row() || q.string(0) != detail::sha256(detail::schemaV3))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -410,7 +415,7 @@ struct Core::Impl {
             execute(db, "PRAGMA synchronous=FULL");
             if (version < detail::schemaVersion) {
                 if (existed)
-                    onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : "002-") +
+                    onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" : "003-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -428,10 +433,16 @@ struct Core::Impl {
                     migration.number(2, now());
                     migration.done();
                 }
-                execute(db, std::string(detail::schemaV2).c_str());
-                Statement migration(
-                    db, "INSERT INTO schema_migration(version,checksum,appliedAt) VALUES(2,?,?)");
-                migration.text(1, detail::sha256(detail::schemaV2));
+                if (version < 2) {
+                    execute(db, detail::schemaV2.data());
+                    Statement migration(db, "INSERT INTO schema_migration VALUES(2,?,?)");
+                    migration.text(1, detail::sha256(detail::schemaV2));
+                    migration.number(2, now());
+                    migration.done();
+                }
+                execute(db, detail::schemaV3.data());
+                Statement migration(db, "INSERT INTO schema_migration VALUES(3,?,?)");
+                migration.text(1, detail::sha256(detail::schemaV3));
                 migration.number(2, now());
                 migration.done();
                 verifyDatabase(db);
@@ -805,12 +816,19 @@ struct Core::Impl {
                             ",\"targetUuid\":" + quote(target) + "}",
                         time, status, metadata);
     }
+    enum class AssetAuthority { OwnerGrant, Operator, ConfirmedSelfPurchase };
     Result changeAsset(const Actor &actor, std::string_view targetValue, Asset asset,
                        std::int64_t delta, std::string_view reason, std::string_view key,
-                       const DomainRequestMetadata &metadata, bool ownerOnly) {
+                       const DomainRequestMetadata &metadata, AssetAuthority authority) {
         const auto target = uuid(targetValue);
-        const std::string op = ownerOnly ? "grant" : "adjust_asset";
+        const bool ownerOnly = authority == AssetAuthority::OwnerGrant,
+                   market = authority == AssetAuthority::ConfirmedSelfPurchase;
+        const std::string op = ownerOnly ? "grant" : market ? "market_debit" : "adjust_asset";
         if (!target || !assetValid(asset) || delta == 0 || (ownerOnly && delta < 0) ||
+            (market && (*target != actor.uuid() || asset != Asset::Coin || delta >= 0 ||
+                        delta < -1000000 || metadata.moduleId != "commerce" ||
+                        metadata.action != "market.debit" || metadata.requestId.empty() ||
+                        metadata.canonicalRequestPayload.empty())) ||
             !reasonValid(reason) || !textValid(key, 160) || !metadataValid(metadata))
             return {Status::Invalid, {}, false, "Invalid asset request"};
         const auto payload =
@@ -835,7 +853,7 @@ struct Core::Impl {
                 return reject(tx, actor, *target, op, key, payload, hash, reason, status, metadata);
             };
             const bool allowed =
-                ownerOnly ? owns(actor)
+                ownerOnly ? owns(actor) : market ? permits(actor, Permission::MoneyTransfer)
                           : permits(actor, asset == Asset::Coin ? Permission::MoneyAdjust
                                                                 : Permission::ReputationAdjust);
             if (!allowed)
@@ -1028,6 +1046,18 @@ DiagnosticResult Core::selfcheck() const {
         while (accounts.row())
             if (balances[{accounts.string(0), accounts.string(1)}] != accounts.integer(2))
                 value.ledgerConsistent = false;
+        Statement escrow(
+            impl_->db,
+            "SELECT 1 FROM coin_gift_escrow g "
+            "WHERE NOT EXISTS(SELECT 1 FROM entries e WHERE e.transactionId=g.giftId "
+            "AND e.uuid=g.sender AND e.asset='coin' AND e.delta=-(g.shareMinor*g.slots+g.shareMinor*g.slots*20/1000)) "
+            "OR g.remaining+(SELECT count(*) FROM coin_gift_claims WHERE giftId=g.giftId)"
+            "+coalesce((SELECT delta/g.shareMinor FROM entries e WHERE e.transactionId=g.closedBy "
+            "AND e.uuid=g.sender AND e.asset='coin' AND e.delta>0 AND e.delta%g.shareMinor=0),0)<>g.slots "
+            "UNION ALL SELECT 1 FROM coin_gift_claims c JOIN coin_gift_escrow g ON g.giftId=c.giftId "
+            "WHERE NOT EXISTS(SELECT 1 FROM entries e WHERE e.transactionId=c.transactionId "
+            "AND e.uuid=c.recipient AND e.asset='coin' AND e.delta=g.shareMinor) LIMIT 1");
+        if (escrow.row()) value.ledgerConsistent=false;
         Statement receipts(
             impl_->db,
             "SELECT 1 FROM transactions t LEFT JOIN receipts r ON r.transactionId=t.transactionId "
@@ -1127,12 +1157,20 @@ bool Core::hasPermission(const Actor &actor, Permission permission) const {
 Result Core::ownerGrant(const Actor &actor, std::string_view target, Asset asset,
                         std::int64_t value, std::string_view reason, std::string_view key,
                         const DomainRequestMetadata &metadata) {
-    return impl_->changeAsset(actor, target, asset, value, reason, key, metadata, true);
+    return impl_->changeAsset(actor, target, asset, value, reason, key, metadata, Impl::AssetAuthority::OwnerGrant);
 }
 Result Core::adjustAsset(const Actor &actor, std::string_view target, Asset asset,
                          std::int64_t delta, std::string_view reason, std::string_view key,
                          const DomainRequestMetadata &metadata) {
-    return impl_->changeAsset(actor, target, asset, delta, reason, key, metadata, false);
+    return impl_->changeAsset(actor, target, asset, delta, reason, key, metadata, Impl::AssetAuthority::Operator);
+}
+Result Core::marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,
+                         const DomainRequestMetadata &metadata) {
+    if (orderId <= 0 || totalMinor <= 0 || totalMinor > 1000000)
+        return {Status::Invalid, {}, false, "Invalid confirmed purchase total"};
+    return impl_->changeAsset(buyer, buyer.uuid(), Asset::Coin, -totalMinor,
+                              "Confirmed system market purchase", marketOrderKey(orderId), metadata,
+                              Impl::AssetAuthority::ConfirmedSelfPurchase);
 }
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,
                       std::string_view reason, std::string_view key,
@@ -1271,6 +1309,161 @@ Result Core::setRole(const Actor &actor, std::string_view targetValue, Role role
         return {sqlStatus(e), {}, false, e.what()};
     }
 }
+namespace {
+std::string giftReceiptPayload(std::string_view txId, std::string_view key, std::string_view hash,
+                               std::string_view action, std::string_view giftId, std::int64_t value,
+                               std::int64_t fee, std::int64_t expires) {
+    return "{\"transactionId\":" + quote(txId) + ",\"idempotencyKey\":" + quote(key) +
+           ",\"requestHash\":" + quote(hash) + ",\"operation\":" + quote(action) +
+           ",\"status\":\"committed\",\"giftId\":" + quote(giftId) +
+           ",\"minorUnits\":" + std::to_string(value) + ",\"feeMinor\":" + std::to_string(fee) +
+           ",\"expiresAt\":" + std::to_string(expires) + "}";
+}
+bool giftIdValid(std::string_view value) {
+    return value.size()==35 && value.starts_with("tx_") &&
+           std::all_of(value.begin()+3,value.end(),[](char c){
+               return (c>='0' && c<='9') || (c>='a' && c<='f');
+           });
+}
+}
+
+Result Core::fundGift(const Actor &sender, std::int64_t share, unsigned slots,
+                      std::string_view key, std::uint64_t roleRevision) {
+    constexpr std::string_view op="gift_fund", reason="Jianghu gift escrow funding";
+    if (slots<giftMinSlots || slots>giftMaxSlots || share<giftMinShareMinor ||
+        share>giftMaxTotalMinor/slots || !textValid(key,160) || roleRevision>INT64_MAX)
+        return {Status::Invalid, {}, false, "Invalid gift shares or key"};
+    const auto principal=share*slots, fee=principal*giftFeePermille/1000;
+    const DomainRequestMetadata meta{"commerce","gift.fund",std::string(key),roleRevision};
+    const auto payload=fields({op,sender.uuid(),std::to_string(share),std::to_string(slots)});
+    const auto hash=detail::sha256(payload);
+    std::lock_guard lock(impl_->mutex);
+    auto *db=impl_->db;
+    try {
+        Transaction tx(db);
+        if (!impl_->permits(sender,Permission::MoneyTransfer))
+            return {Status::PermissionDenied, {}, false, "Gift funding requires a bound sender"};
+        if (auto prior=impl_->replay(sender,key,hash,requestScope(meta))) {
+            if (prior->replayed) tx.commit();
+            return *prior;
+        }
+        const auto deny=[&](Status s){return impl_->reject(tx,sender,sender.uuid(),op,key,payload,hash,reason,s,meta);};
+        const auto before=amount(db,sender.uuid(),Asset::Coin);
+        const auto time=now();
+        if (before<principal+fee) return deny(Status::InsufficientFunds);
+        if (accountRevision(db,sender.uuid(),Asset::Coin)==INT64_MAX || time>INT64_MAX-giftLifetimeMs)
+            return deny(Status::Overflow);
+        const auto expires=time+giftLifetimeMs;
+        const auto txId=randomId(db);
+        impl_->record(txId,key,hash,payload,op,sender,reason,time,meta,sender.uuid());
+        Statement insert(db,"INSERT INTO coin_gift_escrow(giftId,sender,shareMinor,slots,remaining,expiresAt)"
+                            " VALUES(?,?,?,?,?,?)");
+        insert.text(1,txId); insert.text(2,sender.uuid()); insert.number(3,share);
+        insert.number(4,slots); insert.number(5,slots); insert.number(6,expires); insert.done();
+        const auto after=before-principal-fee;
+        writeBalance(db,sender.uuid(),Asset::Coin,after);
+        impl_->inject(FaultPoint::AfterDebit);
+        impl_->entry(txId,sender.uuid(),Asset::Coin,-principal-fee,after,time);
+        return impl_->complete(tx,txId,hash,giftReceiptPayload(txId,key,hash,op,txId,principal,fee,expires),
+                               time,Status::Ok,meta);
+    } catch (const SqlError &e) {
+        return {sqlStatus(e),{},false,e.what()};
+    }
+}
+
+Result Core::claimGift(const Actor &recipient, std::string_view giftId,
+                       std::string_view key, std::uint64_t roleRevision) {
+    constexpr std::string_view op="gift_claim", reason="Jianghu gift escrow claim";
+    if (!giftIdValid(giftId) || !textValid(key,160) || roleRevision>INT64_MAX)
+        return {Status::Invalid, {}, false, "Invalid gift identifier or key"};
+    const DomainRequestMetadata meta{"commerce","gift.claim",std::string(key),roleRevision};
+    const auto payload=fields({op,recipient.uuid(),giftId});
+    const auto hash=detail::sha256(payload);
+    std::lock_guard lock(impl_->mutex);
+    auto *db=impl_->db;
+    try {
+        Transaction tx(db);
+        if (!impl_->permits(recipient,Permission::MoneyRead))
+            return {Status::PermissionDenied, {}, false, "Gift claim requires a bound recipient"};
+        if (auto prior=impl_->replay(recipient,key,hash,requestScope(meta))) {
+            if (prior->replayed) tx.commit();
+            return *prior;
+        }
+        const auto deny=[&](Status s){return impl_->reject(tx,recipient,recipient.uuid(),op,key,payload,hash,reason,s,meta);};
+        Statement lookup(db,"SELECT shareMinor,remaining,expiresAt,closedBy IS NOT NULL,"
+                            "EXISTS(SELECT 1 FROM coin_gift_claims WHERE giftId=? AND recipient=?) "
+                            "FROM coin_gift_escrow WHERE giftId=?");
+        lookup.text(1,giftId); lookup.text(2,recipient.uuid()); lookup.text(3,giftId);
+        if (!lookup.row()) return deny(Status::NotFound);
+        const auto share=lookup.integer(0), expires=lookup.integer(2), time=now();
+        if (!lookup.integer(1) || time>=expires || lookup.integer(3) || lookup.integer(4))
+            return deny(Status::Conflict);
+        const auto before=amount(db,recipient.uuid(),Asset::Coin);
+        if (before>INT64_MAX-share || accountRevision(db,recipient.uuid(),Asset::Coin)==INT64_MAX)
+            return deny(Status::Overflow);
+        const auto txId=randomId(db);
+        impl_->record(txId,key,hash,payload,op,recipient,reason,time,meta,recipient.uuid());
+        Statement claim(db,"INSERT INTO coin_gift_claims(giftId,recipient,transactionId) VALUES(?,?,?)");
+        claim.text(1,giftId); claim.text(2,recipient.uuid()); claim.text(3,txId); claim.done();
+        Statement consume(db,"UPDATE coin_gift_escrow SET remaining=remaining-1 WHERE giftId=?");
+        consume.text(1,giftId); consume.done();
+        writeBalance(db,recipient.uuid(),Asset::Coin,before+share);
+        impl_->entry(txId,recipient.uuid(),Asset::Coin,share,before+share,time);
+        return impl_->complete(tx,txId,hash,giftReceiptPayload(txId,key,hash,op,giftId,share,0,expires),
+                               time,Status::Ok,meta);
+    } catch (const SqlError &e) {
+        return {sqlStatus(e),{},false,e.what()};
+    }
+}
+
+Status Core::expireGifts(unsigned limit) {
+    if (!limit || limit>32) return Status::Invalid;
+    constexpr std::string_view op="gift_refund", reason="Automatic gift escrow expiry";
+    std::lock_guard lock(impl_->mutex);
+    auto *db=impl_->db;
+    try {
+        for (unsigned i=0;i<limit;++i) {
+            Transaction tx(db);
+            const auto time=now();
+            std::string giftId,sender;
+            std::int64_t refund{},expires{},balance{};
+            {
+                // A wallet at its integer limit keeps its refund in escrow. Don't block
+                // unrelated due gifts; retry this one when its balance drops.
+                Statement due(db,"SELECT g.giftId,g.sender,g.remaining*g.shareMinor,g.expiresAt,a.balance "
+                                 "FROM coin_gift_escrow g JOIN accounts a ON a.uuid=g.sender AND a.asset='coin' "
+                                 "WHERE g.closedBy IS NULL AND g.remaining>0 AND g.expiresAt<=? "
+                                 "AND a.balance<=?-g.remaining*g.shareMinor AND a.revision<? "
+                                 "ORDER BY g.expiresAt,g.giftId LIMIT 1");
+                due.number(1,time); due.number(2,INT64_MAX); due.number(3,INT64_MAX);
+                if (!due.row()) return Status::Ok;
+                giftId=due.string(0); sender=due.string(1); refund=due.integer(2);
+                expires=due.integer(3); balance=due.integer(4);
+            }
+            const auto txId=randomId(db), payload=fields({op,giftId,sender,std::to_string(refund)});
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{"core","gift.refund",giftId.substr(3),0};
+            // Explicit system attribution; no temporary actor, owner or general mint permission.
+            Statement record(db,"INSERT INTO transactions(transactionId,executorScope,idempotencyKey,status,"
+                                "createdAt,updatedAt,payload,requestHash,operation,actorUuid,moduleId,requestId) "
+                                "VALUES(?,?,?,'committed',?,?,?,?,'gift_refund',NULL,'core',?)");
+            record.text(1,txId); record.text(2,requestScope(meta)); record.text(3,giftId);
+            record.number(4,time); record.number(5,time); record.text(6,payload);
+            record.text(7,hash); record.text(8,meta.requestId); record.done();
+            impl_->audit(txId,std::nullopt,sender,meta.action,reason,hash,Status::Ok,meta,time);
+            Statement close(db,"UPDATE coin_gift_escrow SET remaining=0,closedBy=? WHERE giftId=?");
+            close.text(1,txId); close.text(2,giftId); close.done();
+            writeBalance(db,sender,Asset::Coin,balance+refund);
+            impl_->entry(txId,sender,Asset::Coin,refund,balance+refund,time);
+            (void)impl_->complete(tx,txId,hash,giftReceiptPayload(txId,giftId,hash,op,giftId,refund,0,expires),
+                                  time,Status::Ok,meta);
+        }
+        return Status::Ok;
+    } catch (const SqlError &e) {
+        return sqlStatus(e);
+    }
+}
+
 Result Core::receipt(const Actor &actor, std::string_view key,
                      const DomainRequestMetadata &metadata) const {
     if (!textValid(key, 160) || !metadataValid(metadata))

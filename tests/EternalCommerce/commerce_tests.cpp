@@ -99,6 +99,12 @@ int main() {
                 "SQL and compiled schema v8 differ");
         require(read(sql5.parent_path() / "009_delivery_receipts.sql") == detail::schemaV9,
                 "SQL and compiled schema v9 differ");
+        require(read(sql5.parent_path() / "010_native_custody.sql") == detail::schemaV10,
+                "SQL and compiled schema v10 differ");
+        require(read(sql5.parent_path() / "011_system_market_orders.sql") == detail::schemaV11,
+                "SQL and compiled schema v11 differ");
+        require(read(sql5.parent_path() / "012_acquisition_custody.sql") == detail::schemaV12,
+                "SQL and compiled schema v12 differ");
     });
 
     test("upgrade a populated v5 database without replaying prior migrations", [&] {

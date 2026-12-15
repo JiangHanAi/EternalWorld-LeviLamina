@@ -1,0 +1,64 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace eternal::encounters {
+enum class Result { Ok, Invalid, Conflict, Denied, NotFound, Limit, StorageError };
+enum class Mode { FinalHit=1, DamageShare=2 };
+enum class DamageSource { Direct=1, OwnedProjectile=2 };
+enum class TerminalState { Killed=1, Aborted=2 };
+struct Reward {
+    std::int64_t coinMinor{}, reputation{};
+    std::string itemKey;
+    std::int64_t itemCount{};
+    bool operator==(const Reward&) const = default;
+};
+struct Template {
+    std::string key;
+    std::int64_t revision{};
+    std::string entityType;
+    Mode mode{};
+    std::int64_t minDamage{}, minShare{}, cooldownMs{}, claimWindowMs{}, maxClaims{};
+    Reward reward;
+    bool operator==(const Template&) const = default;
+};
+struct Spawn {
+    std::string_view roundKey, spawnKey, templateKey, entityType;
+    std::int64_t templateRevision{}, observedAt{};
+};
+struct Hit {
+    std::string_view eventKey, player;
+    std::int64_t observedAt{}, damage{};
+    DamageSource source{};
+};
+struct Terminal {
+    std::string_view eventKey, fatalHit;
+    std::int64_t observedAt{};
+    TerminalState state{};
+};
+struct Count {
+    Result status{Result::StorageError};
+    std::int64_t value{};
+};
+
+class Encounters final {
+public:
+    Encounters(const std::string& filename,std::span<const Template> activeTemplates);
+    ~Encounters();
+    Encounters(const Encounters&)=delete;
+    Encounters& operator=(const Encounters&)=delete;
+    // Only the trusted Host verification bridge may invoke these writes. A
+    // game-thread hook must assemble observations; an ordered worker flushes
+    // batches and only then applies the corresponding terminal observation.
+    Result spawn(const Spawn&);
+    Result hits(std::string_view roundKey, std::span<const Hit>);
+    Result finish(std::string_view roundKey,const Terminal&);
+    Count pending(std::string_view player) const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+} // namespace eternal::encounters

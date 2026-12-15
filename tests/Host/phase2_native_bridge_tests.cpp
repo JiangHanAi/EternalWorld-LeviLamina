@@ -172,6 +172,8 @@ void reset() {
     discovery.retry_consumer_event = retryConsumer;
     discovery.read_coin_leaders = [](const EcPhase2AssetRequest*, EcPhase2CoinLeaders*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
     discovery.read_coin_ledger = [](const EcPhase2AssetRequest*, EcPhase2CoinLedger*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
+    discovery.submit_coin_gift = [](const EcPhase2CoinGiftRequest*, EcPhase2CoinGiftResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
+    discovery.submit_market_debit = [](const EcPhase2MarketDebitRequest*, EcPhase2MarketDebitResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
     native = {};
     native.struct_size = sizeof(native);
     native.struct_version = EC_NATIVE_INGRESS_STRUCT_VERSION;
@@ -480,6 +482,41 @@ int main() {
             require(query(1, q, r) == EM_OK && r.table_size == EC_PHASE2_API_V1_3_SIZE, "Legacy 1.3 binding");
             q.minimum_minor = 4;
             require(query(1, q, r) == EM_ABI_MISMATCH && !r.table && bindCalls == 1, "No 1.4 tail on 1.3");
+        });
+        test("1.4 stays compatible and cannot expose a 1.5 coin gift callback", [] {
+            publishedMinor=returnedMinor=4;
+            returnedSize=EC_PHASE2_API_V1_4_SIZE;
+            discovery.api_minor=4;
+            discovery.struct_size=returnedSize;
+            discovery.submit_coin_gift=nullptr;
+            auto host=started();
+            auto q=request(EC_PHASE2_SERVICE_ID);
+            q.minimum_minor=4;
+            auto r=reference();
+            require(query(1,q,r)==EM_OK && r.table_size==EC_PHASE2_API_V1_4_SIZE,"Legacy 1.4 binding");
+            q.minimum_minor=5;
+            require(query(1,q,r)==EM_ABI_MISMATCH && !r.table && bindCalls==1,"No 1.5 tail on 1.4");
+        });
+        test("1.5 binding with missing coin gift tail is revoked", [] {
+            discovery.submit_coin_gift=nullptr;
+            auto host=started();
+            auto r=reference();
+            require(query(1,request(EC_PHASE2_SERVICE_ID),r)==EM_ABI_MISMATCH && !r.table && revokeCalls==1,
+                    "Missing coin gift method accepted");
+        });
+        test("1.5 stays compatible and cannot expose a 1.6 market debit callback", [] {
+            publishedMinor=returnedMinor=5;
+            returnedSize=EC_PHASE2_API_V1_5_SIZE;
+            discovery.api_minor=5;
+            discovery.struct_size=returnedSize;
+            discovery.submit_market_debit=nullptr;
+            auto host=started();
+            auto q=request(EC_PHASE2_SERVICE_ID);
+            q.minimum_minor=5;
+            auto r=reference();
+            require(query(1,q,r)==EM_OK && r.table_size==EC_PHASE2_API_V1_5_SIZE,"Legacy 1.5 binding");
+            q.minimum_minor=6;
+            require(query(1,q,r)==EM_ABI_MISMATCH && !r.table && bindCalls==1,"No 1.6 tail on 1.5");
         });
         test("1.4 binding with missing bank tail is revoked", [] {
             discovery.read_coin_ledger = nullptr;

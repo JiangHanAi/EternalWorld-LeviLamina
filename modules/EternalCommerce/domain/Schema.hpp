@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 9;
+inline constexpr int schemaVersion = 12;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -93,5 +93,61 @@ UPDATE delivery_requests SET status='reconciling',lastError='Unverified pre-009 
     WHERE (source IN ('consignment','outbox') OR source GLOB 'outbox:*')
     AND status IN ('pending','delivering');
 PRAGMA user_version=9;
+)SQL";
+inline constexpr std::string_view schemaV10 = R"SQL(
+CREATE TABLE native_custody_attempts(
+    reference TEXT PRIMARY KEY,
+    sellerUuid TEXT NOT NULL,
+    item TEXT NOT NULL,
+    nbt TEXT NOT NULL,
+    displayName TEXT NOT NULL,
+    slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 8),
+    startedAtMs INTEGER NOT NULL CHECK(startedAtMs>=0),
+    state TEXT NOT NULL CHECK(state IN ('taking','held','not-taken','returned')),
+    finishedAtMs INTEGER CHECK(finishedAtMs>=startedAtMs),
+    CHECK((state='taking')=(finishedAtMs IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX native_custody_single_pending ON native_custody_attempts(sellerUuid)
+    WHERE state='taking';
+CREATE TABLE native_custody_reviews(
+    reference TEXT PRIMARY KEY REFERENCES native_custody_attempts(reference),
+    reviewer TEXT NOT NULL,
+    requestId TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('taken','not-taken')),
+    reviewedAtMs INTEGER NOT NULL CHECK(reviewedAtMs>=0),
+    UNIQUE(reviewer,requestId)
+) STRICT;
+CREATE UNIQUE INDEX delivery_native_return ON delivery_requests(source)
+    WHERE source GLOB 'custody-return:*';
+CREATE INDEX delivery_by_player ON delivery_requests(playerUuid,status,id);
+PRAGMA user_version=10;
+)SQL";
+inline constexpr std::string_view schemaV11 = R"SQL(
+CREATE TABLE system_market_orders(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    buyer TEXT NOT NULL,
+    item TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 64),
+    totalMinor INTEGER NOT NULL CHECK(totalMinor>0),
+    createdAtMs INTEGER NOT NULL CHECK(createdAtMs>=0),
+    expiresAtMs INTEGER NOT NULL CHECK(expiresAtMs>createdAtMs),
+    deliveryId INTEGER UNIQUE REFERENCES delivery_requests(id)
+) STRICT;
+CREATE INDEX system_market_quote_limit ON system_market_orders(buyer,expiresAtMs)
+    WHERE deliveryId IS NULL;
+CREATE UNIQUE INDEX delivery_system_market ON delivery_requests(source)
+    WHERE source GLOB 'market:*';
+PRAGMA user_version=11;
+)SQL";
+inline constexpr std::string_view schemaV12 = R"SQL(
+ALTER TABLE native_custody_attempts ADD COLUMN stackCount INTEGER NOT NULL DEFAULT 0
+    CHECK(stackCount BETWEEN 0 AND 64);
+CREATE TABLE acquisition_custody(
+    reference TEXT PRIMARY KEY REFERENCES native_custody_attempts(reference),
+    acquisitionId INTEGER NOT NULL REFERENCES acquisitions(id),
+    attachedAtMs INTEGER NOT NULL CHECK(attachedAtMs>=0)
+) STRICT;
+CREATE INDEX acquisition_custody_parent ON acquisition_custody(acquisitionId);
+PRAGMA user_version=12;
 )SQL";
 } // namespace eternal::commerce::detail

@@ -10,6 +10,15 @@
 
 namespace eternal::core {
 
+inline constexpr std::int64_t giftMinShareMinor = 1000;
+inline constexpr std::int64_t giftMaxTotalMinor = 300000;
+inline constexpr unsigned giftMinSlots = 3, giftMaxSlots = 20;
+inline constexpr std::int64_t giftFeePermille = 20, giftLifetimeMs = 300000;
+
+inline std::string marketOrderKey(std::int64_t orderId) {
+    return "market-order:"+std::to_string(orderId);
+}
+
 enum class Asset { Coin, Reputation };
 enum class Role {
     Build,
@@ -212,6 +221,18 @@ class Core {
     Result transfer(const Actor &caller, std::string_view targetUuid, std::int64_t amount,
                     std::string_view reason, std::string_view idempotencyKey,
                     const DomainRequestMetadata &metadata = {}, std::int64_t taxMinor = 0);
+    // Runtime's exact player-confirmed Commerce market purchase, debit-only.
+    // Item/quantity belong to the receipt; Commerce owns catalog and delivery.
+    Result marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,
+                       const DomainRequestMetadata &metadata);
+    // Only Runtime's validated Commerce invocation may call the player operations.
+    // No caller-supplied debit target, claim beneficiary, payout or expiry amount.
+    Result fundGift(const Actor &sender, std::int64_t shareMinor, unsigned slots,
+                   std::string_view key, std::uint64_t roleRevision);
+    Result claimGift(const Actor &recipient, std::string_view giftId,
+                    std::string_view key, std::uint64_t roleRevision);
+    // Trusted native tick only. Does not require the sender online.
+    Status expireGifts(unsigned limit);
     Result receipt(const Actor &actor, std::string_view idempotencyKey,
                    const DomainRequestMetadata &metadata = {}) const;
     Result receiptById(const Actor &actor, std::string_view transactionId,

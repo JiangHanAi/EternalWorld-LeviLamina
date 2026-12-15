@@ -145,6 +145,15 @@ struct QuotedAcquisitionResult {
     std::optional<QuotedAcquisition> order;
 };
 
+struct SystemOrder {
+    std::int64_t id{}, quantity{}, totalMinor{}, expiresAtMs{}, deliveryId{};
+    std::string item;
+};
+struct SystemOrderResult {
+    Status status{Status::Invalid};
+    std::optional<SystemOrder> order;
+};
+
 enum class DeliveryReview { Delivered, NotDelivered };
 
 struct Delivery {
@@ -203,6 +212,20 @@ class Commerce {
     Status recordCustody(std::string_view reference, std::string_view sellerUuid,
                          std::string_view item, std::string_view nbt, std::string_view displayName,
                          std::int64_t receivedAtMs);
+    // Before an engine mutation, persist the exact item. An interrupted take
+    // remains unavailable for listing until explicitly reviewed.
+    Status prepareNativeCustody(std::string_view reference, std::string_view seller,
+                                std::string_view item, std::string_view nbt,
+                                std::string_view displayName, int slot, int stackCount, std::int64_t at);
+    Status finishNativeCustody(std::string_view reference, std::string_view seller,
+                               bool confirmedTaken, std::int64_t at);
+    DeliveryResult returnUnlistedNativeCustody(std::string_view reference,
+                                               std::string_view seller, std::int64_t at);
+    std::vector<Delivery> listNativeParcels(std::string_view player, std::size_t limit = 20) const;
+    std::vector<std::string> uncertainNativeCustody(std::size_t limit = 20) const;
+    Status reviewNativeCustody(std::string_view reference, bool confirmedTaken,
+                               std::string_view reviewer, std::string_view requestId,
+                               std::int64_t at);
     ConsignmentResult listCustody(std::string_view sellerUuid, std::string_view reference,
                                   std::int64_t priceMinor, std::string_view requestId,
                                   std::int64_t nowMs);
@@ -226,7 +249,16 @@ class Commerce {
         std::string_view item, std::int64_t quantity, std::string_view idempotencyKey,
         std::int64_t nowMs);
     QuotedAcquisitionResult quotedAcquisition(std::int64_t id) const;
-    Status fulfillQuotedAcquisition(std::int64_t id);
+    Status fulfillQuotedAcquisition(std::int64_t id, bool requireNativeCustody = false);
+    Status attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
+                                    std::string_view reference, std::int64_t at);
+    std::int64_t acquisitionCustodyCount(std::int64_t order) const;
+    SystemOrderResult quoteSystemOrder(std::string_view buyer, std::string_view item,
+        std::int64_t quantity, std::int64_t total, std::int64_t nowMs);
+    SystemOrderResult systemOrder(std::string_view buyer, std::int64_t id) const;
+    // Callable only from the durable settlement transaction. Reverted together
+    // with its parcel on rejection/unknown payment; never callable by Host.
+    Status stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t settlementTime);
     DeliveryResult createDelivery(std::string_view playerUuid, std::string_view item,
                                   std::string_view nbt, std::string_view source,
                                   std::int64_t nowMs);

@@ -20,6 +20,7 @@ struct MarketItem {
     std::string_view stall;
     std::int64_t directRecycleCeiling;
 };
+inline constexpr std::int64_t systemMarketOrderLimitMinor = 1000000;
 inline constexpr std::array marketItems{
     MarketItem{"minecraft:bread", "面包", "食肆", 0},
     MarketItem{"minecraft:torch", "火把", "杂货铺", 0},
@@ -94,6 +95,7 @@ class SystemMarket {
         const auto i = index(id);
         if (i == marketItems.size() || prices_[i] <= 0 || quantity < 1 || quantity > 64)
             return {};
+        if (prices_[i] > systemMarketOrderLimitMinor / quantity) return {};
         return {&marketItems[i], quantity, prices_[i] * quantity};
     }
 

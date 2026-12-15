@@ -72,3 +72,17 @@ Commerce 未启用或停用时不得写 Core 资产。停服后使用已验收�
 | 交付 | 持久事件去重不生成伪物品；未确认发货改为人工核验，按交付次数记录回执 | BDS 背包适配、断网/满包/重启时的实机验证、云 DLL 两轮真实 BDS 启停 |
 
 迁移 008 与 009 不修改既有 SQL，升级前保留备份。正式资产 feature bits 仍为 0，不启用 Commerce，不标记 DEVELOPMENT COMPLETE，不改变后续六个模块的禁用状态。领域、合成运行时和正式 DLL 结果分别记录，不能替代真实 BDS 与客户端。
+
+## Native inventory working batch (isolated validation only)
+
+- `/ecore custody deposit` captures the selected survival/adventure stack from the authenticated connection. The bridge rejects stacks that cannot round-trip through the pinned BDS item serializer. It stores a non-listable intent before touching the hotbar and only issues a usable reference after the removal returns successfully.
+- List with `/ecore native invoke commerce list <custodyRef> <priceMinor>`; withdraw an unused deposit with `... commerce list withdraw <custodyRef>`. Sales, cancellation and expiry feed the existing persistent parcel queue. Use `... commerce parcels`, then `/ecore custody claim <deliveryId>` with a free backpack slot. Claims never drop items on the ground and never accept item data supplied by command arguments.
+- Uncertain intake requires Core Owner review via `... commerce delivery intake` or `... commerce delivery intake <reference> taken|not-taken`. Reconciliation does not touch the player's inventory and must be based on verified server evidence. Sale/return attempt review still uses its separate delivery queue.
+- Engine inventory and SQLite are not one durable transaction. Validation must include hard-stop boundaries and player save/reload before a production inventory feature may be considered; in-memory updates are not proof of a durable player save. The validation DLL alone offers this service, and the packaged production DLL has no inventory offer. No validation suites or real-server acceptance were run for this batch. The staged flow below is also isolated from production.
+
+## System market checkout and trusted acquisition intake (working source)
+
+- The operator's audited price snapshot is still required; no examples are silently active. An authenticated 60-second quote freezes item ID, quantity and price and creates a private order. The buyer repeats those exact values to confirm. Core's order-scoped debit consumes only the authenticated buyer's balance and replays the same receipt across native command retries; the private parcel is queued only after payment success. Host reconstructs an allowlisted vanilla stack with the pinned engine and refuses to overflow a full inventory.
+- Collection orders can attach privately owned native custody from the same requested item until the exact issued count is covered. An attached stack cannot be repurposed for consignment while the order is open or paid. Cancelling an unpaid order releases the reservation, so the owner can withdraw it. Owner approval remains required for acquisition payout. The old manual physical-receipt approval does not make incomplete attached stacks payable.
+- The authoritative banking surface describes personal balance, transfer, gifts, ranking and ledger. A separate wallet or coin/item deposit and exchange protocol is intentionally not invented.
+- Final acceptance still needs joint regression for all transitions, audited actual server recipes, and isolated real BDS/client verification before enabling the feature.

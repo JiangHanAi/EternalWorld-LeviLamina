@@ -1,6 +1,7 @@
 #include "Commerce.hpp"
 #include "Schema.hpp"
 #include "Sha256.hpp"
+#include "SystemMarket.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -250,7 +251,7 @@ struct Commerce::Impl {
             }
             constexpr std::array migrations{detail::schemaV1, detail::schemaV2, detail::schemaV3,
                                             detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7,
-                                            detail::schemaV8, detail::schemaV9};
+                                            detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11, detail::schemaV12};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -763,6 +764,141 @@ Status Commerce::recordCustody(std::string_view reference, std::string_view sell
     }
 }
 
+Status Commerce::prepareNativeCustody(std::string_view reference, std::string_view seller,
+                                      std::string_view item, std::string_view nbt,
+                                      std::string_view displayName, int slot, int stackCount, std::int64_t at) {
+    std::lock_guard lock(impl_->mutex);
+    if (!reference.starts_with("native:") || !textValid(reference, 64) ||
+        !textValid(seller, 64) || !textValid(item, 256) ||
+        !nbt.starts_with("bds-le1:") || !textValid(nbt, 1048576) ||
+        !textValid(displayName, 256) || slot < 0 || slot > 8 || stackCount < 1 || stackCount > 64 || at < 0)
+        return Status::Invalid;
+    try {
+        Transaction tx(impl_->db);
+        Statement add(impl_->db, "INSERT INTO native_custody_attempts(reference,sellerUuid,item,nbt,"
+                      "displayName,slot,startedAtMs,state,stackCount) VALUES(?,?,?,?,?,?,?,'taking',?) "
+                      "ON CONFLICT(reference) DO NOTHING");
+        add.text(1, reference); add.text(2, seller); add.text(3, item); add.text(4, nbt);
+        add.text(5, displayName); add.number(6, slot); add.number(7, at); add.number(8,stackCount);
+        add.done();
+        if (sqlite3_changes(impl_->db) != 1) return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError &e) { return sqlStatus(e); }
+}
+
+Status Commerce::finishNativeCustody(std::string_view reference, std::string_view seller,
+                                     bool confirmedTaken, std::int64_t at) {
+    std::lock_guard lock(impl_->mutex);
+    if (!reference.starts_with("native:") || !textValid(reference, 64) ||
+        !textValid(seller, 64) || at < 0) return Status::Invalid;
+    try {
+        Transaction tx(impl_->db);
+        Statement change(impl_->db, "UPDATE native_custody_attempts SET state=?,finishedAtMs=? "
+                          "WHERE reference=? AND sellerUuid=? AND state='taking' AND startedAtMs<=?");
+        change.text(1, confirmedTaken ? "held" : "not-taken"); change.number(2, at);
+        change.text(3, reference); change.text(4, seller); change.number(5, at);
+        change.done();
+        if (sqlite3_changes(impl_->db) != 1) return Status::Conflict;
+        if (confirmedTaken) {
+            Statement insert(impl_->db, "INSERT INTO consignment_custody(reference,sellerUuid,item,"
+                             "nbt,displayName,receivedAtMs) SELECT reference,sellerUuid,item,nbt,"
+                             "displayName,finishedAtMs FROM native_custody_attempts WHERE reference=?");
+            insert.text(1, reference);
+            insert.done();
+            if (sqlite3_changes(impl_->db) != 1) return Status::Conflict;
+        }
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError &e) { return sqlStatus(e); }
+}
+
+DeliveryResult Commerce::returnUnlistedNativeCustody(std::string_view reference,
+                                                     std::string_view seller, std::int64_t at) {
+    std::lock_guard lock(impl_->mutex);
+    if (!reference.starts_with("native:") || reference.size() != 39 ||
+        !textValid(reference,64) || !textValid(seller,64) || at < 0)
+        return {Status::Invalid, {}, "Invalid custody reference"};
+    try {
+        Transaction tx(impl_->db);
+        const auto source = "custody-return:" + std::string(reference);
+        const auto prior = deliveryBySource(source);
+        if (prior.delivery) {
+            return prior.delivery->playerUuid == seller ? prior :
+                DeliveryResult{Status::NotFound, {}, "No personal custody"};
+        }
+        Statement change(impl_->db, "UPDATE native_custody_attempts SET state='returned' "
+            "WHERE reference=? AND sellerUuid=? AND state='held' AND EXISTS(SELECT 1 "
+            "FROM consignment_custody c WHERE c.reference=? AND c.consignmentId IS NULL) AND NOT EXISTS("
+            "SELECT 1 FROM acquisition_custody ac JOIN acquisitions a ON a.id=ac.acquisitionId "
+            "WHERE ac.reference=native_custody_attempts.reference AND a.status IN ('open','fulfilled'))");
+        change.text(1,reference); change.text(2,seller); change.text(3,reference); change.done();
+        if (sqlite3_changes(impl_->db)!=1) return {Status::NotFound, {}, "No unlisted custody"};
+        Statement add(impl_->db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
+            "SELECT sellerUuid,item,nbt,?,?,? FROM native_custody_attempts WHERE reference=?");
+        add.text(1,source); add.number(2,at); add.number(3,at); add.text(4,reference); add.done();
+        if (sqlite3_changes(impl_->db)!=1) return {Status::Conflict, {}, "Return not queued"};
+        const auto queued=deliveryBySource(source);
+        if (!queued.delivery) return queued;
+        tx.commit();
+        return queued;
+    } catch (const SqlError &e) { return {sqlStatus(e), {}, "Return unavailable"}; }
+}
+
+std::vector<Delivery> Commerce::listNativeParcels(std::string_view player, std::size_t limit) const {
+    std::lock_guard lock(impl_->mutex);
+    if (!textValid(player,64) || !limit || limit>50) return {};
+    Statement q(impl_->db,
+        "SELECT id,item,status,createdAtMs FROM delivery_requests "
+        "WHERE playerUuid=? AND status IN ('pending','delivering','reconciling') "
+        "AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') "
+        "AND nbt GLOB 'bds-le1:*') OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*')) ORDER BY id LIMIT ?");
+    q.text(1,player); q.number(2,static_cast<std::int64_t>(limit));
+    std::vector<Delivery> rows;
+    while (q.row()) {
+        Delivery row;
+        row.id=q.integer(0); row.item=q.string(1); row.status=q.string(2); row.createdAtMs=q.integer(3);
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+std::vector<std::string> Commerce::uncertainNativeCustody(std::size_t limit) const {
+    std::lock_guard lock(impl_->mutex);
+    std::vector<std::string> rows;
+    if (!limit || limit>50) return rows;
+    Statement q(impl_->db, "SELECT reference,item,slot FROM native_custody_attempts "
+        "WHERE state='taking' ORDER BY startedAtMs,reference LIMIT ?");
+    q.number(1,static_cast<std::int64_t>(limit));
+    while (q.row()) rows.push_back(q.string(0)+" "+q.string(1)+" slot:"+std::to_string(q.integer(2)));
+    return rows;
+}
+
+Status Commerce::reviewNativeCustody(std::string_view reference, bool confirmedTaken,
+                                    std::string_view reviewer, std::string_view requestId,
+                                    std::int64_t at) {
+    std::lock_guard lock(impl_->mutex);
+    if (!reference.starts_with("native:") || reference.size()!=39 || !textValid(reference,64) ||
+        !textValid(reviewer,64) || !textValid(requestId,64) || at<0) return Status::Invalid;
+    try {
+        Transaction tx(impl_->db);
+        const auto decision=confirmedTaken ? "taken" : "not-taken";
+        Statement prior(impl_->db,"SELECT reference,decision FROM native_custody_reviews WHERE reviewer=? AND requestId=?");
+        prior.text(1,reviewer); prior.text(2,requestId);
+        if (prior.row()) return prior.string(0)==reference && prior.string(1)==decision ? Status::Ok : Status::Conflict;
+        Statement owner(impl_->db,"SELECT sellerUuid FROM native_custody_attempts WHERE reference=? AND state='taking'");
+        owner.text(1,reference);
+        if (!owner.row()) return Status::NotFound;
+        const auto seller=owner.string(0);
+        const auto applied=finishNativeCustody(reference,seller,confirmedTaken,at);
+        if (applied!=Status::Ok) return applied;
+        Statement audit(impl_->db,"INSERT INTO native_custody_reviews(reference,reviewer,requestId,decision,reviewedAtMs) VALUES(?,?,?,?,?)");
+        audit.text(1,reference); audit.text(2,reviewer); audit.text(3,requestId); audit.text(4,decision); audit.number(5,at); audit.done();
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError &e) { return sqlStatus(e); }
+}
+
 ConsignmentResult Commerce::listCustody(std::string_view sellerUuid, std::string_view reference,
                                        std::int64_t priceMinor, std::string_view requestId,
                                        std::int64_t nowMs) {
@@ -774,7 +910,10 @@ ConsignmentResult Commerce::listCustody(std::string_view sellerUuid, std::string
         Transaction tx(impl_->db);
         Statement q(impl_->db, "SELECT item,nbt,displayName,coalesce(consignmentId,0),"
                                "coalesce(listingRequest,''),receivedAtMs FROM consignment_custody "
-                               "WHERE reference=? AND sellerUuid=?");
+                               "WHERE reference=? AND sellerUuid=? AND NOT EXISTS (SELECT 1 FROM native_custody_attempts n "
+                               "WHERE n.reference=consignment_custody.reference AND n.state='returned') AND NOT EXISTS ("
+                               "SELECT 1 FROM acquisition_custody ac JOIN acquisitions a ON a.id=ac.acquisitionId "
+                               "WHERE ac.reference=consignment_custody.reference AND a.status IN ('open','fulfilled'))");
         q.text(1, reference);
         q.text(2, sellerUuid);
         if (!q.row())
@@ -1232,17 +1371,135 @@ QuotedAcquisitionResult Commerce::requestQuotedAcquisition(std::string_view requ
     } catch (const SqlError &e) {return {sqlStatus(e),std::nullopt};}
 }
 
-Status Commerce::fulfillQuotedAcquisition(std::int64_t id) {
+std::int64_t Commerce::acquisitionCustodyCount(std::int64_t order) const {
+    std::lock_guard lock(impl_->mutex);
+    if (order<=0) return -1;
+    try {
+        Statement q(impl_->db,"SELECT coalesce(sum(n.stackCount),0) FROM acquisition_custody c "
+            "JOIN native_custody_attempts n ON n.reference=c.reference WHERE c.acquisitionId=? AND n.state='held'");
+        q.number(1,order);
+        return q.row() ? q.integer(0) : -1;
+    } catch (...) { return -1; }
+}
+
+Status Commerce::attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
+                                          std::string_view reference, std::int64_t at) {
+    std::lock_guard lock(impl_->mutex);
+    if (order<=0 || at<0 || !textValid(buyer,64) || !textValid(reference,64) ||
+        !reference.starts_with("native:")) return Status::Invalid;
+    try {
+        Transaction tx(impl_->db);
+        const auto row=quotedAcquisition(order);
+        if (!row.order || row.order->requesterUuid!=buyer) return Status::NotFound;
+        if (row.order->status!="open" || settlementPending(impl_->db,"acquisition:"+std::to_string(order)))
+            return Status::Conflict;
+        Statement previous(impl_->db,"SELECT c.acquisitionId,a.status FROM acquisition_custody c "
+                                      "JOIN acquisitions a ON a.id=c.acquisitionId WHERE c.reference=?");
+        previous.text(1,reference);
+        if (previous.row()) {
+            if (previous.integer(0)==order) return Status::Ok;
+            if (previous.string(1)!="cancelled") return Status::Conflict;
+        }
+        Statement item(impl_->db,"SELECT n.stackCount FROM native_custody_attempts n "
+            "JOIN consignment_custody k ON k.reference=n.reference AND k.sellerUuid=n.sellerUuid "
+            "AND k.nbt=n.nbt AND k.item=n.item WHERE n.reference=? AND n.sellerUuid=? "
+            "AND n.item=? AND n.state='held' AND k.consignmentId IS NULL");
+        item.text(1,reference); item.text(2,buyer); item.text(3,row.order->item);
+        if (!item.row() || item.integer(0)<1) return Status::NotFound;
+        const auto held=acquisitionCustodyCount(order);
+        if (held<0 || held>row.order->quantity-item.integer(0)) return Status::Conflict;
+        Statement add(impl_->db,"INSERT INTO acquisition_custody(reference,acquisitionId,attachedAtMs) VALUES(?,?,?) "
+            "ON CONFLICT(reference) DO UPDATE SET acquisitionId=excluded.acquisitionId,attachedAtMs=excluded.attachedAtMs");
+        add.text(1,reference); add.number(2,order); add.number(3,at); add.done();
+        if (sqlite3_changes(impl_->db)!=1) return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch (const SqlError& e) {return sqlStatus(e);}
+}
+
+Status Commerce::fulfillQuotedAcquisition(std::int64_t id, bool requireNativeCustody) {
     std::lock_guard lock(impl_->mutex);
     try {
         // Must be inside settle(), so the business transition rolls back on uncertain/rejected Core payment.
         if (id<=0 || sqlite3_get_autocommit(impl_->db) ||
             !settlementPending(impl_->db,"acquisition:"+std::to_string(id))) return Status::Conflict;
+        const auto order=quotedAcquisition(id);
+        const auto held=acquisitionCustodyCount(id);
+        if (!order.order || held<0 || ((requireNativeCustody || held>0) && held!=order.order->quantity))
+            return Status::Conflict;
         Statement update(impl_->db,"UPDATE acquisitions SET status='fulfilled' WHERE id=? AND status='open' "
             "AND EXISTS(SELECT 1 FROM acquisition_details WHERE acquisitionId=acquisitions.id)");
         update.number(1,id);update.done();
         return sqlite3_changes(impl_->db)==1?Status::Ok:Status::Conflict;
     } catch (const SqlError &e) {return sqlStatus(e);}
+}
+
+SystemOrderResult Commerce::quoteSystemOrder(std::string_view buyer, std::string_view item,
+                                             std::int64_t quantity, std::int64_t total, std::int64_t at) {
+    std::lock_guard lock(impl_->mutex);
+    constexpr int64_t expires=60'000;
+    if (!textValid(buyer,64) || quantity<1 || quantity>64 || total<=0 || total>systemMarketOrderLimitMinor || total%quantity ||
+        at<0 || at>std::numeric_limits<std::int64_t>::max()-expires ||
+        std::none_of(marketItems.begin(),marketItems.end(),[&](const auto& row){return row.id==item;}))
+        return {Status::Invalid,{}};
+    try {
+        Transaction tx(impl_->db);
+        Statement q(impl_->db,"SELECT id,item,quantity,totalMinor,expiresAtMs FROM system_market_orders "
+            "WHERE buyer=? AND deliveryId IS NULL AND expiresAtMs>? ORDER BY id LIMIT 5");
+        q.text(1,buyer); q.number(2,at);
+        int count=0;
+        while (q.row()) {
+            if (q.string(1)==item && q.integer(2)==quantity && q.integer(3)==total)
+                return {Status::Ok,SystemOrder{q.integer(0),quantity,total,q.integer(4),0,std::string(item)}};
+            ++count;
+        }
+        if (count>=5) return {Status::Busy,{}};
+        // Prune bounded expired quotes which have never reached the money authority.
+        // Do not recycle any ID: even a late retry must never refer to a different order.
+        Statement prune(impl_->db,"DELETE FROM system_market_orders WHERE id IN (SELECT q.id "
+            "FROM system_market_orders q WHERE q.deliveryId IS NULL AND q.expiresAtMs<=? "
+            "AND NOT EXISTS(SELECT 1 FROM settlements s WHERE s.actor=q.buyer AND s.resource='market:'||q.id) "
+            "ORDER BY q.id LIMIT 100)");
+        prune.number(1,at); prune.done();
+        Statement add(impl_->db,"INSERT INTO system_market_orders(buyer,item,quantity,totalMinor,createdAtMs,expiresAtMs) VALUES(?,?,?,?,?,?)");
+        add.text(1,buyer); add.text(2,item); add.number(3,quantity); add.number(4,total);
+        add.number(5,at); add.number(6,at+expires); add.done();
+        const auto id=sqlite3_last_insert_rowid(impl_->db);
+        tx.commit();
+        return {Status::Ok,SystemOrder{id,quantity,total,at+expires,0,std::string(item)}};
+    } catch (const SqlError& e) { return {sqlStatus(e),{}}; }
+}
+
+SystemOrderResult Commerce::systemOrder(std::string_view buyer, std::int64_t id) const {
+    std::lock_guard lock(impl_->mutex);
+    if (!textValid(buyer,64) || id<=0) return {Status::Invalid,{}};
+    try {
+        Statement q(impl_->db,"SELECT id,quantity,totalMinor,expiresAtMs,coalesce(deliveryId,0),item "
+            "FROM system_market_orders WHERE buyer=? AND id=?");
+        q.text(1,buyer); q.number(2,id);
+        if (!q.row()) return {Status::NotFound,{}};
+        return {Status::Ok,SystemOrder{q.integer(0),q.integer(1),q.integer(2),q.integer(3),q.integer(4),q.string(5)}};
+    } catch (const SqlError& e) { return {sqlStatus(e),{}}; }
+}
+
+Status Commerce::stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t at) {
+    std::lock_guard lock(impl_->mutex);
+    if (sqlite3_get_autocommit(impl_->db)) return Status::Invalid;
+    try {
+        const auto row=systemOrder(buyer,id);
+        if (!row.order) return row.status;
+        if (row.order->deliveryId) return Status::Conflict;
+        if (at<0 || at>=row.order->expiresAtMs) return Status::Expired;
+        Statement add(impl_->db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
+            "SELECT buyer,item,'market-v1:'||quantity,'market:'||id,?,? FROM system_market_orders "
+            "WHERE id=? AND buyer=? AND deliveryId IS NULL");
+        add.number(1,at); add.number(2,at); add.number(3,id); add.text(4,buyer); add.done();
+        if (sqlite3_changes(impl_->db)!=1) return Status::Conflict;
+        const auto parcel=sqlite3_last_insert_rowid(impl_->db);
+        Statement update(impl_->db,"UPDATE system_market_orders SET deliveryId=? WHERE id=? AND buyer=? AND deliveryId IS NULL");
+        update.number(1,parcel); update.number(2,id); update.text(3,buyer); update.done();
+        return sqlite3_changes(impl_->db)==1 ? Status::Ok : Status::Conflict;
+    } catch (const SqlError& e) { return sqlStatus(e); }
 }
 
 DeliveryResult Commerce::createDelivery(std::string_view playerUuid, std::string_view item,
@@ -1252,6 +1509,7 @@ DeliveryResult Commerce::createDelivery(std::string_view playerUuid, std::string
     try {
         if (!textValid(playerUuid, 64) || !textValid(item, 256) || !textValid(nbt, 1048576) ||
             !textValid(source, 64) || source == "consignment" || source.starts_with("consignment:") ||
+            source.starts_with("custody-return:") || source.starts_with("market:") ||
             source == "outbox" || source.starts_with("outbox:") || nowMs < 0)
             return {Status::Invalid, std::nullopt, "Invalid or reserved delivery source"};
         Transaction tx(impl_->db);

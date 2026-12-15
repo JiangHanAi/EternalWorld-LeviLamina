@@ -1,24 +1,166 @@
-#include "EternalSDK/Module/module_abi.h"
+#include "EternalSDK/Core/Phase2Client.hpp"
+#include "domain/World.hpp"
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <iterator>
+#include <memory>
 
 namespace {
-const EmModuleDescriptor descriptor{
-    .struct_size = sizeof(EmModuleDescriptor),
-    .struct_version = EM_STRUCT_VERSION,
-    .id = {"world", 5, 0},
-    .display_name = {"EternalWorld", 12, 0},
-    .version = {0, 1, 0, 0},
-    .abi_major = EM_ABI_MAJOR,
-    .abi_minor = EM_ABI_MINOR,
-    .required_host_capabilities = 0,
-    .provided_capabilities = 0,
-    .dependencies = nullptr,
-    .dependency_count = 0,
-    .flags = EM_MODULE_PLANNED,
+using namespace eternal::sdk;
+using namespace eternal::world;
+
+constexpr std::uint64_t caps=EC_MODULE_CAP_PLAYER_READ;
+const EmDependency required[]{
+    {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0}
 };
+const EmModuleDescriptor descriptor{
+    sizeof(EmModuleDescriptor),EM_STRUCT_VERSION,view("world"),view("EternalWorld"),{0,1,0,0},
+    EM_ABI_MAJOR,EM_ABI_MINOR,EM_HOST_SERVICES,0,0,required,1,0,{0,0}
+};
+EmHostContext host{};
+Phase2Client core;
+std::unique_ptr<World> world;
+bool loaded{};
+thread_local unsigned char threadCookie;
+std::atomic<unsigned char*> activeThread{nullptr};
+Time wall() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
-extern "C" EM_EXPORT const EmModuleDescriptor* EM_CALL EternalModule_GetDescriptor() noexcept { return &descriptor; }
-// PLANNED / NOT IMPLEMENTED. No fake business service, UI or database.
-extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Load(const EmHostContext*) noexcept { return EM_UNSUPPORTED; }
-extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept { return EM_UNSUPPORTED; }
-extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept { return EM_OK; }
-extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Unload() noexcept { return EM_OK; }
+Time steady() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+EcStatus gate() noexcept {
+    auto* thread=activeThread.load(std::memory_order_acquire);
+    if (!thread) return EC_NOT_READY;
+    return thread==&threadCookie ? EC_OK : EC_WRONG_THREAD;
+}
+template<class Input, class Callback>
+EcStatus native(const Input* input,Callback callback) noexcept {
+    if (const auto status=gate();status!=EC_OK) return status;
+    if (!input || input->struct_size!=sizeof(*input) || input->struct_version!=EW_NATIVE_STRUCT_VERSION)
+        return EC_ABI_MISMATCH;
+    try { return callback(*input); } catch (...) { return EC_STORAGE_FAILURE; }
+}
+EcStatus EC_CALL observe(const EwObservation* value) noexcept {
+    return native(value,[](const EwObservation& e) { return world->observe(e); });
+}
+EcStatus EC_CALL checkPolicy(const EwPolicyQuery* value) noexcept {
+    return native(value,[](const EwPolicyQuery& q) { return world->policy(q); });
+}
+EcStatus EC_CALL travel(const EwTravelAction* value) noexcept {
+    return native(value,[](const EwTravelAction& a) { return world->travel(a,steady()); });
+}
+const EwNativeApi service{
+    sizeof(EwNativeApi),EW_NATIVE_STRUCT_VERSION,EW_NATIVE_MAJOR,EW_NATIVE_MINOR,observe,checkPolicy,travel
+};
+
+enum class Route { Land, Homes, Deaths, Duel };
+template<Route action>
+EcStatus EC_CALL invoke(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
+    try {
+        if (const auto status=gate();status!=EC_OK) return status;
+        if (!input || !reply || !reply->data || reply->capacity<2048 ||
+            input->struct_size!=sizeof(*input) || input->struct_version!=EC_PHASE2_STRUCT_VERSION ||
+            input->reserved0 || input->reserved1 || input->arguments.reserved ||
+            input->arguments.length>256 || (input->arguments.length && !input->arguments.data))
+            return EC_INVALID_ARGUMENT;
+        EcPhase2InvocationAuthorization authorization{};
+        authorization.invocation=input->invocation;
+        authorization.target=input->subject;
+        authorization.operation=EC_P2_OP_IDENTITY_READ;
+        EcPhase2InvocationGrant proof{};
+        if (const auto status=core.authorize(authorization,proof);status!=EC_OK) return status;
+        if (proof.subject.high!=input->subject.high || proof.subject.low!=input->subject.low ||
+            proof.caller_generation!=input->module_generation) return EC_DENIED;
+        const std::string_view args(input->arguments.data ? input->arguments.data : "",input->arguments.length);
+        Result result{};
+        if constexpr(action==Route::Land) result=world->land(proof.subject,input->request_id,args,wall());
+        if constexpr(action==Route::Homes) result=world->homes(proof.subject,args);
+        if constexpr(action==Route::Duel) result=world->duel(proof.subject,args);
+        if constexpr(action==Route::Deaths) {
+            if (!args.empty()) return EC_INVALID_ARGUMENT;
+            result=world->deaths(proof.subject);
+        }
+        reply->required=static_cast<uint32_t>(result.text.size()+1);
+        if (reply->required>reply->capacity) return EC_BUFFER_TOO_SMALL;
+        std::memcpy(reply->data,result.text.c_str(),reply->required);
+        return result.code;
+    } catch (...) { return EC_STORAGE_FAILURE; }
+}
+struct Binding { std::string_view id; EcPhase2CommandCallback run; };
+constexpr Binding routes[]{
+    {"land",invoke<Route::Land>},{"homes",invoke<Route::Homes>},
+    {"deaths",invoke<Route::Deaths>},{"duel",invoke<Route::Duel>}
+};
+EcUtf8View routeId(std::string_view id) { return {id.data(),static_cast<uint32_t>(id.size()),0}; }
+void release(std::size_t count) noexcept {
+    activeThread.store(nullptr,std::memory_order_release);
+    while (count) {
+        EcPhase2RouteRemovalRequest request{};
+        request.route_id=routeId(routes[--count].id);
+        // Host can revoke the binding first during shutdown.
+        (void)core.unregisterRoute(request);
+    }
+    world.reset();
+    core.reset();
+}
+} // namespace
+
+extern "C" EM_EXPORT const EmModuleDescriptor* EM_CALL EternalModule_GetDescriptor() noexcept {
+    return &descriptor;
+}
+extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Load(const EmHostContext* context) noexcept {
+    if (loaded) return EM_CONFLICT;
+    if (!context || !accepts(*context) || !context->instance || !context->query_service ||
+        !context->publish_service || !context->data_directory.data || !context->data_directory.length)
+        return EM_ABI_MISMATCH;
+    if (!(context->capabilities&EM_HOST_SERVICES)) return EM_UNSUPPORTED;
+    host=*context; loaded=true;
+    return EM_OK;
+}
+extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
+    if (!loaded) return EM_NOT_READY;
+    if (world) return EM_CONFLICT;
+    std::size_t count{};
+    try {
+        if (const auto status=Phase2Client::discover(host,caps,core);status!=EM_OK) return status;
+        const auto directory=std::filesystem::u8path(text(host.data_directory));
+        std::filesystem::create_directories(directory);
+        const auto path=(directory/"world.sqlite3").u8string();
+        world=std::make_unique<World>(std::string(reinterpret_cast<const char*>(path.data()),path.size()),wall());
+        for (const auto& binding:routes) {
+            EcPhase2CommandRouteRequest request{};
+            request.route_id=routeId(binding.id);
+            request.operation_mask=UINT64_C(1)<<(EC_P2_OP_IDENTITY_READ-1);
+            request.callback=binding.run;
+            if (const auto status=core.registerRoute(request);status!=EC_OK) {
+                release(count);
+                return status==EC_DENIED ? EM_UNSUPPORTED : EM_INTERNAL_ERROR;
+            }
+            ++count;
+        }
+        const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EW_NATIVE_SERVICE),
+            EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,&service,sizeof(service),0};
+        if (const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+            release(count); return status;
+        }
+        activeThread.store(&threadCookie,std::memory_order_release);
+        return EM_OK;
+    } catch (...) {
+        release(count);
+        return EM_INTERNAL_ERROR;
+    }
+}
+extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
+    release(world ? std::size(routes) : 0);
+    return EM_OK;
+}
+extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Unload() noexcept {
+    if (world) return EM_CONFLICT;
+    loaded=false; host={};
+    return EM_OK;
+}

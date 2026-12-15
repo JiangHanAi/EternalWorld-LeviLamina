@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::core::detail {
-inline constexpr int schemaVersion = 2;
+inline constexpr int schemaVersion = 3;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -46,5 +46,46 @@ CREATE TABLE outbox_consumers(consumerId TEXT PRIMARY KEY,createdAt INTEGER NOT 
 CREATE TABLE outbox_delivery(consumerId TEXT NOT NULL REFERENCES outbox_consumers(consumerId),eventId INTEGER NOT NULL REFERENCES outbox(id),status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','retry','offline','acknowledged')),retryCount INTEGER NOT NULL DEFAULT 0 CHECK(retryCount>=0),nextAttemptAt INTEGER NOT NULL DEFAULT 0,lastError TEXT NOT NULL DEFAULT '',acknowledgedAt INTEGER,PRIMARY KEY(consumerId,eventId)) STRICT;
 CREATE INDEX outbox_delivery_pending ON outbox_delivery(consumerId,status,nextAttemptAt,eventId);
 PRAGMA user_version=2;
+)SQL";
+inline constexpr std::string_view schemaV3 = R"SQL(
+-- System expiry/refund acts on an existing escrow, not as an Owner or player.
+CREATE TABLE transactions_v3(
+    transactionId TEXT PRIMARY KEY,
+    executorScope TEXT NOT NULL CHECK(executorScope='core.domain.v1' OR (executorScope LIKE 'core.module.%' AND length(executorScope)=76)),
+    idempotencyKey TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('committed','rejected')),
+    createdAt INTEGER NOT NULL,updatedAt INTEGER NOT NULL,
+    payload TEXT NOT NULL,requestHash TEXT NOT NULL,operation TEXT NOT NULL,
+    actorUuid TEXT REFERENCES players(uuid),
+    retryCount INTEGER NOT NULL DEFAULT 0 CHECK(retryCount>=0),
+    resultCode INTEGER NOT NULL DEFAULT 0,moduleId TEXT NOT NULL DEFAULT 'core',
+    requestId TEXT NOT NULL DEFAULT '',permissionRevision INTEGER NOT NULL DEFAULT 0 CHECK(permissionRevision>=0),
+    CHECK((actorUuid IS NULL)=(operation='gift_refund')),
+    UNIQUE(executorScope,actorUuid,idempotencyKey)
+) STRICT;
+INSERT INTO transactions_v3 SELECT * FROM transactions;
+DROP TABLE transactions;
+ALTER TABLE transactions_v3 RENAME TO transactions;
+CREATE UNIQUE INDEX system_gift_refund_once ON transactions(executorScope,idempotencyKey) WHERE actorUuid IS NULL;
+
+CREATE TABLE coin_gift_escrow(
+    giftId TEXT PRIMARY KEY REFERENCES transactions(transactionId),
+    sender TEXT NOT NULL REFERENCES players(uuid),
+    shareMinor INTEGER NOT NULL CHECK(shareMinor>=1000),
+    slots INTEGER NOT NULL CHECK(slots BETWEEN 3 AND 20),
+    remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND slots),
+    expiresAt INTEGER NOT NULL,
+    closedBy TEXT UNIQUE REFERENCES transactions(transactionId),
+    CHECK(shareMinor*slots<=300000),
+    CHECK(closedBy IS NULL OR remaining=0)
+) STRICT;
+CREATE INDEX gift_due ON coin_gift_escrow(expiresAt,giftId) WHERE remaining>0 AND closedBy IS NULL;
+CREATE TABLE coin_gift_claims(
+    giftId TEXT NOT NULL REFERENCES coin_gift_escrow(giftId),
+    recipient TEXT NOT NULL REFERENCES players(uuid),
+    transactionId TEXT NOT NULL UNIQUE REFERENCES transactions(transactionId),
+    PRIMARY KEY(giftId,recipient)
+) STRICT;
+PRAGMA user_version=3;
 )SQL";
 } // namespace eternal::core::detail

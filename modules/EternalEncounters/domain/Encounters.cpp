@@ -1,0 +1,283 @@
+#include "Encounters.hpp"
+#include "Schema.hpp"
+#include <limits>
+#include <map>
+#include <mutex>
+#include <sqlite3.h>
+#include <stdexcept>
+#include <utility>
+
+namespace eternal::encounters {
+namespace {
+using I=std::int64_t;
+constexpr I safeDamage=std::numeric_limits<I>::max()/1000;
+constexpr I maxAt=253402300799999LL;
+constexpr auto maxParticipants=64;
+constexpr auto maxHitsPerBatch=256;
+constexpr I maxOpenRounds=128;
+constexpr I appId=1163349061;
+bool id(std::string_view key) {
+    if (key.size()!=32 || key=="00000000000000000000000000000000") return false;
+    for (const auto c:key) if (!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return false;
+    return true;
+}
+bool resourceKey(std::string_view value,bool namespaced=false) {
+    if (value.empty() || value.size()>64) return false;
+    const auto colon=value.find(':');
+    if (namespaced && (colon==value.npos || !colon || colon+1==value.size())) return false;
+    for (std::size_t i=0;i<value.size();++i) {
+        const auto c=value[i];
+        if ((c>='0'&&c<='9')||(c>='a'&&c<='z')||c=='_'||c=='-') continue;
+        if (namespaced && (c=='.'||(c==':' && i==colon))) continue;
+        return false;
+    }
+    return true;
+}
+bool timeValid(I time) {return time>0 && time<=maxAt;}
+bool policyValid(const Template& t) {
+    const bool final=t.mode==Mode::FinalHit, share=t.mode==Mode::DamageShare;
+    const auto& r=t.reward;
+    return resourceKey(t.key)&&t.revision>0&&resourceKey(t.entityType,true)&&t.entityType!="minecraft:player"&&
+           t.minDamage>0&&t.minDamage<=safeDamage&&((final&&!t.minShare)||(share&&t.minShare>0&&t.minShare<=1000))&&
+           t.cooldownMs>=0&&t.cooldownMs<=maxAt&&t.claimWindowMs>0&&t.claimWindowMs<=maxAt&&t.maxClaims>0&&
+           r.coinMinor>=0&&r.reputation>=0&&((r.itemKey.empty()&&!r.itemCount)||
+           (resourceKey(r.itemKey,true)&&r.itemCount>0&&r.itemCount<=INT32_MAX))&&
+           (r.coinMinor||r.reputation||r.itemCount);
+}
+void check(sqlite3* db,int rc) {
+    if (rc!=SQLITE_OK&&rc!=SQLITE_DONE&&rc!=SQLITE_ROW) throw std::runtime_error(sqlite3_errmsg(db));
+}
+void exec(sqlite3* db,const char* sql){check(db,sqlite3_exec(db,sql,nullptr,nullptr,nullptr));}
+class Query final {
+    sqlite3* db;
+    sqlite3_stmt* s{};
+public:
+    Query(sqlite3* d,const char* sql):db(d){check(db,sqlite3_prepare_v2(d,sql,-1,&s,nullptr));}
+    ~Query(){sqlite3_finalize(s);}
+    void bind(int n,I v){check(db,sqlite3_bind_int64(s,n,v));}
+    void bind(int n,std::string_view v){
+        check(db,sqlite3_bind_text(s,n,v.empty()?"":v.data(),static_cast<int>(v.size()),SQLITE_TRANSIENT));
+    }
+    bool row(){const auto code=sqlite3_step(s);check(db,code);return code==SQLITE_ROW;}
+    void done(){if(row())throw std::runtime_error("Unexpected SQLite row");}
+    I integer(int n)const{return sqlite3_column_int64(s,n);}
+    std::string text(int n)const{
+        const auto* ptr=sqlite3_column_text(s,n);
+        return ptr?std::string(reinterpret_cast<const char*>(ptr),sqlite3_column_bytes(s,n)):std::string{};
+    }
+};
+struct Tx {
+    sqlite3* db;
+    bool active{true};
+    explicit Tx(sqlite3* d):db(d){exec(db,"BEGIN IMMEDIATE");}
+    ~Tx(){if(active)sqlite3_exec(db,"ROLLBACK",nullptr,nullptr,nullptr);}
+    void commit(){exec(db,"COMMIT");active=false;}
+};
+Template readTemplate(Query& q) {
+    return {q.text(0),q.integer(1),q.text(2),static_cast<Mode>(q.integer(3)),q.integer(4),q.integer(5),
+            q.integer(6),q.integer(7),q.integer(8),{q.integer(9),q.integer(10),q.text(11),q.integer(12)}};
+}
+Template loadTemplate(sqlite3* db,std::string_view key,I rev) {
+    Query q(db,"SELECT templateKey,revision,entityType,mode,minDamage,minShare,cooldown,claimWindow,maxClaims,"
+               "coinMinor,reputation,itemKey,itemCount FROM bossTemplates WHERE templateKey=? AND revision=?");
+    q.bind(1,key);q.bind(2,rev);
+    if (!q.row()) throw std::runtime_error("Pinned template missing");
+    auto result=readTemplate(q);
+    if (!policyValid(result)) throw std::runtime_error("Invalid stored template");
+    return result;
+}
+struct Round {
+    std::string spawn,key,terminal,fatalHit;
+    I rev{},start{},end{},total{},state{};
+};
+bool find(sqlite3* db,std::string_view id,Round& out) {
+    Query q(db,"SELECT spawnKey,templateKey,revision,startedAt,state,terminalKey,fatalHit,endedAt,totalDamage "
+               "FROM rounds WHERE roundKey=?");
+    q.bind(1,id);
+    if (!q.row()) return false;
+    out={q.text(0),q.text(1),q.text(5),q.text(6),q.integer(2),q.integer(3),q.integer(7),
+         q.integer(8),q.integer(4)};
+    return true;
+}
+bool reserveAllowed(sqlite3* db,const Template& policy,std::string_view player,I at) {
+    Query recent(db,"SELECT count(*),coalesce(max(queuedAt),0) FROM rewardRequests WHERE player=? AND templateKey=? AND queuedAt>?");
+    recent.bind(1,player);recent.bind(2,policy.key);
+    const auto cutoff=at-((policy.cooldownMs>policy.claimWindowMs)?policy.cooldownMs:policy.claimWindowMs);
+    recent.bind(3,cutoff);
+    if (!recent.row()) throw std::runtime_error("Incomplete reward history");
+    if (recent.integer(0) && (recent.integer(1)>at-policy.cooldownMs || recent.integer(1)>at)) return false;
+    Query window(db,"SELECT count(*) FROM rewardRequests WHERE player=? AND templateKey=? AND queuedAt>?");
+    window.bind(1,player);window.bind(2,policy.key);window.bind(3,at-policy.claimWindowMs);
+    if (!window.row()) throw std::runtime_error("Incomplete reward window");
+    return window.integer(0)<policy.maxClaims;
+}
+} // namespace
+
+struct Encounters::Impl {
+    sqlite3* db{};
+    mutable std::mutex mutex;
+    std::map<std::pair<std::string,I>,Template> active;
+    Impl(const std::string& filename,std::span<const Template> templates) {
+        if (templates.size()>128) throw std::invalid_argument("Too many boss templates");
+        for (const auto& t:templates)
+            if (!policyValid(t)||!active.emplace(std::pair{t.key,t.revision},t).second)
+                throw std::invalid_argument("Invalid or duplicate boss template policy");
+        try {
+            const auto code=sqlite3_open_v2(filename.c_str(),&db,SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE |
+                                                                        SQLITE_OPEN_FULLMUTEX,nullptr);
+            check(db,code);
+            check(db,sqlite3_busy_timeout(db,250));
+            exec(db,"PRAGMA foreign_keys=ON");
+            Tx tx(db);
+            const auto scalar=[&](const char* sql){
+                Query q(db,sql);if(!q.row())throw std::runtime_error("Encounters DB header missing");
+                return q.integer(0);
+            };
+            const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
+            if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
+                exec(db,detail::initialSchema.data());
+            else if (version!=1 || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            for (const auto& [key,t]:active) {
+                Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
+                q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
+                q.bind(5,t.minDamage);q.bind(6,t.minShare);q.bind(7,t.cooldownMs);q.bind(8,t.claimWindowMs);
+                q.bind(9,t.maxClaims);q.bind(10,t.reward.coinMinor);q.bind(11,t.reward.reputation);
+                q.bind(12,t.reward.itemKey);q.bind(13,t.reward.itemCount);q.done();
+                if (loadTemplate(db,key.first,key.second)!=t)
+                    throw std::runtime_error("Changed boss template requires a new revision");
+            }
+            tx.commit();
+        } catch (...) {if(db)sqlite3_close(db);throw;}
+    }
+    ~Impl(){sqlite3_close(db);}
+};
+Encounters::Encounters(const std::string& filename,std::span<const Template> templates)
+    :impl_(std::make_unique<Impl>(filename,templates)){}
+Encounters::~Encounters()=default;
+
+Result Encounters::spawn(const Spawn& s) {
+    if (!id(s.roundKey)||!id(s.spawnKey)||!resourceKey(s.templateKey)||!resourceKey(s.entityType,true)||
+        s.templateRevision<=0||!timeValid(s.observedAt)) return Result::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);Round stored;
+        if (find(db,s.roundKey,stored)) {
+            if (stored.spawn!=s.spawnKey||stored.key!=s.templateKey||stored.rev!=s.templateRevision||
+                stored.start!=s.observedAt||loadTemplate(db,stored.key,stored.rev).entityType!=s.entityType)
+                return Result::Conflict;
+            return Result::Ok;
+        }
+        const auto t=impl_->active.find({std::string(s.templateKey),s.templateRevision});
+        if (t==impl_->active.end()||t->second.entityType!=s.entityType) return Result::Denied;
+        Query existing(db,"SELECT 1 FROM rounds WHERE spawnKey=?");
+        existing.bind(1,s.spawnKey);if(existing.row())return Result::Conflict;
+        Query capacity(db,"SELECT count(*) FROM rounds WHERE state=0");
+        if (!capacity.row()) return Result::StorageError;
+        if (capacity.integer(0)>=maxOpenRounds) return Result::Limit;
+        Query q(db,"INSERT INTO rounds(roundKey,spawnKey,templateKey,revision,startedAt,state) VALUES(?,?,?,?,?,0)");
+        q.bind(1,s.roundKey);q.bind(2,s.spawnKey);q.bind(3,s.templateKey);q.bind(4,s.templateRevision);
+        q.bind(5,s.observedAt);q.done();tx.commit();return Result::Ok;
+    } catch (const std::runtime_error&) {return Result::StorageError;}
+}
+Result Encounters::hits(std::string_view roundKey,std::span<const Hit> events) {
+    if (!id(roundKey)||events.empty()||events.size()>maxHitsPerBatch) return Result::Invalid;
+    for (const auto& hit:events)
+        if (!id(hit.eventKey)||!id(hit.player)||hit.damage<=0||hit.damage>safeDamage||!timeValid(hit.observedAt)||
+            (hit.source!=DamageSource::Direct&&hit.source!=DamageSource::OwnedProjectile)) return Result::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);Round stored;
+        if (!find(db,roundKey,stored)) return Result::NotFound;
+        if (stored.total<0 || stored.total>safeDamage) return Result::StorageError;
+        I total=stored.total;
+        for (const auto& hit:events) {
+            Query replay(db,"SELECT roundKey,player,observedAt,damage,source FROM hits WHERE eventKey=?");
+            replay.bind(1,hit.eventKey);
+            if (replay.row()) {
+                if (replay.text(0)!=roundKey||replay.text(1)!=hit.player||replay.integer(2)!=hit.observedAt||
+                    replay.integer(3)!=hit.damage||replay.integer(4)!=static_cast<I>(hit.source))return Result::Conflict;
+                continue;
+            }
+            if (stored.state||hit.observedAt<stored.start) return Result::Conflict;
+            if (hit.damage>safeDamage-total) return Result::Limit;
+            Query participant(db,"SELECT 1 FROM participants WHERE roundKey=? AND player=?");
+            participant.bind(1,roundKey);participant.bind(2,hit.player);
+            if (!participant.row()) {
+                Query count(db,"SELECT count(*) FROM participants WHERE roundKey=?");
+                count.bind(1,roundKey);if(!count.row())return Result::StorageError;
+                if (count.integer(0)>=maxParticipants) return Result::Limit;
+            }
+            Query event(db,"INSERT INTO hits VALUES(?,?,?,?,?,?)");
+            event.bind(1,hit.eventKey);event.bind(2,roundKey);event.bind(3,hit.player);event.bind(4,hit.observedAt);
+            event.bind(5,hit.damage);event.bind(6,static_cast<I>(hit.source));event.done();
+            Query sum(db,"INSERT INTO participants VALUES(?,?,?) ON CONFLICT(roundKey,player) DO UPDATE SET damage=damage+excluded.damage");
+            sum.bind(1,roundKey);sum.bind(2,hit.player);sum.bind(3,hit.damage);sum.done();
+            total+=hit.damage;
+        }
+        if (total!=stored.total) {
+            Query q(db,"UPDATE rounds SET totalDamage=? WHERE roundKey=?");
+            q.bind(1,total);q.bind(2,roundKey);q.done();
+        }
+        tx.commit();return Result::Ok;
+    } catch (const std::runtime_error&) {return Result::StorageError;}
+}
+Result Encounters::finish(std::string_view roundKey,const Terminal& event) {
+    if (!id(roundKey)||!id(event.eventKey)||!timeValid(event.observedAt)) return Result::Invalid;
+    const auto killed=event.state==TerminalState::Killed;
+    if ((killed&&!id(event.fatalHit))||(!killed&&(event.state!=TerminalState::Aborted||!event.fatalHit.empty())))
+        return Result::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);Round round;
+        if (!find(db,roundKey,round)) return Result::NotFound;
+        if (event.observedAt<round.start) return Result::Conflict;
+        if (round.total<0 || round.total>safeDamage) return Result::StorageError;
+        if (round.state) {
+            return round.state==static_cast<I>(event.state)&&round.terminal==event.eventKey&&
+                   round.end==event.observedAt&&round.fatalHit==event.fatalHit ? Result::Ok:Result::Conflict;
+        }
+        Query replay(db,"SELECT 1 FROM rounds WHERE terminalKey=?");
+        replay.bind(1,event.eventKey);if(replay.row())return Result::Conflict;
+        Query last(db,"SELECT observedAt FROM hits WHERE roundKey=? ORDER BY observedAt DESC LIMIT 1");
+        last.bind(1,roundKey);const auto lastAt=last.row()?last.integer(0):0;
+        if (lastAt>event.observedAt) return Result::Conflict;
+        if (killed) {
+            const auto policy=loadTemplate(db,round.key,round.rev);
+            Query fatal(db,"SELECT player,observedAt FROM hits WHERE eventKey=? AND roundKey=?");
+            fatal.bind(1,event.fatalHit);fatal.bind(2,roundKey);
+            if (!fatal.row()||fatal.integer(1)!=lastAt||round.total<=0) return Result::Conflict;
+            const auto killer=fatal.text(0);
+            Query rows(db,"SELECT player,damage FROM participants WHERE roundKey=? ORDER BY player");
+            rows.bind(1,roundKey);
+            while (rows.row()) {
+                const auto player=rows.text(0);
+                const auto damage=rows.integer(1);
+                if (damage<policy.minDamage||damage>round.total||
+                    (policy.mode==Mode::FinalHit&&player!=killer)||
+                    (policy.mode==Mode::DamageShare&&damage*1000<round.total*policy.minShare)||
+                    !reserveAllowed(db,policy,player,event.observedAt)) continue;
+                Query award(db,"INSERT INTO rewardRequests VALUES(?,?,?,?,?,?,?,?,'pending_authorization')");
+                award.bind(1,roundKey);award.bind(2,player);award.bind(3,round.key);award.bind(4,event.observedAt);
+                award.bind(5,policy.reward.coinMinor);award.bind(6,policy.reward.reputation);
+                award.bind(7,policy.reward.itemKey);award.bind(8,policy.reward.itemCount);award.done();
+            }
+            Query terminal(db,"UPDATE rounds SET terminalKey=?,endedAt=?,state=1,fatalHit=? WHERE roundKey=?");
+            terminal.bind(1,event.eventKey);terminal.bind(2,event.observedAt);
+            terminal.bind(3,event.fatalHit);terminal.bind(4,roundKey);terminal.done();
+        } else {
+            Query terminal(db,"UPDATE rounds SET terminalKey=?,endedAt=?,state=2 WHERE roundKey=?");
+            terminal.bind(1,event.eventKey);terminal.bind(2,event.observedAt);terminal.bind(3,roundKey);terminal.done();
+        }
+        tx.commit();return Result::Ok;
+    } catch (const std::runtime_error&) {return Result::StorageError;}
+}
+Count Encounters::pending(std::string_view player) const {
+    if (!id(player)) return {Result::Invalid,0};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Query rows(impl_->db,"SELECT count(*) FROM rewardRequests WHERE player=? AND state='pending_authorization'");
+        rows.bind(1,player);
+        return rows.row()?Count{Result::Ok,rows.integer(0)}:Count{};
+    } catch (const std::runtime_error&) {return {};}
+}
+} // namespace eternal::encounters

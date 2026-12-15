@@ -1,0 +1,68 @@
+#ifndef ETERNAL_ENCOUNTERS_NATIVE_ABI_H
+#define ETERNAL_ENCOUNTERS_NATIVE_ABI_H
+#include "../Core/phase2_abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Trusted Host controller only; Host MUST deny the encounters.native.* namespace
+ * to ordinary module contexts. Not callable from a user command. Observations MUST
+ * originate from actual BDS entity and authenticated-hostile damage/death evidence. */
+#define EE_NATIVE_SERVICE_ID "encounters.native.ingress.v1"
+#define EE_NATIVE_MAJOR UINT32_C(1)
+#define EE_NATIVE_MINOR UINT32_C(0)
+#define EE_NATIVE_VERSION UINT32_C(1)
+#define EE_NATIVE_MAX_HITS UINT32_C(256)
+enum { EE_NATIVE_DIRECT=1, EE_NATIVE_OWNED_PROJECTILE=2, EE_NATIVE_KILLED=1, EE_NATIVE_ABORTED=2 };
+#pragma pack(push,8)
+typedef struct EeNativeSpawn {
+    uint32_t struct_size,struct_version;
+    EcId128 round_key,spawn_key; /* Durable unique per spawn; never a recyclable engine handle. */
+    EcUtf8View template_key,entity_type; /* Caller-owned bytes until enqueue returns. */
+    int64_t template_revision,observed_at_unix_ms;
+    uint64_t reserved;
+} EeNativeSpawn;
+typedef struct EeNativeHit {
+    EcId128 event_key;
+    EcPlayerId player; /* From the actually responsible authenticated participant. */
+    int64_t observed_at_unix_ms,damage_milli; /* Actual positive applied damage, not nominal. */
+    uint32_t source,reserved;
+} EeNativeHit;
+typedef struct EeNativeHitBatch {
+    uint32_t struct_size,struct_version;
+    EcId128 round_key;
+    const EeNativeHit* hits;
+    uint32_t hit_count,reserved;
+} EeNativeHitBatch;
+typedef struct EeNativeTerminal {
+    uint32_t struct_size,struct_version;
+    EcId128 round_key,event_key,fatal_hit;
+    int64_t observed_at_unix_ms;
+    uint32_t state,reserved; /* Use Aborted with zero fatal_hit for unattributed/despawned. */
+} EeNativeTerminal;
+/* Native calls are Host game-thread only. EC_PENDING means queued, not committed.
+ * Queue copies payloads. Poll the ticket; tickets are not durable and eventually
+ * evict. On unknown result retry the identical facts with their original IDs.
+ * Order spawn before validated hits, then terminal after all prior hit commits.
+ * Stop attribution on exhausted queue / missing or conflicting evidence. */
+typedef EcStatus (EC_CALL *EeSpawnFn)(const EeNativeSpawn*,uint64_t* work) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EeHitsFn)(const EeNativeHitBatch*,uint64_t* work) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EeFinishFn)(const EeNativeTerminal*,uint64_t* work) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EePollFn)(uint64_t work,EcStatus* result) EC_NOEXCEPT;
+typedef struct EeNativeApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeSpawnFn spawn;
+    EeHitsFn hits;
+    EeFinishFn finish;
+    EePollFn poll;
+} EeNativeApi;
+#pragma pack(pop)
+EC_STATIC_ASSERT(sizeof(EeNativeSpawn)==96, "Boss spawn layout");
+EC_STATIC_ASSERT(sizeof(EeNativeHit)==56, "Boss hit layout");
+EC_STATIC_ASSERT(sizeof(EeNativeHitBatch)==40, "Boss batch layout");
+EC_STATIC_ASSERT(sizeof(EeNativeTerminal)==72, "Boss terminal layout");
+EC_STATIC_ASSERT(sizeof(EeNativeApi)==48, "Boss Host API layout");
+#ifdef __cplusplus
+}
+#endif
+#endif
