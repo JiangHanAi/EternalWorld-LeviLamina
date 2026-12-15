@@ -173,6 +173,22 @@ struct InboxPage {
     std::vector<InboxRow> rows;
 };
 
+enum class CustodyAuditKind { Intake, Parcel };
+inline constexpr std::size_t custodyAuditPageSize=6;
+struct CustodyAuditRow {
+    std::int64_t cursor{},attempt{};
+    std::string reference,item;
+};
+struct CustodyAuditPage {
+    Status status{Status::Invalid};
+    std::int64_t next{};
+    std::vector<CustodyAuditRow> rows;
+};
+struct CustodyAuditDetail {
+    Status status{Status::Invalid};
+    std::string reference,item,observation,payloadHash;
+    std::int64_t attempt{},slot{-1},quantity{},loggedAtMs{};
+};
 enum class DeliveryReview { Delivered, NotDelivered };
 
 struct Delivery {
@@ -248,6 +264,11 @@ class Commerce {
     InboxPage personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
                            std::int64_t nowMs,std::string_view candidateDigest) const;
     std::vector<Delivery> listNativeParcels(std::string_view player, std::size_t limit = 20) const;
+    // Core-authenticated Owner read models only. No raw player identity,
+    // NBT, historical evidence payloads or write operation in these projections.
+    CustodyAuditPage custodyAuditQueue(CustodyAuditKind kind,std::int64_t before) const;
+    CustodyAuditDetail intakeAuditDetail(std::string_view reference) const;
+    CustodyAuditDetail parcelAuditDetail(std::int64_t id,std::int64_t attempt) const;
     std::vector<std::string> uncertainNativeCustody(std::size_t limit = 20) const;
     Status reviewNativeCustody(std::string_view reference, bool confirmedTaken,
                                std::string_view reviewer, std::string_view requestId,

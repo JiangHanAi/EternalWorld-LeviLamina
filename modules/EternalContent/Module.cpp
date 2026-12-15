@@ -1,5 +1,6 @@
 #include "EternalSDK/Content/commissions_abi.h"
 #include "EternalSDK/Core/Phase2Client.hpp"
+#include "EternalSDK/UI/content_editor.hpp"
 #include "domain/Content.hpp"
 #include <algorithm>
 #include <charconv>
@@ -204,6 +205,41 @@ EcStatus EM_CALL readCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
         return EC_STORAGE_FAILURE;
     }
 }
+namespace editor = eternal::content::editor_wire;
+static_assert(editor::titleMax==maxTitle && editor::bodyMax==maxBody && editor::reasonMax==maxReason);
+
+EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUtf8Buffer& out) {
+    // Caller MUST have completed authorizeEditor; the only target here is the
+    // same canonical notice/current record read by the public handbook.
+    const auto input=editor::decode(args);
+    if(!input) return EC_INVALID_ARGUMENT;
+    if(input->action==editor::Action::Snapshot) {
+        const auto stored=store->noticeSnapshot();
+        editor::Snapshot snapshot{};
+        snapshot.published=stored.published;
+        if(stored.latest) {
+            const auto& row=*stored.latest;
+            if(row.version<=0 || !validText(row.title,maxTitle) || !validText(row.body,maxBody,true))
+                return EC_STORAGE_FAILURE;
+            snapshot.latest=row.version;snapshot.title=row.title;snapshot.body=row.body;
+        }
+        const auto encoded=editor::encodeSnapshot(snapshot);
+        return encoded.empty()?EC_STORAGE_FAILURE:reply(out,encoded);
+    }
+    const auto actor=hex(call.subject), requestId=hex(call.request_id);
+    Write change{};
+    change.kind=Kind::Notice;change.key="current";change.actor=actor;change.request=requestId;
+    change.atMs=nowMs();change.reason=input->reason;
+    if(input->action==editor::Action::Draft) {
+        change.action=Action::Draft;change.expected=input->latest;change.title=input->title;change.body=input->body;
+    } else {
+        change.action=Action::Publish;change.expected=input->published;change.version=input->latest;
+    }
+    const auto result=store->change(change);
+    if(result.status!=Status::Ok) return answer(out,result);
+    return reply(out,editor::receipt(input->action,result.version));
+}
+
 EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffer *out) noexcept {
     if (!enabled || !canHandle(call,out))
         return EC_NOT_READY;
@@ -213,6 +249,7 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
             return allowed;
         std::string_view args(call->arguments.data ? call->arguments.data : "", call->arguments.length);
         const auto operation = token(args);
+        if(operation=="panel") return editorCommand(args,*call,*out);
         const auto kind = kindOf(token(args));
         const auto key = token(args);
         if (!validKey(kind, key))

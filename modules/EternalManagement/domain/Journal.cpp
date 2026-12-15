@@ -196,6 +196,22 @@ std::string Journal::history(Number id) const {
     while (q.row()) timeline+=" ｜ "+q.text(3)+" "+q.text(0)+" player_"+q.text(1)+"："+q.text(2);
     return timeline;
 }
+QueueHealth Journal::queueHealth() const {
+    // Count only as far as the display cap + 1; viewers must not scan an
+    // unbounded audit history on the game thread. A missing cursor is a
+    // storage error, not a reassuring zero.
+    Query q(db_,"SELECT "
+        "(SELECT count(*) FROM (SELECT 1 FROM cases WHERE state='pending' LIMIT ?)),"
+        "(SELECT count(*) FROM (SELECT 1 FROM cases WHERE kind='warning' "
+        "AND state IN ('unread','acknowledged','appealed') LIMIT ?)),"
+        "(SELECT count(*) FROM (SELECT 1 FROM case_events WHERE seq>"
+        "(SELECT exported FROM audit_cursor WHERE id=1) LIMIT ?)) "
+        "FROM audit_cursor WHERE id=1");
+    for (int i=1;i<=3;++i) q.bind(i,healthCountCap+1);
+    if (!q.row()) throw Fault::Storage;
+    return {q.integer(0),q.integer(1),q.integer(2)};
+}
+
 Change Journal::open(const Event& e,std::string_view target,std::string_view kind,Number delta) {
     validate(e);
     if (e.verb!="open" || !idText(target) || !validKind(kind,delta)) throw Fault::Invalid;

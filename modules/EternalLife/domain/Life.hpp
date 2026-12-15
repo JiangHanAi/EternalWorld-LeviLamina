@@ -11,7 +11,7 @@ constexpr std::int64_t msPerDay = 86400000;
 enum class Status { Ok, Invalid, Conflict, StorageError };
 enum class Period { Daily = 1, Weekly = 2, Event = 3 };
 enum class CheckinState { Unrequested, AwaitingSettlement, Settled };
-enum class FriendAction { Code=1, Rotate, Request, Accept, Reject, Withdraw, Remove, Block, Unblock, Hide };
+enum class FriendAction { Code=1, Rotate, Request, Accept, Reject, Withdraw, Remove, Block, Unblock, Hide, Presence };
 enum class FriendStatus { Ok, Invalid, Unavailable, Conflict, Limit, StorageError };
 struct FriendResult {
     FriendStatus status{FriendStatus::StorageError};
@@ -22,6 +22,7 @@ struct FriendPage {
     FriendStatus status{FriendStatus::StorageError};
     bool hidden{};
     std::vector<std::int64_t> incoming, outgoing, connected, blocked;
+    bool presenceEnabled{};
 };
 
 struct Cycle {
@@ -100,6 +101,9 @@ public:
     FriendPage friends(std::string_view player) const;
     // Read the live symmetric privacy decision without sharing Life data.
     FriendStatus travelInvitationPolicy(std::string_view first, std::string_view second) const;
+    // Only the game-thread trusted Host asks this for its already-verified live actors.
+    FriendStatus presenceReady(std::string_view actor) const;
+    FriendResult presenceMatch(std::string_view subject,std::string_view receiver) const;
     ProgressPage currentTasks(std::string_view world,std::string_view player,std::int64_t now) const;
     // Worker commits a bounded verified batch, not one write per game action.
     // The same key + bytes replays; a changed payload is a permanent conflict.

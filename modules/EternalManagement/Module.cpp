@@ -1,4 +1,6 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
+#include "EternalSDK/Content/content_abi.h"
+#include "EternalSDK/Content/commissions_abi.h"
 #include "EternalSDK/UI/management_panel.hpp"
 #include "domain/Journal.hpp"
 #include <sqlite3.h>
@@ -7,23 +9,26 @@
 #include <charconv>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace {
 using namespace eternal::management;
 using namespace eternal::sdk;
 using View = std::string_view;
 namespace wire = eternal::management::panel_contract;
-static_assert(wire::version==3, "Update Management panel JSON when its wire version changes");
+static_assert(wire::version==4, "Update Management panel JSON when its wire version changes");
 constexpr uint64_t caps=EC_MODULE_CAP_PLAYER_READ;
 const EmDependency dependencies[]{
-    {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0}};
+    {sizeof(EmDependency),EM_STRUCT_VERSION,view("core"),{0,1,0,0},caps,0,0},
+    {sizeof(EmDependency),EM_STRUCT_VERSION,view("content"),{0,1,0,0},0,EM_DEPENDENCY_OPTIONAL,0}};
 const EmModuleDescriptor descriptor{
     sizeof(EmModuleDescriptor),EM_STRUCT_VERSION,view("management"),view("EternalManagement"),
-    {0,1,0,0},EM_ABI_MAJOR,EM_ABI_MINOR,EM_HOST_LOGGING|EM_HOST_SERVICES,0,0,dependencies,1,0,{0,0}};
+    {0,1,0,0},EM_ABI_MAJOR,EM_ABI_MINOR,EM_HOST_LOGGING|EM_HOST_SERVICES,0,0,dependencies,2,0,{0,0}};
 EmHostContext host{};
 Phase2Client core;
 std::unique_ptr<Journal> journal;
@@ -209,13 +214,132 @@ std::string panelLabel(const Case& row) {
     return value;
 }
 
+template<class Api> struct Source {
+    const Api* table{};
+    EmStatus status{EM_NOT_READY};
+};
+
+template<class Api>
+Source<Api> lookup(View id,uint32_t major,uint32_t minor) {
+    const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,view(id),major,minor,0,0};
+    auto info=output<EmServiceReference>();
+    const auto status=host.query_service(host.instance,&request,&info);
+    if (status!=EM_OK) return {nullptr,status};
+    if (!info.table || !info.generation || info.reserved || info.struct_size!=sizeof(info) ||
+        info.struct_version!=EM_STRUCT_VERSION || info.api_major!=major || info.api_minor<minor ||
+        info.table_size<sizeof(Api)) return {nullptr,EM_ABI_MISMATCH};
+    const auto* result=static_cast<const Api*>(info.table);
+    if (result->struct_size<sizeof(Api) || result->struct_size>info.table_size ||
+        result->struct_version!=EM_STRUCT_VERSION || result->api_major!=major ||
+        result->api_minor<minor) return {nullptr,EM_ABI_MISMATCH};
+    return {result,EM_OK};
+}
+
+View sourceState(EmStatus status) {
+    if (status==EM_NOT_FOUND) return "服务未启用";
+    if (status==EM_ABI_MISMATCH) return "服务版本不兼容";
+    return "暂不可读取";
+}
+std::string boundedCount(Number count,Number cap) {
+    return count>cap?"≥"+std::to_string(cap):std::to_string(count);
+}
+std::string pageCount(uint32_t count,uint32_t cap) {
+    return count==cap?"≥"+std::to_string(cap):std::to_string(count);
+}
+
+bool validSummary(const EwContentSummary& row) {
+    return row.version && row.key[0] && row.title[0] &&
+        std::memchr(row.key,0,sizeof(row.key)) && std::memchr(row.title,0,sizeof(row.title)) &&
+        std::all_of(std::begin(row.reserved),std::end(row.reserved),[](auto byte){return byte==0;});
+}
+
+std::string publications() {
+    auto published=lookup<EternalContentApi>(ETERNAL_CONTENT_SERVICE_ID,
+        ETERNAL_CONTENT_API_MAJOR,ETERNAL_CONTENT_API_MINOR);
+    auto commissions=lookup<EternalCommissionsApi>(ETERNAL_COMMISSIONS_SERVICE_ID,
+        ETERNAL_COMMISSIONS_API_MAJOR,ETERNAL_COMMISSIONS_API_MINOR);
+    if (published.table && !published.table->list_published) published={nullptr,EM_ABI_MISMATCH};
+    if (commissions.table && !commissions.table->list_active) commissions={nullptr,EM_ABI_MISMATCH};
+
+    std::string body="发布情况（不含草稿）";
+    if (!published.table) {
+        body+="\n公告、规则、指南、日志和活动：";
+        body+=sourceState(published.status);
+    } else {
+        std::array<EwContentSummary,ETERNAL_CONTENT_MAX_PAGE> rows{};
+        uint32_t count=0;
+        auto status=published.table->list_published(ETERNAL_CONTENT_NOTICE,{},rows.data(),1,&count);
+        body+="\n当前公告：";
+        if (status!=EM_OK) body+=sourceState(status);
+        else if (!count) body+="未发布";
+        else if (count==1 && validSummary(rows[0]) && View(rows[0].key)=="current")
+            body+="已发布，第 "+std::to_string(rows[0].version)+" 版";
+        else body+="发布元数据异常";
+        constexpr std::array kinds{
+            std::pair{ETERNAL_CONTENT_RULE,"江湖规矩"}, std::pair{ETERNAL_CONTENT_GUIDE,"江湖须知"},
+            std::pair{ETERNAL_CONTENT_CHANGELOG,"更新纪要"}, std::pair{ETERNAL_CONTENT_ACTIVITY,"江湖活动"}};
+        for (const auto& [kind,label]:kinds) {
+            count=0;
+            status=published.table->list_published(kind,{},rows.data(),ETERNAL_CONTENT_MAX_PAGE,&count);
+            body+='\n'; body+=label; body+="：";
+            if (status!=EM_OK) body+=sourceState(status);
+            else if (count>rows.size() || !std::all_of(rows.begin(),rows.begin()+count,validSummary))
+                body+="发布元数据异常";
+            else body+=pageCount(count,ETERNAL_CONTENT_MAX_PAGE);
+        }
+    }
+
+    body+="\n\n生效委托（按当前服务器时间）";
+    if (!commissions.table) {
+        body+="\n";
+        body+=sourceState(commissions.status);
+    } else {
+        constexpr std::array periods{
+            std::pair{ETERNAL_COMMISSION_DAILY,"每日"},std::pair{ETERNAL_COMMISSION_WEEKLY,"每周"},
+            std::pair{ETERNAL_COMMISSION_EVENT,"活动期"}};
+        std::array<EwCommissionDefinition,ETERNAL_CONTENT_MAX_PAGE> rows{};
+        for (const auto& [period,label]:periods) {
+            uint32_t count=0;
+            const auto status=commissions.table->list_active(period,{},rows.data(),ETERNAL_CONTENT_MAX_PAGE,&count);
+            body+='\n'; body+=label; body+="：";
+            if (status!=EM_OK) body+=sourceState(status);
+            else if (count>rows.size() || !std::all_of(rows.begin(),rows.begin()+count,[&](const auto& row) {
+                return validSummary(row.content) && row.period==period && row.goal &&
+                       row.ends_at_unix_ms>row.starts_at_unix_ms;
+            })) body+="委托元数据异常";
+            else body+=pageCount(count,ETERNAL_CONTENT_MAX_PAGE);
+        }
+    }
+    return body;
+}
+
+EcStatus statusPanel(EcUtf8Buffer* out) {
+    auto body=publications();
+    body+="\n\n案件与审计（只读）";
+    try {
+        const auto health=journal->queueHealth();
+        body+="\n待审申请："+boundedCount(health.pendingCases,healthCountCap);
+        body+="\n待研判警示："+boundedCount(health.warningReviews,healthCountCap);
+        body+="\n尚未写入日志镜像："+boundedCount(health.unmirroredEvents,healthCountCap);
+    } catch (...) {
+        body+="\n案件与审计状态暂不可读取。";
+    }
+    body+="\n达到显示上限时仅显示下限，不统计玩家余额、身份或处罚执行。";
+    return reply(out,"{\"v\":4,\"view\":\"status\",\"body\":"+jsonText(body)+"}");
+}
+
 EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
     const auto action=word(args);
     if (action=="home") {
         if (!args.empty()) throw Fault::Invalid;
         return reply(out,staff ?
-          R"JSON({"v":3,"view":"home","sections":["mine","alerts","pending","decisions"]})JSON" :
-          R"JSON({"v":3,"view":"home","sections":["mine"]})JSON");
+          R"JSON({"v":4,"view":"home","sections":["mine","alerts","pending","decisions"],"status":true})JSON" :
+          R"JSON({"v":4,"view":"home","sections":["mine"],"status":false})JSON");
+    }
+    if (action=="status") {
+        if (!args.empty()) throw Fault::Invalid;
+        if (!staff) throw Fault::Forbidden;
+        return statusPanel(out);
     }
     if (action!="list" && action!="detail") throw Fault::Invalid;
     const auto rawSection=word(args);
@@ -230,7 +354,7 @@ EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
         const auto rows=journal->inbox(selected->inbox,actor,before,9);
         const auto displayed=std::min<size_t>(8,rows.size());
         const auto next=rows.size()>8?rows[7].id:0;
-        std::string body="{\"v\":3,\"view\":\"list\",\"section\":"+section+
+        std::string body="{\"v\":4,\"view\":\"list\",\"section\":"+section+
                          ",\"next\":"+std::to_string(next)+",\"items\":[";
         for (size_t i=0;i<displayed;++i) {
             if (i) body+=',';
@@ -257,7 +381,7 @@ EcStatus panel(View args,bool staff,bool owner,View actor,EcUtf8Buffer* out) {
     if (personal && c.state=="acknowledged") actions|=wire::canAppeal;
     if (owner && selected->inbox==Inbox::Pending) actions|=wire::canReviewRequest;
     if (owner && selected->inbox==Inbox::Alerts) actions|=wire::canReviewWarning;
-    return reply(out,"{\"v\":3,\"view\":\"case\",\"section\":"+section+
+    return reply(out,"{\"v\":4,\"view\":\"case\",\"section\":"+section+
         ",\"id\":"+std::to_string(c.id)+",\"label\":"+jsonText(label)+
         ",\"body\":"+jsonText(description)+",\"actions\":"+std::to_string(actions)+"}");
 }
@@ -289,7 +413,7 @@ std::string decodedReason(View hex) {
 
 EcStatus panelReceipt(const Change& result,EcUtf8Buffer* out) {
     const bool mirrored=mirrorChange(result);
-    return reply(out,"{\"v\":3,\"view\":\"receipt\",\"id\":"+std::to_string(result.id)+
+    return reply(out,"{\"v\":4,\"view\":\"receipt\",\"id\":"+std::to_string(result.id)+
                      ",\"state\":"+jsonText(result.state)+",\"mirrorPending\":"+
                      (mirrored?"false":"true")+"}");
 }
@@ -333,7 +457,7 @@ Change consumeReview(const EcPhase2Invocation& inv,Number id,View code,ReviewCha
 }
 
 EcStatus reviewSnapshot(const Case& c,View verdict,EcUtf8Buffer* out) {
-    return reply(out,"{\"v\":3,\"view\":\"review\",\"id\":"+std::to_string(c.id)+
+    return reply(out,"{\"v\":4,\"view\":\"review\",\"id\":"+std::to_string(c.id)+
         ",\"decision\":"+jsonText(verdict)+",\"code\":"+jsonText(review->code)+
         ",\"label\":"+jsonText(panelLabel(c))+",\"body\":"+jsonText(details(c))+"}");
 }
@@ -378,7 +502,7 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     if (verb=="clock") {
         if (!args.empty()) throw Fault::Invalid;
         std::string menu="我的戒律：mine / ack / appeal";
-        if (staff) menu+=" ｜ 管理：warn / request / withdraw / alerts / pending / decisions / show";
+        if (staff) menu+=" ｜ 管理：warn / request / withdraw / alerts / pending / decisions / show / panel status";
         if (owner) menu+=" ｜ 服主复核：review / confirm";
         return reply(out,menu);
     }

@@ -1,5 +1,6 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Life/native_life_abi.h"
+#include "EternalSDK/Life/native_friend_presence_abi.h"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
 #include "EternalSDK/Content/commissions_abi.h"
@@ -224,12 +225,39 @@ EcStatus friendStatus(FriendStatus status) {
     default:return EC_STORAGE_FAILURE;
     }
 }
+EcStatus EC_CALL maySharePresence(EcPlayerId subject) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    if (!subject.low && !subject.high) return EC_INVALID_ARGUMENT;
+    try {return friendStatus(life->presenceReady(playerKey(subject)));}
+    catch (...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL matchPresence(EcPlayerId subject,EcPlayerId receiver,std::uint64_t* relationship) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    if (!relationship) return EC_INVALID_ARGUMENT;
+    *relationship=0;
+    if ((!subject.low&&!subject.high)||(!receiver.low&&!receiver.high)) return EC_INVALID_ARGUMENT;
+    try {
+        const auto matched=life->presenceMatch(playerKey(subject),playerKey(receiver));
+        if (matched.status!=FriendStatus::Ok) return friendStatus(matched.status);
+        if (matched.id<=0) return EC_STORAGE_FAILURE;
+        *relationship=static_cast<std::uint64_t>(matched.id);
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+const ElFriendPresenceNative friendPresenceApi{
+    sizeof(ElFriendPresenceNative),EL_FRIEND_PRESENCE_NATIVE_VERSION,EL_FRIEND_PRESENCE_NATIVE_MAJOR,
+    EL_FRIEND_PRESENCE_NATIVE_MINOR,maySharePresence,matchPresence
+};
 struct FriendVerb {std::string_view name;FriendAction action;};
 constexpr FriendVerb socialVerbs[]{
     {"code",FriendAction::Code},{"rotate",FriendAction::Rotate},{"request",FriendAction::Request},
     {"accept",FriendAction::Accept},{"reject",FriendAction::Reject},{"withdraw",FriendAction::Withdraw},
     {"unfriend",FriendAction::Remove},{"block",FriendAction::Block},{"unblock",FriendAction::Unblock},
-    {"hide",FriendAction::Hide},
+    {"hide",FriendAction::Hide},{"presence",FriendAction::Presence},
 };
 std::string_view friendToken(std::string_view& rest) {
     const auto space=rest.find(' ');
@@ -251,7 +279,8 @@ EcStatus friendPanel(std::string_view player,std::string_view args,EcUtf8Buffer*
     if (page.status!=FriendStatus::Ok) return friendStatus(page.status);
     if (view=="home" && args.empty()) {
         return replyText(output,std::string("{\"v\":1,\"view\":\"home\",\"hidden\":")+
-            (page.hidden?"true":"false")+",\"incoming\":"+std::to_string(page.incoming.size())+
+            (page.hidden?"true":"false")+",\"presence\":"+(page.presenceEnabled?"true":"false")+
+            ",\"incoming\":"+std::to_string(page.incoming.size())+
             ",\"outgoing\":"+std::to_string(page.outgoing.size())+
             ",\"connected\":"+std::to_string(page.connected.size())+
             ",\"blocked\":"+std::to_string(page.blocked.size())+"}");
@@ -300,6 +329,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
         };
         append("知己",page.connected);append("收到的结交书帖",page.incoming);
         append("发出的结交书帖",page.outgoing);append("避世名单",page.blocked);
+        text+=page.presenceEnabled?" ｜ 已同意知己上线互相提醒。":" ｜ 未同意知己上线互相提醒。";
         text+=" ｜ 使用 friends code 获取自己的知己码；编号操作不加 #。";
         return replyText(output,text);
     }
@@ -353,10 +383,15 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
         case FriendAction::Remove:return replyText(output,"割袍断义操作已保存；未改动宅地权限。");
         case FriendAction::Block:return replyText(output,"避世名单操作已保存，条目 #"+std::to_string(result.id)+"。");
         case FriendAction::Unblock:return replyText(output,"避世名单解除操作已保存；不会恢复旧关系。");
-        case FriendAction::Hide:return replyText(output,"隐世偏好已保存；故友上线提醒尚未接入。");
+        case FriendAction::Hide:
+            return replyText(output,operand=="on"?"隐世偏好已开启；暂停收发知己上线提醒。":
+                                                 "隐世偏好已关闭；仍须双方主动开启提醒。");
+        case FriendAction::Presence:
+            return replyText(output,operand=="on"?"已同意双向提醒；仅限同样同意、非隐世且未屏蔽的在线知己。":
+                                                 "已关闭双向提醒，不再发送或接收知己上线提示。");
         }
     }
-    return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide。",EC_INVALID_ARGUMENT);
+    return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide、presence。",EC_INVALID_ARGUMENT);
 }
 
 enum class Action { Profile, PanelStatus, Welcome, Checkin, Makeup, Progress, Titles, Friends };
@@ -543,6 +578,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EL_WORLD_INVITE_POLICY_SERVICE),EL_WORLD_INVITE_POLICY_MAJOR,EL_WORLD_INVITE_POLICY_MINOR,0,
             &worldInvitePolicy,sizeof(worldInvitePolicy),0};
         if (const auto status=host.publish_service(host.instance,&invitePolicy);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer presencePolicy{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_FRIEND_PRESENCE_NATIVE_SERVICE),
+            EL_FRIEND_PRESENCE_NATIVE_MAJOR,EL_FRIEND_PRESENCE_NATIVE_MINOR,0,&friendPresenceApi,sizeof(friendPresenceApi),0};
+        if (const auto status=host.publish_service(host.instance,&presencePolicy);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
         enabled=true;

@@ -1035,6 +1035,107 @@ std::vector<Delivery> Commerce::listNativeParcels(std::string_view player, std::
     return rows;
 }
 
+namespace {
+bool nativeAuditReference(std::string_view reference) {
+    return reference.starts_with("native:")&&reference.size()==39&&
+           reference.substr(7).find_first_not_of("0123456789abcdef")==reference.npos;
+}
+}
+CustodyAuditPage Commerce::custodyAuditQueue(CustodyAuditKind kind,std::int64_t before) const {
+    if(before<0)return {Status::Invalid,0,{}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        CustodyAuditPage page{Status::Ok,0,{}};
+        auto* db=impl_->db;
+        if(kind==CustodyAuditKind::Intake) {
+            Statement q(db,R"SQL(
+SELECT n.rowid,n.reference,n.item FROM native_custody_attempts n
+ WHERE (?1=0 OR n.rowid<?1) AND length(n.reference)=39 AND n.reference GLOB 'native:*'
+   AND substr(n.reference,8) NOT GLOB '*[^a-f0-9]*' AND n.nbt GLOB 'bds-le1:*'
+   AND n.state IN ('taking','held','returned')
+   AND NOT EXISTS(SELECT 1 FROM native_custody_save_reviews v WHERE v.reference=n.reference)
+ ORDER BY n.rowid DESC LIMIT ?2
+)SQL");
+            q.number(1,before);q.number(2,custodyAuditPageSize+1);
+            while(q.row()){
+                if(page.rows.size()==custodyAuditPageSize){page.next=page.rows.back().cursor;break;}
+                page.rows.push_back({q.integer(0),0,q.string(1),q.string(2)});
+            }
+            return page;
+        }
+        if(kind!=CustodyAuditKind::Parcel)return {Status::Invalid,0,{}};
+        Statement q(db,R"SQL(
+SELECT id,attemptCount,item FROM delivery_requests
+ WHERE (?1=0 OR id<?1) AND status='reconciling' AND attemptCount>0
+ AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
+      OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*'))
+ AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews v
+                WHERE v.deliveryId=delivery_requests.id AND v.attempt=delivery_requests.attemptCount)
+ ORDER BY id DESC LIMIT ?2
+)SQL");
+        q.number(1,before);q.number(2,custodyAuditPageSize+1);
+        while(q.row()){
+            if(page.rows.size()==custodyAuditPageSize){page.next=page.rows.back().cursor;break;}
+            const auto id=q.integer(0);
+            page.rows.push_back({id,q.integer(1),std::to_string(id),q.string(2)});
+        }
+        return page;
+    } catch(const SqlError& e){return {sqlStatus(e),0,{}};}
+}
+CustodyAuditDetail Commerce::intakeAuditDetail(std::string_view reference) const {
+    if(!nativeAuditReference(reference))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,R"SQL(
+SELECT item,slot,stackCount,startedAtMs,
+       CASE WHEN state<>'taking' THEN 'legacy'
+            WHEN saveObservation='memory-applied' THEN 'memory'
+            ELSE 'uncertain' END,
+       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END
+ FROM native_custody_attempts n
+ WHERE n.reference=? AND n.state IN ('taking','held','returned') AND n.nbt GLOB 'bds-le1:*'
+ AND NOT EXISTS(SELECT 1 FROM native_custody_save_reviews v WHERE v.reference=n.reference)
+)SQL");
+        q.text(1,reference);
+        if(!q.row())return {Status::NotFound};
+        const auto payload=q.string(5);
+        return {Status::Ok,std::string(reference),q.string(0),q.string(4),
+                payload.empty()?std::string{}:detail::sha256(payload),
+                0,q.integer(1),q.integer(2),q.integer(3)};
+    } catch(const SqlError& e){return {sqlStatus(e)};}
+}
+CustodyAuditDetail Commerce::parcelAuditDetail(std::int64_t id,std::int64_t attempt) const {
+    if(id<=0||attempt<=0)return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,R"SQL(
+SELECT item,updatedAtMs,
+       CASE WHEN lastError='Inventory changed in memory; saved player data not verified' THEN 'memory'
+            WHEN lastError='Legacy inventory attempt lacks save evidence' THEN 'legacy'
+            ELSE 'uncertain' END,
+       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END
+ FROM delivery_requests d WHERE id=? AND attemptCount=? AND status='reconciling'
+ AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
+      OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*'))
+ AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews v WHERE v.deliveryId=d.id AND v.attempt=d.attemptCount)
+)SQL");
+        q.number(1,id);q.number(2,attempt);
+        if(!q.row())return {Status::NotFound};
+        const auto payload=q.string(3);
+        constexpr std::string_view market="market-v1:";
+        std::int64_t quantity{};
+        if(payload.starts_with(market)){
+            const auto value=std::string_view(payload).substr(market.size());
+            const auto parsed=std::from_chars(value.data(),value.data()+value.size(),quantity);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||quantity<1||quantity>64)
+                quantity=0;
+        }
+        return {Status::Ok,std::to_string(id),q.string(0),q.string(2),
+                payload.empty()?std::string{}:detail::sha256(payload),
+                attempt,-1,quantity,q.integer(1)};
+    } catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
 std::vector<std::string> Commerce::uncertainNativeCustody(std::size_t limit) const {
     std::lock_guard lock(impl_->mutex);
     std::vector<std::string> rows;

@@ -123,3 +123,37 @@
 固定版本证据：[LL 可取消右击路径](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerInteractBlockEvent.cpp)、
 [原生箱体配对字段](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/actor/ChestBlockActor.h)、
 [上游按 Chest 类型解析另一半](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/actor/BlockActor.cpp)。
+
+## 隔离存档：私有居所标记
+
+舆图/传送尚未开放。在既有隔离存档路径与存档标记均已匹配的情况下，
+操作者可另放私有 `config/world-home-validation.id`，仅一行填写同样的存档 ID。
+未配置或 ID 不符时不开放此入口。按隔离流程单独启用 World 及其既有 Core 身份权限；
+不把实际存档路径、标记和玩家位置提交到仓库。
+
+已认证的生存或冒险玩家在主世界站稳后可执行
+`/ecore home-mark <1–4>`。只接受本人四个槽位之一，位置来自引擎脚下坐标，
+不接收聊天提交的坐标、世界名、维度或目标玩家。选择已有槽位会重标到当前位置，
+沿用既有主居所状态并撤销该槽位的公开状态。命令不回显、广播或导出坐标，
+不公开居所、不扣款、不发放物品、不移动玩家。
+
+提交前要求脚下三格见方的范围已加载且加载状态确定，整片承重面是小范围
+已认可的普通整块，向上提供完整支撑且原生碰撞 AABB 确认为完整方体；
+脚部与头部两层和附加层必须为空气，不因主层为空就忽略流体。
+因此常见岩浆、水、粉雪、火、尖锐方块和悬空等在该采样范围内不会获准。
+半砖、地毯、小台阶、骑乘、滑翔和不明的特殊或自定义方块按保守规则拒绝。
+World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的是标记瞬间的状态，
+不能当作将来加载、落地点安全、待付费用或传送授权。本提交未运行构建、BDS、
+客户端或自动测试。
+
+锁定版依据：[引擎脚位与站稳判定](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/actor/Actor.cpp)、
+[方块碰撞形状](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/BlockType.h)、
+[区块加载状态](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/chunk/LevelChunk.h)。
+
+## 隔离比武：真实近战来源的拦截（仅源码）
+
+当真正匹配克隆存档的 `world-validation.json` 及同一存档标记后，运营者可另行配置 `world-pvp-validation.json`：版本字段 `schema_version` 必须为 1，`world_instance_id` 必须匹配已核验标记；`safe_bounds` 至少有一条已人工核验的主城等安全界线，按 `[dimension,x0,z0,x1,z1]` 表达半开横向边界，覆盖所有高度。`arena_windows` 可留空；每个显式开放的演武场窗口为 `[dimension,x0,z0,x1,z1,opensUnixMs,closesUnixMs]`（开始含、结束不含）。未提供此文件不新增拦截，已明确启用但无法核验的配置不会当作可用授权。仓库不提供默认坐标、时间或生产设置。
+
+对固定 [LeviLamina v26.51.6 的可取消伤害前置事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/entity/ActorHurtEvent.cpp#L22-L36)，仅当事件来自该隔离 Level、BDS 解析到真正直接近战的玩家来源、双方是同维度的真实在线会话，才交给 World 的 `EW_DUEL`。World 检查双方已同意、两点是否落在宅地和安全区；安全区例外仅限两人都在同一个当前有效、人工批准的演武窗口。引擎既有取消保持取消，不改写伤害或任何实体属性。查不到身份、权限、坐标或 World 服务的可能 PvP 拒绝。
+
+可识别的玩家投射物或间接实体伤害，以及无法确认来源的直接攻击/投射物，在这个已授权开启的隔离存档不被当作比武许可；正常已确认非玩家来源或没有证据关联到玩家的环境伤害维持引擎处理。这不是完整的投射物、环境归因或 PvP 绕过覆盖声明。未运行 Windows/BDS/客户端验收，不将本切片作为生产承诺。

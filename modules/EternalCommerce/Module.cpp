@@ -522,10 +522,74 @@ EcStatus EM_CALL onList(void *, const EcPhase2Invocation *invocation, EcUtf8Buff
     }
 }
 
+bool auditRefValid(std::string_view ref) {
+    return ref.starts_with("native:")&&ref.size()==39&&
+           ref.substr(7).find_first_not_of("0123456789abcdef")==ref.npos;
+}
+std::string auditItem(std::string_view item) {
+    return !item.empty()&&item.size()<=96&&
+           item.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")==item.npos
+        ?std::string(item):"unknown";
+}
+EcStatus custodyAuditReply(EcUtf8Buffer* reply,std::string_view args) {
+    using eternal::commerce::CustodyAuditKind;
+    args.remove_prefix(6); // "audit "
+    const auto sectionEnd=args.find(' ');
+    if(sectionEnd==args.npos)return EC_INVALID_ARGUMENT;
+    const auto section=args.substr(0,sectionEnd);
+    if(section!="intake"&&section!="parcel")return EC_INVALID_ARGUMENT;
+    const auto kind=section=="intake"?CustodyAuditKind::Intake:CustodyAuditKind::Parcel;
+    args.remove_prefix(sectionEnd+1);
+    const auto modeEnd=args.find(' ');
+    if(modeEnd==args.npos)return EC_INVALID_ARGUMENT;
+    const auto mode=args.substr(0,modeEnd);
+    args.remove_prefix(modeEnd+1);
+    if(mode=="list"){
+        std::int64_t before{};
+        if(args!="0"&&(args.starts_with("0")||!parsePositive(args,before)))return EC_INVALID_ARGUMENT;
+        const auto page=commerce->custodyAuditQueue(kind,before);
+        if(page.status!=Status::Ok)return domainStatus(page.status);
+        std::string out="{\"v\":1,\"mode\":\"list\",\"section\":\""+std::string(section)+
+                        "\",\"next\":"+std::to_string(page.next)+",\"rows\":[";
+        bool first=true;
+        for(const auto& row:page.rows) {
+            // use the canonical ID/reference only, never a persisted free-form label.
+            if(kind==CustodyAuditKind::Intake&&!auditRefValid(row.reference))return EC_STORAGE_FAILURE;
+            if(!first)out+=',';
+            first=false;
+            const auto ref=kind==CustodyAuditKind::Intake?row.reference:std::to_string(row.cursor);
+            out+="{\"cursor\":"+std::to_string(row.cursor)+",\"ref\":\""+ref+
+                 "\",\"item\":\""+auditItem(row.item)+"\",\"attempt\":"+std::to_string(row.attempt)+"}";
+        }
+        return replyText(reply,out+"]}",EC_OK);
+    }
+    if(mode!="detail")return EC_INVALID_ARGUMENT;
+    eternal::commerce::CustodyAuditDetail detail;
+    if(kind==CustodyAuditKind::Intake){
+        if(!auditRefValid(args))return EC_INVALID_ARGUMENT;
+        detail=commerce->intakeAuditDetail(args);
+    } else {
+        const auto split=args.find(' ');
+        std::int64_t id{}, attempt{};
+        if(split==args.npos||args.starts_with("0")||args.substr(split+1).starts_with("0")||
+           !parsePositive(args.substr(0,split),id)||!parsePositive(args.substr(split+1),attempt))
+            return EC_INVALID_ARGUMENT;
+        detail=commerce->parcelAuditDetail(id,attempt);
+    }
+    if(detail.status!=Status::Ok)
+        return replyText(reply,"此交割已不在本次待核验队列",domainStatus(detail.status));
+    return replyText(reply,"{\"v\":1,\"mode\":\"detail\",\"section\":\""+std::string(section)+
+        "\",\"ref\":\""+detail.reference+"\",\"item\":\""+auditItem(detail.item)+
+        "\",\"attempt\":"+std::to_string(detail.attempt)+",\"loggedAtMs\":"+std::to_string(detail.loggedAtMs)+
+        ",\"quantity\":"+std::to_string(detail.quantity)+",\"slot\":"+std::to_string(detail.slot)+
+        ",\"observation\":\""+detail.observation+"\",\"payloadHash\":\""+detail.payloadHash+"\"}",EC_OK);
+}
+
 EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
                             EcUtf8Buffer *reply) noexcept {
     try {
-        if (!invocation || !reply || !reply->data || !reply->capacity || !invocation->arguments.length)
+        if (!invocation || !reply || !reply->data || !reply->capacity ||
+            !invocation->arguments.data || !invocation->arguments.length)
             return EC_INVALID_ARGUMENT;
         if (!commerce)
             return EC_NOT_READY;
@@ -533,6 +597,9 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
         if (access != EC_OK)
             return access;
         const std::string_view args(invocation->arguments.data, invocation->arguments.length);
+        // This branch is read-only and does not trigger a sweep or audit decision.
+        // Require the same fresh Core Owner authorization as the existing reviews.
+        if (args.starts_with("audit ")) return custodyAuditReply(reply,args);
         if (args=="intake") {
             std::string summary;
             for (const auto& line:commerce->uncertainNativeCustody(10)) {

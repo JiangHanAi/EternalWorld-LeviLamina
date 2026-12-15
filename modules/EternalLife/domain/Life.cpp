@@ -117,11 +117,12 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 3) || owner != appId) {
+            } else if ((version < 1 || version > 4) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
             if (version < 3) execute(db,detail::commissionSchema.data());
+            if (version < 4) execute(db,detail::presenceSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -395,6 +396,12 @@ FriendResult applyFriend(sqlite3* db,std::string_view player,FriendAction action
         Statement q(db,"INSERT INTO friendPrivacy VALUES(?,?) ON CONFLICT(player) DO UPDATE SET hidden=excluded.hidden");
         q.bind(1,player);q.bind(2,operand=="on"?1:0);q.done();return {ok,0,{}};
     }
+    if(action==FriendAction::Presence) {
+        // Never seed from existing contacts or from the old default of not hidden.
+        Statement q(db,"INSERT INTO friendPresence VALUES(?,?) "
+                       "ON CONFLICT(player) DO UPDATE SET enabled=excluded.enabled");
+        q.bind(1,player);q.bind(2,operand=="on"?1:0);q.done();return {ok,0,{}};
+    }
     if(action==FriendAction::Unblock) {
         Statement q(db,"DELETE FROM friendBlocks WHERE id=? AND blocker=?");
         q.bind(1,caseNumber(operand));q.bind(2,player);q.done();
@@ -469,7 +476,7 @@ bool operandValid(FriendAction action,std::string_view operand) {
     switch(action) {
     case FriendAction::Code: case FriendAction::Rotate: return operand.empty();
     case FriendAction::Request: return hexKey(operand);
-    case FriendAction::Hide: return operand=="on"||operand=="off";
+    case FriendAction::Hide: case FriendAction::Presence: return operand=="on"||operand=="off";
     case FriendAction::Block: return hexKey(operand)||caseNumber(operand)>0;
     case FriendAction::Accept: case FriendAction::Reject: case FriendAction::Withdraw:
     case FriendAction::Remove: case FriendAction::Unblock: return caseNumber(operand)>0;
@@ -524,6 +531,9 @@ FriendPage Life::friends(std::string_view player) const {
         Statement setting(db,"SELECT hidden FROM friendPrivacy WHERE player=?");
         setting.bind(1,player);
         if(setting.row())out.hidden=setting.integer(0)!=0;
+        Statement consent(db,"SELECT enabled FROM friendPresence WHERE player=?");
+        consent.bind(1,player);
+        if (consent.row()) out.presenceEnabled=consent.integer(0)!=0;
         return out;
     } catch(const std::runtime_error&) {return {};}
 }
@@ -545,4 +555,34 @@ FriendStatus Life::travelInvitationPolicy(std::string_view first,std::string_vie
     } catch (...) { return FriendStatus::StorageError; }
 }
 
+FriendStatus Life::presenceReady(std::string_view actor) const {
+    if (!hexKey(actor)) return FriendStatus::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,"SELECT 1 FROM friendPresence p WHERE p.player=? AND p.enabled=1 "
+                              "AND NOT EXISTS(SELECT 1 FROM friendPrivacy h WHERE h.player=p.player AND h.hidden=1)");
+        q.bind(1,actor);
+        return q.row()?FriendStatus::Ok:FriendStatus::Unavailable;
+    } catch (...) {return FriendStatus::StorageError;}
+}
+FriendResult Life::presenceMatch(std::string_view subject,std::string_view receiver) const {
+    if (!hexKey(subject) || !hexKey(receiver) || subject==receiver) return {FriendStatus::Invalid,0,{}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        // One SQLite snapshot checks both independent consents, mutual confirmed
+        // friendship, hidden state of either actor, and either direction of block.
+        const auto [low,high]=ordered(subject,receiver);
+        Statement q(impl_->db,
+            "SELECT c.id FROM friendCases c "
+            "JOIN friendPresence pl ON pl.player=c.low AND pl.enabled=1 "
+            "JOIN friendPresence ph ON ph.player=c.high AND ph.enabled=1 "
+            "WHERE c.low=? AND c.high=? AND c.state=2 "
+            "AND NOT EXISTS(SELECT 1 FROM friendPrivacy h WHERE (h.player=c.low OR h.player=c.high) AND h.hidden=1) "
+            "AND NOT EXISTS(SELECT 1 FROM friendBlocks b WHERE b.blocker=c.low AND b.blocked=c.high) "
+            "AND NOT EXISTS(SELECT 1 FROM friendBlocks b WHERE b.blocker=c.high AND b.blocked=c.low)");
+        q.bind(1,low);q.bind(2,high);
+        if (!q.row()) return {FriendStatus::Unavailable,0,{}};
+        return {FriendStatus::Ok,q.integer(0),{}};
+    } catch (...) {return {};}
+}
 } // namespace eternal::life

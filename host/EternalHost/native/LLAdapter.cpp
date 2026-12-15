@@ -1,10 +1,13 @@
 #include "LLAdapter.hpp"
+#include "ContentEditorPanel.hpp"
 #include "CommerceInbox.hpp"
+#include "CommerceAudit.hpp"
 #include "EncountersValidation.hpp"
 #include "ManagementPanel.hpp"
 #include "LifePanel.hpp"
 #include "WorldValidation.hpp"
 #include "LifeCommissionHooks.hpp"
+#include "FriendPresencePrompt.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_life_abi.h"
@@ -187,6 +190,7 @@ struct LLAdapter::Impl {
     WorldValidation worldValidation;
     EncountersValidation encountersValidation;
     LifeCommissionHooks commissionHooks;
+    FriendPresencePrompt friendPresence;
     struct PanelAccess { std::recursive_mutex mutex; Impl* owner{}; };
     std::shared_ptr<PanelAccess> panelAccess=std::make_shared<PanelAccess>();
     Impl(eternal::host::Host& h, eternal::host::LogSink sink, std::filesystem::path directory)
@@ -194,7 +198,12 @@ struct LLAdapter::Impl {
           worldValidation(host,log,[this](Player& player) { return liveSession(player); },
                           [this] { return requestId(); }),
           encountersValidation(host,log,[this](Player& player) { return liveActor(player); }),
-          commissionHooks(host,log,[this](Player& player) { return liveActor(player); }) {
+          commissionHooks(host,log,[this](Player& player) { return liveActor(player); }),
+          friendPresence(host,[this](Player& player)->std::optional<PresenceSession> {
+              const auto session=liveSession(player);
+              if (!session) return {};
+              return PresenceSession{session->id,session->generation};
+          }) {
         panelAccess->owner=this;
     }
     void invalidatePanels() noexcept {
@@ -262,10 +271,17 @@ struct LLAdapter::Impl {
         joined.actor=authenticated.player_id;
         if (api->observe(&joined)!=EC_OK) log(EM_LOG_WARNING,"World membership record not confirmed");
     }
-    void join(Player& player) {
+    void join(Player& player,bool observedInitialization=false) {
         try {
             const auto* api = ingress(); auto identity = authenticated(player);
             if (!api || !identity) return;
+            // LL PlayerJoinEvent is before the cancellable local initialization
+            // handler; never treat that event alone as completed presence.
+            const bool genuine=observedInitialization&&!player.isPlayerInitialized()&&
+                std::none_of(sessions.begin(),sessions.end(),[&](const auto& entry) {
+                    return std::memcmp(&entry.second.client,&identity->value.client_uuid,sizeof(EcUuid))==0;
+                });
+            const auto epoch=api->instance_epoch;
             identity->bindName();
             EcNativeJoinResult result{sizeof(result), EC_NATIVE_INGRESS_STRUCT_VERSION};
             const auto status = api->authenticated_player(api->bridge_nonce, &identity->value, &result);
@@ -281,6 +297,7 @@ struct LLAdapter::Impl {
                 log(EM_LOG_INFO, "Core authenticated online player accepted");
                 lifeJoin(result);
                 worldJoin(result);
+                if (genuine) friendPresence.candidate({result.player_id,result.session_generation},epoch);
             }
             else log(EM_LOG_WARNING, "Core refused authenticated identity; no authority was granted");
         } catch (...) { log(EM_LOG_ERROR, "Core identity adapter failed safely"); }
@@ -292,6 +309,7 @@ struct LLAdapter::Impl {
             if (found == sessions.end()) return;
             const auto confirmed=found->second;
             sessions.erase(found);
+            friendPresence.left({confirmed.player,confirmed.generation});
             worldValidation.onTravelDisconnect({confirmed.player,confirmed.generation});
             const auto* api = ingress();
             if (!api) return;
@@ -464,6 +482,64 @@ struct LLAdapter::Impl {
             }
             output.error("Usage: /ecore custody deposit | claim <deliveryId>");
         } catch (...) { output.error("Commerce inventory action not confirmed"); }
+    }
+    void openContentEditor(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("公告编审台仅可由已认证玩家打开。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity || !entity->isPlayer()) {output.error("公告编审台需要玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!liveActor(player)) {output.error("玩家会话不可用，请重新连接。");return;}
+            const auto session=sessions.at(&player);
+            const auto* initial=ingress();
+            if(!initial || !initial->instance_epoch) {output.error("公告编审台暂不可用。");return;}
+            const auto epoch=initial->instance_epoch;
+            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            auto invoke=[weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires](
+                Player& sender,const content_editor::wire::Request& input)->std::optional<content_editor::Reply> {
+                auto lease=weak.lock();
+                if(!lease) return {};
+                std::lock_guard lock(lease->mutex);
+                auto* self=lease->owner;
+                if(!self) return {};
+                auto dispatch=self->host.guardTrustedDispatch();
+                if(!dispatch || !self->active || std::chrono::steady_clock::now()>=expires) return {};
+                const auto current=self->sessions.find(&sender);
+                if(current==self->sessions.end() || current->second.generation!=session.generation ||
+                   current->second.player.low!=session.player.low || current->second.player.high!=session.player.high ||
+                   current->second.xuid!=session.xuid ||
+                   std::memcmp(&current->second.client,&session.client,sizeof(EcUuid))) return {};
+                auto identity=authenticated(sender);
+                const auto* api=self->ingress();
+                if(!identity || !api || api->instance_epoch!=epoch ||
+                   identity->value.trusted_xuid!=session.xuid ||
+                   std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
+                const auto command=content_editor::wire::command(input);
+                if(command.empty() || command.size()>EC_NATIVE_MAX_COMMAND_UTF8_BYTES) return {};
+                identity->bindName();
+                EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                request.origin=EC_NATIVE_ORIGIN_PLAYER;
+                request.request_id=self->requestId();
+                request.player=identity->value;
+                request.command_text=view(command);
+                std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
+                EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
+                EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
+                const auto status=api->native_command(api->bridge_nonce,&request,&response,&text);
+                if(status!=response.result || response.struct_size!=sizeof(response) ||
+                   response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION ||
+                   response.reserved || response.pending_action.low || response.pending_action.high ||
+                   (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
+                   text.data!=storage.data() || text.capacity!=storage.size() ||
+                   text.required<2 || text.required>storage.size() || storage[text.required-1]!=0 ||
+                   std::memchr(storage.data(),0,text.required-1)) return {};
+                return content_editor::Reply{status,std::string(storage.data(),text.required-1)};
+            };
+            if(content_editor::open(player,std::move(invoke))) output.success("已请求打开江湖公告编审台。");
+            else output.error("编审台未启用、无内容管理权限或暂不可用。");
+        } catch (...) {output.error("公告编审台暂不可用。");}
     }
     void openManagement(CommandOrigin const& origin, CommandOutput& output) {
         try {
@@ -684,17 +760,50 @@ struct LLAdapter::Impl {
             else output.error("个人商贸记录暂不可用。");
         } catch(...) { output.error("个人商贸记录暂不可用。"); }
     }
+    void openCommerceAudit(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
+                output.error("审核台仅向已认证的服主开放。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("请在游戏内打开审核台。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            const auto* api=ingress();
+            if(!api||!api->instance_epoch||!liveActor(player)){
+                output.error("玩家会话不可用，请重新连接。");return;
+            }
+            const auto opened=sessions.at(&player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            const std::weak_ptr<PanelAccess> weak=panelAccess;
+            auto read=[weak,opened,epoch,deadline](Player& sender,const commerce_audit::Request& request)
+                        ->std::optional<std::string> {
+                auto lease=weak.lock();
+                if(!lease)return {};
+                std::lock_guard lock(lease->mutex);
+                if(!lease->owner)return {};
+                // Native dispatch re-authenticates this player; Commerce separately
+                // verifies the current Owner role for both list and detail.
+                return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,
+                                                        commerce_audit::nativeReadCommand(request));
+            };
+            if(commerce_audit::open(player,std::move(read)))output.success("只读交割审核台已打开。");
+            else output.error("审核台不可用，或当前会话不是已认证服主。");
+        } catch(...) {output.error("交割审核台暂不可用。");}
+    }
     bool enable() {
         active = true;
         if (!registered) {
             auto& bus = ll::event::EventBus::getInstance();
-            joins = bus.emplaceListener<ll::event::PlayerJoinEvent>([this](ll::event::PlayerJoinEvent& e) { if (active) join(e.self()); });
+            joins = bus.emplaceListener<ll::event::PlayerJoinEvent>([this](ll::event::PlayerJoinEvent& e) { if (active && !e.isCancelled()) join(e.self(),true); });
             disconnects = bus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& e) { if (active) leave(e.self()); });
             ticks = bus.emplaceListener<ll::event::ServerLevelTickEvent>([this](ll::event::ServerLevelTickEvent& event) {
                 if (const auto* api = ingress()) {
                     const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                    const auto epoch=api->instance_epoch;
                     api->tick(api->bridge_nonce, static_cast<uint64_t>(millis));
                     commissionHooks.onTick(event.level());
+                    friendPresence.tick(event.level(),epoch);
                 }
                 worldValidation.onTravelTick(event.level());
                 if(active)encountersValidation.pollConsoleSpawn();
@@ -729,6 +838,17 @@ struct LLAdapter::Impl {
                 .execute([this](CommandOrigin const& origin,CommandOutput& output) {
                     openLife(origin,output);
                 });
+            const std::weak_ptr<PanelAccess> weakEditor=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("content-editor")
+                .execute([weakEditor](CommandOrigin const& origin,CommandOutput& output) {
+                    auto lease=weakEditor.lock();
+                    if(!lease){output.error("公告编审台暂不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    if(lease->owner) lease->owner->openContentEditor(origin,output);
+                    else output.error("公告编审台暂不可用。");
+                });
             const std::weak_ptr<PanelAccess> weakInbox=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
@@ -740,6 +860,17 @@ struct LLAdapter::Impl {
                     std::lock_guard lock(lease->mutex);
                     if(lease->owner)lease->owner->openCommerceInbox(origin,output);
                     else output.error("个人商贸记录暂不可用。");
+                });
+            const std::weak_ptr<PanelAccess> weakAudit=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("commerce-audit")
+                .execute([weakAudit](CommandOrigin const& origin,CommandOutput& output) {
+                    auto lease=weakAudit.lock();
+                    if(!lease){output.error("交割审核台暂不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->openCommerceAudit(origin,output);
+                    else output.error("交割审核台暂不可用。");
                 });
             const std::weak_ptr<PanelAccess> weakEncounter=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
@@ -773,6 +904,7 @@ struct LLAdapter::Impl {
             return false;
         }
         commissionHooks.enable(modDirectory);
+        friendPresence.enable();
         return true;
     }
 };
@@ -781,6 +913,7 @@ LLAdapter::LLAdapter(eternal::host::Host& h, eternal::host::LogSink log, std::fi
 LLAdapter::~LLAdapter() { impl_->invalidatePanels(); }
 bool LLAdapter::enable() { return impl_->enable(); }
 void LLAdapter::disable() noexcept {
+    impl_->friendPresence.revoke();
     impl_->encountersValidation.disable();
     impl_->commissionHooks.disable();
     impl_->worldValidation.disable();

@@ -17,7 +17,7 @@
 
 namespace eternal::adapter::management_panel {
 namespace wire = eternal::management::panel_contract;
-enum class View { Home, List, Case, Acknowledge, Appeal, Review, Decide };
+enum class View { Home, Status, List, Case, Acknowledge, Appeal, Review, Decide };
 enum class Section : std::uint8_t { Mine, Alerts, Pending, Decisions };
 enum class Decision { None, Approve, Reject, Uphold, Dismiss };
 struct Page {
@@ -109,6 +109,7 @@ inline std::string nativeCommand(Page page) {
     if (!page.reason.empty()) return {};
     switch (page.view) {
     case View::Home: return command+"home";
+    case View::Status: return !page.id && page.section==Section::Mine?command+"status":std::string{};
     case View::List:
         command+="list ";
         break;
@@ -161,6 +162,7 @@ inline std::optional<Json> readPage(Player& player,Page request,const Invoke& re
 }
 
 inline bool open(Player&,Invoke) noexcept;
+inline bool status(Player&,Invoke) noexcept;
 inline bool list(Player&,Invoke,Section,std::int64_t) noexcept;
 inline bool detail(Player&,Invoke,Section,std::int64_t,std::int64_t) noexcept;
 inline void unavailable(Player& player) noexcept {
@@ -171,7 +173,10 @@ inline void unavailable(Player& player) noexcept {
 inline bool open(Player& player,Invoke read) noexcept {
     try {
         const auto json=readPage(player,{View::Home},read,"home");
-        if (!json || json->size()!=3) return false;
+        if (!json || json->size()!=4) return false;
+        const auto statusToggle=json->find("status");
+        if (statusToggle==json->end() || !statusToggle->is_boolean()) return false;
+        const bool canSeeStatus=statusToggle->get<bool>();
         const auto sections=json->find("sections");
         if (sections==json->end() || !sections->is_array() || sections->empty() || sections->size()>entries.size())
             return false;
@@ -187,10 +192,29 @@ inline bool open(Player& player,Invoke read) noexcept {
             navigation[count++]=*section;
             form.appendButton(entry(*section).name);
         }
-        form.sendTo(player,[read=std::move(read),navigation,count](
+        if (canSeeStatus) form.appendButton("发布与审计状态");
+        form.sendTo(player,[read=std::move(read),navigation,count,canSeeStatus](
                 Player& sender,int selection,ll::form::FormCancelReason reason) {
-            if (reason || selection<0 || static_cast<size_t>(selection)>=count) return;
-            if (!list(sender,read,navigation[static_cast<size_t>(selection)],0)) unavailable(sender);
+            if (reason || selection<0) return;
+            const auto index=static_cast<size_t>(selection);
+            if (index<count) {
+                if (!list(sender,read,navigation[index],0)) unavailable(sender);
+            } else if (canSeeStatus && index==count && !status(sender,read)) unavailable(sender);
+        });
+        return true;
+    } catch (...) { return false; }
+}
+
+inline bool status(Player& player,Invoke read) noexcept {
+    try {
+        const auto json=readPage(player,{View::Status},read,"status");
+        if (!json || json->size()!=3) return false;
+        const auto body=label(*json,"body",4096);
+        if (!body) return false;
+        ll::form::SimpleForm form("发布与审计状态",*body);
+        form.appendButton("返回管理台");
+        form.sendTo(player,[read=std::move(read)](Player& sender,int selection,ll::form::FormCancelReason why) {
+            if (!why && selection==0 && !open(sender,read)) unavailable(sender);
         });
         return true;
     } catch (...) { return false; }

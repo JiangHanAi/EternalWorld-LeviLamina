@@ -344,6 +344,17 @@ std::optional<Record> Content::latest(Kind kind, std::string_view key) const {
     std::lock_guard lock(impl_->mutex);
     return readRecord(impl_->db, kind, key, false);
 }
+NoticeSnapshot Content::noticeSnapshot() const {
+    std::lock_guard lock(impl_->mutex);
+    // One SQLite snapshot ties the latest immutable revision to the current
+    // live pointer even when a separate authorized operation changes it.
+    Statement q(impl_->db, "SELECT r.version,r.title,r.body,coalesce(p.version,0) "
+                          "FROM revisions r LEFT JOIN published p ON p.kind=r.kind AND p.key=r.key "
+                          "WHERE r.kind=? AND r.key=? ORDER BY r.version DESC LIMIT 1");
+    q.number(1,num(Kind::Notice));q.text(2,"current");
+    if(!q.row()) return {};
+    return {Record{Kind::Notice,"current",q.number(0),q.text(1),q.text(2),0},q.number(3)};
+}
 std::optional<Record> Content::published(Kind kind, std::string_view key) const {
     if (!validKey(kind, key))
         return {};

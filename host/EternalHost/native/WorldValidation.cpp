@@ -1,6 +1,8 @@
 #include "WorldValidation.hpp"
 #include "ContentHandbook.hpp"
 #include "WorldContainerFootprint.hpp"
+#include "WorldHomeSafety.hpp"
+#include "WorldDuelValidation.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -12,6 +14,7 @@
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOriginType.h"
 #include "mc/server/commands/CommandOutput.h"
+#include "mc/server/commands/CommandRawText.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/DimensionType.h"
@@ -39,6 +42,7 @@ constexpr char noticeBoardName[] = "content-notice-board-validation.json";
 constexpr std::string_view lecternType = "minecraft:lectern";
 constexpr auto noticeRepeatWindow = std::chrono::milliseconds(650);
 constexpr char containerName[] = "world-container-validation.id";
+constexpr char homeName[] = "world-home-validation.id";
 constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
 namespace fs = std::filesystem;
 
@@ -124,6 +128,19 @@ bool containerOptIn(const fs::path& modDirectory,std::string_view id) {
         throw std::runtime_error("Container-validation opt-in does not match configured save");
     return true;
 }
+
+bool homeOptIn(const fs::path& modDirectory,std::string_view id) {
+    const auto file=modDirectory/"config"/homeName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return false;
+    if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
+        throw std::runtime_error("Home-validation opt-in does not match configured save");
+    return true;
+}
+
+struct HomeMarkArgs {CommandRawText slot;};
 
 struct PlotCenter {
     std::int32_t dimension, x, z;
@@ -273,6 +290,7 @@ struct WorldValidation::State {
     ResolveActor actor;
     IssueRequest issue;
     TravelValidation travel;
+    WorldDuelValidation duel;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
     // the final LL stop callback can run before the server thread exits.
@@ -281,6 +299,7 @@ struct WorldValidation::State {
     EcId128 instance{};
     std::optional<ClaimPolicy> claims;
     bool claimCommandRegistered{};
+    bool homeMarkEnabled{}, homeMarkRegistered{};
     bool containerProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
     ll::event::ListenerPtr destroy;
@@ -296,11 +315,83 @@ struct WorldValidation::State {
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
-          travel(host,log,actor,issue) {}
+          travel(host,log,actor,issue),duel(host,actor) {}
 
     bool isBoundSave(Player& player) const {
         auto& resolved=player.getLevel();
         return &resolved==level && resolved.getLevelStorage().getFullPath().value==rawStorage;
+    }
+
+    void markPrivateHome(CommandOrigin const& origin,CommandOutput& output,const HomeMarkArgs& args) {
+        try {
+            if (!active.load(std::memory_order_acquire) || !host.onBoundThread() ||
+                !homeMarkEnabled || (!instance.low && !instance.high) ||
+                origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("私有居所标记入口尚未开放。");
+                return;
+            }
+            const std::string_view slotText(args.slot.mText);
+            if (slotText.size()!=1 || slotText.front()<'1' || slotText.front()>'4') {
+                output.error("用法：/ecore home-mark <1–4>。");
+                return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch) { output.error("暂无法核验居所位置。"); return; }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) { output.error("请从已认证的玩家会话标记居所。"); return; }
+            auto& player=static_cast<Player&>(*entity);
+            if (!isBoundSave(player) || !player.isInWorld() || !player.isAlive() ||
+                (player.getPlayerGameType()!=GameType::Survival &&
+                 player.getPlayerGameType()!=GameType::Adventure)) {
+                output.error("请在获准的隔离存档内以生存或冒险模式标记。");
+                return;
+            }
+            const auto live=actor(player);
+            const auto* api=findPolicy(host);
+            if (!live || !api || !api->observe) { output.error("居所服务暂不可用。"); return; }
+            const auto verified=inspectPrivateHome(player);
+            if (!verified) {
+                output.error("此处不能标记：请在主世界站稳，确保三格见方的平台与头顶通畅。");
+                return;
+            }
+            const auto id=issue();
+            if (!id.high && !id.low) { output.error("居所请求未能生成。"); return; }
+            EwObservation event{};
+            event.struct_size=sizeof(event);
+            event.struct_version=EW_NATIVE_STRUCT_VERSION;
+            event.operation=EW_OBS_SET_HOME;
+            event.flags=EW_SAFE_GROUND;
+            event.actor=live->id;
+            event.event_id=id;
+            event.position={instance,static_cast<int>(player.getDimensionId()),verified->x,verified->y,verified->z};
+            event.home_slot=static_cast<std::uint32_t>(slotText.front()-'0');
+            event.unix_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            // World checks this trusted center against the live land policy
+            // before it stores/overwrites the caller's own private slot.
+            const auto result=api->observe(&event);
+            if (result==EC_OK) output.success("已保存为你的私有居所。没有传送或扣费。");
+            else if (result==EC_DENIED) output.error("你没有在此处标记居所的权限。");
+            else output.error("居所尚未确认保存。");
+        } catch (...) { output.error("居所尚未确认保存。"); }
+    }
+
+    void configureHome(const fs::path& modDirectory,std::string_view id,const std::weak_ptr<State>& access) {
+        try {
+            homeMarkEnabled=homeOptIn(modDirectory,id);
+            if (!homeMarkEnabled || homeMarkRegistered) return;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<HomeMarkArgs>().text("home-mark").required("slot")
+                .execute([access](CommandOrigin const& origin,CommandOutput& output,const HomeMarkArgs& args) {
+                    if (auto owner=access.lock()) owner->markPrivateHome(origin,output,args);
+                    else output.error("居所服务暂不可用。");
+                });
+            homeMarkRegistered=true;
+        } catch (...) {
+            homeMarkEnabled=false;
+            log(EM_LOG_WARNING,"Isolated World home-mark inactive: configuration or command unavailable");
+        }
     }
 
     void claimFirst(CommandOrigin const& origin,CommandOutput& output) {
@@ -512,6 +603,7 @@ WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSin
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
     state_->travel.disable();
+    state_->duel.disable();
     state_->active.store(false,std::memory_order_release);
 }
 void WorldValidation::onTravelTick(Level& level) noexcept { state_->travel.onTick(level); }
@@ -543,6 +635,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
+        state.homeMarkEnabled=false;
         state.noticeBoard.reset();
         state.recentNotices={};
         state.containerProtection=false;
@@ -603,6 +696,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 state.log(EM_LOG_WARNING,"Isolated Content notice board inactive: validation configuration or listener unavailable");
             }
         }
+        if (identified) state.configureHome(modDirectory,configured->instanceText,access);
+        state.duel.enable(modDirectory,configured->instanceText,state.instance,*live,state.rawStorage);
         if (identified && findPolicy(state.host))
             state.log(EM_LOG_INFO,"Isolated World validation: block break and place policies armed");
         else
@@ -611,6 +706,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         if (identified) state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
         return true;
     } catch (...) {
+        state.duel.disable();
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");
         // No matching save is known: do not deny play in an unrelated world.
         // Registration failure for an exact opted-in world fails Host Enable.

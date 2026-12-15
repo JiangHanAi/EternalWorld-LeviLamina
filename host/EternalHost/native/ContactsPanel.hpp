@@ -22,7 +22,7 @@ namespace eternal::adapter::contacts_panel {
 enum class Section { Connected, Incoming, Outgoing, Blocked };
 enum class Action {
     Lease, Home, List, Detail, OwnCode, Rotate, Invite, Accept, Decline,
-    Withdraw, Remove, BlockEntry, BlockCode, Unblock, Hide, Reveal
+    Withdraw, Remove, BlockEntry, BlockCode, Unblock, Hide, Reveal, EnablePresence, DisablePresence
 };
 struct Request {
     Action action{Action::Home};
@@ -71,6 +71,8 @@ inline std::string command(const Request& r) {
         case Action::Rotate:return base+"rotate";
         case Action::Hide:return base+"hide on";
         case Action::Reveal:return base+"hide off";
+        case Action::EnablePresence:return base+"presence on";
+        case Action::DisablePresence:return base+"presence off";
         default:return {};
         }
     }
@@ -193,27 +195,37 @@ inline bool enterCode(Player& player,Menu menu,Action action) noexcept {
 inline bool privacy(Player& player,Menu menu) noexcept {
     try {
         const auto json=read(player,menu,{Action::Home},"home");
-        if (!json || json->size()!=7 || !json->contains("hidden") || !json->at("hidden").is_boolean())
+        if (!json || json->size()!=8 || !json->contains("hidden") || !json->at("hidden").is_boolean() ||
+            !json->contains("presence") || !json->at("presence").is_boolean())
             return false;
         const bool hidden=json->at("hidden").get<bool>();
-        ll::form::SimpleForm form("知己隐私",hidden?
-            "隐世偏好已开启。名录不展示他人在线状态，也不会自动发送上线提醒。":
-            "隐世偏好未开启。名录仍不展示他人在线状态，也不会自动发送上线提醒。");
+        const bool opted=json->at("presence").get<bool>();
+        std::string info=opted?"知己上线提醒：已同意。":"知己上线提醒：未同意。";
+        if (hidden) info+="\n隐世期间暂停收发提醒。";
+        info+="\n只有双方都同意的知己才会收到游戏内提示；不广播、不补发，也不提供在线名单。";
+        ll::form::SimpleForm form("知己隐私",info);
         form.appendButton(hidden?"关闭隐世偏好":"开启隐世偏好");
+        form.appendButton(opted?"关闭知己上线互相提醒":"开启知己上线互相提醒");
         form.appendButton("重新生成我的知己码");
         form.appendButton("按知己码加入避世名单");
         form.appendButton("返回知己名录");
-        form.sendTo(player,[menu=std::move(menu),hidden](Player& sender,int choice,ll::form::FormCancelReason reason) {
+        form.sendTo(player,[menu=std::move(menu),hidden,opted](Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
                 if (reason) return;
                 bool shown=false;
                 switch (choice) {
                 case 0:shown=confirm(sender,menu,{hidden?Action::Reveal:Action::Hide},
-                    hidden?"确认关闭隐世偏好":"确认开启隐世偏好","只更改本人保存的偏好，不会广播上线状态。");break;
-                case 1:shown=confirm(sender,menu,{Action::Rotate},"确认换码",
+                    hidden?"确认关闭隐世偏好":"确认开启隐世偏好",
+                    hidden?"若已经同意上线提醒，关闭隐世后会恢复双向提醒。":
+                           "开启隐世会暂停收发上线提醒，不会改变已经保存的同意设置。");break;
+                case 1:shown=confirm(sender,menu,{opted?Action::DisablePresence:Action::EnablePresence},
+                    opted?"确认关闭上线提醒":"确认开启上线提醒",
+                    opted?"你不会再收到提醒，其他知己也不会收到你的上线提示。":
+                          "同样同意且未隐世、未屏蔽的在线知己会收到你真实上线的游戏内提示。你也会收到他们的提示。可随时关闭。");break;
+                case 2:shown=confirm(sender,menu,{Action::Rotate},"确认换码",
                     "旧知己码将失效；已发送书帖与已有知己关系不会被清空。");break;
-                case 2:shown=enterCode(sender,menu,Action::BlockCode);break;
-                case 3:shown=open(sender,menu);break;
+                case 3:shown=enterCode(sender,menu,Action::BlockCode);break;
+                case 4:shown=open(sender,menu);break;
                 default:return;
                 }
                 if (!shown) unavailable(sender);
@@ -309,7 +321,8 @@ inline bool list(Player& player,Menu menu,Section section,std::int64_t cursor) n
 inline bool open(Player& player,Menu menu) noexcept {
     try {
         const auto json=read(player,menu,{Action::Home},"home");
-        if (!json || json->size()!=7 || !json->contains("hidden") || !json->at("hidden").is_boolean())
+        if (!json || json->size()!=8 || !json->contains("hidden") || !json->at("hidden").is_boolean() ||
+            !json->contains("presence") || !json->at("presence").is_boolean())
             return false;
         ll::form::SimpleForm form("知己名录","书帖需双方同意。请只向相识的人分享自己的知己码。");
         for (const auto& section:entries) {

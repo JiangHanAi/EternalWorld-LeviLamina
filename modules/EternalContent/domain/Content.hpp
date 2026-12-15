@@ -64,6 +64,10 @@ constexpr bool validKind(Kind kind) {
 }
 bool validKey(Kind kind, std::string_view value);
 bool validText(std::string_view value, std::size_t maximum, bool allowNewline = false);
+struct NoticeSnapshot {
+    std::optional<Record> latest;
+    std::int64_t published{};
+};
 class Content {
   public:
     explicit Content(const std::string &filename);
@@ -74,6 +78,7 @@ class Content {
     // Caller is the authorized Content command service, never an untrusted player.
     Result change(const Write &write);
     std::optional<Record> latest(Kind kind, std::string_view key) const;
+    NoticeSnapshot noticeSnapshot() const;
     std::optional<Record> published(Kind kind, std::string_view key) const;
     std::vector<Record> listPublished(Kind kind, std::string_view after, std::size_t count) const;
     std::optional<CommissionRecord> latestCommission(std::string_view key) const;
