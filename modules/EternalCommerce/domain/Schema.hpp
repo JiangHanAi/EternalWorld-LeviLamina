@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 15;
+inline constexpr int schemaVersion = 16;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -222,5 +222,24 @@ CREATE TABLE native_save_proof_bindings(
 CREATE INDEX custody_save_reviews_evidence ON native_custody_save_reviews(evidenceRef COLLATE NOCASE);
 CREATE INDEX parcel_save_reviews_evidence ON native_parcel_save_reviews(evidenceRef COLLATE NOCASE);
 PRAGMA user_version=15;
+)SQL";
+inline constexpr std::string_view schemaV16 = R"SQL(
+-- Only a Core-proven buyer can stage this original order; the Owner's
+-- confirmation is tied to the same receipt, not a new price or payment.
+CREATE TABLE system_market_recoveries(
+    orderId INTEGER PRIMARY KEY REFERENCES system_market_orders(id),
+    receiptId TEXT NOT NULL UNIQUE CHECK(length(receiptId)=32 AND receiptId NOT GLOB '*[^0-9a-f]*'),
+    requestedAtMs INTEGER NOT NULL CHECK(requestedAtMs>=0),
+    reviewer TEXT,
+    approvalRequestId TEXT,
+    approvedAtMs INTEGER CHECK(approvedAtMs>=requestedAtMs),
+    parcelId INTEGER UNIQUE REFERENCES delivery_requests(id),
+    recoveredAtMs INTEGER CHECK(recoveredAtMs>=approvedAtMs),
+    CHECK((approvedAtMs IS NULL)=(reviewer IS NULL) AND (approvedAtMs IS NULL)=(approvalRequestId IS NULL)),
+    CHECK((parcelId IS NULL)=(recoveredAtMs IS NULL)),
+    CHECK(parcelId IS NULL OR approvedAtMs IS NOT NULL),
+    UNIQUE(reviewer,approvalRequestId)
+) STRICT;
+PRAGMA user_version=16;
 )SQL";
 } // namespace eternal::commerce::detail

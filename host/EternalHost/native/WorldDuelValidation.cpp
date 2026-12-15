@@ -6,6 +6,7 @@
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorDamageSource.h"
+#include "mc/world/actor/ActorType.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/DimensionType.h"
@@ -30,6 +31,7 @@ constexpr char policyFile[]="world-pvp-validation.json";
 constexpr int64_t lastUnixMs=253402300799999LL;
 constexpr std::size_t maxZones=64;
 bool zero(EcId128 id){return !id.low&&!id.high;}
+bool usableActorId(ActorUniqueID id){return id.rawID && id!=ActorUniqueID::INVALID_ID();}
 
 struct Zone {
     int32_t dimension{}, x0{}, z0{}, x1{}, z1{};
@@ -155,7 +157,7 @@ struct WorldDuelValidation::State {
                live->getLevelStorage().getFullPath().value==storage;
     }
     Actor* find(ActorUniqueID key)const {
-        if(!key.rawID||key==ActorUniqueID::INVALID_ID())return nullptr;
+        if(!usableActorId(key))return nullptr;
         auto* candidate=level->fetchEntity(key,false);
         return candidate&&bound(*candidate)&&candidate->isInWorld()?candidate:nullptr;
     }
@@ -176,25 +178,51 @@ struct WorldDuelValidation::State {
             const bool projectile=type==Damage::Projectile;
             const bool direct=type==Damage::EntityAttack&&!child&&entity;
             if(!entity&&!child&&!projectile&&type!=Damage::EntityAttack)return;
-            if(!direct) {
-                // Attribution outside the direct policy does NOT become an
-                // authorized duel. A specifically proven independent non-player
-                // mob source can proceed under vanilla rules; unknown or player
-                // projectile/child/entity cases are suppressed on the test save.
+            Actor* origin{};
+            Actor* responsible{};
+            if(direct) {
+                // A plain melee damage source must identify the same immediate
+                // and damaging actor. A known player-owned wolf is also an
+                // indirect source, not ordinary vanilla mob melee.
+                const auto sourceId=cause.getEntityUniqueID();
+                if(sourceId!=cause.getDamagingEntityUniqueID()){event.cancel();return;}
+                origin=find(sourceId);
+                if(!origin){event.cancel();return;}
+                if(origin->isPlayer()) {
+                    responsible=origin;
+                } else if(origin->isType(ActorType::Wolf)) {
+                    const bool tame=origin->isTame();
+                    const auto ownerId=origin->getOwnerId();
+                    if(!tame&&!usableActorId(ownerId))return; // Ordinary wild wolf.
+                    if(!tame){event.cancel();return;}
+                    responsible=find(ownerId);
+                } else return; // Other known non-player melee is outside this slice.
+            } else if(projectile&&entity&&child&&cause.getEntityType()==ActorType::Arrow&&
+                       cause.getDamagingEntityType()==ActorType::Player) {
+                // Allow only native child-actor arrows with two corroborating
+                // records: the damage source's damaging player and the live
+                // AbstractArrow source ID. Do not infer the shooter from position.
+                const auto shooter=cause.getDamagingEntityUniqueID();
+                origin=find(cause.getEntityUniqueID());
+                if(!origin||!origin->isType(ActorType::Arrow)||
+                   !usableActorId(shooter)||origin->getSourceUniqueID()!=shooter) {
+                    event.cancel();return;
+                }
+                responsible=find(shooter);
+            } else {
+                // No generic ownership inference for explosions, fireworks,
+                // other projectiles, or mixed-source hurt events.
                 auto* owner=find((child||projectile)?cause.getDamagingEntityUniqueID():cause.getEntityUniqueID());
                 auto* immediate=(entity||child)?find(cause.getEntityUniqueID()):nullptr;
                 if(type!=Damage::EntityAttack&&owner&&!owner->isPlayer()&&
                    owner->hasCategory(ActorCategory::Monster)&&!(immediate&&immediate->isPlayer()))return;
                 event.cancel();return;
             }
-            // The physical source and responsible damage entity must agree
-            // before any direct-player decision can be granted.
-            const auto sourceId=cause.getEntityUniqueID();
-            if(sourceId!=cause.getDamagingEntityUniqueID()){event.cancel();return;}
-            auto* origin=find(sourceId);
-            if(!origin){event.cancel();return;}
-            if(!origin->isPlayer())return; // Verified ordinary mob melee, no PvP decision.
-            auto& attacker=static_cast<Player&>(*origin);
+            if(!responsible||!responsible->isPlayer()||!origin||
+               static_cast<int>(origin->getDimensionId())!=static_cast<int>(target.getDimensionId())) {
+                event.cancel();return;
+            }
+            auto& attacker=static_cast<Player&>(*responsible);
             auto& victim=static_cast<Player&>(target);
             if(&victim==&attacker||attacker.isSimulatedPlayer()||victim.isSimulatedPlayer()||
                !attacker.isAlive()||!victim.isAlive()||!victim.isInWorld()){

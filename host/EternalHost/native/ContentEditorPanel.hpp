@@ -5,6 +5,7 @@
 #include "ll/api/form/CustomForm.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -36,7 +37,9 @@ inline std::string reviewCopy(const wire::Snapshot& state) {
 inline void submit(Player& player,const Invoke& invoke,const wire::Request& request) noexcept {
     try {
         if(wire::command(request).empty()) {
-            message(player,"输入无效或超出长度：标题、正文和原因必填，正文可用 \\n 换行。");
+            if (request.action==wire::Action::Draft)
+                message(player,"输入无效或超出长度：标题、正文和原因必填，正文可用 \\n 换行。");
+            else message(player,"办理理由必填，且不能超过 180 字节。");
             return;
         }
         const auto reply=invoke(player,request);
@@ -45,7 +48,7 @@ inline void submit(Player& player,const Invoke& invoke,const wire::Request& requ
             message(player,"草稿或已发布版本已变更；没有覆盖现有版本，请重新打开编审台核对。");
             return;
         }
-        if(reply->status==EC_DENIED || reply->status==EC_REVOKED || reply->status==EC_NOT_READY) {
+        if(reply->status==EC_DENIED || reply->status==EC_REVOKED || reply->status==EC_NOT_READY || reply->status==EC_EXPIRED) {
             message(player,"会话、内容服务或内容管理权限已变化，请重新打开编审台。");
             return;
         }
@@ -60,6 +63,8 @@ inline void submit(Player& player,const Invoke& invoke,const wire::Request& requ
             message(player,"已保存草稿 "+version(*saved)+"，公告尚未发布。");
         else if(request.action==wire::Action::Publish && *saved==request.latest)
             message(player,"江湖公告 "+version(*saved)+" 已发布。");
+        else if(request.action==wire::Action::Withdraw && *saved==request.published)
+            message(player,"江湖公告 "+version(*saved)+" 已撤回公开展示。稿件及审计未删除。");
         else message(player,"保存回执无法核对，请重新打开编审台检查版本。");
     } catch (...) { message(player,"未能核对保存回执。"); }
 }
@@ -111,6 +116,36 @@ inline bool publish(Player& player,Invoke invoke,const wire::Snapshot& state) no
         });
         return true;
     } catch (...) {return false;}
+}
+
+inline bool prepareWithdrawal(Player& player,Invoke invoke,std::int64_t current) noexcept {
+    try {
+        if (!invoke || current<=0 || player.isSimulated()) return false;
+        wire::Request pending{wire::Action::ReviewWithdrawal};
+        pending.published=current;
+        const auto reply=invoke(player,pending);
+        if (!reply || reply->status!=EC_OK) return false;
+        const auto review=wire::readWithdrawalReview(reply->payload);
+        if (!review || review->published!=current) return false;
+        ll::form::CustomForm form("确认撤回公开公告 "+version(review->published));
+        form.appendLabel("下方是当前公开的确切内容，不是最新草稿。撤回不会删除任何版本或审计。"
+                         "复核在 60 秒内有效。");
+        form.appendLabel(review->title+"\n\n"+review->body);
+        form.appendInput("reason","撤回原因（必填，最多 180 字节）");
+        form.setSubmitButton("确认撤回这个公开版本");
+        form.sendTo(player,[invoke=std::move(invoke),published=review->published,ticket=review->ticket](
+                Player& sender,const ll::form::CustomFormResult& response,ll::form::FormCancelReason cancel) {
+            try {
+                if (cancel || !response || response->size()!=1) return;
+                const auto* reason=input(response,"reason");
+                if (!reason) return;
+                wire::Request request{wire::Action::Withdraw};
+                request.published=published;request.auditTicket=ticket;request.reason=*reason;
+                submit(sender,invoke,request);
+            } catch (...) {}
+        });
+        return true;
+    } catch (...) { return false; }
 }
 
 inline std::optional<wire::Snapshot> readState(Player& player,const Invoke& invoke) {
@@ -212,29 +247,41 @@ inline bool open(Player& player,Invoke invoke) noexcept {
     try {
         const auto state=readState(player,invoke);
         if(!state) return false;
-        const bool publishable=state->latest>state->published;
+        enum class Entry { Draft, Publish, Withdraw, History };
+        std::array<Entry,4> items{};
+        size_t count=0;
         ll::form::SimpleForm form("江湖公告编审台","最新草稿："+version(state->latest)+
             "\n当前公开："+version(state->published)+"\n\n"+reviewCopy(*state));
-        form.appendButton("编辑为新草稿");
-        if(publishable) form.appendButton("复核并发布");
-        form.appendButton("查看公告审计历史");
-        form.sendTo(player,[invoke=std::move(invoke),latest=state->latest,
-                current=state->published,publishable](Player& sender,int choice,ll::form::FormCancelReason reason) {
+        auto button=[&](Entry entry,const char* label) {
+            items[count++]=entry;
+            form.appendButton(label);
+        };
+        button(Entry::Draft,"编辑为新草稿");
+        if (state->latest>state->published) button(Entry::Publish,"复核并发布");
+        if (state->published>0) button(Entry::Withdraw,"复核并撤回公开版本");
+        button(Entry::History,"查看公告审计历史");
+        form.sendTo(player,[invoke=std::move(invoke),latest=state->latest,current=state->published,items,count](
+                Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
-                const int historyIndex=publishable?2:1;
-                if(reason || choice<0 || choice>historyIndex) return;
-                if (choice==historyIndex) {
+                if (reason || choice<0 || static_cast<size_t>(choice)>=count) return;
+                const auto mode=items[static_cast<size_t>(choice)];
+                if (mode==Entry::History) {
                     if (!history(sender,invoke,0)) message(sender,"公告审计暂不可访问。");
+                    return;
+                }
+                if (mode==Entry::Withdraw) {
+                    if (!prepareWithdrawal(sender,invoke,current))
+                        message(sender,"撤回复核不可用，或公开版本已变化，请重新打开编审台。");
                     return;
                 }
                 // Re-authenticate before giving the callback sender any draft
                 // copy, even when the first viewer had ContentManage.
                 const auto fresh=readState(sender,invoke);
-                if(!fresh || fresh->latest!=latest || fresh->published!=current) {
+                if (!fresh || fresh->latest!=latest || fresh->published!=current) {
                     message(sender,"权限、会话或版本已变化，请重新打开编审台。");return;
                 }
-                const bool opened=choice==0?draft(sender,invoke,*fresh):publish(sender,invoke,*fresh);
-                if(!opened) message(sender,"编审视图暂不可用，请重新打开。");
+                const bool opened=mode==Entry::Draft?draft(sender,invoke,*fresh):publish(sender,invoke,*fresh);
+                if (!opened) message(sender,"编审视图暂不可用，请重新打开。");
             } catch (...) {}
         });
         return true;

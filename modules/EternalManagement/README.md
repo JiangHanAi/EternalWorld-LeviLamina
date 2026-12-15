@@ -1,6 +1,6 @@
 # EternalManagement · P7 案件与复核
 
-本批实现管理流程，**不是执行层**。保留默认关闭。生产 Core 尚未开放角色读能力时，模块拒绝启用；不从原生 OP、玩家名、背包时钟或自报角色降级授权。仅独立 XMake 目标 `EternalManagementValidation` 可请求验证 Core 的角色读能力，不能混进生产包。Core 私有策略还须明确授予 `management` 对 `core.player.read.v1` 的使用权。
+本批实现管理流程，**不是执行层**。保留默认关闭。[管理时钟与实际执法的边界及上线决策](../../docs/PHASE7_CLOCK_AND_ENFORCEMENT.md)。生产 Core 尚未开放角色读能力时，模块拒绝启用；不从原生 OP、玩家名、背包时钟或自报角色降级授权。仅独立 XMake 目标 `EternalManagementValidation` 可请求验证 Core 的角色读能力，不能混进生产包。Core 私有策略还须明确授予 `management` 对 `core.player.read.v1` 的使用权。
 
 ## 命令
 

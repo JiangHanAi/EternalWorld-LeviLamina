@@ -86,7 +86,9 @@ Commerce 未启用或停用时不得写 Core 资产。停服后使用已验收�
 ## System market checkout and trusted acquisition intake (working source)
 
 - The operator's audited price snapshot is still required; no examples are silently active. An authenticated 60-second quote freezes item ID, quantity and price and creates a private order. The buyer repeats those exact values to confirm. Core's order-scoped debit consumes only the authenticated buyer's balance and replays the same receipt across native command retries; the private parcel is queued only after payment success. Host reconstructs an allowlisted vanilla stack with the pinned engine and refuses to overflow a full inventory.
-- 查询原单可用 `/ecore native invoke commerce market receipt <orderId>`。只认本人冻结报价及该账号的 Core 原支付回执，分别显示已扣款、已拒绝、未找到或无法核对，不受后续报价过期或库存审批撤回影响。有扣款但无取件单时保留人工核对，不补扣、不发货。
+- 查询原单用 `/ecore native invoke commerce market receipt <orderId>`。只认本人冻结报价及该账号的 Core 原支付回执，区分已扣款、已拒绝、未找到与无法核对，不受后续报价过期或库存审批撤回影响。
+- 隔离验证中的已付款原单恢复（迁移 016）：Core 确认已扣款但没有取件单时，买家用 `... commerce market recover <orderId>` 登记原单和真实回执。当前认证 Owner 在核对后用 `... commerce market recover-approve <orderId> <receiptId> confirm` 确认。买家再次执行 `recover` 时重新向 Core 校验同一人、同一原单、冻结明细及同一已扣款回执；仅将原待结算记录与至多一个原取件单原子闭合。不扣款，不自动领物，不重发旧取件单。
+- 普通 `market-buy` 不再重试未决原单的扣款，也不能移除原待结算记录。对没有权威已扣款回执的原单或缺记录/结果冲突的原单，不登记恢复、不发货，保留原单待核对。若崩溃发生在抵达 Core 前，这可能需要另行人工对账；本功能不把“找不到”当作重新扣款的指令。
 - Collection orders can attach privately owned native custody from the same requested item until the exact issued count is covered. An attached stack cannot be repurposed for consignment while the order is open or paid. Cancelling an unpaid order releases the reservation, so the owner can withdraw it. Owner approval remains required for acquisition payout. The old manual physical-receipt approval does not make incomplete attached stacks payable.
 - The authoritative banking surface describes personal balance, transfer, gifts, ranking and ledger. A separate wallet or coin/item deposit and exchange protocol is intentionally not invented.
 - Final acceptance still needs joint regression for all transitions, audited actual server recipes, and isolated real BDS/client verification before enabling the feature.

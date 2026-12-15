@@ -241,7 +241,9 @@ Result Content::change(const Write &w) {
         !validText(w.reason, maxReason) || w.atMs < 0 || w.expected < 0 ||
         (draft && (w.version || !validText(w.title, maxTitle) || !validText(w.body, maxBody, true))) ||
         (!draft && (w.version <= 0 || !w.title.empty() || !w.body.empty())) ||
-        (w.action == Action::Withdraw && w.version != w.expected))
+        (w.action == Action::Withdraw && w.version != w.expected) ||
+        (w.noticeFence && (w.action!=Action::Withdraw || w.kind!=Kind::Notice || w.key!="current" ||
+            w.noticeFence->sequence<=0 || !validId(w.noticeFence->actor) || !validId(w.noticeFence->request))))
         return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
     auto *db = impl_->db;
@@ -265,6 +267,26 @@ Result Content::change(const Write &w) {
         const auto latest = revision(db, w.kind, w.key, false);
         if ((draft ? latest : revision(db, w.kind, w.key, true)) != w.expected)
             return {Status::Conflict};
+        if (w.noticeFence) {
+            // Verify the persistent audit primary key at the snapshot boundary
+            // as well as its cursor. Never treat a reused/reorganized rowid as
+            // the same publication. The new row scan has a strict work limit.
+            Statement marker(db,"SELECT actor,request FROM publication_audit WHERE rowid=?");
+            marker.number(1,w.noticeFence->sequence);
+            if (!marker.row() || marker.text(0)!=w.noticeFence->actor || marker.text(1)!=w.noticeFence->request)
+                return {Status::Conflict};
+            constexpr int maximumRecent=128;
+            Statement changed(db,"SELECT kind,key,action FROM publication_audit "
+                                 "WHERE rowid>? ORDER BY rowid LIMIT 129");
+            changed.number(1,w.noticeFence->sequence);
+            int count=0;
+            while (changed.row()) {
+                if (++count>maximumRecent ||
+                    (changed.number(0)==num(Kind::Notice) && changed.text(1)=="current" &&
+                        changed.number(2)!=num(Action::Draft)))
+                    return {Status::Conflict};
+            }
+        }
         auto version = w.version;
         if (draft) {
             if (latest == std::numeric_limits<std::int64_t>::max())
@@ -354,6 +376,22 @@ NoticeSnapshot Content::noticeSnapshot() const {
     q.number(1,num(Kind::Notice));q.text(2,"current");
     if(!q.row()) return {};
     return {Record{Kind::Notice,"current",q.number(0),q.text(1),q.text(2),0},q.number(3)};
+}
+std::optional<NoticeWithdrawalReview> Content::noticeWithdrawalReview() const {
+    std::lock_guard lock(impl_->mutex);
+    // Content and audit frontier are read in one SQLite snapshot. MAX(rowid)
+    // uses the audit btree tail, not a potentially unbounded notice scan.
+    Statement q(impl_->db,
+        "SELECT p.version,r.title,r.body,p.publishedAt,a.rowid,a.actor,a.request "
+        "FROM published p JOIN revisions r USING(kind,key,version) "
+        "JOIN publication_audit a ON a.rowid=(SELECT MAX(rowid) FROM publication_audit) "
+        "WHERE p.kind=1 AND p.key='current'");
+    if (!q.row() || q.number(0)<=0 || q.number(3)<0 || q.number(4)<=0) return {};
+    auto actor=q.text(5),request=q.text(6);
+    if (!validId(actor) || !validId(request)) return {};
+    return NoticeWithdrawalReview{
+        {Kind::Notice,"current",q.number(0),q.text(1),q.text(2),q.number(3)},
+        {q.number(4),std::move(actor),std::move(request)}};
 }
 NoticeAuditPage Content::noticeAuditPage(std::int64_t before) const {
     if (before<0) throw std::invalid_argument("Invalid notice audit cursor");

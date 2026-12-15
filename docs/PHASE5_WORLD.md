@@ -150,13 +150,18 @@ World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的�
 [方块碰撞形状](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/BlockType.h)、
 [区块加载状态](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/chunk/LevelChunk.h)。
 
-## 隔离比武：真实近战来源的拦截（仅源码）
+## 隔离比武：直接近战、可核验的射箭与驯服狼（仅源码）
 
 当真正匹配克隆存档的 `world-validation.json` 及同一存档标记后，运营者可另行配置 `world-pvp-validation.json`：版本字段 `schema_version` 必须为 1，`world_instance_id` 必须匹配已核验标记；`safe_bounds` 至少有一条已人工核验的主城等安全界线，按 `[dimension,x0,z0,x1,z1]` 表达半开横向边界，覆盖所有高度。`arena_windows` 可留空；每个显式开放的演武场窗口为 `[dimension,x0,z0,x1,z1,opensUnixMs,closesUnixMs]`（开始含、结束不含）。未提供此文件不新增拦截，已明确启用但无法核验的配置不会当作可用授权。仓库不提供默认坐标、时间或生产设置。
 
-对固定 [LeviLamina v26.51.6 的可取消伤害前置事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/entity/ActorHurtEvent.cpp#L22-L36)，仅当事件来自该隔离 Level、BDS 解析到真正直接近战的玩家来源、双方是同维度的真实在线会话，才交给 World 的 `EW_DUEL`。World 检查双方已同意、两点是否落在宅地和安全区；安全区例外仅限两人都在同一个当前有效、人工批准的演武窗口。引擎既有取消保持取消，不改写伤害或任何实体属性。查不到身份、权限、坐标或 World 服务的可能 PvP 拒绝。
+对固定 [LeviLamina v26.51.6 的可取消伤害前置事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/entity/ActorHurtEvent.cpp#L22-L36)，只有在伤害发生时能从同一隔离存档识别直接玩家，或核实下列间接伤害的实际责任玩家，才交给 World 的 `EW_DUEL`：
 
-可识别的玩家投射物或间接实体伤害，以及无法确认来源的直接攻击/投射物，在这个已授权开启的隔离存档不被当作比武许可；正常已确认非玩家来源或没有证据关联到玩家的环境伤害维持引擎处理。这不是完整的投射物、环境归因或 PvP 绕过覆盖声明。未运行 Windows/BDS/客户端验收，不将本切片作为生产承诺。
+- **箭矢命中：**事件必须报告原生子实体箭矢和负责的玩家；实时箭实体独立提供的射手 ID 也必须与伤害记录一致。不能用距离、箭的朝向或最近攻击者代替。
+- **驯服狼近战：**事件须能找回同一只伤害实体，读取它当前的驯服状态和主人 ID。主人无法确认或不在线时不予放行；无主人且未驯服的野狼伤害维持原引擎行为。
+
+命中时按实际攻击实体及双方玩家所在维度、当前认证会话和双方脚下位置核验。World 检查双方已开启比武，且均不在宅地内；安全区例外仅限双方都在同一个当前有效、人工批准的演武窗口。不开新开关，不改写伤害或实体属性，不撤销引擎已有拦截；出箭时的会话状态不是本切片证明范围。
+
+三叉戟、烟花、其他未知玩家间接伤害和不能证实归属的投射物仍不能当作获准比武。独立于玩家的已确认普通怪物行为及没有已知玩家依据的环境伤害维持已有处理。活塞、爆炸/环境归因、其他宠物及绕过路径不在本切片声明范围。未运行 Windows/BDS/客户端验收，不将本切片作为生产承诺。
 
 ### 隔离存档：私有居所管理表单
 

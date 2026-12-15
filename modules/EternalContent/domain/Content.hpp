@@ -43,6 +43,10 @@ constexpr bool validPeriod(CommissionPeriod period) {
            period == CommissionPeriod::Event;
 }
 bool validCommission(const Commission &definition);
+struct NoticeFence {
+    std::int64_t sequence{};
+    std::string actor, request;
+};
 struct Write {
     Action action{};
     Kind kind{};
@@ -53,6 +57,9 @@ struct Write {
     std::string_view title, body;
     std::int64_t atMs{};
     std::optional<Commission> commission{};
+    // Used only by interactive withdrawal. A republish of the same revision
+    // after review must not be mistaken for the reviewed publication.
+    std::optional<NoticeFence> noticeFence{};
 };
 struct Result {
     Status status{Status::Invalid};
@@ -69,6 +76,7 @@ struct NoticeSnapshot {
     std::optional<Record> latest;
     std::int64_t published{};
 };
+struct NoticeWithdrawalReview { Record released; NoticeFence fence; };
 inline constexpr std::size_t noticeAuditPageSize=6;
 struct NoticeAuditEvent {
     std::int64_t sequence{}, version{}, before{}, atMs{};
@@ -94,6 +102,7 @@ class Content {
     Result change(const Write &write);
     std::optional<Record> latest(Kind kind, std::string_view key) const;
     NoticeSnapshot noticeSnapshot() const;
+    std::optional<NoticeWithdrawalReview> noticeWithdrawalReview() const;
     // Private editorial reads. Caller MUST revalidate ContentManage first.
     NoticeAuditPage noticeAuditPage(std::int64_t before) const;
     std::optional<NoticeAuditDetail> noticeAuditDetail(std::string_view actor,

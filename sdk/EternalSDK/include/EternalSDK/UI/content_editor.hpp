@@ -16,7 +16,7 @@ namespace eternal::content::editor_wire {
 inline constexpr std::size_t titleMax=120, bodyMax=1350, reasonMax=180, argsMax=1800;
 inline constexpr std::string_view commandPrefix="invoke content edit ";
 inline constexpr std::size_t historyPageSize=6;
-enum class Action { Snapshot, Draft, Publish, History, AuditDetail };
+enum class Action { Snapshot, Draft, Publish, History, AuditDetail, ReviewWithdrawal, Withdraw };
 enum class AuditOperation : uint32_t { Draft=1, Publish=2, Withdraw=3 };
 struct Request {
     Action action{};
@@ -36,6 +36,7 @@ struct AuditEvent {
 };
 struct AuditPage { std::int64_t next{}; std::vector<AuditEvent> events; };
 struct AuditDetail { AuditEvent event; std::string title, body, reason; };
+struct WithdrawalReview { std::int64_t published{}; std::string ticket, title, body; };
 
 inline bool validAuditTicket(std::string_view id) {
     return id.size()==32 && id.find_first_not_of("0123456789abcdef")==id.npos &&
@@ -112,6 +113,19 @@ inline std::optional<Request> decode(std::string_view wire) {
         out.action=Action::AuditDetail;
         if (!validAuditTicket(wire)) return {};
         out.auditTicket=wire;
+    } else if (action=="review-withdrawal") {
+        out.action=Action::ReviewWithdrawal;
+        if (!number(wire,out.published) || out.published<=0) return {};
+    } else if (action=="withdraw") {
+        out.action=Action::Withdraw;
+        if (!number(token(wire),out.published) || out.published<=0) return {};
+        const auto id=token(wire);
+        if (!validAuditTicket(id)) return {};
+        std::array<std::size_t,1> lengths{};
+        if (!fields(wire,lengths)) return {};
+        auto reason=unescape(wire,reasonMax);
+        if (!reason) return {};
+        out.auditTicket=id;out.reason=std::move(*reason);
     } else if (action=="draft") {
         out.action=Action::Draft;
         if(!number(token(wire),out.latest)) return {};
@@ -136,6 +150,22 @@ inline std::optional<Request> decode(std::string_view wire) {
 }
 inline std::string command(const Request& input) {
     std::string args="panel v1 ";
+    // Keep destructive or private review selections separate from the original
+    // editor verbs. No render label or client text becomes a verb or key.
+    if (input.action==Action::ReviewWithdrawal || input.action==Action::Withdraw) {
+        if (input.latest || input.published<=0 || input.historyBefore || !input.title.empty() ||
+            !input.body.empty()) return {};
+        if (input.action==Action::ReviewWithdrawal) {
+            if (!input.reason.empty() || !input.auditTicket.empty()) return {};
+            args+="review-withdrawal "+std::to_string(input.published);
+        } else {
+            auto reason=escape(input.reason,reasonMax);
+            if (!validAuditTicket(input.auditTicket) || !reason) return {};
+            args+="withdraw "+std::to_string(input.published)+" "+input.auditTicket+" "+
+                std::to_string(reason->size())+" @"+*reason;
+        }
+        return args.size()<=argsMax ? std::string(commandPrefix)+args : std::string{};
+    }
     const bool writing=input.action==Action::Draft || input.action==Action::Publish;
     if (!writing) {
         if (input.latest || input.published || !input.title.empty() || !input.body.empty() || !input.reason.empty()) return {};
@@ -264,8 +294,29 @@ inline std::optional<AuditDetail> readAuditDetail(std::string_view wire) {
     return result;
 }
 
+inline std::string encodeWithdrawalReview(const WithdrawalReview& review) {
+    if (review.published<=0 || !validAuditTicket(review.ticket)) return {};
+    const auto title=escape(review.title,titleMax),body=escape(review.body,bodyMax,true);
+    if (!title || !body) return {};
+    return "v1 review-withdrawal "+std::to_string(review.published)+" "+review.ticket+" "+
+        std::to_string(title->size())+" "+std::to_string(body->size())+" @"+*title+*body;
+}
+inline std::optional<WithdrawalReview> readWithdrawalReview(std::string_view value) {
+    WithdrawalReview result{};
+    if (value.size()>2*(titleMax+bodyMax)+150 || token(value)!="v1" || token(value)!="review-withdrawal" ||
+        !number(token(value),result.published) || result.published<=0) return {};
+    const auto code=token(value);
+    if (!validAuditTicket(code)) return {};
+    std::array<std::size_t,2> lengths{};
+    if (!fields(value,lengths)) return {};
+    auto title=unescape(value.substr(0,lengths[0]),titleMax),body=unescape(value.substr(lengths[0]),bodyMax,true);
+    if (!title || !body) return {};
+    result.ticket=code;result.title=std::move(*title);result.body=std::move(*body);
+    return result;
+}
 inline const char* receiptVerb(Action action) noexcept {
-    return action==Action::Draft?"drafted":action==Action::Publish?"published":nullptr;
+    return action==Action::Draft?"drafted":action==Action::Publish?"published":
+        action==Action::Withdraw?"withdrawn":nullptr;
 }
 inline std::string receipt(Action action,std::int64_t version) {
     const auto verb=receiptVerb(action);

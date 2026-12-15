@@ -596,7 +596,8 @@ typedef struct EcPhase2MarketDebitResult {
 } EcPhase2MarketDebitResult;
 typedef EcStatus (EC_CALL *EcSubmitMarketDebitFn)(const EcPhase2MarketDebitRequest*,EcPhase2MarketDebitResult*) EC_NOEXCEPT;
 /* 1.7 reads only the original transaction for a live Commerce "market receipt
- * <orderId>" invocation. The account and order come from the Core ticket.
+ * <orderId>" or "market recover <orderId>" invocation. The account and order
+ * come from the Core ticket; this function does not perform recovery itself.
  * The expected quote data are checked against that exact stored request; they
  * cannot authorize a mutation. EC_NOT_FOUND means no transaction on that key;
  * EC_OK returns a durable COMMITTED or REJECTED result, never a queued receipt. */

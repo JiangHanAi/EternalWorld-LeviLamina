@@ -37,6 +37,7 @@ enum class Status {
 };
 
 enum class Payment { Committed, Rejected, Unknown };
+enum class PendingSettlementReplay { SameKey, ReconcileOnly };
 
 struct Gift {
     std::int64_t id{};
@@ -159,6 +160,10 @@ struct SystemOrderResult {
     Status status{Status::Invalid};
     std::optional<SystemOrder> order;
 };
+struct SystemOrderRecovery {
+    Status status{Status::Invalid};
+    std::int64_t deliveryId{}; // Zero on success means the verified request awaits Owner approval.
+};
 
 enum class InboxKind { Parcels, MarketOrders, AcquisitionOrders };
 inline constexpr std::size_t inboxPageSize=6;
@@ -222,7 +227,8 @@ class Commerce {
 
     Status settle(std::string_view actor, std::string_view requestId, std::string_view resource,
                   std::string_view payload, std::int64_t nowMs,
-                  const std::function<Payment(std::int64_t)> &apply);
+                  const std::function<Payment(std::int64_t)> &apply,
+                  PendingSettlementReplay replay = PendingSettlementReplay::SameKey);
 
     GiftReceipt fundGift(std::string_view creator, std::string_view key, std::int64_t shareMinor,
                          std::int64_t recipients, std::int64_t nowMs, const GiftDebit &debit);
@@ -311,6 +317,13 @@ class Commerce {
     // with its parcel on rejection/unknown payment; never callable by Host.
     Status stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t settlementTime,
                             std::string_view candidateDigest);
+    // Only after an exact, fresh committed original receipt from Core. Never
+    // submits money; the original pending settlement and Owner approval must match.
+    SystemOrderRecovery recoverPaidSystemOrder(std::string_view buyer,const SystemOrder& original,
+                                               std::string_view receiptId,std::int64_t at);
+    // Only from the current Core Owner invocation, with exact receipt ID and explicit confirmation.
+    Status approvePaidSystemOrderRecovery(std::int64_t orderId,std::string_view receiptId,
+                                         std::string_view reviewer,std::string_view requestId,std::int64_t at);
     DeliveryResult createDelivery(std::string_view playerUuid, std::string_view item,
                                   std::string_view nbt, std::string_view source,
                                   std::int64_t nowMs);

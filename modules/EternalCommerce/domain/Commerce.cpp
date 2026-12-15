@@ -352,7 +352,8 @@ struct Commerce::Impl {
             constexpr std::array migrations{detail::schemaV1, detail::schemaV2, detail::schemaV3,
                                             detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7,
                                             detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
-                                            detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15};
+                                            detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
+                                            detail::schemaV16};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -411,7 +412,8 @@ Commerce::~Commerce() = default;
 
 Status Commerce::settle(std::string_view actor, std::string_view requestId,
                         std::string_view resource, std::string_view payload, std::int64_t nowMs,
-                        const std::function<Payment(std::int64_t)> &apply) {
+                        const std::function<Payment(std::int64_t)> &apply,
+                        PendingSettlementReplay replay) {
     std::lock_guard lock(impl_->mutex);
     auto *db = impl_->db;
     try {
@@ -439,6 +441,11 @@ Status Commerce::settle(std::string_view actor, std::string_view requestId,
                 return Status::Conflict;
             if (prior.integer(3))
                 return Status::Ok;
+            // An uncertain market checkout may have charged already, or it
+            // may have stopped before reaching Core. An ordinary retry must
+            // neither charge nor discard that unresolved original intent.
+            if(retry&&replay==PendingSettlementReplay::ReconcileOnly)
+                return Status::Busy;
             nowMs = prior.integer(2);
         }
         execute(db, "SAVEPOINT business");
@@ -1897,6 +1904,28 @@ SystemOrderResult Commerce::systemOrder(std::string_view buyer, std::int64_t id)
     } catch (const SqlError& e) { return {sqlStatus(e),{}}; }
 }
 
+namespace {
+bool marketReceiptId(std::string_view value) {
+    return value.size()==32&&value.find_first_not_of("0123456789abcdef")==value.npos&&
+           value.find_first_not_of('0')!=value.npos;
+}
+// Caller must already own the write transaction. Both normal checkout and
+// recovery use the same unique source and exact private original quote.
+Status queueOriginalMarketParcel(sqlite3* db,std::string_view buyer,std::int64_t id,std::int64_t at,
+                                 std::int64_t approval,std::int64_t& parcel) {
+    Statement add(db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
+        "SELECT buyer,item,'market-v1:'||quantity,'market:'||id,?,? FROM system_market_orders "
+        "WHERE id=? AND buyer=? AND deliveryId IS NULL AND approvalId=?");
+    add.number(1,at);add.number(2,at);add.number(3,id);add.text(4,buyer);
+    add.number(5,approval);add.done();
+    if(sqlite3_changes(db)!=1)return Status::Conflict;
+    parcel=sqlite3_last_insert_rowid(db);
+    Statement link(db,"UPDATE system_market_orders SET deliveryId=? "
+                      "WHERE id=? AND buyer=? AND deliveryId IS NULL");
+    link.number(1,parcel);link.number(2,id);link.text(3,buyer);link.done();
+    return sqlite3_changes(db)==1?Status::Ok:Status::Conflict;
+}
+}
 Status Commerce::stageSystemOrder(std::string_view buyer, std::int64_t id, std::int64_t at,
                                  std::string_view candidateDigest) {
     std::lock_guard lock(impl_->mutex);
@@ -1909,17 +1938,119 @@ Status Commerce::stageSystemOrder(std::string_view buyer, std::int64_t id, std::
         const auto approval=systemMarketApproval();
         if (approval.status!=Status::Ok)return approval.status;
         if (!approval.approved||approval.digest!=candidateDigest)return Status::Conflict;
-        Statement add(impl_->db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
-            "SELECT buyer,item,'market-v1:'||quantity,'market:'||id,?,? FROM system_market_orders "
-            "WHERE id=? AND buyer=? AND deliveryId IS NULL AND approvalId=?");
-        add.number(1,at);add.number(2,at);add.number(3,id);add.text(4,buyer);
-        add.number(5,approval.revision);add.done();
-        if (sqlite3_changes(impl_->db)!=1) return Status::Conflict;
-        const auto parcel=sqlite3_last_insert_rowid(impl_->db);
-        Statement update(impl_->db,"UPDATE system_market_orders SET deliveryId=? WHERE id=? AND buyer=? AND deliveryId IS NULL");
-        update.number(1,parcel); update.number(2,id); update.text(3,buyer); update.done();
-        return sqlite3_changes(impl_->db)==1 ? Status::Ok : Status::Conflict;
+        std::int64_t parcel{};
+        return queueOriginalMarketParcel(impl_->db,buyer,id,at,approval.revision,parcel);
     } catch (const SqlError& e) { return sqlStatus(e); }
+}
+
+SystemOrderRecovery Commerce::recoverPaidSystemOrder(std::string_view buyer,const SystemOrder& original,
+                                                    std::string_view receiptId,std::int64_t at) {
+    if(!textValid(buyer,64)||original.id<=0||!marketReceiptId(receiptId)||at<0||
+       original.quantity<1||original.quantity>64||original.totalMinor<=0||
+       original.totalMinor>systemMarketOrderLimitMinor||original.totalMinor%original.quantity||
+       std::none_of(marketItems.begin(),marketItems.end(),[&](const auto& item){return item.id==original.item;}))
+        return {Status::Invalid,0};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    if(!sqlite3_get_autocommit(db))return {Status::Busy,0};
+    try {
+        Transaction tx(db);
+        const auto current=systemOrder(buyer,original.id);
+        if(!current.order)return {current.status,0};
+        const auto& row=*current.order;
+        if(row.item!=original.item||row.quantity!=original.quantity||row.totalMinor!=original.totalMinor)
+            return {Status::Conflict,0};
+        const auto key="market:"+std::to_string(row.id);
+        if(row.deliveryId){
+            // A normal successful checkout or an earlier recovery already
+            // owns this source. Never redeliver, including completed parcels.
+            const auto existing=delivery(row.deliveryId);
+            if(!existing.delivery)return {existing.status==Status::NotFound?Status::Conflict:existing.status,0};
+            const auto& parcel=*existing.delivery;
+            if(parcel.playerUuid!=buyer||parcel.item!=row.item||parcel.nbt!="market-v1:"+std::to_string(row.quantity)||
+               parcel.source!=key)return {Status::Conflict,0};
+            return {Status::Ok,row.deliveryId};
+        }
+        const auto hash=detail::sha256(row.item+" "+std::to_string(row.quantity)+" "+std::to_string(row.totalMinor));
+        std::int64_t approval{};
+        {
+            Statement pending(db,R"SQL(
+SELECT o.approvalId FROM system_market_orders o
+ JOIN system_market_reviews a ON a.reviewId=o.approvalId AND a.decision='approve'
+ JOIN settlements s ON s.actor=o.buyer AND s.requestId=?1 AND s.resource=?1
+ WHERE o.id=?2 AND o.buyer=?3 AND o.deliveryId IS NULL
+ AND s.payloadHash=?4 AND s.committed=0 AND s.createdAtMs>=o.createdAtMs
+ AND s.createdAtMs<o.expiresAtMs AND s.createdAtMs>=a.reviewedAtMs AND s.createdAtMs<=?5
+)SQL");
+            pending.text(1,key);pending.number(2,row.id);pending.text(3,buyer);pending.text(4,hash);pending.number(5,at);
+            if(!pending.row())return {Status::Conflict,0};
+            approval=pending.integer(0);
+        }
+        {
+            Statement request(db,"SELECT receiptId,coalesce(approvedAtMs,-1) "
+                                 "FROM system_market_recoveries WHERE orderId=?");
+            request.number(1,row.id);
+            if(!request.row()){
+                Statement add(db,"INSERT INTO system_market_recoveries(orderId,receiptId,requestedAtMs) VALUES(?,?,?)");
+                add.number(1,row.id);add.text(2,receiptId);add.number(3,at);add.done();
+                tx.commit();
+                return {Status::Ok,0};
+            }
+            if(request.string(0)!=receiptId)return {Status::Conflict,0};
+            if(request.integer(1)<0)return {Status::Ok,0};
+            if(at<request.integer(1))return {Status::Conflict,0};
+        }
+        std::int64_t parcel{};
+        const auto queued=queueOriginalMarketParcel(db,buyer,row.id,at,approval,parcel);
+        if(queued!=Status::Ok)return {queued,0};
+        Statement settlement(db,"UPDATE settlements SET committed=1 WHERE actor=? AND requestId=? "
+                                "AND resource=? AND payloadHash=? AND committed=0");
+        settlement.text(1,buyer);settlement.text(2,key);settlement.text(3,key);settlement.text(4,hash);
+        settlement.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict,0};
+        Statement finish(db,"UPDATE system_market_recoveries SET parcelId=?,recoveredAtMs=? "
+                            "WHERE orderId=? AND receiptId=? AND approvedAtMs IS NOT NULL AND parcelId IS NULL");
+        finish.number(1,parcel);finish.number(2,at);finish.number(3,row.id);finish.text(4,receiptId);finish.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict,0};
+        tx.commit();
+        return {Status::Ok,parcel};
+    } catch(const SqlError& e){return {sqlStatus(e),0};}
+}
+
+Status Commerce::approvePaidSystemOrderRecovery(std::int64_t orderId,std::string_view receiptId,
+                                                std::string_view reviewer,std::string_view requestId,
+                                                std::int64_t at) {
+    if(orderId<=0||!marketReceiptId(receiptId)||!textValid(reviewer,64)||!textValid(requestId,64)||at<0)
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    if(!sqlite3_get_autocommit(db))return Status::Busy;
+    try {
+        Transaction tx(db);
+        {
+            Statement same(db,"SELECT orderId,receiptId FROM system_market_recoveries "
+                              "WHERE reviewer=? AND approvalRequestId=?");
+            same.text(1,reviewer);same.text(2,requestId);
+            if(same.row())return same.integer(0)==orderId&&same.string(1)==receiptId?Status::Ok:Status::Conflict;
+        }
+        {
+            Statement row(db,"SELECT r.receiptId,r.requestedAtMs,coalesce(r.approvedAtMs,-1),"
+                             "coalesce(o.deliveryId,0) FROM system_market_recoveries r "
+                             "JOIN system_market_orders o ON o.id=r.orderId WHERE r.orderId=?");
+            row.number(1,orderId);
+            if(!row.row())return Status::NotFound;
+            if(row.string(0)!=receiptId||at<row.integer(1))return Status::Conflict;
+            if(row.integer(2)>=0)return Status::Ok;
+            if(row.integer(3))return Status::Conflict; // Checkout finished independently.
+        }
+        Statement confirm(db,"UPDATE system_market_recoveries SET reviewer=?,approvalRequestId=?,approvedAtMs=? "
+                             "WHERE orderId=? AND receiptId=? AND approvedAtMs IS NULL AND parcelId IS NULL");
+        confirm.text(1,reviewer);confirm.text(2,requestId);confirm.number(3,at);
+        confirm.number(4,orderId);confirm.text(5,receiptId);confirm.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch(const SqlError& e){return sqlStatus(e);}
 }
 
 DeliveryResult Commerce::createDelivery(std::string_view playerUuid, std::string_view item,

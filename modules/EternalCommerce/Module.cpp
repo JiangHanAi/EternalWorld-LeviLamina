@@ -902,12 +902,37 @@ EcStatus marketReviewCommand(const EcPhase2Invocation &invocation,EcUtf8Buffer *
     return replyText(reply,approving?"集市审批已记录":"集市撤回已记录",EC_OK);
 }
 
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus marketRecoveryApprove(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,
+                               std::string_view args) {
+    const auto owner=requireOwner(invocation);
+    if(owner!=EC_OK)return owner;
+    const auto first=args.find(' ');
+    const auto second=first==args.npos?args.npos:args.find(' ',first+1);
+    std::int64_t order{};
+    if(second==args.npos||args.starts_with("0")||!parsePositive(args.substr(0,first),order)||
+       args.substr(second+1)!="confirm")
+        return replyText(reply,"用法：market recover-approve <原单> <Core回执> confirm",EC_INVALID_ARGUMENT);
+    const auto reference=args.substr(first+1,second-first-1);
+    const auto status=commerce->approvePaidSystemOrderRecovery(order,reference,
+        hex128(invocation.subject),hex128(invocation.request_id),wall());
+    if(status!=Status::Ok)
+        return replyText(reply,"没有匹配的待审核原单，或原单已发生变化。",domainStatus(status));
+    return replyText(reply,"已确认原单恢复。买家须再次核对 Core 回执，本指令未扣款或发放物品。",EC_OK);
+}
+#endif
+
 EcStatus marketReceiptCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,
-                              std::string_view args) {
+                              std::string_view args,bool recover=false) {
+#ifndef ETERNAL_COMMERCE_VALIDATION_BUILD
+    if(recover)return EC_UNSUPPORTED;
+#endif
     std::int64_t orderId{};
     if(args.starts_with("0")||!parsePositive(args,orderId))
-        return replyText(reply,"用法：market receipt <原报价单编号>",EC_INVALID_ARGUMENT);
-    const auto order=commerce->systemOrder(hex128(invocation.subject),orderId);
+        return replyText(reply,recover?"用法：market recover <原报价单编号>":
+                         "用法：market receipt <原报价单编号>",EC_INVALID_ARGUMENT);
+    const auto buyer=hex128(invocation.subject);
+    const auto order=commerce->systemOrder(buyer,orderId);
     if(!order.order){
         if(order.status==Status::NotFound)
             return replyText(reply,"当前账号没有这张报价单",EC_NOT_FOUND);
@@ -923,15 +948,32 @@ EcStatus marketReceiptCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer*
         return replyText(reply,"原报价与 Core 记录不一致，需人工核对。",EC_CONFLICT);
     if(found!=EC_OK)
         return replyText(reply,"暂无法核对 Core 回执，不能据此判断是否扣款。",found);
+    if(zero(receipt.receipt_id))return EC_STORAGE_FAILURE;
     const auto reference=hex128(receipt.receipt_id);
     if(receipt.state==EC_RECEIPT_REJECTED)
-        return replyText(reply,"Core 已拒绝该单，本单未扣款。回执："+reference,EC_OK);
+        return replyText(reply,"Core 已拒绝该单，本单未扣款。回执："+reference,recover?EC_CONFLICT:EC_OK);
+    if(receipt.state!=EC_RECEIPT_COMMITTED||receipt.result!=EC_OK||receipt.minor_units!=original.totalMinor)
+        return EC_STORAGE_FAILURE;
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+    if(recover){
+        const auto result=commerce->recoverPaidSystemOrder(buyer,original,reference,wall());
+        if(result.status!=Status::Ok)
+            return replyText(reply,"已查到扣款，但原待结算单或审核不匹配。保持原单，需人工核对。",
+                             domainStatus(result.status));
+        if(!result.deliveryId)
+            return replyText(reply,"已登记原单 "+std::to_string(orderId)+"，Core 回执 "+reference+
+                "。请由服主核对并明确确认；确认后再次执行本指令。未扣款或发放。",EC_PENDING);
+        return replyText(reply,"原单取件编号："+std::to_string(result.deliveryId)+
+                         "。未重复扣款或发放。",EC_OK);
+    }
+#endif
     auto message="Core 已确认原单扣款 "+std::to_string(receipt.minor_units)+
                  "（最小货币单位）。回执："+reference;
     if(original.deliveryId)
         message+="。原取件编号："+std::to_string(original.deliveryId);
     else
-        message+="。尚未生成取件单，需人工核对；本查询不发货。";
+        message+="。尚未生成取件单；可用 market recover "+std::to_string(orderId)+
+                 " 登记已付款原单，等待服主确认。本查询不发货。";
     return replyText(reply,message,EC_OK);
 }
 
@@ -944,6 +986,13 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
         const auto args=length?std::string_view(invocation->arguments.data,length):std::string_view{};
         if(args=="audit" || args.starts_with("approve ") || args.starts_with("revoke "))
             return marketReviewCommand(*invocation,reply,args);
+        if(args=="recover-approve"||args.starts_with("recover-approve ")){
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+            return marketRecoveryApprove(*invocation,reply,args.size()>16?args.substr(16):std::string_view{});
+#else
+            return EC_UNSUPPORTED;
+#endif
+        }
         EcPhase2AssetSnapshot snapshot{};
         const auto access=readBalance(*invocation,snapshot);
         if(access!=EC_OK)return access;
@@ -951,6 +1000,8 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
         // quote expiry. Do not enter the current pricing or checkout flow here.
         if(args=="receipt"||args.starts_with("receipt "))
             return marketReceiptCommand(*invocation,reply,args.size()>8?args.substr(8):std::string_view{});
+        if(args=="recover"||args.starts_with("recover "))
+            return marketReceiptCommand(*invocation,reply,args.size()>8?args.substr(8):std::string_view{},true);
         const auto active=commerce->systemMarketApproval();
         if(active.status!=Status::Ok&&active.status!=Status::NotFound)return domainStatus(active.status);
         if(marketCandidateDigest.empty()||!active.approved||active.digest!=marketCandidateDigest)
@@ -1029,10 +1080,11 @@ EcStatus EM_CALL onMarketBuy(void*, const EcPhase2Invocation* invocation, EcUtf8
             debitStatus=client.marketDebit(invocation->invocation,debit);
             if (debitStatus==EC_OK && !zero(debit.receipt_id) && debit.minor_units==total)
                 return Payment::Committed;
-            if (debitStatus==EC_OK || debitStatus==EC_PENDING ||
-                debitStatus==EC_STORAGE_FAILURE || debitStatus==EC_INTERNAL_ERROR) return Payment::Unknown;
+            if (debitStatus==EC_OK || debitStatus==EC_PENDING || debitStatus==EC_CONFLICT ||
+                debitStatus==EC_ABI_MISMATCH || debitStatus==EC_STORAGE_FAILURE ||
+                debitStatus==EC_INTERNAL_ERROR) return Payment::Unknown;
             return Payment::Rejected;
-        });
+        },eternal::commerce::PendingSettlementReplay::ReconcileOnly);
         if (status==Status::Ok) {
             const auto closed=commerce->systemOrder(buyer,id);
             if (!closed.order || !closed.order->deliveryId) return EC_STORAGE_FAILURE;
