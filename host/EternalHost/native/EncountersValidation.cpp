@@ -231,9 +231,10 @@ struct Run final {
     Observation* ongoing{};
 
     Run(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup,
-        Settings value,Level& current,std::string save,uint64_t identity,float initialHp)
+        Settings value,Level& current,std::string save,uint64_t identity,uint64_t generation,float initialHp)
         :host(h),log(std::move(sink)),resolve(std::move(lookup)),settings(std::move(value)),
-         level(&current),storage(std::move(save)),runtimeId(identity),expectedHp(initialHp){}
+         level(&current),storage(std::move(save)),runtimeId(identity),ingressGeneration(generation),
+         expectedHp(initialHp){}
 
     // Stable, bounded namespace for facts of this operator-issued, never-reused
     // run. Keys are based on the run UUID, not on ephemeral entity pointers.
