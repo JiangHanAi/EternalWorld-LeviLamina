@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 6;
+inline constexpr int schemaVersion = 7;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -35,5 +35,9 @@ inline constexpr std::string_view schemaV6 = R"SQL(
 CREATE TABLE settlements(actor TEXT NOT NULL,requestId TEXT NOT NULL,resource TEXT NOT NULL,payloadHash TEXT NOT NULL,createdAtMs INTEGER NOT NULL,committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0,1)),PRIMARY KEY(actor,requestId)) STRICT;
 CREATE UNIQUE INDEX settlement_pending ON settlements(resource) WHERE committed=0;
 PRAGMA user_version=6;
+)SQL";
+inline constexpr std::string_view schemaV7 = R"SQL(
+CREATE TABLE acquisition_details(acquisitionId INTEGER PRIMARY KEY REFERENCES acquisitions(id),category TEXT NOT NULL CHECK(category IN ('crop','wood_stone','iron_ingot','mob_drops')),quantity INTEGER NOT NULL CHECK(quantity>0 AND quantity<=320)) STRICT;
+PRAGMA user_version=7;
 )SQL";
 } // namespace eternal::commerce::detail

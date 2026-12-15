@@ -101,6 +101,35 @@ std::int64_t dayOf(std::int64_t nowMs) {
     constexpr std::int64_t utc8OffsetMs = 8ll * 3600 * 1000;
     return (nowMs + utc8OffsetMs) / dayMs;
 }
+bool settlementPending(sqlite3 *db, std::string_view resource) {
+    Statement pending(db, "SELECT 1 FROM settlements WHERE resource=? AND committed=0");
+    pending.text(1, resource);
+    return pending.row();
+}
+struct RecyclePrice {
+    std::string_view item, category;
+    std::int64_t batch, priceMinor, quota;
+};
+// v3.3.3 lower end of each reference price range; no player-supplied price.
+// Explicit allowlist: aliases share the same category quota.
+constexpr RecyclePrice recyclePrices[]{
+    {"minecraft:wheat","crop",16,800,320},
+    {"minecraft:carrot","crop",16,800,320},
+    {"minecraft:potato","crop",16,800,320},
+    {"minecraft:sugar_cane","crop",16,1000,320},
+    {"minecraft:reeds","crop",16,1000,320},
+    {"minecraft:oak_log","wood_stone",16,1000,320},
+    {"minecraft:spruce_log","wood_stone",16,1000,320},
+    {"minecraft:birch_log","wood_stone",16,1000,320},
+    {"minecraft:jungle_log","wood_stone",16,1000,320},
+    {"minecraft:acacia_log","wood_stone",16,1000,320},
+    {"minecraft:dark_oak_log","wood_stone",16,1000,320},
+    {"minecraft:cobblestone","wood_stone",64,800,320},
+    {"minecraft:iron_ingot","iron_ingot",8,3500,64},
+    {"minecraft:rotten_flesh","mob_drops",32,500,160},
+    {"minecraft:bone","mob_drops",32,500,160},
+    {"minecraft:gunpowder","mob_drops",16,2000,160},
+};
 } // namespace
 
 std::int64_t computeTieredTax(std::int64_t taxableMinor, std::span<const TaxTier> tiers) {
@@ -154,7 +183,7 @@ struct Commerce::Impl {
                 version = static_cast<int>(q.integer(0));
             }
             constexpr std::array migrations{detail::schemaV1, detail::schemaV2, detail::schemaV3,
-                                            detail::schemaV4, detail::schemaV5, detail::schemaV6};
+                                            detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -576,6 +605,8 @@ Status Commerce::cancelConsignment(std::int64_t id, std::string_view sellerUuid,
         if (id <= 0 || !textValid(sellerUuid, 64) || nowMs < 0)
             return Status::Invalid;
         Transaction tx(impl_->db);
+        if (settlementPending(impl_->db, "buy:" + std::to_string(id)))
+            return Status::Busy;
         Statement q(impl_->db,
                     "SELECT sellerUuid,status,expiresAtMs FROM consignments WHERE id=?");
         q.number(1, id);
@@ -603,6 +634,8 @@ Status Commerce::returnExpiredConsignment(std::int64_t id, std::int64_t nowMs) {
         if (id <= 0 || nowMs < 0)
             return Status::Invalid;
         Transaction tx(impl_->db);
+        if (settlementPending(impl_->db, "buy:" + std::to_string(id)))
+            return Status::Busy;
         Statement q(impl_->db, "SELECT status,expiresAtMs FROM consignments WHERE id=?");
         q.number(1, id);
         if (!q.row())
@@ -648,6 +681,12 @@ AcquisitionResult Commerce::requestAcquisition(std::string_view requesterUuid,
             used = q.integer(0);
         const auto remaining = std::max<std::int64_t>(0, acquisitionDailyQuotaMinor - used);
         if (existing.row()) {
+            if (existing.string(1) != item || existing.integer(2) != amountMinor)
+                return {Status::Conflict, std::nullopt, remaining, false, "Acquisition key payload mismatch"};
+            Statement quoted(impl_->db, "SELECT 1 FROM acquisition_details WHERE acquisitionId=?");
+            quoted.number(1, existing.integer(0));
+            if (quoted.row())
+                return {Status::Conflict, std::nullopt, remaining, false, "Acquisition key belongs to quoted request"};
             Acquisition acq{existing.integer(0), std::string(requesterUuid), existing.string(1),
                             existing.integer(2), existing.string(3), existing.integer(4)};
             tx.commit();
@@ -720,6 +759,11 @@ Status Commerce::cancelAcquisition(std::int64_t id, std::string_view requesterUu
             return Status::NotFound;
         if (q.string(0) != requesterUuid || q.string(2) != "open")
             return Status::Conflict;
+        if (settlementPending(impl_->db, "acquisition:" + std::to_string(id)))
+            return Status::Busy;
+        Statement details(impl_->db, "SELECT 1 FROM acquisition_details WHERE acquisitionId=?");
+        details.number(1, id);
+        const bool quoted = details.row();
         const auto amountMinor = q.integer(1);
         const auto day = q.integer(3);
         Statement update(impl_->db,
@@ -729,18 +773,93 @@ Status Commerce::cancelAcquisition(std::int64_t id, std::string_view requesterUu
         update.done();
         if (sqlite3_changes(impl_->db) != 1)
             return Status::Conflict;
-        Statement refund(impl_->db,
-                         "UPDATE acquisition_quota SET usedMinor=usedMinor-? WHERE "
-                         "playerUuid=? AND day=?");
-        refund.number(1, amountMinor);
-        refund.text(2, requesterUuid);
-        refund.number(3, day);
-        refund.done();
+        if (!quoted) {
+            Statement refund(impl_->db,
+                             "UPDATE acquisition_quota SET usedMinor=usedMinor-? WHERE "
+                             "playerUuid=? AND day=?");
+            refund.number(1, amountMinor);
+            refund.text(2, requesterUuid);
+            refund.number(3, day);
+            refund.done();
+        }
         tx.commit();
         return Status::Ok;
     } catch (const SqlError &e) {
         return sqlStatus(e);
     }
+}
+
+QuotedAcquisitionResult Commerce::quotedAcquisition(std::int64_t id) const {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if (id <= 0) return {Status::Invalid, std::nullopt};
+        Statement q(impl_->db, "SELECT a.requesterUuid,a.item,d.category,d.quantity,a.amountMinor,a.status "
+            "FROM acquisitions a JOIN acquisition_details d ON d.acquisitionId=a.id WHERE a.id=?");
+        q.number(1,id);
+        if (!q.row()) return {Status::NotFound,std::nullopt};
+        return {Status::Ok,QuotedAcquisition{id,q.string(0),q.string(1),q.string(2),
+            q.integer(3),q.integer(4),q.string(5),false}};
+    } catch (const SqlError &e) { return {sqlStatus(e),std::nullopt}; }
+}
+
+QuotedAcquisitionResult Commerce::requestQuotedAcquisition(std::string_view requesterUuid,
+    std::string_view item, std::int64_t quantity, std::string_view key, std::int64_t nowMs) {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        const auto price = std::find_if(std::begin(recyclePrices),std::end(recyclePrices),
+            [&](const auto &row){return row.item==item;});
+        if (!textValid(requesterUuid,64) || !textValid(key,160) || nowMs<0 ||
+            nowMs>std::numeric_limits<std::int64_t>::max()-28800000 ||
+            price==std::end(recyclePrices) || quantity<=0 || quantity>price->quota ||
+            quantity%price->batch!=0) return {Status::Invalid,std::nullopt};
+        Transaction tx(impl_->db);
+        Statement prior(impl_->db,"SELECT id FROM acquisitions WHERE requesterUuid=? AND idempotencyKey=?");
+        prior.text(1,requesterUuid);prior.text(2,key);
+        if (prior.row()) {
+            auto result=quotedAcquisition(prior.integer(0));
+            if (result.status!=Status::Ok || !result.order || result.order->item!=item ||
+                result.order->quantity!=quantity) return {Status::Conflict,std::nullopt};
+            result.order->replayed=true;tx.commit();return result;
+        }
+        const auto day=dayOf(nowMs);
+        Statement player(impl_->db,"SELECT coalesce(sum(d.quantity),0) FROM acquisition_details d "
+            "JOIN acquisitions a ON a.id=d.acquisitionId WHERE a.requesterUuid=? AND a.day=? "
+            "AND d.category=? AND a.status IN ('open','fulfilled')");
+        player.text(1,requesterUuid);player.number(2,day);player.text(3,price->category);
+        if (!player.row() || player.integer(0)>price->quota-quantity)
+            return {Status::Conflict,std::nullopt};
+        Statement global(impl_->db,"SELECT coalesce(sum(d.quantity),0) FROM acquisition_details d "
+            "JOIN acquisitions a ON a.id=d.acquisitionId WHERE a.day=? AND d.category=? "
+            "AND a.status IN ('open','fulfilled')");
+        global.number(1,day);global.text(2,price->category);
+        if (!global.row()) return {Status::StorageError,std::nullopt};
+        auto amount=quantity/price->batch*price->priceMinor;
+        // Quote is immutable once reserved; reservations count to prevent concurrent overbooking.
+        if (global.integer(0)>1280-quantity) amount=amount*80/100;
+        Statement insert(impl_->db,"INSERT INTO acquisitions(requesterUuid,item,amountMinor,idempotencyKey,"
+            "day,status,createdAtMs) VALUES(?,?,?,?,?,'open',?)");
+        insert.text(1,requesterUuid);insert.text(2,item);insert.number(3,amount);
+        insert.text(4,key);insert.number(5,day);insert.number(6,nowMs);insert.done();
+        const auto id=sqlite3_last_insert_rowid(impl_->db);
+        Statement detail(impl_->db,"INSERT INTO acquisition_details(acquisitionId,category,quantity) VALUES(?,?,?)");
+        detail.number(1,id);detail.text(2,price->category);detail.number(3,quantity);detail.done();
+        tx.commit();
+        return {Status::Ok,QuotedAcquisition{id,std::string(requesterUuid),std::string(item),
+            std::string(price->category),quantity,amount,"open",false}};
+    } catch (const SqlError &e) {return {sqlStatus(e),std::nullopt};}
+}
+
+Status Commerce::fulfillQuotedAcquisition(std::int64_t id) {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        // Must be inside settle(), so the business transition rolls back on uncertain/rejected Core payment.
+        if (id<=0 || sqlite3_get_autocommit(impl_->db) ||
+            !settlementPending(impl_->db,"acquisition:"+std::to_string(id))) return Status::Conflict;
+        Statement update(impl_->db,"UPDATE acquisitions SET status='fulfilled' WHERE id=? AND status='open' "
+            "AND EXISTS(SELECT 1 FROM acquisition_details WHERE acquisitionId=acquisitions.id)");
+        update.number(1,id);update.done();
+        return sqlite3_changes(impl_->db)==1?Status::Ok:Status::Conflict;
+    } catch (const SqlError &e) {return sqlStatus(e);}
 }
 
 DeliveryResult Commerce::createDelivery(std::string_view playerUuid, std::string_view item,

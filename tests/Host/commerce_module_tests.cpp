@@ -200,16 +200,31 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
     run.command(run.recipient, buy, false);
     require(scalar(db, "SELECT count(*) FROM consignments WHERE status='sold'") == 1 &&
             scalar(db, "SELECT count(*) FROM delivery_requests WHERE source='consignment'") == 1 &&
-            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 5000,
+            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 4750,
             "Funded retry did not settle exactly once");
     pass("REAL_DLL Failed purchase remains listed and can be bought once after funding");
     const EcId128 gift{102, 902};
     run.command(run.owner, "invoke commerce gift 1000 3", true, gift);
     run.command(run.owner, "invoke commerce gift 1000 3", true, gift);
     require(scalar(db, "SELECT count(*) FROM gifts WHERE status='open'") == 1 &&
-            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 1940,
+            scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 1690,
             "Gift must open once after payment including fee");
     pass("REAL_DLL Failed gift stays closed; paid gift replay does not duplicate");
+    auto quote=run.command(run.recipient,"invoke commerce acquire minecraft:iron_ingot 8");
+    const auto sep=quote.find(' ');
+    require(sep!=std::string::npos && quote.substr(sep+1)=="3500 open","Wrong server quote");
+    const auto approve="invoke commerce acquire-approve "+quote.substr(0,sep)+" items-received";
+    run.command(run.recipient,approve,false);
+    const auto before=scalar(accounts,"SELECT sum(balance) FROM accounts WHERE asset='coin'");
+    const EcId128 approval{103,903};
+    run.command(run.owner,approve,true,approval);
+    run.command(run.owner,approve,true,approval);
+    run.command(run.owner,approve,false);
+    require(scalar(accounts,"SELECT sum(balance) FROM accounts WHERE asset='coin'")==before+3500 &&
+        scalar(db,"SELECT count(*) FROM acquisitions WHERE status='fulfilled'")==1,
+        "Acquisition payment was not exactly once");
+    require(!run.command(run.recipient,"invoke commerce balance").empty(),"Balance unavailable");
+    pass("REAL_DLL Owner-approved acquisition pays the quoted amount once; player cannot self-pay");
 }
 } // namespace
 

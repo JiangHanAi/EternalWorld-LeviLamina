@@ -126,10 +126,10 @@ struct Charge {
     EcStatus status{EC_DENIED};
 
     Payment submit(uint32_t operation, EcPlayerId recipient, std::int64_t amount,
-                   std::string_view reason, std::int64_t tax = 0) {
+                   std::string_view reason, std::int64_t tax = 0, EcPlayerId target = {}) {
         EcPhase2InvocationAuthorization auth{};
         auth.invocation = invocation.invocation;
-        auth.target = invocation.subject;
+        auth.target = zero(target) ? invocation.subject : target;
         auth.recipient = recipient;
         auth.operation = operation;
         auth.asset = EC_P2_ASSET_MONEY;
@@ -300,11 +300,143 @@ EcStatus EM_CALL onBuy(void *, const EcPhase2Invocation *invocation,
                                                       "consignment", time).status != Status::Ok)
                     return Payment::Rejected;
                 return charge.submit(EC_P2_OP_TRANSFER, parse128(sale->sellerUuid),
-                                     sale->priceMinor, "Commerce buy");
+                                     sale->priceMinor, "Commerce buy", sale->priceMinor / 20);
             });
         return charge.result(reply, outcome, "Commerce buy accepted");
     } catch (...) {
         return EC_INTERNAL_ERROR;
+    }
+}
+EcStatus domainStatus(Status status) {
+    switch(status) {
+    case Status::Ok: return EC_OK;
+    case Status::Invalid: case Status::Overflow: return EC_INVALID_ARGUMENT;
+    case Status::NotFound: return EC_NOT_FOUND;
+    case Status::Busy: return EC_PENDING;
+    case Status::StorageError: return EC_STORAGE_FAILURE;
+    default: return EC_CONFLICT;
+    }
+}
+bool parsePositive(std::string_view value,std::int64_t &out) {
+    if(value.empty()) return false;
+    auto parsed=std::from_chars(value.data(),value.data()+value.size(),out);
+    return parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && out>0;
+}
+EcStatus readBalance(const EcPhase2Invocation &invocation,EcPhase2AssetSnapshot &snapshot) {
+    EcPhase2InvocationAuthorization auth{};
+    auth.invocation=invocation.invocation;auth.target=invocation.subject;
+    auth.operation=EC_P2_OP_ASSET_READ;auth.asset=EC_P2_ASSET_MONEY;
+    EcPhase2InvocationGrant grant{};
+    auto status=client.authorize(auth,grant);
+    if(status!=EC_OK) return status;
+    EcPhase2AssetRequest request{};
+    request.meta.capability=grant.capability;request.target=invocation.subject;
+    request.asset=EC_P2_ASSET_MONEY;
+    return client.asset(request,snapshot);
+}
+EcStatus requireOwner(const EcPhase2Invocation &invocation) {
+    EcPhase2InvocationAuthorization auth{};
+    auth.invocation=invocation.invocation;auth.target=invocation.subject;
+    auth.operation=EC_P2_OP_ROLE_READ;
+    EcPhase2InvocationGrant grant{};
+    auto status=client.authorize(auth,grant);
+    if(status!=EC_OK) return status;
+    EcPhase2QueryRequest request{};
+    request.meta.capability=grant.capability;request.target=invocation.subject;
+    EcPhase2RoleSnapshot roles{};
+    status=client.roles(request,roles);
+    return status!=EC_OK?status:(roles.role_mask&EC_P2_ROLE_OWNER)?EC_OK:EC_DENIED;
+}
+EcStatus EM_CALL onBalance(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
+    try {
+        if(!invocation||!reply||invocation->arguments.length) return EC_INVALID_ARGUMENT;
+        EcPhase2AssetSnapshot balance{};
+        auto status=readBalance(*invocation,balance);
+        if(status!=EC_OK) return replyText(reply,"Balance unavailable",status);
+        const auto amount=balance.minor_units;
+        if(amount<0) return EC_INTERNAL_ERROR;
+        const auto fraction=amount%100;
+        return replyText(reply,"身上碎银："+std::to_string(amount/100)+"."+
+            (fraction<10?"0":"")+std::to_string(fraction)+" 两",EC_OK);
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EM_CALL onAcquire(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
+    try {
+        if(!invocation||!reply||!commerce) return EC_NOT_READY;
+        const std::string_view args(invocation->arguments.data,invocation->arguments.length);
+        auto space=args.find(' ');std::int64_t count{};
+        if(space==std::string_view::npos||!parsePositive(args.substr(space+1),count))
+            return replyText(reply,"usage: acquire <itemId> <quantity>",EC_INVALID_ARGUMENT);
+        EcPhase2AssetSnapshot balance{};
+        auto access=readBalance(*invocation,balance);
+        if(access!=EC_OK) return access;
+        auto result=commerce->requestQuotedAcquisition(hex128(invocation->subject),args.substr(0,space),
+            count,hex128(invocation->request_id),wall());
+        if(result.status!=Status::Ok||!result.order)
+            return replyText(reply,"Acquisition rejected",domainStatus(result.status));
+        return replyText(reply,std::to_string(result.order->id)+" "+std::to_string(result.order->amountMinor)+
+            " "+result.order->status,EC_OK);
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EM_CALL onAcquireCancel(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
+    try {
+        if(!invocation||!reply||!commerce) return EC_NOT_READY;
+        std::int64_t id{};
+        if(!parsePositive({invocation->arguments.data,invocation->arguments.length},id)) return EC_INVALID_ARGUMENT;
+        EcPhase2AssetSnapshot balance{};
+        auto access=readBalance(*invocation,balance);
+        if(access!=EC_OK) return access;
+        auto order=commerce->quotedAcquisition(id);
+        if(order.status!=Status::Ok||!order.order) return domainStatus(order.status);
+        if(order.order->requesterUuid!=hex128(invocation->subject)) return EC_DENIED;
+        if(order.order->status=="cancelled") return replyText(reply,"Acquisition cancelled",EC_OK);
+        auto status=commerce->cancelAcquisition(id,hex128(invocation->subject),wall());
+        return replyText(reply,status==Status::Ok?"Acquisition cancelled":"Cancellation rejected",domainStatus(status));
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
+    try {
+        if(!invocation||!reply||!commerce) return EC_NOT_READY;
+        // Only a real Core-authenticated Owner can attest that the physical items were received.
+        // A player request never supplies a payment amount or grants itself an ADD capability.
+        auto access=requireOwner(*invocation);
+        if(access!=EC_OK) return access;
+        const std::string_view args(invocation->arguments.data,invocation->arguments.length);
+        const auto split=args.find(' ');std::int64_t id{};
+        if(split==std::string_view::npos||args.substr(split+1)!="items-received"||
+            !parsePositive(args.substr(0,split),id))
+            return replyText(reply,"usage: acquire-approve <id> items-received",EC_INVALID_ARGUMENT);
+        const auto order=commerce->quotedAcquisition(id);
+        if(order.status!=Status::Ok||!order.order) return domainStatus(order.status);
+        const auto target=parse128(order.order->requesterUuid);
+        if(zero(target)) return EC_INVALID_ARGUMENT;
+        Charge charge{*invocation};
+        const auto outcome=commerce->settle(hex128(invocation->subject),hex128(invocation->request_id),
+            "acquisition:"+std::to_string(id),args,wall(),[&](std::int64_t) {
+                if(commerce->fulfillQuotedAcquisition(id)!=Status::Ok) return Payment::Rejected;
+                return charge.submit(EC_P2_OP_ASSET_ADD,{},order.order->amountMinor,
+                    "Commerce acquisition approved",0,target);
+            });
+        return charge.result(reply,outcome,"Acquisition paid");
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+struct RouteSpec { const char *name; uint64_t operations; EcPhase2CommandCallback callback; };
+constexpr uint64_t op(uint32_t code){return UINT64_C(1)<<(code-1);}
+constexpr RouteSpec routes[]{
+    {"transfer",op(EC_P2_OP_TRANSFER),onTransfer},
+    {"gift",op(EC_P2_OP_ASSET_DEDUCT),onGift},
+    {"list",op(EC_P2_OP_ASSET_READ),onList},
+    {"buy",op(EC_P2_OP_TRANSFER),onBuy},
+    {"balance",op(EC_P2_OP_ASSET_READ),onBalance},
+    {"acquire",op(EC_P2_OP_ASSET_READ),onAcquire},
+    {"acquire-cancel",op(EC_P2_OP_ASSET_READ),onAcquireCancel},
+    {"acquire-approve",op(EC_P2_OP_ROLE_READ)|op(EC_P2_OP_ASSET_ADD),onAcquireApprove},
+};
+void removeRoutes(std::size_t count) noexcept {
+    while(count) {
+        EcPhase2RouteRemovalRequest removal{};
+        removal.route_id=ecView(routes[--count].name);
+        (void)client.unregisterRoute(removal);
     }
 }
 } // namespace
@@ -343,55 +475,23 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         auto u8path = (directory / "commerce.sqlite3").u8string();
         commerce = std::make_unique<eternal::commerce::Commerce>(
             std::string(reinterpret_cast<const char *>(u8path.data()), u8path.size()));
-        EcPhase2CommandRouteRequest route{};
-        route.route_id = ecView("transfer");
-        route.operation_mask = UINT64_C(1) << (EC_P2_OP_TRANSFER - 1);
-        route.callback = onTransfer;
-        route.user = nullptr;
-        const auto registered = client.registerRoute(route);
-        if (registered != EC_OK) {
-            commerce.reset();
-            client.reset();
-            return registered;
-        }
-        EcPhase2CommandRouteRequest giftRoute{};
-        giftRoute.route_id = ecView("gift");
-        giftRoute.operation_mask = UINT64_C(1) << (EC_P2_OP_ASSET_DEDUCT - 1);
-        giftRoute.callback = onGift;
-        giftRoute.user = nullptr;
-        const auto giftRegistered = client.registerRoute(giftRoute);
-        if (giftRegistered != EC_OK) {
-            commerce.reset();
-            client.reset();
-            return giftRegistered;
-        }
-        EcPhase2CommandRouteRequest listRoute{};
-        listRoute.route_id = ecView("list");
-        listRoute.operation_mask = UINT64_C(1) << (EC_P2_OP_ASSET_READ - 1);
-        listRoute.callback = onList;
-        listRoute.user = nullptr;
-        const auto listRegistered = client.registerRoute(listRoute);
-        if (listRegistered != EC_OK) {
-            commerce.reset();
-            client.reset();
-            return listRegistered;
-        }
-        EcPhase2CommandRouteRequest buyRoute{};
-        buyRoute.route_id = ecView("buy");
-        buyRoute.operation_mask = UINT64_C(1) << (EC_P2_OP_TRANSFER - 1);
-        buyRoute.callback = onBuy;
-        buyRoute.user = nullptr;
-        const auto buyRegistered = client.registerRoute(buyRoute);
-        if (buyRegistered != EC_OK) {
-            commerce.reset();
-            client.reset();
-            return buyRegistered;
+        std::size_t registered=0;
+        for(const auto &spec:routes) {
+            EcPhase2CommandRouteRequest route{};
+            route.route_id=ecView(spec.name);route.operation_mask=spec.operations;
+            route.callback=spec.callback;
+            const auto status=client.registerRoute(route);
+            if(status!=EC_OK) {
+                removeRoutes(registered);commerce.reset();client.reset();return status;
+            }
+            ++registered;
         }
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
         EcPhase2ConsumerRegistrationRequest registration{};
         registration.local_key = ecView("delivery");
         EcPhase2ConsumerRegistration consumerRegistration{};
         if (client.registerConsumer(registration, consumerRegistration) != EC_OK) {
+            removeRoutes(registered);
             commerce.reset();
             client.reset();
             return EM_UNSUPPORTED;
@@ -402,14 +502,17 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         uint64_t token{};
         if (host.subscribe(host.instance, &subscription, &token) != EM_OK) {
             deliveryConsumer = {};
+            removeRoutes(registered);
             commerce.reset();
             client.reset();
             return EM_UNSUPPORTED;
         }
-        (void)pollDelivery();
 #endif
         enabled = true;
-        host.log(host.instance, EM_LOG_INFO, view("Commerce enabled; transfer route registered"));
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        (void)pollDelivery();
+#endif
+        host.log(host.instance, EM_LOG_INFO, view("Commerce enabled; routes registered"));
         return EM_OK;
     } catch (...) {
         enabled = false;
@@ -419,20 +522,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
     }
 }
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
-    if (enabled) {
-        EcPhase2RouteRemovalRequest removal{};
-        removal.route_id = ecView("transfer");
-        client.unregisterRoute(removal);
-        EcPhase2RouteRemovalRequest giftRemoval{};
-        giftRemoval.route_id = ecView("gift");
-        client.unregisterRoute(giftRemoval);
-        EcPhase2RouteRemovalRequest listRemoval{};
-        listRemoval.route_id = ecView("list");
-        client.unregisterRoute(listRemoval);
-        EcPhase2RouteRemovalRequest buyRemoval{};
-        buyRemoval.route_id = ecView("buy");
-        client.unregisterRoute(buyRemoval);
-    }
+    if(enabled) removeRoutes(std::size(routes));
     deliveryConsumer = {};
     enabled = false;
     commerce.reset();

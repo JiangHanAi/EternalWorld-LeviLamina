@@ -118,6 +118,21 @@ struct AcquisitionResult {
     std::string error;
 };
 
+struct QuotedAcquisition {
+    std::int64_t id{};
+    std::string requesterUuid;
+    std::string item;
+    std::string category;
+    std::int64_t quantity{};
+    std::int64_t amountMinor{};
+    std::string status;
+    bool replayed{};
+};
+struct QuotedAcquisitionResult {
+    Status status{Status::Invalid};
+    std::optional<QuotedAcquisition> order;
+};
+
 struct Delivery {
     std::int64_t id{};
     std::string playerUuid;
@@ -173,6 +188,12 @@ class Commerce {
                                            std::int64_t nowMs) const;
     Status cancelAcquisition(std::int64_t id, std::string_view requesterUuid,
                              std::int64_t nowMs);
+    // Server-priced reservations. The legacy amount-only API cannot be paid out.
+    QuotedAcquisitionResult requestQuotedAcquisition(std::string_view requesterUuid,
+        std::string_view item, std::int64_t quantity, std::string_view idempotencyKey,
+        std::int64_t nowMs);
+    QuotedAcquisitionResult quotedAcquisition(std::int64_t id) const;
+    Status fulfillQuotedAcquisition(std::int64_t id);
     DeliveryResult createDelivery(std::string_view playerUuid, std::string_view item,
                                   std::string_view nbt, std::string_view source,
                                   std::int64_t nowMs);

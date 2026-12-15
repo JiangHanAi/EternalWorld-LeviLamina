@@ -79,6 +79,8 @@ int main() {
         require(read(sql5) == detail::schemaV5, "SQL and compiled schema v5 differ");
         require(read(sql5.parent_path() / "006_settlements.sql") == detail::schemaV6,
                 "SQL and compiled schema v6 differ");
+        require(read(sql5.parent_path() / "007_acquisition_details.sql") == detail::schemaV7,
+                "SQL and compiled schema v7 differ");
     });
 
     test("upgrade a populated v5 database without replaying prior migrations", [&] {
@@ -89,8 +91,9 @@ int main() {
         }
         sqlite3 *db{};
         require(sqlite3_open(file.c_str(), &db) == SQLITE_OK, "Open upgrade fixture");
-        const auto code = sqlite3_exec(db, "DROP TABLE settlements;"
-                                           "DELETE FROM schema_migration WHERE version=6;"
+        const auto code = sqlite3_exec(db, "DROP TABLE acquisition_details;"
+                                           "DROP TABLE settlements;"
+                                           "DELETE FROM schema_migration WHERE version>=6;"
                                            "PRAGMA user_version=5", nullptr, nullptr, nullptr);
         sqlite3_close(db);
         require(code == SQLITE_OK, "Prepare v5 fixture");
@@ -376,6 +379,57 @@ int main() {
         require(r2.replayed && r2.acquisition->id == r1.acquisition->id, "Not replayed");
         require(commerce.remainingAcquisitionQuota("alice", 1000000) == 400 * minorUnitsPerLiang,
                 "Quota double-counted");
+    });
+
+    test("acquisition legacy key rejects changed payload", [&] {
+        Commerce commerce((root / "acquisition-key-conflict.sqlite").string());
+        equal(commerce.requestAcquisition("alice","minecraft:iron",1000,"key",100).status,Status::Ok);
+        equal(commerce.requestAcquisition("alice","minecraft:gold",1000,"key",100).status,Status::Conflict);
+        equal(commerce.requestAcquisition("alice","minecraft:iron",2000,"key",100).status,Status::Conflict);
+        require(commerce.remainingAcquisitionQuota("alice",100)==acquisitionDailyQuotaMinor-1000,"Quota changed");
+    });
+    test("quoted acquisition enforces category quota and immutable quote", [&] {
+        Commerce commerce((root / "quoted-acquisition.sqlite").string());
+        auto first=commerce.requestQuotedAcquisition("alice","minecraft:iron_ingot",64,"key",100);
+        equal(first.status,Status::Ok);
+        require(first.order && first.order->amountMinor==28000,"Incorrect iron quote");
+        auto replay=commerce.requestQuotedAcquisition("alice","minecraft:iron_ingot",64,"key",100);
+        require(replay.status==Status::Ok && replay.order && replay.order->replayed &&
+            replay.order->id==first.order->id,"Quote replay failed");
+        equal(commerce.requestQuotedAcquisition("alice","minecraft:iron_ingot",8,"key",100).status,Status::Conflict);
+        equal(commerce.requestQuotedAcquisition("alice","minecraft:iron_ingot",8,"other",100).status,Status::Conflict);
+        equal(commerce.requestQuotedAcquisition("alice","minecraft:diamond",1,"bad",100).status,Status::Invalid);
+        equal(commerce.requestQuotedAcquisition("bob","minecraft:wheat",320,"crop",100).status,Status::Ok);
+        equal(commerce.requestQuotedAcquisition("bob","minecraft:carrot",16,"crop2",100).status,Status::Conflict);
+        equal(commerce.cancelAcquisition(first.order->id,"alice",100),Status::Ok);
+        equal(commerce.requestQuotedAcquisition("alice","minecraft:iron_ingot",8,"fresh",100).status,Status::Ok);
+    });
+    test("quoted acquisition price decay and uncertain settlement recovery", [&] {
+        const auto file=(root/"quoted-pending.sqlite").string();
+        std::int64_t id{};
+        {
+            Commerce commerce(file);
+            for(int i=0;i<4;++i)
+                equal(commerce.requestQuotedAcquisition("p"+std::to_string(i),"minecraft:wheat",320,"key",100).status,Status::Ok);
+            auto quoted=commerce.requestQuotedAcquisition("seller","minecraft:carrot",16,"key",100);
+            require(quoted.status==Status::Ok && quoted.order && quoted.order->amountMinor==640,"Decay missing");
+            id=quoted.order->id;
+            equal(commerce.fulfillQuotedAcquisition(id),Status::Conflict);
+            equal(commerce.settle("owner","approve","acquisition:"+std::to_string(id),"confirm",200,[&](auto){
+                equal(commerce.fulfillQuotedAcquisition(id),Status::Ok);return Payment::Unknown;
+            }),Status::Busy);
+            require(commerce.quotedAcquisition(id).order->status=="open","Unconfirmed payment changed state");
+            equal(commerce.cancelAcquisition(id,"seller",300),Status::Busy);
+        }
+        Commerce commerce(file);
+        equal(commerce.settle("owner","approve","acquisition:"+std::to_string(id),"confirm",300,[&](auto){
+            equal(commerce.fulfillQuotedAcquisition(id),Status::Ok);return Payment::Committed;
+        }),Status::Ok);
+        require(commerce.quotedAcquisition(id).order->status=="fulfilled","Missing settlement");
+        equal(commerce.settle("owner","approve","acquisition:"+std::to_string(id),"confirm",400,[](auto)->Payment{
+            throw std::runtime_error("Duplicate payment");
+        }),Status::Ok);
+        equal(commerce.cancelAcquisition(id,"seller",500),Status::Conflict);
     });
 
     test("acquisition quota decays on the next UTC+8 day", [&] {

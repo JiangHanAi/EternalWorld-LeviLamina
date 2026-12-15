@@ -52,3 +52,11 @@ Commerce 只打开自己的私有数据库，表规划为：转账/免税额度�
 ## 回滚
 
 Commerce 未启用或停用时不得写 Core 资产。停服后使用已验收的 Phase 2 ZIP 恢复 Host 与八模块；Phase 3 数据库保留原文件及编号迁移前备份，Phase 2 不认识新版 Commerce schema，不能用旧模块打开新版数据库。物品交付停止自动重发时保留人工核验入口。
+
+## 2026-12-16：P3 收尾开发批次（待 CI 与实服）
+
+- 钱庄：余额通过 Core 1.3 实时读取，不维护第二份余额。命令 `invoke commerce balance`；玩家正式菜单为“我的银两 / 玩家转账 / 江湖伴礼 / 富甲榜 / 钱庄账簿”。本批仅实现余额读取，不虚构榜单、账簿或存取货币协议。
+- 收货行：迁移 007 为新报价单记录数量和类别。采用规格参考价下限，类别数量上限 crop=320、wood_stone=320、iron_ingot=64、mob_drops=160，UTC+8 日界；同类别全服已预约/完成的数量加本单超过 1280 时本单整体下浮 20%。只允许列入源码白名单的整批物品，原始金额型单据不得直接付款。保留取消、冲突与原键重放语义。
+- `invoke commerce acquire <itemId> <quantity>` 创建不付款的报价单；`invoke commerce acquire-cancel <id>` 仅本人可取消；`invoke commerce acquire-approve <id> items-received` 仅 Core 认证 Owner 可在人工确认已接收实物后批准付款。Core 负责授权、金额、回执与审计；玩家不能自行指定价格或自行铸币。付款不明时保留原请求并阻止取消，不能自动换键付款。自动背包取物与可信交割仍需 Host 适配和 REAL_BDS/REAL_CLIENT 验收。
+- 大侠商铺成交税按总价 5% 内扣（最小货币单位向下取整），不额外增加付款金额。待结算寄售不可被取消或过期退回。
+- 正式资产 feature bits 不变；未实现完整伴礼领取与过期退款、系统售货、富甲榜、账簿、真实物品托管/交付。不得标记 P3 DEVELOPMENT COMPLETE，直到这些项和验收均满足。
