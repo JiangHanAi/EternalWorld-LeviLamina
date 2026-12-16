@@ -40,7 +40,7 @@ std::string read(const fs::path& path) {
     if(!file)throw std::runtime_error("Preview file unreadable");
     std::array<char,4097> bytes{};
     file.read(bytes.data(),static_cast<std::streamsize>(bytes.size()));
-    if(file.bad()||!file.eof()||file.gcount()<1||file.gcount()>=static_cast<std::streamsize_t>(bytes.size()))
+    if(file.bad()||!file.eof()||file.gcount()<1||file.gcount()>=static_cast<std::streamsize>(bytes.size()))
         throw std::runtime_error("Preview file outside byte bounds");
     return {bytes.data(),static_cast<std::size_t>(file.gcount())};
 }
@@ -87,7 +87,8 @@ Config settings(const fs::path& file,const fs::path& storage,std::string_view ra
         return true;
     });
     if(foreign||!parsed.is_object()||parsed.size()!=keys.size()||parsed.at("mode")!="isolated-preview-only"||
-       parsed.at("world_instance_id")!=id)throw std::runtime_error("Preview scope not approved");
+       !parsed.at("world_instance_id").is_string()||
+       parsed.at("world_instance_id").get_ref<const std::string&>()!=id)throw std::runtime_error("Preview scope not approved");
     const auto marker=storage/".eternalworld-cleanup-preview-id";
     if(!worldMarker(marker,id))throw std::runtime_error("Unmatched preview marker");
     const auto& b=parsed.at("box");
