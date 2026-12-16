@@ -104,14 +104,16 @@ inline bool detail(Player& player,Read read,Page page,Request request) noexcept 
             return value.size()==64&&value.find_first_not_of("0123456789abcdef")==value.npos;
         };
         if(!validHash(*hash)||!attemptHash||!validHash(*attemptHash)||!beforeHash||!afterHash)return false;
-        const bool plan=request.section==Section::Parcel&&*slot>=0;
+        const bool intake=request.section==Section::Intake;
+        const bool plan=intake?(!beforeHash->empty()||!afterHash->empty()):*slot>=0;
         if((request.section==Section::Intake&&(*slot<0||*slot>8))||
            (request.section==Section::Parcel&&(*slot< -1||*slot>35))||
            (plan&&(!validHash(*beforeHash)||!validHash(*afterHash)||*beforeHash==*afterHash))||
+           (intake&&plan&&(*beforeHash!=*hash||!*count))||
            (!plan&&(!beforeHash->empty()||!afterHash->empty())))return false;
         std::string content="单号："+request.reference+"\n物品："+std::string(*item);
         if(*count)content+=" × "+std::to_string(*count);
-        if(plan)content+="\n计划发放槽位（从 0 计）："+std::to_string(*slot);
+        if(plan&&!intake)content+="\n计划发放槽位（从 0 计）："+std::to_string(*slot);
         else if(*slot>=0)content+="\n原槽位（从 0 计）："+std::to_string(*slot);
         if(request.attempt)content+="\n发放尝试："+std::to_string(request.attempt);
         if(*observation=="memory")content+="\n现场记录：仅观察到内存背包变化";
@@ -119,10 +121,16 @@ inline bool detail(Player& player,Read read,Page page,Request request) noexcept 
         else if(*observation=="uncertain")content+="\n现场记录：实际变更未确认";
         else return false;
         content+="\n记录时间（UTC 毫秒）："+std::to_string(*logged);
-        content+="\n托管副本 SHA-256（仅供对照）：\n"+std::string(*hash);
-        if(plan)content+="\n计划：空槽 SHA-256\n"+std::string(*beforeHash)+
-                         "\n计划：物品 SHA-256\n"+std::string(*afterHash)+
-                         "\n以上是交割前记录的线索，不证明已经保存。";
+        if(intake&&plan){
+            content+="\n扣取前：整叠物品 SHA-256\n"+std::string(*beforeHash)+
+                     "\n预期扣取后：原槽为空 SHA-256\n"+std::string(*afterHash)+
+                     "\n原槽为空不等于物品已扣除。须排除换槽或物品转移。";
+        } else {
+            content+="\n托管副本 SHA-256（仅供对照）：\n"+std::string(*hash);
+            if(plan)content+="\n计划：空槽 SHA-256\n"+std::string(*beforeHash)+
+                             "\n计划：物品 SHA-256\n"+std::string(*afterHash);
+        }
+        if(plan)content+="\n以上是交割前记录的线索，不证明已经保存。";
         content+="\n本次尝试校验码（不是存档证据）：\n"+std::string(*attemptHash);
         content+="\n\n本页不读取玩家存档，也不是存档证据。只有核对真实保存记录或重载结果后，"
                  "才可在审核指令中填写该次独立证据编号和本次校验码。不确定时保留待核验。";

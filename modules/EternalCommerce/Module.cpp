@@ -1,5 +1,6 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
+#include "EternalSDK/Life/native_starter_items_abi.h"
 #include "domain/Commerce.hpp"
 #include "domain/SystemMarket.hpp"
 #include "domain/Sha256.hpp"
@@ -692,6 +693,7 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
     try {
         if (!enabled || !commerce) return EC_NOT_READY;
         if (zero(player) || zero(request) || !apply || !out || !out->data || out->capacity < 40 ||
+            item.reserved || nbt.reserved || display.reserved ||
             !item.data || !item.length || item.length > 256 ||
             !nbt.data || !nbt.length || nbt.length > EC_COMMERCE_INVENTORY_MAX_NBT ||
             !display.data || !display.length || display.length > 256 || slot > 8 || !stackCount || stackCount > 64) return EC_INVALID_ARGUMENT;
@@ -716,13 +718,17 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
 EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack apply,
-    void* context,std::optional<std::int64_t> expectedAttempt,EcCommercePrepareClaim prepare=nullptr) noexcept {
+    void* context,std::optional<std::int64_t> expectedAttempt,EcCommercePrepareClaim prepare=nullptr,
+    const eternal::commerce::StarterItemKey* starter=nullptr) noexcept {
     try {
         if (!enabled || !commerce) return EC_NOT_READY;
         if (!id || id > INT64_MAX || zero(player) || !apply) return EC_INVALID_ARGUMENT;
         const auto delivery = commerce->delivery(static_cast<int64_t>(id));
         if (!delivery.delivery || delivery.delivery->playerUuid != hex128(player)) return EC_NOT_FOUND;
         const auto& row = *delivery.delivery;
+        // Generic custody commands and older clients cannot claim a world-bound Life parcel.
+        if (row.source.starts_with("starter-v1:")!=(starter!=nullptr)) return EC_NOT_FOUND;
+        if (starter&&(!prepare||!expectedAttempt||starter->originalId!=row.id))return EC_CONFLICT;
         if (row.status == "delivered") return EC_OK;
         if (row.status=="delivering"||row.status=="reconciling")return EC_PENDING;
         if (expectedAttempt&&row.attemptCount!=*expectedAttempt)return EC_CONFLICT;
@@ -731,7 +737,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const bool market=row.source.starts_with("market:") && row.nbt.starts_with("market-v1:") &&
             std::any_of(eternal::commerce::marketItems.begin(),eternal::commerce::marketItems.end(),
                 [&](const auto& item){ return item.id==row.item; });
-        if (row.status != "pending" || (!custody && !market) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
+        if (row.status != "pending" || (!custody && !market && !starter) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
             return EC_CONFLICT;
         std::optional<eternal::commerce::ParcelSlotPlan> slot;
         if(prepare){
@@ -755,7 +761,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const auto started = wall();
         // Pin the observed attempt even when the direct command had no prior form.
         const auto began = commerce->beginDelivery(row.id,started,
-            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr);
+            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr,starter);
         if (began != Status::Ok) return domainStatus(began);
         const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
         const auto note=outcome==EC_COMMERCE_INVENTORY_APPLIED
@@ -783,6 +789,43 @@ EcStatus EC_CALL nativeClaimWithPlan(EcPlayerId player,uint64_t id,uint64_t expe
     if(expected!=UINT64_MAX)attempt=static_cast<std::int64_t>(expected);
     return nativeClaimImpl(player,id,apply,context,attempt,prepare);
 }
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+bool validStarterRequest(const ElStarterItemRequest* request) {
+    return request&&request->struct_size==sizeof(*request)&&request->struct_version==EL_STARTER_ITEMS_VERSION&&
+           request->plan_version==1&&request->line>=1&&request->line<=4&&request->expected_attempt>=0&&
+           request->delivery_id>=0&&!zero(request->player_id)&&!zero(request->world_instance)&&!zero(request->claim_id);
+}
+eternal::commerce::StarterItemKey starterKey(const ElStarterItemRequest& r) {
+    return {hex128(r.player_id),hex128(r.claim_id),hex128(r.world_instance),r.line,r.delivery_id};
+}
+EcStatus EC_CALL reserveStarter(const ElStarterItemRequest* request,int64_t* original) noexcept {
+    try {
+        if (!enabled||!commerce) return EC_NOT_READY;
+        if (!validStarterRequest(request)||!original) return EC_INVALID_ARGUMENT;
+        if (!request->delivery_id&&request->expected_attempt) return EC_CONFLICT;
+        const auto result=commerce->reserveStarterItem(starterKey(*request),wall());
+        if (!result.delivery) return domainStatus(result.status);
+        *original=result.delivery->id;
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL pickupStarter(const ElStarterItemRequest* request,EcCommercePrepareClaim prepare,
+                               EcCommerceApplyStack apply,void* context) noexcept {
+    try {
+        if (!enabled||!commerce) return EC_NOT_READY;
+        if (!validStarterRequest(request)||!request->delivery_id||!prepare||!apply||!context)
+            return EC_INVALID_ARGUMENT;
+        const auto key=starterKey(*request);
+        // Positive original ID enforces read-only lookup here, including completed replays.
+        const auto row=commerce->reserveStarterItem(key,wall());
+        if (!row.delivery) return domainStatus(row.status);
+        return nativeClaimImpl(request->player_id,static_cast<uint64_t>(key.originalId),apply,context,
+                               request->expected_attempt,prepare,&key);
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+const EcStarterItemsApi starterApi{sizeof(starterApi),EL_STARTER_ITEMS_VERSION,
+    EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,reserveStarter,pickupStarter};
+#endif
 const EcCommerceInventoryApi inventoryApi{sizeof(inventoryApi),
     EC_COMMERCE_INVENTORY_MAJOR, EC_COMMERCE_INVENTORY_MINOR, 0,
     nativeTake,nativeClaim,nativeClaimIfAttempt,nativeClaimWithPlan};
@@ -1512,6 +1555,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         }
 #endif
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        const EmServiceOffer starterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_STARTER_ITEMS_SERVICE),
+            EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,0,&starterApi,sizeof(starterApi),0};
+        if (host.publish_service(host.instance,&starterOffer)!=EM_OK) {
+            removeRoutes(registered);
+            commerce.reset();
+            client.reset();
+            return EM_INTERNAL_ERROR;
+        }
         const EmServiceOffer inventoryOffer{sizeof(EmServiceOffer), EM_STRUCT_VERSION,
             view(EC_COMMERCE_INVENTORY_SERVICE), EC_COMMERCE_INVENTORY_MAJOR,
             EC_COMMERCE_INVENTORY_MINOR, 0, &inventoryApi, sizeof(inventoryApi), 0};

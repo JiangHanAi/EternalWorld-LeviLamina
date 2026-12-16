@@ -44,8 +44,13 @@ constexpr bool validPeriod(CommissionPeriod period) {
 }
 bool validCommission(const Commission &definition);
 struct NoticeFence {
+    // The marker may belong to a different item. Bind the reviewed publication
+    // separately so a shared audit frontier cannot authorize other revisions.
     std::int64_t sequence{};
     std::string actor, request;
+    Kind kind{};
+    std::string key;
+    std::int64_t version{};
 };
 struct Write {
     Action action{};
@@ -103,7 +108,10 @@ class Content {
     std::optional<Record> latest(Kind kind, std::string_view key) const;
     NoticeSnapshot editorialSnapshot(Kind, std::string_view key) const;
     NoticeSnapshot noticeSnapshot() const {return editorialSnapshot(Kind::Notice,"current");}
-    std::optional<NoticeWithdrawalReview> noticeWithdrawalReview() const;
+    std::optional<NoticeWithdrawalReview> editorialWithdrawalReview(Kind, std::string_view key) const;
+    std::optional<NoticeWithdrawalReview> noticeWithdrawalReview() const {
+        return editorialWithdrawalReview(Kind::Notice,"current");
+    }
     // Private editorial reads. Caller MUST revalidate ContentManage first.
     NoticeAuditPage editorialAuditPage(Kind, std::string_view key, std::int64_t before) const;
     std::optional<NoticeAuditDetail> editorialAuditDetail(Kind, std::string_view key,

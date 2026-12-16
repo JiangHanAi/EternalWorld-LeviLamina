@@ -31,9 +31,16 @@
 
 `EncountersValidation` 不安装默认钩子，不改变伤害或死亡逻辑，也不发奖励。此处的既有实体观察模式不召唤实体。启用该模式需运营者在 Host 私有 `config/encounters-validation.json` 放入完整的 `mode="isolated-test"`、绝对 `storage_path`、`world_instance_id`、`round_key`、`actor_unique_id`、`template_key`、`template_revision` 和 `entity_type`。标识及版本必须使用十进制字符串，唯 `world_instance_id` 与 `round_key` 为 32 位小写十六进制；每个验证实例使用新的 `round_key`，末 4 位必须为 `0000`（给其不可变的事实键预留空间）。该回合键和世界标记不得相同。目标必须是已在隔离测试副本中真实加载的指定敌对实体，类型、唯一 ID、运行 ID 与当前 Level 都匹配；仅配置名称不会生成实体。适配器要求世界根目录已有普通文件 `.eternalworld-encounters-validation-id` 与配置精确一致，且实际 BDS 存储路径指向该测试副本。此处没有示例坐标、预设生物或生产配置。
 
-该适配器使用 LeviLamina [v26.51.6 固定源](https://github.com/LiteLDev/LeviLamina/tree/32fcaa02baa38371b705358801c7d185c284233e) 的 `Mob::$_hurt`，测量原生调用前后生命属性实际下降，不采用可取消的 `ActorHurtEvent::damage()` 名义数值。`MobDieEvent` 发生在原生死亡方法之前，仅记录同一伤害调用内的死亡线索；原方法返回后仍须能重新核验同一实体、看到实际死亡标志及正向生命损失，且直接伤害来源一致，才允许转发终态。只追踪 Core 已接受的真人连接来源；投射物、假人、环境、未归因伤害、原生调用丢失对象、嵌套归因不明确、不可靠时钟/缓冲或队列失败会保守放弃，不使用单独的事件或零生命当作死亡。该轮到达后仍须逐条等待持久化回执；已失去世界或模块绑定的实例不会自动恢复、复制或发奖。
+该适配器使用 LeviLamina [v26.51.6 固定源](https://github.com/LiteLDev/LeviLamina/tree/32fcaa02baa38371b705358801c7d185c284233e) 的 `Mob::$_hurt`，测量原生调用前后生命属性实际下降，不采用可取消的 `ActorHurtEvent::damage()` 名义数值。`MobDieEvent` 发生在原生死亡方法之前，仅记录同一伤害调用内的死亡线索；原方法返回后仍须能重新核验同一实体、看到实际死亡标志及正向生命损失，且伤害归因一致，才允许转发终态。零损失不会记为命中，单独的死亡事件或生命归零也不能替代整条证据。
 
-宿主已用现有 `LLAdapter::liveActor(Player&)` 注入身份，并随宿主启停。未构建/验收或无法满足隔离条件时，不得称首领玩法可用。真实资产结算及非隔离部署不在此切片。
+两种隔离模式均只接受同一世界、同一维度内存活、由 `LLAdapter::liveSession` 核验的生存或冒险模式真人。拒绝创造、世界构建者来源和模拟玩家。
+
+- 直接命中限非子实体的 `EntityAttack`，即时来源和责任实体必须指向同一玩家，写入 `EE_NATIVE_DIRECT`。
+- 箭矢命中限原生 `Projectile` 子实体来源。与隔离比武一致，要求[伤害源](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/ActorDamageSource.h)的实体为箭、[责任实体](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/ActorDamageByChildActorSource.h)为玩家，实际加载的 `minecraft:arrow` 的 [getSourceUniqueID()](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/projectile/AbstractArrow.h) 也必须指向该玩家。只写入既有 `EE_NATIVE_OWNED_PROJECTILE`，不从距离、最后攻击者或玩家输入推断归属。
+
+在伤害前、同次死亡回调（若有）及实际扣血后，重新解析参与实体。三处须匹配同一实体 ID、运行 ID、维度、伤害类别、Core 玩家 ID 和会话代次；不向后台传递引擎指针或会话。发生实际扣血但无法核验（例如箭已移除、射手重连、未知投射物、环境伤害、归因冲突）时中止整轮，不能跳过该笔缩小分摊分母。嵌套归因不明确、不可靠时钟/缓冲或队列失败也会保守放弃。该轮仍须逐条等待持久化回执；已失去世界或模块绑定的实例不会自动恢复、复制或发奖。
+
+此处核验的是命中时的归属，不证明发射时的会话。固定头文件仅确认可用接口，伤害源的实际角色顺序、箭实体存续至伤害返回及致死回调顺序仍须在隔离 BDS 验收；未构建、未运行客户端。真实资产结算及非隔离部署不在此切片。
 
 ## 控制台隔离召唤（仅源码）
 

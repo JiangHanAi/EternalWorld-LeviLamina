@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 19;
+inline constexpr int schemaVersion = 21;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -280,5 +280,45 @@ CREATE TABLE native_parcel_slot_plans(
     PRIMARY KEY(deliveryId,attempt)
 ) STRICT;
 PRAGMA user_version=19;
+)SQL";
+inline constexpr std::string_view schemaV20 = R"SQL(
+-- Only these explicit links authorize starter parcels. Never adopt a legacy source string.
+CREATE TABLE native_starter_routes(
+    playerUuid TEXT PRIMARY KEY CHECK(length(playerUuid)=32),
+    claimId TEXT NOT NULL UNIQUE CHECK(length(claimId)=32),
+    worldId TEXT NOT NULL CHECK(length(worldId)=32)
+) STRICT;
+CREATE TABLE native_starter_parcels(
+    playerUuid TEXT NOT NULL REFERENCES native_starter_routes(playerUuid),
+    line INTEGER NOT NULL CHECK(line BETWEEN 1 AND 4),
+    deliveryId INTEGER NOT NULL UNIQUE REFERENCES delivery_requests(id),
+    PRIMARY KEY(playerUuid,line)
+) STRICT;
+CREATE TRIGGER native_starter_route_fixed BEFORE UPDATE ON native_starter_routes
+BEGIN SELECT RAISE(ABORT,'starter route is immutable'); END;
+CREATE TRIGGER native_starter_parcel_fixed BEFORE UPDATE ON native_starter_parcels
+BEGIN SELECT RAISE(ABORT,'starter delivery link is immutable'); END;
+CREATE TRIGGER native_starter_delivery_fixed BEFORE UPDATE OF playerUuid,item,nbt,source,createdAtMs ON delivery_requests
+WHEN EXISTS(SELECT 1 FROM native_starter_parcels WHERE deliveryId=OLD.id)
+BEGIN SELECT RAISE(ABORT,'starter parcel content is immutable'); END;
+PRAGMA user_version=20;
+)SQL";
+inline constexpr std::string_view schemaV21 = R"SQL(
+-- A deposit consumes one whole hotbar stack. Older rows have no recorded
+-- plan: never manufacture a pre-mutation observation during an upgrade.
+ALTER TABLE native_custody_attempts ADD COLUMN beforeHash TEXT
+    CHECK(beforeHash IS NULL OR (length(beforeHash)=64 AND beforeHash NOT GLOB '*[^0-9a-f]*'));
+ALTER TABLE native_custody_attempts ADD COLUMN afterHash TEXT
+    CHECK((beforeHash IS NULL AND afterHash IS NULL) OR
+          (beforeHash IS NOT NULL AND afterHash IS NOT NULL AND length(afterHash)=64
+           AND afterHash NOT GLOB '*[^0-9a-f]*' AND beforeHash<>afterHash));
+CREATE TRIGGER native_intake_plan_required BEFORE INSERT ON native_custody_attempts
+WHEN NEW.beforeHash IS NULL OR NEW.afterHash IS NULL OR NEW.stackCount=0
+BEGIN SELECT RAISE(ABORT,'missing native intake slot plan'); END;
+CREATE TRIGGER native_intake_plan_fixed BEFORE UPDATE OF
+    reference,sellerUuid,item,nbt,displayName,slot,startedAtMs,stackCount,beforeHash,afterHash
+    ON native_custody_attempts
+BEGIN SELECT RAISE(ABORT,'native intake slot plan is immutable'); END;
+PRAGMA user_version=21;
 )SQL";
 } // namespace eternal::commerce::detail

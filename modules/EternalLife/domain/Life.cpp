@@ -17,6 +17,7 @@ constexpr I cutoffOffset = 4 * 3600000; // UTC+08:00 then subtract the local 04:
 constexpr I maxTime = 253402271999999LL;
 constexpr I maxCounter = std::numeric_limits<I>::max();
 constexpr I appId = 1163349068;
+constexpr int busyTimeoutMs = 250;
 bool validTime(I now) { return now >= 3 * msPerDay && now <= maxTime; }
 bool hexKey(std::string_view key) {
     if (key.size() != 32 || key == "00000000000000000000000000000000") return false;
@@ -175,7 +176,7 @@ struct Life::Impl {
         try {
             check(db, sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
                                                        SQLITE_OPEN_FULLMUTEX, nullptr));
-            check(db, sqlite3_busy_timeout(db, 250));
+            check(db, sqlite3_busy_timeout(db, busyTimeoutMs));
             execute(db, "PRAGMA foreign_keys=ON");
             Transaction tx(db);
             const auto scalar = [&](const char* sql) {
@@ -187,7 +188,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 8) || owner != appId) {
+            } else if ((version < 1 || version > 9) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -197,6 +198,7 @@ struct Life::Impl {
             if (version < 6) execute(db,detail::checkinClaimSchema.data());
             if (version < 7) execute(db,detail::checkinSettlementSchema.data());
             if (version < 8) execute(db,detail::checkinCoreLedgerSchema.data());
+            if (version < 9) execute(db,detail::starterItemRouteSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -230,6 +232,46 @@ Status Life::acknowledgeWelcome(std::string_view player, I at) {
         return Status::Ok;
     } catch (const std::runtime_error&) { return Status::StorageError; }
 }
+StarterItemRoute Life::bindStarterItem(std::string_view player,std::string_view receipt,
+                                       std::string_view world,I line,I deliveryId,I now) {
+    if (!hexKey(player)||!hexKey(receipt)||!hexKey(world)||line<1||line>4||deliveryId<0||!validTime(now))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        // Recheck the authenticated first-join plan, onboarding and private claim on every attempt.
+        Statement eligible(db,R"SQL(
+SELECT 1 FROM starterPlans s JOIN profiles p ON p.player=s.player
+ JOIN starterClaims c ON c.player=s.player AND c.planVersion=s.planVersion
+ WHERE s.player=? AND c.receipt=? AND s.planVersion=1 AND s.coinMinor=30000 AND s.handbook=1
+ AND s.bread=8 AND s.torches=16 AND s.woodenSword=1 AND s.leatherBoots=1
+ AND s.requestedAt>=259200000 AND s.requestedAt<=p.welcomeAt AND p.welcomeAt<=c.submittedAt
+ AND c.submittedAt<=?
+)SQL");
+        eligible.bind(1,player);eligible.bind(2,receipt);eligible.bind(3,now);
+        if (!eligible.row()) return {Status::Conflict};
+        if (!deliveryId) {
+            Statement add(db,"INSERT INTO starterItemRoutes(player,receipt,world,boundAt) VALUES(?,?,?,?) "
+                             "ON CONFLICT(player) DO NOTHING");
+            add.bind(1,player);add.bind(2,receipt);add.bind(3,world);add.bind(4,now);add.done();
+        }
+        Statement route(db,"SELECT 1 FROM starterItemRoutes WHERE player=? AND receipt=? AND world=? AND boundAt<=?");
+        route.bind(1,player);route.bind(2,receipt);route.bind(3,world);route.bind(4,now);
+        if (!route.row()) return {Status::Conflict};
+        if (deliveryId) {
+            Statement link(db,"INSERT INTO starterItemLinks(player,line,deliveryId) VALUES(?,?,?) "
+                              "ON CONFLICT(player,line) DO NOTHING");
+            link.bind(1,player);link.bind(2,line);link.bind(3,deliveryId);link.done();
+        }
+        Statement get(db,"SELECT deliveryId FROM starterItemLinks WHERE player=? AND line=?");
+        get.bind(1,player);get.bind(2,line);
+        const I original=get.row()?get.integer(0):0;
+        if (deliveryId&&deliveryId!=original) return {Status::Conflict};
+        tx.commit();
+        return {Status::Ok,original};
+    } catch (const std::runtime_error&) { return {Status::StorageError}; }
+}
 StarterClaim Life::starterStatus(std::string_view player,I now) const {
     if (!hexKey(player) || !validTime(now)) return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
@@ -259,6 +301,25 @@ StarterClaim Life::requestStarterClaim(std::string_view player,I now) {
         return {Status::StorageError};
     } catch (const std::runtime_error&) {return {Status::StorageError};}
 }
+Status Life::todayCheckin(std::string_view player, I now, CheckinState& out) const {
+    const auto day=shanghaiCycle(now).day;
+    if (!hexKey(player) || day<0) return Status::Invalid;
+    std::unique_lock lock(impl_->mutex,std::try_to_lock);
+    if (!lock) return Status::Conflict;
+    // A HUD refresh must never wait out the gameplay connection's busy timeout.
+    // This connection is exclusively held until its normal policy is restored.
+    auto* db=impl_->db;
+    if (sqlite3_busy_timeout(db,0)!=SQLITE_OK) return Status::StorageError;
+    struct Restore {
+        sqlite3* db;
+        ~Restore() { sqlite3_busy_timeout(db,busyTimeoutMs); }
+    } restore{db};
+    try {
+        out=state(db,player,day);
+        return Status::Ok;
+    } catch (const std::runtime_error&) { return Status::StorageError; }
+}
+
 PlayerSummary Life::summary(std::string_view player, I now) const {
     const auto cycle = shanghaiCycle(now);
     if (!hexKey(player) || cycle.day < 0) return {Status::Invalid};

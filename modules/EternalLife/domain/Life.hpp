@@ -12,6 +12,10 @@ enum class Status { Ok, Invalid, Conflict, StorageError };
 enum class Period { Daily = 1, Weekly = 2, Event = 3 };
 enum class CheckinState { Unrequested, AwaitingSettlement, Settled };
 enum class StarterState { Unverified=0, GuideRequired=1, Ready=2, AwaitingSettlement=3 };
+struct StarterItemRoute {
+    Status status{Status::StorageError};
+    std::int64_t deliveryId{};
+};
 struct StarterClaim {
     Status status{Status::StorageError};
     StarterState state{StarterState::Unverified};
@@ -120,9 +124,14 @@ public:
     // Host-only onboarding signal. Existing/migrated players pass created=false.
     Status recordVerifiedJoin(std::string_view player, bool created, std::int64_t now);
     Status acknowledgeWelcome(std::string_view player, std::int64_t now);
+    // Zero asks for the original ID; a positive ID pins Commerce's original before pickup.
+    StarterItemRoute bindStarterItem(std::string_view player,std::string_view receipt,std::string_view world,
+                                     std::int64_t line,std::int64_t deliveryId,std::int64_t now);
     StarterClaim starterStatus(std::string_view player, std::int64_t now) const;
     // No caller-supplied receipt, reward, eligibility flag, or settlement state.
     StarterClaim requestStarterClaim(std::string_view player, std::int64_t now);
+    // Indexed, best-effort presentation read. No receipt, streak scan or writes.
+    Status todayCheckin(std::string_view player, std::int64_t now, CheckinState& out) const;
     PlayerSummary summary(std::string_view player, std::int64_t now) const;
     Checkin requestCheckin(std::string_view player, std::int64_t now);
     CheckinReceiptPage recentCheckinReceipts(std::string_view player,std::int64_t now) const;

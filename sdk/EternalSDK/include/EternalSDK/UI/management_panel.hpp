@@ -13,5 +13,6 @@ inline constexpr std::uint32_t personalActions=canAcknowledge|canAppeal;
 inline constexpr std::uint32_t reviewActions=canReviewRequest|canReviewWarning;
 inline constexpr std::uint32_t allActions=personalActions|reviewActions|canWithdrawOwnRequest;
 inline constexpr std::size_t reviewCodeLength=16u;
+inline constexpr std::size_t targetCheckLength=6u;
 inline constexpr std::size_t reasonMaxBytes=256u;
 }

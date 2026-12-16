@@ -1,6 +1,7 @@
 #pragma once
 #include "EternalSDK/Encounters/native_encounters_abi.h"
 #include "runtime/Host.hpp"
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -15,7 +16,8 @@ class EncountersValidation final {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 public:
-    using ResolveActor=std::function<std::optional<EcPlayerId>(Player&)>;
+    struct Session { EcPlayerId id{}; std::uint64_t generation{}; };
+    using ResolveActor=std::function<std::optional<Session>(Player&)>;
     EncountersValidation(eternal::host::Host&,eternal::host::LogSink,ResolveActor);
     ~EncountersValidation();
     EncountersValidation(const EncountersValidation&)=delete;

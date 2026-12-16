@@ -101,6 +101,8 @@ struct InventoryWork {
     int slot{-1};
     bool take;
     std::string expectedAfter;
+    std::uint32_t starterLine{};
+    int sourceCount{};
 };
 uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUtf8View nbt) noexcept {
     bool touched = false;
@@ -111,27 +113,47 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
         auto& inventory = player.getInventory();
         const std::string_view encoded(nbt.data,nbt.length);
         if (work.take) {
+            // Validate the exact source twice: first before journalling,
+            // then again immediately before clearing only that hotbar slot.
             if (work.slot < 0 || work.slot > 8 || work.slot != player.getSelectedItemSlot() ||
-                work.slot >= inventory.getContainerSize() ||
-                encodeStack(player.getSelectedItem()) != encoded) return EC_COMMERCE_INVENTORY_UNCHANGED;
+                work.slot >= inventory.getContainerSize() || work.sourceCount < 1 ||
+                work.sourceCount > 64 || encoded.empty()) return EC_COMMERCE_INVENTORY_UNCHANGED;
+            const auto& source = inventory.getItem(work.slot);
+            if (source.isNull() || source.mCount != work.sourceCount ||
+                source.getTypeName() != std::string_view(item.data,item.length) ||
+                encodeStack(source) != encoded || encodeStack(player.getSelectedItem()) != encoded)
+                return EC_COMMERCE_INVENTORY_UNCHANGED;
             if (!apply) return EC_COMMERCE_INVENTORY_APPLIED;
             touched = true;
-            player.setSelectedItem(ItemStack::EMPTY_ITEM());
-            if (!inventory.getItem(work.slot).isNull()) return EC_COMMERCE_INVENTORY_UNKNOWN;
+            inventory.setItem(work.slot,ItemStack::EMPTY_ITEM());
+            if (!inventory.getItem(work.slot).isNull() || player.getSelectedItemSlot() != work.slot ||
+                !player.getSelectedItem().isNull()) return EC_COMMERCE_INVENTORY_UNKNOWN;
         } else {
             constexpr std::string_view marketPrefix="market-v1:";
             const std::string_view itemId(item.data,item.length);
             std::optional<ItemStack> stack;
             std::string expected(encoded);
-            if (encoded.starts_with(marketPrefix)) {
-                const auto amount=encoded.substr(marketPrefix.size());
+            constexpr std::string_view starterPrefix="starter-v1:";
+            if (work.starterLine) {
+                // This callback accepts no generic stack, market instruction or client-supplied quantity.
+                struct Entry {std::string_view item,nbt;};
+                constexpr std::array<Entry,4> exact{{
+                    {"minecraft:bread","starter-v1:8"},{"minecraft:torch","starter-v1:16"},
+                    {"minecraft:wooden_sword","starter-v1:1"},{"minecraft:leather_boots","starter-v1:1"}
+                }};
+                if(work.starterLine>exact.size()||exact[work.starterLine-1].item!=itemId||
+                   exact[work.starterLine-1].nbt!=encoded)return EC_COMMERCE_INVENTORY_UNCHANGED;
+            }
+            if (work.starterLine || encoded.starts_with(marketPrefix)) {
+                const auto amount=encoded.substr(work.starterLine?starterPrefix.size():marketPrefix.size());
                 int count{};
                 const auto number=std::from_chars(amount.data(),amount.data()+amount.size(),count);
                 if (number.ec!=std::errc{} || number.ptr!=amount.data()+amount.size() || count<1 || count>64)
                     return EC_COMMERCE_INVENTORY_UNCHANGED;
                 stack.emplace();
                 stack->reinit(itemId,count,0);
-                if (stack->isNull() || stack->mCount!=count) return EC_COMMERCE_INVENTORY_UNCHANGED;
+                if (stack->isNull() || stack->mCount!=count || count>stack->getMaxStackSize())
+                    return EC_COMMERCE_INVENTORY_UNCHANGED;
                 expected=encodeStack(*stack);
                 if (expected.empty()) return EC_COMMERCE_INVENTORY_UNCHANGED;
             } else {
@@ -228,7 +250,11 @@ struct LLAdapter::Impl {
           worldValidation(host,log,[this](Player& player) { return liveSession(player); },
                           [this] { return requestId(); },
                           [this](Player& player) { return readServiceNpcBank(player); }),
-          encountersValidation(host,log,[this](Player& player) { return liveActor(player); }),
+          encountersValidation(host,log,[this](Player& player)->std::optional<EncountersValidation::Session> {
+              const auto session=liveSession(player);
+              if(!session)return {};
+              return EncountersValidation::Session{session->id,session->generation};
+          }),
           commissionHooks(host,log,[this](Player& player) { return liveActor(player); }),
           friendPresence(host,[this](Player& player)->std::optional<PresenceSession> {
               const auto session=liveSession(player);
@@ -479,6 +505,7 @@ struct LLAdapter::Impl {
                 const auto& stack=player->getSelectedItem();
                 const auto encoded=encodeStack(stack);
                 if (encoded.empty() || work.slot<0 || work.slot>8) { output.error("Select a supported item stack"); return; }
+                work.sourceCount=stack.mCount;
                 const auto item=stack.getTypeName();
                 const auto restored=decodeStack(encoded);
                 // No intake for engine data the current release cannot restore exactly.
@@ -489,7 +516,8 @@ struct LLAdapter::Impl {
                 std::array<char,80> storage{};
                 EcUtf8Buffer reply{storage.data(),static_cast<uint32_t>(storage.size()),0};
                 const auto result=api->take(*actor,requestId(),
-                    static_cast<uint32_t>(work.slot),stack.mCount,view(item),view(encoded),view(display),applyStack,&work,&reply);
+                    static_cast<uint32_t>(work.slot),static_cast<uint32_t>(work.sourceCount),
+                    view(item),view(encoded),view(display),applyStack,&work,&reply);
                 if (result==EC_PENDING && reply.required>1 && reply.required<=storage.size()) {
                     const std::string ref(storage.data(),reply.required-1);
                     output.success("Deposit pending saved-inventory review: "+ref+" (not listable yet)");
@@ -705,6 +733,65 @@ struct LLAdapter::Impl {
         } catch (...) {output.error("居所表单暂不可用。");}
     }
 
+    void starterItemsCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            const std::string_view text=params.request.mText;
+            if(!text.starts_with("confirm ")||text.size()<9||text[8]<'1'||text[8]>'4') {
+                output.error("隔离测试：/ecore starter-items confirm <编号> [已核实未送达的尝试号]。1 面包×8，2 火把×16，3 木剑，4 皮靴。");
+                return;
+            }
+            const auto line=static_cast<std::uint32_t>(text[8]-'0');
+            std::int64_t attempt{};
+            if(text.size()>9) {
+                if(text[9]!=' '||text.size()<11||text[10]<'1'||text[10]>'9') {
+                    output.error("重领需本人原单已核实未送达的尝试号。");return;
+                }
+                const auto parsed=std::from_chars(text.data()+10,text.data()+text.size(),attempt);
+                if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size()||attempt<=0) {
+                    output.error("尝试号无效。");return;
+                }
+            }
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("仅限本人已认证的游戏会话。");return;
+            }
+            auto* actor=origin.getEntity();
+            if(!actor||!actor->isPlayer()){output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(actor);
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            if(!api||!api->instance_epoch||!liveSession(player)||!inventoryMode(player)||
+               !player.isPlayerInitialized()||player.isLoading()||!inventoryService(true)) {
+                output.error("隔离物品领取未启用或当前会话不可用。");return;
+            }
+            const auto opened=sessions.at(&player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            // Core authorizes the same private status read as the Life panel. Do not log a receipt in chat.
+            const auto lookup=life_panel::starterStatus(player,[&](Player& sender,life_panel::Request page)
+                    ->std::optional<life_panel::Reply> {
+                if(page.action!=life_panel::Action::StarterView)return {};
+                const auto response=readCommerceInbox(sender,opened,epoch,deadline,life_panel::command(page));
+                if(!response)return {};
+                return life_panel::Reply{EC_OK,*response};
+            });
+            const auto live=liveSession(player);
+            const auto* current=ingress();
+            if(!lookup||lookup->state!=life_panel::StarterState::AwaitingSettlement||
+               !live||live->generation!=opened.generation||live->id.high!=opened.player.high||
+               live->id.low!=opened.player.low||!current||current->instance_epoch!=epoch||
+               std::chrono::steady_clock::now()>=deadline||!inventoryMode(player)) {
+                output.error("未核实本人行囊申请，请先在 /ecore life 阅读引导并登记。");return;
+            }
+            InventoryWork work{&player,-1,false,{},line};
+            const auto status=life_ledger::pickupStarterItem(host,modDirectory,player.getLevel(),live->id,
+                lookup->receipt,line,attempt,prepareClaimStack,applyStack,&work);
+            if(status==EC_OK)output.success("此项原单已核验送达，不会重复发放。银两及手册另计。");
+            else if(status==EC_PENDING)output.error("存在待核验的背包操作或队列繁忙。请先核对存档，勿重复领取。");
+            else if(status==EC_NOT_READY)output.error("本次未交接，请预留一个空背包格。");
+            else if(status==EC_DENIED)output.error("隔离物品领取未启用或存档不匹配。");
+            else output.error("无法确认本人原单或尝试号。请核对原单，勿重复登记。");
+        } catch (...) {output.error("物品结果未确认，请先核对原单。");}
+    }
     void lifeLedgerCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             if (!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
@@ -977,14 +1064,20 @@ struct LLAdapter::Impl {
                 personalHud.remove(key);
                 output.success("个人浮条已关闭。");
             } else if(mode==personal_hud::Mode::Status) {
-                output.success(personalHud.enabled(key,api->instance_epoch) ?
-                    "个人浮条已开启，仅本次登录有效。" : "个人浮条未开启。");
+                const auto current=personalHud.setting(key,api->instance_epoch);
+                if(current==personal_hud::Mode::Checkin) output.success("个人浮条：坐标、生命及本人签到轮播。");
+                else if(current==personal_hud::Mode::On) output.success("个人浮条：仅坐标与生命。");
+                else output.success("个人浮条未开启。");
             } else {
-                const auto outcome=personalHud.add(key,api->instance_epoch);
-                if(outcome==personal_hud::Enable::Ok)
-                    output.success("个人浮条已开启：仅自己可见。输入 /ecore hud off 关闭。");
-                else if(outcome==personal_hud::Enable::Full)
+                const auto outcome=personalHud.add(key,api->instance_epoch,mode);
+                if(outcome==personal_hud::Enable::Ok) {
+                    if(mode==personal_hud::Mode::Checkin)
+                        output.success("个人浮条已加入本人签到轮播。输入 /ecore hud on 恢复普通模式。");
+                    else output.success("个人浮条仅自己可见。/ecore hud checkin 加入签到轮播，/ecore hud off 关闭。");
+                } else if(outcome==personal_hud::Enable::Full)
                     output.error("当前浮条名额已满，请稍后尝试。");
+                else if(mode==personal_hud::Mode::Checkin)
+                    output.error("签到轮播暂不可用。请确认已启用江湖档案和浮条服务。");
                 else output.error("浮条暂不可用。");
             }
         } catch (...) {output.error("个人浮条暂不可用。");}
@@ -1020,7 +1113,12 @@ struct LLAdapter::Impl {
                         if (!session) return {};
                         return presentation::LoginPoemSession{session->id,session->generation};
                     });
-                    personalHud.tick(event.level(),epoch,[this](Player& player,bool authenticate) {
+                    personalHud.tick(event.level(),epoch,[this,epoch](Player& player,bool authenticate)
+                            ->std::optional<personal_hud::Session> {
+                        if(authenticate) {
+                            const auto* current=ingress();
+                            if(!current || current->instance_epoch!=epoch) return {};
+                        }
                         return resolveHudPlayer(player,authenticate);
                     });
                 }
@@ -1060,6 +1158,16 @@ struct LLAdapter::Impl {
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("starter-items").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if(!lease){output.error("行囊领取暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->starterItemsCommand(origin,output,params);
+                    else output.error("行囊领取暂不可用。");
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-ledger").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -1082,6 +1190,7 @@ struct LLAdapter::Impl {
                     });
             };
             bindHud("on",personal_hud::Mode::On);
+            bindHud("checkin",personal_hud::Mode::Checkin);
             bindHud("off",personal_hud::Mode::Off);
             bindHud("status",personal_hud::Mode::Status);
             const std::weak_ptr<PanelAccess> weakHomes=panelAccess;

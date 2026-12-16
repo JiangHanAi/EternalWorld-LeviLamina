@@ -53,6 +53,15 @@ struct WithdrawalReview {
     std::chrono::steady_clock::time_point expires;
 };
 std::vector<WithdrawalReview> withdrawalReviews;
+// A filing confirmation carries no mutable case fields. The caller can only
+// confirm one exact, role-checked draft; drafts are never audit records.
+struct FilingDraft {
+    std::string actor, code, target, kind, reason;
+    Number delta;
+    uint64_t session, permission, identity, targetRole, module;
+    std::chrono::steady_clock::time_point expires;
+};
+std::vector<FilingDraft> filingDrafts;
 
 EcUtf8View bytes(View s) { return {s.data(),static_cast<uint32_t>(s.size()),0}; }
 bool equal(EcId128 a,EcId128 b) { return a.low==b.low && a.high==b.high; }
@@ -503,6 +512,53 @@ Change consumeWithdrawal(const EcPhase2Invocation& inv,Number id,View code,const
     // requester. If an Owner decision already committed, there is no undo.
     return journal->transition(event,id,"pending");
 }
+void expireFilings() {
+    const auto now=std::chrono::steady_clock::now();
+    std::erase_if(filingDrafts,[&](const auto& draft){return draft.expires<=now;});
+}
+
+EcStatus beginFiling(const EcPhase2Invocation& inv,View actor,bool owner,View args,EcUtf8Buffer* out) {
+    const auto kind=word(args);
+    const auto target=playerId(word(args));
+    const auto delta=number(word(args),false);
+    if (!validKind(kind,delta)) throw Fault::Invalid;
+    const auto reason=decodedReason(args);
+    const auto revision=targetRevision(inv,target,owner);
+    expireFilings();
+    std::erase_if(filingDrafts,[&](const auto& draft){return draft.actor==actor;});
+    if (filingDrafts.size()>=64)
+        return reply(out,"待确认请求太多，请稍后重新打开",EC_LIMIT_EXCEEDED);
+    auto body=std::string(kindLabel(kind));
+    if (delta) body+="："+std::to_string(delta)+(kind=="coin"?" 分":" 点");
+    body+="\n理由："+reason;
+    FilingDraft draft{std::string(actor),confirmationCode(),key(target),std::string(kind),reason,delta,
+        inv.session_generation,inv.permission_revision,inv.identity_revision,revision,inv.module_generation,
+        std::chrono::steady_clock::now()+std::chrono::seconds(60)};
+    const auto result=reply(out,"{\"v\":5,\"view\":\"draft\",\"kind\":"+jsonText(kind)+
+        ",\"body\":"+jsonText(body)+",\"code\":"+jsonText(draft.code)+"}");
+    if (result==EC_OK) filingDrafts.push_back(std::move(draft));
+    return result;
+}
+
+Change fileDraft(const EcPhase2Invocation& inv,bool owner,View args,Event event) {
+    const auto code=word(args);
+    expireFilings();
+    const auto found=std::find_if(filingDrafts.begin(),filingDrafts.end(),
+        [&](const auto& draft){return draft.actor==event.actor && draft.code==code;});
+    if (found==filingDrafts.end()) throw ReviewExpired{};
+    auto draft=std::move(*found);
+    filingDrafts.erase(found);
+    // Re-entering a suffix prevents a mis-paste without returning account IDs
+    // to the client. It is not authority to substitute a different target.
+    if (draft.session!=inv.session_generation || draft.permission!=inv.permission_revision ||
+        draft.identity!=inv.identity_revision || draft.module!=inv.module_generation ||
+        draft.expires<=std::chrono::steady_clock::now() || args.size()!=wire::targetCheckLength ||
+        !draft.target.ends_with(args)) throw ReviewExpired{};
+    if (targetRevision(inv,playerId(draft.target),owner)!=draft.targetRole) throw Fault::Conflict;
+    event.reason=std::move(draft.reason);
+    return journal->open(event,draft.target,draft.kind,draft.delta);
+}
+
 EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     const auto access=roles(inv,inv.subject);
     const bool owner=(access.role_mask&EC_P2_ROLE_OWNER)!=0;
@@ -516,6 +572,11 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
                 std::chrono::system_clock::now().time_since_epoch()).count()};
     };
     if (verb=="panel") {
+        if (args.starts_with("draft ") || args.starts_with("file ")) {
+            if (!staff) throw Fault::Forbidden;
+            if (word(args)=="draft") return beginFiling(inv,actor,owner,args,out);
+            return panelReceipt(fileDraft(inv,owner,args,event("open",{})),out);
+        }
         if (args.starts_with("ack ") || args.starts_with("appeal ")) {
             const auto action=word(args);
             const auto id=number(word(args));
@@ -684,6 +745,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
     }
     review.reset();
     withdrawalReviews.clear();
+    filingDrafts.clear();
     if (journal && !journal->flushAudit()) host.log(host.instance,EM_LOG_WARNING,view("Management audit mirror pending"));
     journal.reset(); core.reset();
     return EM_OK;

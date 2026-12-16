@@ -195,7 +195,7 @@ inline bool starter(Player& player,Invoke invoke) noexcept {
                            "确认登记申请");
         case StarterState::AwaitingSettlement:
             return show(player,std::move(invoke),"新手行囊",
-                        "已登记，尚未发放。\n私密回执："+self->receipt);
+                        "已登记，整包尚未结算。普通物品逐件核验；银两及受保护手册待处理。\n私密回执："+self->receipt);
         }
         return false;
     } catch (...) {return false;}

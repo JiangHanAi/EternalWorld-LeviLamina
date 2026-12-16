@@ -18,11 +18,18 @@
 ## 个人浮条（默认关闭）
 
 - `/ecore hud on` 开启，`/ecore hud off` 停止，`/ecore hud status` 查看本人状态。只接受已经由 Core 和真实客户端身份双重核对的玩家会话，控制台、模拟玩家及未认证会话不可用；Presentation 模块需先由服主显式启用。
-- 每次只向本人发送 `SetTitlePacketPayload::TitleType::Actionbar`。由引擎实时获取维度、向下取整的坐标与当前/最大生命，若数值不可用则不显示。没有余额、声望、签到、在线列表等未接入字段，不为浮条额外授予权限、生成资产或查询别人。
+- 每次只向本人发送 `SetTitlePacketPayload::TitleType::Actionbar`。由引擎实时获取维度、向下取整的坐标与当前/最大生命，若数值不可用则不显示。普通模式不读取签到，不显示余额、声望或在线列表，不为浮条额外授予权限、生成资产或查询别人。
 - 沿实际 ServerLevel tick 分片刷新，每 300ms 一片、每片最多 8 人，最多 32 个会话。无订阅时不遍历引擎玩家；实际渲染前重新验证本人会话和 Core 实例。关闭、断线、会话替换或 Host 停用时注销；重登必须本人重新开启。关闭时不发送全屏清除包，最后一条提示由客户端自然消失，不干扰别的标题。
 - 不写配置、私有存档或玩家库，不广播，也不触及真实服务器列表/MOTD。桌面与手机实际显示、占用其他 ActionBar 信息的体验、负载与停用仍需隔离服验收。
 
-使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。游戏数据 HUD、首登展示和持久去重、真实 MOTD 热更新，以及风华持久资产与全服装备仍不在此适配器内；配置示例仍默认关闭。
+### 可选：本人签到轮播
+
+- `/ecore hud checkin` 开启带签到轮播的个人浮条，要求 Life 与 Presentation 均可用。`/ecore hud on` 回到普通模式，`/ecore hud status` 查看模式，`/ecore hud off` 关闭。操作不代替玩家签到。
+- Host 只在已认证、已加载且存活的本人会话上读取 Life 私有接口 `life.native.hud.v1`。它复用 Life 的 `checkins(player, day)` 主键，只返回上海 04:00 服务日和三态：未登记（提示 `/ecore life`）、已登记待结算、已签到。不会把申请当成到账，也不返回私密回执、金额或付款凭据。模块侧不能发现此服务。
+- 每个订阅槽至少间隔 20 秒采样，分片内轮转，每 300ms 全服最多一次点查。用一帧签到提示替换普通位置与生命帧，不多发包，不在每个 tick 调用玩家命令或扫描历史。普通模式不产生签到查询。忙锁、服务缺失、读失败、未知值或跨日时只保留普通帧；会话或 Core 代际变化则不投递。不会缓存上一次签到结果。
+- 待在隔离服核验：同屏两名认证玩家订阅各自数据、日界前后、登记与结算分离、断线重连、快速切换与模块停用，以及满额时客户端可读性和服务器负载。
+
+使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。真实 MOTD 热更新、风华持久资产与全服装备仍不在此适配器内；配置示例仍默认关闭。
 
 ## 单次个人风华预览（仅隔离测试存档）
 

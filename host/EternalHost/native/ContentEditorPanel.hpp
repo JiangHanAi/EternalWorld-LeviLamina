@@ -78,7 +78,7 @@ inline void submit(Player& player,const Invoke& invoke,const wire::Request& requ
         else if(request.action==wire::Action::Publish && *saved==request.latest)
             message(player,scopeName(request.scope)+" "+version(*saved)+" 已发布。");
         else if(request.action==wire::Action::Withdraw && *saved==request.published)
-            message(player,"江湖公告 "+version(*saved)+" 已撤回公开展示。稿件及审计未删除。");
+            message(player,scopeName(request.scope)+" "+version(*saved)+" 已撤回公开展示。稿件及审计未删除。");
         else message(player,"保存回执无法核对，请重新打开编审台检查版本。");
     } catch (...) { message(player,"未能核对保存回执。"); }
 }
@@ -137,29 +137,30 @@ inline bool publish(Player& player,Invoke invoke,const wire::Snapshot& state,con
     } catch (...) {return false;}
 }
 
-inline bool prepareWithdrawal(Player& player,Invoke invoke,std::int64_t current) noexcept {
+inline bool prepareWithdrawal(Player& player,Invoke invoke,std::int64_t current,const wire::Scope& scope) noexcept {
     try {
-        if (!invoke || current<=0 || player.isSimulated()) return false;
+        if (!invoke || current<=0 || player.isSimulated() || !wire::validScope(scope)) return false;
         wire::Request pending{wire::Action::ReviewWithdrawal};
-        pending.published=current;
+        pending.published=current;pending.scope=scope;
         const auto reply=invoke(player,pending);
         if (!reply || reply->status!=EC_OK) return false;
         const auto review=wire::readWithdrawalReview(reply->payload);
-        if (!review || review->published!=current) return false;
-        ll::form::CustomForm form("确认撤回公开公告 "+version(review->published));
+        if (!review || review->scope!=scope || review->published!=current) return false;
+        ll::form::CustomForm form("确认撤回："+version(review->published));
+        form.appendLabel(scopeName(scope));
         form.appendLabel("下方是当前公开的确切内容，不是最新草稿。撤回不会删除任何版本或审计。"
                          "复核在 60 秒内有效。");
         form.appendLabel(review->title+"\n\n"+review->body);
         form.appendInput("reason","撤回原因（必填，最多 180 字节）");
         form.setSubmitButton("确认撤回这个公开版本");
-        form.sendTo(player,[invoke=std::move(invoke),published=review->published,ticket=review->ticket](
+        form.sendTo(player,[invoke=std::move(invoke),published=review->published,ticket=review->ticket,scope](
                 Player& sender,const ll::form::CustomFormResult& response,ll::form::FormCancelReason cancel) {
             try {
                 if (cancel || !response || response->size()!=1) return;
                 const auto* reason=input(response,"reason");
                 if (!reason) return;
                 wire::Request request{wire::Action::Withdraw};
-                request.published=published;request.auditTicket=ticket;request.reason=*reason;
+                request.scope=scope;request.published=published;request.auditTicket=ticket;request.reason=*reason;
                 submit(sender,invoke,request);
             } catch (...) {}
         });
@@ -331,7 +332,7 @@ inline bool open(Player& player,Invoke invoke,const wire::Scope& scope) noexcept
         };
         button(Entry::Draft,"编辑为新草稿");
         if (state->latest>state->published) button(Entry::Publish,"复核并发布");
-        if (scope.column==wire::Column::Notice && state->published>0) button(Entry::Withdraw,"复核并撤回公开版本");
+        if (state->published>0) button(Entry::Withdraw,"复核并撤回公开版本");
         button(Entry::History,scope.column==wire::Column::Notice?"查看公告审计历史":"查看此条目的审计历史");
         button(Entry::Columns,scope.column==wire::Column::Notice?"其他公开栏目":"返回栏目选择");
         form.sendTo(player,[invoke=std::move(invoke),latest=state->latest,current=state->published,items,count,scope](
@@ -348,7 +349,7 @@ inline bool open(Player& player,Invoke invoke,const wire::Scope& scope) noexcept
                     return;
                 }
                 if (mode==Entry::Withdraw) {
-                    if (!prepareWithdrawal(sender,invoke,current))
+                    if (!prepareWithdrawal(sender,invoke,current,scope))
                         message(sender,"撤回复核不可用，或公开版本已变化，请重新打开编审台。");
                     return;
                 }

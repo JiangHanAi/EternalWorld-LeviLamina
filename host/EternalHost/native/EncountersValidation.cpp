@@ -5,8 +5,10 @@
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/world/actor/ActorDamageSource.h"
 #include "mc/world/actor/ActorDefinitionIdentifier.h"
 #include "mc/world/actor/ActorHurtResult.h"
+#include "mc/world/actor/ActorType.h"
 #include "mc/world/actor/HurtParameters.h"
 #include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/Player.h"
@@ -16,6 +18,7 @@
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/Spawner.h"
+#include "mc/world/level/dimension/DimensionType.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
@@ -213,9 +216,23 @@ std::optional<float> health(Actor& mob) {
 }
 EcUtf8View view(std::string_view text){return {text.data(),static_cast<uint32_t>(text.size()),0};}
 
+// Keep values only: origin() may remove or replace either actor. None of
+// these transient engine/session identifiers enter the worker or ledger.
+struct Attribution {
+    ActorUniqueID origin,responsible;
+    uint64_t originRuntime,playerRuntime;
+    EncountersValidation::Session session;
+    int dimension;
+    uint32_t kind;
+    bool matches(const std::optional<Attribution>& other) const {
+        return other&&origin==other->origin&&responsible==other->responsible&&
+               originRuntime==other->originRuntime&&playerRuntime==other->playerRuntime&&
+               session.generation==other->session.generation&&same(session.id,other->session.id)&&
+               dimension==other->dimension&&kind==other->kind;
+    }
+};
 struct Observation {
-    ActorUniqueID source{};
-    std::optional<EcPlayerId> player;
+    std::optional<Attribution> attribution;
     std::optional<float> before;
     bool deathSeen{},disputed{};
 };
@@ -269,14 +286,42 @@ struct Run final {
                level->fetchEntity(settings.entity,false)==&mob&&!mob.isPlayer()&&
                mob.hasCategory(ActorCategory::Monster)&&mob.getTypeName()==settings.entityType;
     }
-    std::optional<EcPlayerId> attacker(const ActorDamageSource& source) {
+    Actor* participant(ActorUniqueID id,int dimension) const {
+        if(!id.rawID||id==ActorUniqueID::INVALID_ID())return nullptr;
+        auto* actor=level->fetchEntity(id,false);
+        if(!actor||!actor->isInWorld()||actor->isClientSide()||&actor->getLevel()!=level||
+           !actor->getRuntimeID().rawID||static_cast<int>(actor->getDimensionId())!=dimension)return nullptr;
+        return actor;
+    }
+    std::optional<Attribution> prove(ActorUniqueID originId,ActorUniqueID playerId,int dimension,uint32_t kind) {
+        auto* actor=participant(playerId,dimension);
+        if(!actor||!actor->isPlayer()||actor->isSimulatedPlayer()||!actor->isAlive()||actor->isDead())return {};
+        auto& player=static_cast<Player&>(*actor);
+        const auto mode=player.getPlayerGameType();
+        if(mode!=GameType::Survival&&mode!=GameType::Adventure)return {};
+        Actor* origin=actor;
+        if(kind==EE_NATIVE_OWNED_PROJECTILE) {
+            // Independently corroborate the child damage record with the
+            // actual loaded arrow. Never fall back to a nearby player.
+            origin=participant(originId,dimension);
+            if(!origin||origin==actor||!origin->isType(ActorType::Arrow)||
+               origin->getTypeName()!="minecraft:arrow"||origin->getSourceUniqueID()!=playerId)return {};
+        } else if(kind!=EE_NATIVE_DIRECT||originId!=playerId)return {};
+        const auto session=resolve(player);
+        if(!session||zero(session->id)||!session->generation)return {};
+        return Attribution{originId,playerId,origin->getRuntimeID().rawID,actor->getRuntimeID().rawID,
+                           *session,dimension,kind};
+    }
+    std::optional<Attribution> attacker(Mob& mob,const ActorDamageSource& source) {
         using Cause=SharedTypes::Legacy::ActorDamageCause;
-        if(*source.mCause!=Cause::EntityAttack||!source.isEntitySource()||source.isChildEntitySource())
-            return {};
-        auto* actor=level->fetchEntity(source.getEntityUniqueID(),false);
-        if(!actor||!actor->isPlayer()||actor->isSimulatedPlayer()||!actor->isInWorld()||
-           &actor->getLevel()!=level)return {};
-        return resolve(static_cast<Player&>(*actor));
+        if(!mob.hasDimension()||!source.isEntitySource()||source.getDamagingEntityType()!=ActorType::Player||
+           source.getDamagingEntityIsCreative()||source.getDamagingEntityIsWorldBuilder())return {};
+        const bool child=source.isChildEntitySource();
+        const bool direct=!child&&*source.mCause==Cause::EntityAttack&&source.getEntityType()==ActorType::Player;
+        const bool arrow=child&&*source.mCause==Cause::Projectile&&source.getEntityType()==ActorType::Arrow;
+        if(!direct&&!arrow)return {};
+        return prove(source.getEntityUniqueID(),source.getDamagingEntityUniqueID(),
+                     static_cast<int>(mob.getDimensionId()),arrow?EE_NATIVE_OWNED_PROJECTILE:EE_NATIVE_DIRECT);
     }
     int64_t timestamp(){
         const auto now=unixMs();
@@ -288,12 +333,10 @@ struct Run final {
         if(!ongoing){abort();return;}
         if(ongoing->deathSeen)ongoing->disputed=true;
         ongoing->deathSeen=true;
-        const auto player=attacker(source);
-        if(!player||!ongoing->player||!same(*player,*ongoing->player)||
-           source.getEntityUniqueID()!=ongoing->source)ongoing->disputed=true;
+        if(!ongoing->attribution||!ongoing->attribution->matches(attacker(mob,source)))ongoing->disputed=true;
     }
     Observation begin(Mob& mob,const ActorDamageSource& source) {
-        return {source.getEntityUniqueID(),attacker(source),health(mob),false,false};
+        return {attacker(mob,source),health(mob),false,false};
     }
     void observed(Mob& mob,const Observation& obs,const ActorHurtResult& applied) {
         if(terminal)return;
@@ -303,17 +346,23 @@ struct Run final {
         const double loss=*obs.before-*after;
         // Unknown applied damage invalidates the round, rather than shrinking
         // the denominator and accidentally boosting a verified player's share.
-        if(loss>0&&(!obs.player||!applied)) {abort();return;}
         if(loss<=0) {
             if(obs.deathSeen||mob.isDead()||!mob.isAlive())abort();
             return;
+        }
+        if(!obs.attribution||!applied||!mob.hasDimension()) {abort();return;}
+        const auto& proof=*obs.attribution;
+        // Re-fetch by ID after the engine call; a missing arrow, changed
+        // owner, recycled actor or reconnected session cannot earn credit.
+        if(!proof.matches(prove(proof.origin,proof.responsible,static_cast<int>(mob.getDimensionId()),proof.kind))) {
+            abort();return;
         }
         const auto milli=std::floor(loss*1000);
         if(milli<1||milli>static_cast<double>(INT64_MAX/1000)||eventNo>=0xff00u||hitCount>=hits.size()) {
             abort();return;
         }
         auto& hit=hits[hitCount++];
-        hit={key(++eventNo+2),*obs.player,timestamp(),static_cast<int64_t>(milli),EE_NATIVE_DIRECT,0};
+        hit={key(++eventNo+2),proof.session.id,timestamp(),static_cast<int64_t>(milli),proof.kind,0};
         if(obs.deathSeen) {
             if(!mob.isDead()) {abort();return;}
             terminal=EeNativeTerminal{sizeof(EeNativeTerminal),EE_NATIVE_VERSION,settings.round,key(2),hit.event_key,

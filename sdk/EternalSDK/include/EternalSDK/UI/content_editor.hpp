@@ -67,7 +67,7 @@ struct AuditEvent {
 };
 struct AuditPage { std::int64_t next{}; std::vector<AuditEvent> events; };
 struct AuditDetail { AuditEvent event; std::string title, body, reason; };
-struct WithdrawalReview { std::int64_t published{}; std::string ticket, title, body; };
+struct WithdrawalReview { std::int64_t published{}; std::string ticket, title, body; Scope scope{}; };
 
 inline bool validAuditTicket(std::string_view id) {
     return id.size()==32 && id.find_first_not_of("0123456789abcdef")==id.npos &&
@@ -131,20 +131,26 @@ template<std::size_t N> bool fields(std::string_view& payload,std::array<std::si
     return total==0;
 }
 
+// Preserve the original unprefixed notice format. Other columns must carry
+// their exact key on both the command and the private withdrawal review.
+inline bool readScope(std::string_view& wire,Scope& scope) {
+    if (!wire.starts_with("item ")) {scope={};return true;}
+    (void)token(wire);
+    const auto column=ordinaryColumn(token(wire));
+    if (!column) return false;
+    scope={*column,std::string(token(wire))};
+    return validScope(scope);
+}
+inline std::string scopePrefix(const Scope& scope) {
+    if (scope.column==Column::Notice) return {};
+    return "item "+std::string(columnWord(scope.column))+" "+scope.key+" ";
+}
 inline std::optional<Request> decode(std::string_view wire) {
     // This receives arguments after the authenticated operation selected "panel".
     if (wire.size()>argsMax-6 || token(wire)!="v1") return {};
     if (wire=="access") return Request{Action::Access};
     Request out;
-    if (wire.starts_with("item ")) {
-        (void)token(wire);
-        const auto column=ordinaryColumn(token(wire));
-        if (!column) return {};
-        out.scope={*column,std::string(token(wire))};
-        if (!validScope(out.scope)) return {};
-        // The notice-only reviewed-withdrawal flow is intentionally distinct.
-        if (wire.starts_with("review-withdrawal ") || wire.starts_with("withdraw ")) return {};
-    }
+    if (!readScope(wire,out.scope)) return {};
     if (wire=="snapshot") {out.action=Action::Snapshot;return out;}
     const auto action=token(wire);
     if (action=="history") {
@@ -191,11 +197,7 @@ inline std::optional<Request> decode(std::string_view wire) {
 }
 inline std::string command(const Request& input) {
     if (!validScope(input.scope)) return {};
-    std::string args="panel v1 ";
-    if (input.scope.column!=Column::Notice) {
-        if (input.action==Action::ReviewWithdrawal || input.action==Action::Withdraw) return {};
-        args+="item ";args+=columnWord(input.scope.column);args+=" "+input.scope.key+" ";
-    }
+    std::string args="panel v1 "+scopePrefix(input.scope);
     // Keep destructive or private review selections separate from the original
     // editor verbs. No render label or client text becomes a verb or key.
     if (input.action==Action::ReviewWithdrawal || input.action==Action::Withdraw) {
@@ -342,16 +344,16 @@ inline std::optional<AuditDetail> readAuditDetail(std::string_view wire) {
 }
 
 inline std::string encodeWithdrawalReview(const WithdrawalReview& review) {
-    if (review.published<=0 || !validAuditTicket(review.ticket)) return {};
+    if (!validScope(review.scope) || review.published<=0 || !validAuditTicket(review.ticket)) return {};
     const auto title=escape(review.title,titleMax),body=escape(review.body,bodyMax,true);
     if (!title || !body) return {};
-    return "v1 review-withdrawal "+std::to_string(review.published)+" "+review.ticket+" "+
+    return "v1 review-withdrawal "+scopePrefix(review.scope)+std::to_string(review.published)+" "+review.ticket+" "+
         std::to_string(title->size())+" "+std::to_string(body->size())+" @"+*title+*body;
 }
 inline std::optional<WithdrawalReview> readWithdrawalReview(std::string_view value) {
     WithdrawalReview result{};
-    if (value.size()>2*(titleMax+bodyMax)+150 || token(value)!="v1" || token(value)!="review-withdrawal" ||
-        !number(token(value),result.published) || result.published<=0) return {};
+    if (value.size()>2*(titleMax+bodyMax)+220 || token(value)!="v1" || token(value)!="review-withdrawal" ||
+        !readScope(value,result.scope) || !number(token(value),result.published) || result.published<=0) return {};
     const auto code=token(value);
     if (!validAuditTicket(code)) return {};
     std::array<std::size_t,2> lengths{};

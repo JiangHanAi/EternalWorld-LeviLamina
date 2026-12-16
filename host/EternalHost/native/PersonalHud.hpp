@@ -2,6 +2,7 @@
 
 #include "PresentationOverlay.hpp"
 #include "EternalSDK/Core/core_abi.h"
+#include "EternalSDK/Life/native_hud_abi.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/DimensionType.h"
 #include <algorithm>
@@ -25,11 +26,15 @@ struct Session {
     bool valid() const noexcept { return generation && (id.low || id.high); }
 };
 enum class Enable { Ok, Unavailable, Full };
-enum class Mode { On, Off, Status };
+enum class Mode { On, Checkin, Off, Status };
 
 class PersonalHud final {
     using Clock=std::chrono::steady_clock;
-    struct Slot { Session session{}; std::uint64_t epoch{}; };
+    struct Slot {
+        Session session{};
+        std::uint64_t epoch{};
+        Mode mode{Mode::Off};
+    };
     static constexpr size_t maxPerSlice=8, slices=4;
     static constexpr auto interval=std::chrono::milliseconds(300);
     eternal::host::Host& host_;
@@ -38,6 +43,43 @@ class PersonalHud final {
     std::array<Slot,maxPerSlice*slices> slots_{};
     Clock::time_point next_{};
     size_t phase_{};
+    std::array<size_t,slices> cursor_{};
+    // Budget belongs to the slot, not any person's identity. An off/on
+    // pair cannot reset the timer by emptying and reclaiming the same slot.
+    std::array<Clock::time_point,maxPerSlice*slices> nextCheckin_{};
+
+    // Only the Host controller can discover life.native.* services. Never
+    // retain a provider across ticks or pass an account supplied by a command.
+    const ElHudNative* checkinApi() const {
+        const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+            presentation::view(EL_HUD_NATIVE_SERVICE),EL_HUD_NATIVE_MAJOR,EL_HUD_NATIVE_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if(host_.queryService(request,ref)!=EM_OK || !ref.table ||
+           ref.api_major!=EL_HUD_NATIVE_MAJOR || ref.table_size<sizeof(ElHudNative)) return nullptr;
+        const auto* api=static_cast<const ElHudNative*>(ref.table);
+        return api->struct_size>=sizeof(*api) && api->struct_size<=ref.table_size &&
+               api->struct_version==EL_HUD_NATIVE_VERSION && api->api_major==ref.api_major &&
+               api->api_minor==ref.api_minor && api->today ? api : nullptr;
+    }
+    static std::int64_t serviceDay(std::uint64_t ms) {
+        // Match Life::shanghaiCycle, with an explicit guard before addition.
+        return ms>=259200000 && ms<=253402271999999ULL ?
+            static_cast<std::int64_t>((ms+14400000)/86400000) : -1;
+    }
+    std::string_view checkinPulse(Session viewer,const EpFrame& frame) const {
+        const auto* api=checkinApi();
+        ElHudCheckin result{sizeof(result),EL_HUD_NATIVE_VERSION};
+        if(!api || api->today(viewer.id,&result)!=EC_OK ||
+           result.struct_size!=sizeof(result) || result.struct_version!=EL_HUD_NATIVE_VERSION ||
+           result.reserved || result.service_day<0 || result.service_day!=serviceDay(frame.unix_ms) ||
+           result.service_day!=serviceDay(presentation::now().unix_ms)) return {};
+        switch(result.state) {
+        case EL_HUD_UNREQUESTED: return "今日尚未签到  ｜  /ecore life";
+        case EL_HUD_AWAITING_SETTLEMENT: return "今日签到已登记  ｜  奖励待结算";
+        case EL_HUD_SETTLED: return "今日已签到";
+        default: return {};
+        }
+    }
 
     static std::string currentStats(Player& player) {
         if(!player.isInWorld() || !player.isAlive()) return {};
@@ -65,14 +107,14 @@ public:
     explicit PersonalHud(eternal::host::Host& host) : host_(host) {}
     void start() {
         std::lock_guard lock(mutex_);
-        slots_={};next_={};phase_=0;
+        slots_={};next_={};phase_=0;cursor_={};nextCheckin_={};
         active_.store(true,std::memory_order_release);
     }
     void revoke() noexcept {
         active_.store(false,std::memory_order_release);
         try {
             std::lock_guard lock(mutex_);
-            slots_={};next_={};phase_=0;
+            slots_={};next_={};phase_=0;cursor_={};nextCheckin_={};
         } catch (...) {}
     }
     void remove(Session session) noexcept {
@@ -82,29 +124,32 @@ public:
             for(auto& row:slots_) if(row.session==session) row={};
         } catch (...) {}
     }
-    bool enabled(Session session,std::uint64_t epoch) {
-        if(!active_.load(std::memory_order_acquire) || !session.valid() || !epoch) return false;
+    Mode setting(Session session,std::uint64_t epoch) {
+        if(!active_.load(std::memory_order_acquire) || !session.valid() || !epoch) return Mode::Off;
         std::lock_guard lock(mutex_);
-        return std::any_of(slots_.begin(),slots_.end(),[&](const Slot& row) {
-            return row.epoch==epoch && row.session==session;
-        });
+        for(const auto& row:slots_) if(row.epoch==epoch && row.session==session) return row.mode;
+        return Mode::Off;
     }
     // The caller has already validated the target via the current Core/engine
     // binding. Do not send from the command itself (repeated toggles cannot
     // bypass the packet rate limit).
-    Enable add(Session session,std::uint64_t epoch) {
+    Enable add(Session session,std::uint64_t epoch,Mode mode) {
         if(!session.valid() || !epoch || !host_.onBoundThread() ||
-           !active_.load(std::memory_order_acquire) || !presentation::readApi(host_))
+           !active_.load(std::memory_order_acquire) || !presentation::readApi(host_) ||
+           (mode!=Mode::On && mode!=Mode::Checkin) || (mode==Mode::Checkin && !checkinApi()))
             return Enable::Unavailable;
         std::lock_guard lock(mutex_);
         if(!active_.load(std::memory_order_acquire)) return Enable::Unavailable;
         Slot* available=nullptr;
         for(auto& row:slots_) {
-            if(row.epoch==epoch && row.session==session) return Enable::Ok;
+            if(row.epoch==epoch && row.session==session) {
+                row.mode=mode; // Changing views does not restart the sample timer.
+                return Enable::Ok;
+            }
             if(!available && row.epoch!=epoch) available=&row;
         }
         if(!available) return Enable::Full;
-        *available={session,epoch};
+        *available={session,epoch,mode};
         return Enable::Ok;
     }
     // Resolve live players in this event's actual Level. The preliminary
@@ -116,6 +161,7 @@ public:
         try {
             const auto when=Clock::now();
             std::array<Session,maxPerSlice> due{};
+            Session sample{};
             size_t count=0;
             {
                 std::lock_guard lock(mutex_);
@@ -124,9 +170,20 @@ public:
                 const auto slice=phase_;
                 phase_=(phase_+1)%slices;
                 for(auto& row:slots_) if(row.epoch && row.epoch!=epoch) row={};
-                for(size_t i=slice;i<slots_.size();i+=slices) {
-                    if(slots_[i].epoch!=epoch || !slots_[i].session.valid()) continue;
-                    due[count++]=slots_[i].session;
+                // One optional indexed read per slice, with a rotating first
+                // candidate so reconnects cannot monopolize the read budget.
+                const auto first=cursor_[slice];
+                for(size_t n=0;n<maxPerSlice;++n) {
+                    const auto index=(first+n)%maxPerSlice;
+                    const auto position=slice+index*slices;
+                    const auto& slot=slots_[position];
+                    if(slot.epoch!=epoch || !slot.session.valid()) continue;
+                    due[count++]=slot.session;
+                    if(!sample.valid() && slot.mode==Mode::Checkin && when>=nextCheckin_[position]) {
+                        sample=slot.session;
+                        nextCheckin_[position]=when+std::chrono::seconds(20);
+                        cursor_[slice]=(index+1)%maxPerSlice;
+                    }
                 }
             }
             if(!count) return;
@@ -150,9 +207,20 @@ public:
                 if(!authenticated || *authenticated!=*known) return true;
                 *hit={};
                 --remaining;
-                if(!enabled(*authenticated,epoch)) return remaining!=0;
-                const auto text=currentStats(player);
-                if(!text.empty()) (void)presentation::sendNotice(player,*api,frame,EP_NOTICE_ACTIONBAR,text);
+                const auto mode=setting(*authenticated,epoch);
+                if(mode==Mode::Off || !player.isPlayerInitialized() || player.isLoading() ||
+                   &player.getLevel()!=&level) return remaining!=0;
+                auto text=currentStats(player);
+                if(text.empty()) return remaining!=0;
+                if(mode==Mode::Checkin && sample==*authenticated) {
+                    // Replace one normal frame; do not add packets, persist
+                    // personal state or replay stale reminders after signing.
+                    const auto pulse=checkinPulse(*authenticated,frame);
+                    if(resolve(player,true)!=authenticated || setting(*authenticated,epoch)!=mode)
+                        return remaining!=0;
+                    if(!pulse.empty()) text=pulse;
+                }
+                (void)presentation::sendNotice(player,*api,frame,EP_NOTICE_ACTIONBAR,text);
                 return remaining!=0;
             });
             // A missed disconnect cannot retain unbounded observer state.

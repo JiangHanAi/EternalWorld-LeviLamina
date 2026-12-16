@@ -213,11 +213,7 @@ static_assert(editor::titleMax==maxTitle && editor::bodyMax==maxBody && editor::
 
 // The stored actor/request key stays inside the module. Clients only receive a
 // random, expiring ticket bound to the same current Core editorial session.
-struct WithdrawalProof {
-    std::int64_t version{};
-    NoticeFence fence;
-};
-using TicketPayload=std::variant<NoticeAuditEvent,WithdrawalProof>;
+using TicketPayload=std::variant<NoticeAuditEvent,NoticeFence>;
 struct AuditTicket {
     std::string code;
     TicketPayload proof;
@@ -243,7 +239,7 @@ std::string issueAuditTicket(TicketPayload proof,const editor::Scope& scope,cons
         auto code=hex(nonce);
         if (std::any_of(auditTickets.begin(),auditTickets.end(),
             [&](const auto& ticket){return ticket.code==code;})) continue;
-        const auto lifespan=std::holds_alternative<WithdrawalProof>(proof)?
+        const auto lifespan=std::holds_alternative<NoticeFence>(proof)?
             std::chrono::seconds(60):std::chrono::seconds(120);
         auditTickets.push_back({code,std::move(proof),scope,call.subject,call.session_generation,call.identity_revision,
             call.permission_revision,call.module_generation,std::chrono::steady_clock::now()+lifespan});
@@ -282,9 +278,6 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
     const std::string_view key=kind==Kind::Notice?std::string_view{"current"}:std::string_view{scope.key};
     if (!editor::validScope(scope) || !validKey(kind,key) ||
         (kind==Kind::Activity && key.starts_with("commission-"))) return EC_INVALID_ARGUMENT;
-    if (kind!=Kind::Notice &&
-        (input->action==editor::Action::ReviewWithdrawal || input->action==editor::Action::Withdraw))
-        return EC_INVALID_ARGUMENT;
     if(input->action==editor::Action::Snapshot) {
         const auto stored=store->editorialSnapshot(kind,key);
         editor::Snapshot snapshot{};
@@ -325,16 +318,16 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
         return encoded.empty()?EC_STORAGE_FAILURE:reply(out,encoded);
     }
     if (input->action==editor::Action::ReviewWithdrawal) {
-        const auto review=store->noticeWithdrawalReview();
+        const auto review=store->editorialWithdrawalReview(kind,key);
         if (!review || review->released.version!=input->published)
-            return reply(out,"公开公告已变化，请重新打开编审台",EC_CONFLICT);
+            return reply(out,"条目的公开版本已变化，请重新打开编审台",EC_CONFLICT);
         if (!validText(review->released.title,maxTitle) || !validText(review->released.body,maxBody,true))
             return EC_STORAGE_FAILURE;
         expireAuditTickets();
-        const auto code=issueAuditTicket(WithdrawalProof{review->released.version,review->fence},scope,call);
+        const auto code=issueAuditTicket(review->fence,scope,call);
         if (code.empty()) return EC_STORAGE_FAILURE;
         const auto encoded=editor::encodeWithdrawalReview({review->released.version,code,
-            review->released.title,review->released.body});
+            review->released.title,review->released.body,scope});
         return encoded.empty()?EC_STORAGE_FAILURE:reply(out,encoded);
     }
     const auto actor=hex(call.subject), requestId=hex(call.request_id);
@@ -347,11 +340,11 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
         change.action=Action::Publish;change.expected=input->published;change.version=input->latest;
     } else if (input->action==editor::Action::Withdraw) {
         const auto* ticket=findAuditTicket(input->auditTicket,scope,call);
-        const auto* reviewed=ticket?std::get_if<WithdrawalProof>(&ticket->proof):nullptr;
+        const auto* reviewed=ticket?std::get_if<NoticeFence>(&ticket->proof):nullptr;
         if (!reviewed || reviewed->version!=input->published)
             return reply(out,"撤回复核已失效，请重新打开编审台",EC_EXPIRED);
         change.action=Action::Withdraw;change.expected=reviewed->version;change.version=reviewed->version;
-        change.noticeFence=reviewed->fence;
+        change.noticeFence=*reviewed;
         // Consume before attempting the write. Unknown or conflicting results
         // never cause a retry against a newer publication.
         std::erase_if(auditTickets,[&](const auto& row) {return row.code==input->auditTicket;});

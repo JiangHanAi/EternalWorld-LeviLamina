@@ -1,6 +1,7 @@
 #include "LifeLedgerBridge.hpp"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
+#include "EternalSDK/Life/native_starter_items_abi.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/world/level/Level.h"
@@ -47,12 +48,12 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel) {
+std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,bool starter=false) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto config=nlohmann::json::parse(readPrivate(mod/"config"/"life"/"checkin-ledger.json"),
+    const auto config=nlohmann::json::parse(readPrivate(mod/"config"/"life"/(starter?"starter-items.json":"checkin-ledger.json")),
         [&](int,nlohmann::json::parse_event_t event,nlohmann::json& token) {
             if (event==nlohmann::json::parse_event_t::key) {
                 const auto& name=token.get_ref<const std::string&>();
@@ -73,7 +74,7 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel) {
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    auto observed=readPrivate(actual/".eternalworld-life-ledger-id");
+    auto observed=readPrivate(actual/(starter?".eternalworld-starter-items-id":".eternalworld-life-ledger-id"));
     if (!observed.empty()&&observed.back()=='\n') {
         observed.pop_back();
         if (!observed.empty()&&observed.back()=='\r') observed.pop_back();
@@ -92,6 +93,37 @@ const T* service(eternal::host::Host& host,std::string_view name,std::uint32_t v
     return api->struct_size>=sizeof(T)&&api->struct_size<=ref.table_size&&api->struct_version==version&&
            api->api_major==major&&api->api_minor>=minor?api:nullptr;
 }
+}
+EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& level,EcPlayerId player,
+                           std::string_view receipt,std::uint32_t line,std::int64_t attempt,
+                           EcCommercePrepareClaim prepare,EcCommerceApplyStack applyStack,void* context) noexcept {
+    try {
+        const auto claim=key(receipt);
+        if(!host.onBoundThread()||!present(player)||!claim||line<1||line>4||attempt<0||
+           !prepare||!applyStack||!context)return EC_INVALID_ARGUMENT;
+        const auto* life=service<ElStarterItemsApi>(host,EL_STARTER_ITEMS_SERVICE,
+            EL_STARTER_ITEMS_VERSION,EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR);
+        const auto* commerce=service<EcStarterItemsApi>(host,EC_STARTER_ITEMS_SERVICE,
+            EL_STARTER_ITEMS_VERSION,EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR);
+        if(!life||!life->bind||!commerce||!commerce->reserve||!commerce->pickup)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,true);
+        if(!world)return EC_DENIED;
+        ElStarterItemRequest request{sizeof(request),EL_STARTER_ITEMS_VERSION,*world,player,*claim,line,1,0,attempt};
+        std::int64_t linked{},reserved{};
+        const auto found=life->bind(&request,&linked);
+        if(found!=EC_OK)return found;
+        if(linked<0)return EC_CONFLICT;
+        request.delivery_id=linked;
+        const auto result=commerce->reserve(&request,&reserved);
+        if(result!=EC_OK)return result;
+        if(reserved<=0||(linked&&linked!=reserved))return EC_CONFLICT;
+        // Crashes before this durable link leave only an inert, recoverable Commerce reservation.
+        request.delivery_id=reserved;
+        if(life->bind(&request,&linked)!=EC_OK||linked!=reserved)return EC_CONFLICT;
+        const auto current=isolatedWorld(mod,level,true);
+        if(!current||!same(*current,*world))return EC_DENIED;
+        return commerce->pickup(&request,prepare,applyStack,context);
+    } catch (...) {return EC_DENIED;}
 }
 Outcome apply(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
               const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,

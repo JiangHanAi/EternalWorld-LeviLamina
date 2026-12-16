@@ -214,7 +214,7 @@ struct CustodyAuditDetail {
     std::string reference,item,observation,payloadHash;
     std::int64_t attempt{},slot{-1},quantity{},loggedAtMs{};
     std::string attemptHash; // Current local attempt tag, not a saved-player acknowledgement.
-    std::string beforeHash,afterHash; // Planned native parcel slot hashes, not saved evidence.
+    std::string beforeHash,afterHash; // Planned native intake / parcel slot hashes, not saved evidence.
 };
 inline constexpr std::string_view parcelEmptySlotCanonical="bds-empty-slot-v1";
 struct ParcelSlotPlan {
@@ -223,6 +223,10 @@ struct ParcelSlotPlan {
 };
 enum class DeliveryReview { Delivered, NotDelivered };
 
+struct StarterItemKey {
+    std::string player,claim,world;
+    std::int64_t line{},originalId{};
+};
 struct Delivery {
     std::int64_t id{};
     std::string playerUuid;
@@ -293,6 +297,8 @@ class Commerce {
                                                std::string_view seller, std::int64_t at);
     // Viewer is the Core-derived subject. The read model never contains owner IDs,
     // counterparty data, NBT, evidence refs, staff notes or financial receipt payloads.
+    // Host-only validation flow. A nonzero original ID is never replaced or re-created.
+    DeliveryResult reserveStarterItem(const StarterItemKey&,std::int64_t nowMs);
     DeliveryResult pendingNativeParcel(std::string_view player,std::int64_t id) const;
     InboxPage personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
                            std::int64_t nowMs,std::string_view candidateDigest) const;
@@ -371,7 +377,8 @@ class Commerce {
     DeliveryResult delivery(std::int64_t id) const;
     DeliveryResult deliveryBySource(std::string_view source) const;
     Status beginDelivery(std::int64_t id,std::int64_t nowMs,
-                         std::optional<std::int64_t> expectedAttempt={},const ParcelSlotPlan* plan=nullptr);
+                         std::optional<std::int64_t> expectedAttempt={},const ParcelSlotPlan* plan=nullptr,
+                         const StarterItemKey* starter=nullptr);
     Status completeDelivery(std::int64_t id, std::int64_t nowMs);
     Status failDelivery(std::int64_t id, std::string_view error, std::int64_t nowMs);
     Status recordCoreEvent(std::uint64_t eventId, std::string_view receiptId, std::int64_t nowMs);

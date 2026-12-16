@@ -1,7 +1,9 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
+#include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Life/native_friend_presence_abi.h"
+#include "EternalSDK/Life/native_hud_abi.h"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
 #include "EternalSDK/Content/commissions_abi.h"
@@ -81,11 +83,49 @@ EcStatus EC_CALL onAuthenticatedJoin(const ElNativeJoin* input) noexcept {
         return ec(life->recordVerifiedJoin(playerKey(input->player_id),input->created==1,wall()));
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
+EcStatus EC_CALL hudCheckin(EcPlayerId id,ElHudCheckin* out) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    if ((!id.low && !id.high) || !out || out->struct_size!=sizeof(*out) ||
+        out->struct_version!=EL_HUD_NATIVE_VERSION || out->reserved) return EC_INVALID_ARGUMENT;
+    try {
+        const auto now=wall();
+        CheckinState state{};
+        if (const auto read=life->todayCheckin(playerKey(id),now,state);read!=Status::Ok)
+            return ec(read);
+        std::uint32_t code{};
+        switch (state) {
+        case CheckinState::Unrequested: code=EL_HUD_UNREQUESTED; break;
+        case CheckinState::AwaitingSettlement: code=EL_HUD_AWAITING_SETTLEMENT; break;
+        case CheckinState::Settled: code=EL_HUD_SETTLED; break;
+        default: return EC_INTERNAL_ERROR;
+        }
+        *out={sizeof(*out),EL_HUD_NATIVE_VERSION,shanghaiCycle(now).day,code,0};
+        return EC_OK;
+    } catch (...) { return EC_INTERNAL_ERROR; }
+}
+const ElHudNative hudApi{sizeof(ElHudNative),EL_HUD_NATIVE_VERSION,EL_HUD_NATIVE_MAJOR,
+                         EL_HUD_NATIVE_MINOR,hudCheckin};
 const ElNativeApi native{sizeof(ElNativeApi),EL_NATIVE_VERSION,EL_NATIVE_MAJOR,EL_NATIVE_MINOR,onAuthenticatedJoin};
 EcStatus checkinLedgerThread() {
     const auto* owner=nativeOwner.load(std::memory_order_acquire);
     return !owner?EC_NOT_READY:owner!=&thisThread?EC_WRONG_THREAD:EC_OK;
 }
+EcStatus EC_CALL bindStarterItem(const ElStarterItemRequest* request,int64_t* original) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    if (!request||!original||request->struct_size!=sizeof(*request)||request->struct_version!=EL_STARTER_ITEMS_VERSION||
+        request->plan_version!=1||request->expected_attempt<0) return EC_INVALID_ARGUMENT;
+    try {
+        const auto row=life->bindStarterItem(playerKey(request->player_id),playerKey(request->claim_id),
+            playerKey(request->world_instance),request->line,request->delivery_id,wall());
+        if (row.status!=Status::Ok) return ec(row.status);
+        *original=row.deliveryId;
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+const ElStarterItemsApi starterItemsApi{sizeof(starterItemsApi),EL_STARTER_ITEMS_VERSION,
+    EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,bindStarterItem};
 EcStatus EC_CALL lookupCheckinLedger(const ElNativeCheckinLedgerQuery* request,
                                       ElNativeCheckinLedgerPlan* out) noexcept {
     if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
@@ -269,7 +309,7 @@ std::string starterLabel(const StarterClaim& row) {
     case StarterState::GuideRequired:return "已核验资格；请先阅读并确认入门引导。";
     case StarterState::Ready:return "已核验资格；尚未登记行囊申请。";
     case StarterState::AwaitingSettlement:
-        return "新手行囊申请已登记 ｜ 私密回执 "+row.receipt+" ｜ 尚未发放银两、物品或手册。";
+        return "新手行囊申请已登记 ｜ 私密回执 "+row.receipt+" ｜ 回执不等于到账。普通物品逐件核验；银两及受保护手册待处理。";
     }
     return "新手行囊状态暂不可用。";
 }
@@ -628,7 +668,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             text+=" ｜ 累计已记录经验 "+std::to_string(row.xpEarned)+" ｜ "+std::string(checkinLabel(row.checkin))+
                 " ｜ 已结算签到 "+std::to_string(row.lifetimeCheckins)+" 日，连续 "+std::to_string(row.streak)+" 日";
             if (row.starter.state==StarterState::AwaitingSettlement)
-                text+=" ｜ 新手行囊已登记、尚未发放；可在新手行囊页查看本人回执。";
+                text+=" ｜ 新手行囊已登记，整包尚未结算；可在新手行囊页查看本人回执。";
             else if (row.starter.state!=StarterState::Unverified) text+=" ｜ "+starterLabel(row.starter);
             if (row.streak>=30) text+=" ｜ 风雨无阻";
             if (row.lifetimeCheckins>=100) text+=" ｜ 百日故人";
@@ -691,6 +731,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             }
             ++registered;
         }
+        const EmServiceOffer hudOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_HUD_NATIVE_SERVICE),
+            EL_HUD_NATIVE_MAJOR,EL_HUD_NATIVE_MINOR,0,&hudApi,sizeof(hudApi),0};
+        if (const auto status=host.publish_service(host.instance,&hudOffer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
         const EmServiceOffer progressOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
             view(EL_COMMISSIONS_NATIVE_SERVICE),EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,
             0,&progressIngress,sizeof(progressIngress),0};
@@ -711,6 +756,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer presencePolicy{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_FRIEND_PRESENCE_NATIVE_SERVICE),
             EL_FRIEND_PRESENCE_NATIVE_MAJOR,EL_FRIEND_PRESENCE_NATIVE_MINOR,0,&friendPresenceApi,sizeof(friendPresenceApi),0};
         if (const auto status=host.publish_service(host.instance,&presencePolicy);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer starterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_STARTER_ITEMS_SERVICE),
+            EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,0,&starterItemsApi,sizeof(starterItemsApi),0};
+        if (const auto status=host.publish_service(host.instance,&starterOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
         const EmServiceOffer checkinLedgerOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_NATIVE_CHECKIN_LEDGER_SERVICE),

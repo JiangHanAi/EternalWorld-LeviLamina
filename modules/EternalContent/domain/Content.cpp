@@ -242,7 +242,8 @@ Result Content::change(const Write &w) {
         (draft && (w.version || !validText(w.title, maxTitle) || !validText(w.body, maxBody, true))) ||
         (!draft && (w.version <= 0 || !w.title.empty() || !w.body.empty())) ||
         (w.action == Action::Withdraw && w.version != w.expected) ||
-        (w.noticeFence && (w.action!=Action::Withdraw || w.kind!=Kind::Notice || w.key!="current" ||
+        (w.noticeFence && (w.action!=Action::Withdraw || (w.kind==Kind::Activity && w.key.starts_with("commission-")) ||
+            w.noticeFence->kind!=w.kind || w.noticeFence->key!=w.key || w.noticeFence->version!=w.version ||
             w.noticeFence->sequence<=0 || !validId(w.noticeFence->actor) || !validId(w.noticeFence->request))))
         return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
@@ -282,7 +283,7 @@ Result Content::change(const Write &w) {
             int count=0;
             while (changed.row()) {
                 if (++count>maximumRecent ||
-                    (changed.number(0)==num(Kind::Notice) && changed.text(1)=="current" &&
+                    (changed.number(0)==num(w.kind) && changed.text(1)==w.key &&
                         changed.number(2)!=num(Action::Draft)))
                     return {Status::Conflict};
             }
@@ -379,21 +380,23 @@ NoticeSnapshot Content::editorialSnapshot(Kind kind,std::string_view key) const 
     if(!q.row()) return {};
     return {Record{kind,std::string(key),q.number(0),q.text(1),q.text(2),0},q.number(3)};
 }
-std::optional<NoticeWithdrawalReview> Content::noticeWithdrawalReview() const {
+std::optional<NoticeWithdrawalReview> Content::editorialWithdrawalReview(Kind kind,std::string_view key) const {
+    if (!validKey(kind,key) || (kind==Kind::Activity && key.starts_with("commission-"))) return {};
     std::lock_guard lock(impl_->mutex);
     // Content and audit frontier are read in one SQLite snapshot. MAX(rowid)
-    // uses the audit btree tail, not a potentially unbounded notice scan.
+    // uses the audit btree tail, not a potentially unbounded per-item scan.
     Statement q(impl_->db,
         "SELECT p.version,r.title,r.body,p.publishedAt,a.rowid,a.actor,a.request "
         "FROM published p JOIN revisions r USING(kind,key,version) "
         "JOIN publication_audit a ON a.rowid=(SELECT MAX(rowid) FROM publication_audit) "
-        "WHERE p.kind=1 AND p.key='current'");
+        "WHERE p.kind=? AND p.key=?");
+    q.number(1,num(kind));q.text(2,key);
     if (!q.row() || q.number(0)<=0 || q.number(3)<0 || q.number(4)<=0) return {};
     auto actor=q.text(5),request=q.text(6);
     if (!validId(actor) || !validId(request)) return {};
     return NoticeWithdrawalReview{
-        {Kind::Notice,"current",q.number(0),q.text(1),q.text(2),q.number(3)},
-        {q.number(4),std::move(actor),std::move(request)}};
+        {kind,std::string(key),q.number(0),q.text(1),q.text(2),q.number(3)},
+        {q.number(4),std::move(actor),std::move(request),kind,std::string(key),q.number(0)}};
 }
 NoticeAuditPage Content::editorialAuditPage(Kind kind,std::string_view key,std::int64_t before) const {
     if (before<0 || !validKey(kind,key) || (kind==Kind::Activity && key.starts_with("commission-")))
