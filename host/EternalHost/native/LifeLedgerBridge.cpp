@@ -6,6 +6,7 @@
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
+#include "EternalSDK/Life/native_handbook_original_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_makeup_reservation_abi.h"
 #include "EternalSDK/Life/native_checkin_finalize_abi.h"
@@ -72,14 +73,15 @@ std::string readPrivate(const fs::path& path) {
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
 enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward,
-                         CommissionXp, MakeupReservation, MakeupXp, PaidTitle, MakeupMaterial };
+                         CommissionXp, MakeupReservation, MakeupXp, PaidTitle, MakeupMaterial, HandbookOriginal };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::PaidTitle?"paid-titles.json":
+    const auto configName=scope==LedgerScope::HandbookOriginal?"handbook-native.json":
+                          scope==LedgerScope::PaidTitle?"paid-titles.json":
                           scope==LedgerScope::MakeupMaterial?"makeup-material.json":
                           scope==LedgerScope::MakeupReservation?"makeup-reservation.json":
                           scope==LedgerScope::MakeupXp?"makeup-xp.json":
@@ -110,7 +112,8 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::PaidTitle?".eternalworld-paid-titles-id":
+    const auto markerName=scope==LedgerScope::HandbookOriginal?".eternalworld-handbook-native-id":
+                          scope==LedgerScope::PaidTitle?".eternalworld-paid-titles-id":
                           scope==LedgerScope::MakeupMaterial?".eternalworld-makeup-material-id":
                           scope==LedgerScope::MakeupReservation?".eternalworld-makeup-reservation-id":
                           scope==LedgerScope::MakeupXp?".eternalworld-makeup-xp-id":
@@ -424,6 +427,26 @@ EcStatus finalizeCommission(eternal::host::Host& host,const fs::path& mod,Level&
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
 
+std::optional<native_handbook::Original> verifiedHandbookOriginal(eternal::host::Host& host,const fs::path& mod,
+        Player& actor,EcPlayerId player,const ItemStack* gesture) noexcept {
+    try{
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!present(player))return {};
+        auto& level=actor.getLevel();
+        const auto world=isolatedWorld(mod,level,LedgerScope::HandbookOriginal);
+        if(!world)return {};
+        const auto* life=service<ElHandbookOriginalApi>(host,EL_HANDBOOK_ORIGINAL_SERVICE,
+            EL_HANDBOOK_ORIGINAL_VERSION,EL_HANDBOOK_ORIGINAL_MAJOR,EL_HANDBOOK_ORIGINAL_MINOR);
+        if(!life||!life->check)return {};
+        const auto exact=native_handbook::read(mod,actor,player,*world,gesture);
+        if(!exact||!same(exact->world,*world))return {};
+        const ElHandbookOriginalQuery query{sizeof(query),EL_HANDBOOK_ORIGINAL_VERSION,1,0,player,exact->claim};
+        if(life->check(&query)!=EC_OK)return {};
+        const auto rebound=isolatedWorld(mod,level,LedgerScope::HandbookOriginal);
+        if(!rebound||!same(*rebound,*world)||&actor.getLevel()!=&level)return {};
+        return exact;
+    }catch(...){return {};}
+}
 EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& level,EcPlayerId player,
                            std::string_view receipt,std::uint32_t line,std::int64_t attempt,
                            EcCommercePrepareClaim prepare,EcCommerceApplyStack applyStack,void* context) noexcept {

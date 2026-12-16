@@ -37,6 +37,7 @@
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/player/PlayerJoinEvent.h"
+#include "ll/api/event/player/PlayerUseItemEvent.h"
 #include "ll/api/event/player/PlayerDisconnectEvent.h"
 #include "ll/api/event/world/ServerLevelTickEvent.h"
 #include "ll/api/form/SimpleForm.h"
@@ -358,11 +359,14 @@ struct LLAdapter::Impl {
     bool mobileMenuScanned{}; // bound game thread only
     std::chrono::steady_clock::time_point nextConsignmentExpiry{}; // Active Host game thread only.
     uint64_t sequence{};
-    struct Session { EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid; };
+    struct Session {
+        EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid;
+        std::chrono::steady_clock::time_point handbookAfter{};
+    };
     // Associate the accepted generation with this actual engine connection.
     // A late disconnect from an earlier connection must not revoke a new one.
     std::unordered_map<Player*, Session> sessions;
-    ll::event::ListenerPtr joins, disconnects, ticks;
+    ll::event::ListenerPtr joins, disconnects, ticks, handbookGestures;
     std::filesystem::path modDirectory;
     WorldValidation worldValidation;
     EncountersValidation encountersValidation;
@@ -2009,6 +2013,63 @@ struct LLAdapter::Impl {
         } catch (...) {output.error("快捷菜单暂不可用。");}
     }
 
+    bool openProtectedHandbook(Player& player,const ItemStack* gesture=nullptr) {
+        try{
+            auto dispatch=host.guardTrustedDispatch();
+            if(!dispatch||!inventoryMode(player)||!player.isPlayerInitialized()||player.isLoading()||
+               !player.isInWorld()||!player.isAlive()||!native_handbook::hasSeal(player.getSelectedItem()))return false;
+            const auto online=liveSession(player);
+            const auto* core=online?ingress():nullptr;
+            if(!core||!core->instance_epoch)return false;
+            const auto epoch=core->instance_epoch;
+            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            if(const auto i=sessions.find(&player);i==sessions.end()||std::chrono::steady_clock::now()<i->second.handbookAfter)
+                return false;
+            const auto original=life_ledger::verifiedHandbookOriginal(host,modDirectory,player,online->id,gesture);
+            if(!original)return false;
+            const auto guard=[weak=std::weak_ptr<PanelAccess>{panelAccess},opened=*online,epoch,expires,saved=*original](
+                    Player& sender) noexcept {
+                try{
+                    const auto access=weak.lock();
+                    if(!access)return false;
+                    const std::lock_guard lock(access->mutex);
+                    auto* self=access->owner;
+                    if(!self||std::chrono::steady_clock::now()>=expires||!inventoryMode(sender)||
+                       !sender.isPlayerInitialized()||sender.isLoading()||!sender.isInWorld()||!sender.isAlive())return false;
+                    const auto who=self->liveSession(sender);
+                    const auto* core=who?self->ingress():nullptr;
+                    if(!core||core->instance_epoch!=epoch||who->generation!=opened.generation||
+                       who->id.low!=opened.id.low||who->id.high!=opened.id.high)return false;
+                    const auto item=life_ledger::verifiedHandbookOriginal(self->host,self->modDirectory,sender,who->id);
+                    return item&&item->world.low==saved.world.low&&item->world.high==saved.world.high&&
+                        item->claim.low==saved.claim.low&&item->claim.high==saved.claim.high&&
+                        item->serial.low==saved.serial.low&&item->serial.high==saved.serial.high;
+                }catch(...){return false;}
+            };
+            if(!handbook::home(host,player,guard))return false;
+            if(const auto i=sessions.find(&player);i!=sessions.end()&&i->second.generation==online->generation)
+                i->second.handbookAfter=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            return true;
+        }catch(...){return false;}
+    }
+    void protectedHandbookCommand(CommandOrigin const& origin,CommandOutput& output) {
+        try{
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
+                output.error("物理手册仅限原件持有人的当前认证会话。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){
+                output.error("请从自己的游戏客户端打开江湖手册。");return;
+            }
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请从自己的游戏客户端打开江湖手册。");return;
+            }
+            if(openProtectedHandbook(player)){output.success("已核对本人手持的江湖手册原件。");return;}
+            output.error("未核验手持原件，或手册正打开。仍可用 /ecore life 查看电子手册，或 /eternal handbook 阅读公开内容。");
+        }catch(...){output.error("未核验手持原件；没有修改物品。");}
+    }
+
     void scanMobileMenu() noexcept {
         if (mobileMenuScanned || !active || !host.onBoundThread() ||
             ll::getGamingStatus()!=ll::GamingStatus::Running) return;
@@ -2474,6 +2535,29 @@ struct LLAdapter::Impl {
                 joins.reset(); disconnects.reset(); ticks.reset();
                 return false;
             }
+            const std::weak_ptr<PanelAccess> handbookAccess=panelAccess;
+            // Some client/gesture combinations do not send baseUseItem for a
+            // compass; the explicit command remains a read-only fallback.
+            handbookGestures=bus.emplaceListener<ll::event::PlayerUseItemEvent>(
+                [handbookAccess](ll::event::PlayerUseItemEvent& e) {
+                    try {
+                        if(e.isCancelled()||!native_handbook::hasSeal(e.item()))return;
+                        const auto access=handbookAccess.lock();
+                        if(!access)return;
+                        const std::lock_guard lock(access->mutex);
+                        if(access->owner&&access->owner->openProtectedHandbook(e.self(),&e.item()))e.cancel();
+                    }catch(...){}
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
+                .overload().text("handbook-compass")
+                .execute([handbookAccess](CommandOrigin const& origin,CommandOutput& output){
+                    const auto access=handbookAccess.lock();
+                    if(!access){output.error("暂无法查验物理手册。");return;}
+                    const std::lock_guard lock(access->mutex);
+                    if(access->owner)access->owner->protectedHandbookCommand(origin,output);
+                    else output.error("暂无法查验物理手册。");
+                });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("native").required("request")

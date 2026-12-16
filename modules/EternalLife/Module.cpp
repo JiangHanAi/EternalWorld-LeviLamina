@@ -14,6 +14,7 @@
 #include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_checkin_finalize_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
+#include "EternalSDK/Life/native_handbook_original_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_friend_presence_abi.h"
 #include "EternalSDK/Life/native_hud_abi.h"
@@ -192,6 +193,25 @@ EcStatus checkinLedgerThread() {
     const auto* owner=nativeOwner.load(std::memory_order_acquire);
     return !owner?EC_NOT_READY:owner!=&thisThread?EC_WRONG_THREAD:EC_OK;
 }
+EcStatus EC_CALL checkHandbookOriginal(const ElHandbookOriginalQuery* request) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_HANDBOOK_ORIGINAL_VERSION||
+       request->edition!=1||request->reserved||(!request->player_id.low&&!request->player_id.high)||
+       (!request->starter_claim_id.low&&!request->starter_claim_id.high))return EC_INVALID_ARGUMENT;
+    try{
+        const auto at=wall();
+        const auto player=playerKey(request->player_id);
+        const auto original=life->starterStatus(player,at);
+        if(original.status!=Status::Ok)return ec(original.status);
+        if(original.state!=StarterState::AwaitingSettlement||!original.handbookLinked||
+           original.receipt!=playerKey(request->starter_claim_id))return EC_DENIED;
+        const auto entitlement=life->starterHandbook(player,at); // Rechecks the eligible v1 account original.
+        if(entitlement.status!=Status::Ok)return ec(entitlement.status);
+        return entitlement.edition==1?EC_OK:EC_DENIED;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+const ElHandbookOriginalApi handbookOriginalApi{sizeof(handbookOriginalApi),EL_HANDBOOK_ORIGINAL_VERSION,
+    EL_HANDBOOK_ORIGINAL_MAJOR,EL_HANDBOOK_ORIGINAL_MINOR,checkHandbookOriginal};
 EcStatus EC_CALL bindStarterItem(const ElStarterItemRequest* request,int64_t* original) noexcept {
     if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
     if (!request||!original||request->struct_size!=sizeof(*request)||request->struct_version!=EL_STARTER_ITEMS_VERSION||
@@ -1931,6 +1951,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             EL_FRIEND_PRESENCE_NATIVE_MAJOR,EL_FRIEND_PRESENCE_NATIVE_MINOR,0,&friendPresenceApi,sizeof(friendPresenceApi),0};
         if (const auto status=host.publish_service(host.instance,&presencePolicy);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer handbookOriginalOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_HANDBOOK_ORIGINAL_SERVICE),
+            EL_HANDBOOK_ORIGINAL_MAJOR,EL_HANDBOOK_ORIGINAL_MINOR,0,&handbookOriginalApi,sizeof(handbookOriginalApi),0};
+        if(const auto status=host.publish_service(host.instance,&handbookOriginalOffer);status!=EM_OK){
+            removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer starterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_STARTER_ITEMS_SERVICE),
             EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,0,&starterItemsApi,sizeof(starterItemsApi),0};

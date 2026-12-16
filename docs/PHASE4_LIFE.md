@@ -51,6 +51,16 @@ Core 在首次真实创建稳定玩家和零值账户的同一事务保存原始
 - 升级前已登记的可信 v1 申请可以在同一页明确选择绑定，对应 `life starter-handbook attach`；此操作不补登新申请、不重新抽发物资。迁移不把普通旧玩家、已读引导或缺失原申请的资料推断为有权。重复绑定返回已有版，不改发行时间。
 - 这是有效的数字阅读权，不是原生背包手册。自定义原生物品、掉落/转移/死亡事件保护和原生手册交付仍未实现；不使用普通书或原版书冒充。银两、普通物品、整包结算状态均不由这个入口修改。仍待 Windows、BDS、真实玩家和跨会话复核。
 
+### 江湖手册物理原件：仅核验后打开
+
+`/ecore handbook-compass` 读取本人当前选中的主手物品；在固定引擎实际收到主手使用事件时也可打开。入口只读，需真实本人会话、原始新手申请及账号已有阅读权、同一隔离存档、普通 36 格背包中唯一同序号一件，以及服主已取得的原始和独立重载证据。角色转移、普通/仅改名的罗盘、重复序号、缺证据或快照不一致一律不打开。表单每次跳转重新验证同一会话和原件；公开内容和绑定电子版始终保留原入口。
+
+仅在实际隔离存档内可私配 `config/life/handbook-native.json`：`mode=isolated-test`、实际存档绝对路径 `storage_path`、非零 32 位小写十六进制 `world_instance_id`，并核对该存档下 `.eternalworld-handbook-native-id`。原件数据来自引擎读取，不来自命令。其 `EternalWorldHandbookOriginal` 数据含字符串 `edition=1` 和确切 `world/player/claim/serial`。实际原件还必须是原版基础指南针、单件、原生背包锁定且原生物品死亡保留查询为真。不要求固定放在首格，也不写任何库存。
+
+运营核验材料放在仅服主可写的 `config/life/handbook-originals/<Core 玩家ID>/`。需要原始 `issue.nbt`、独立重载 `reload.nbt` 两个真实 `SaveToDisk` 的二进制导出，以及两份不同的 `issue.trace`、`reload.trace`。私有 `approval.json` 的确切字段为：`mode=owner-reviewed-isolated-original`，四个 32 位十六进制 `world,player,claim,serial`，`stack_sha256,issue_trace_sha256,reload_trace_sha256`，以及先后发生的 `issued_at_unix_ms,reloaded_at_unix_ms`。程序核验文件、摘要、身份和逐字节一致性，不代替服主审阅证明过程。仓库不提供任何造好的物品、假回执、预配开关或写入存档工具。
+
+固定 [LeviLamina ItemLockHelper](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/item/ItemLockHelper.h) 的读取能力只证明当前原件配置；不能以此当作所有交易/外部容器、死亡保留、跨重启的实机验收。[Bedrock ItemLockMode](https://learn.microsoft.com/en-us/minecraft/creator/scriptapi/minecraft/server/itemlockmode?view=minecraft-bedrock-stable) 与行为验收需分开。此次不发行、不补发、不覆盖或删除任何格子，未验证世界中保护拦截路径。
+
 ## 签到登记回执 006
 
 玩家确认今日签到后，Life 在同一 SQLite 写事务里核验已写入的普通签到计划并为本人、本周期保存一个随机回执。只接受实际登记时间属于同一 UTC+8 04:00 周期、状态尚未结算且与既有奖励规则逐项匹配的计划。回执冻结原始登记时间、计划版本和完整奖励向量供未来核对；回执绑定后不能改写原计划。已结算记录不补开待结算回执，006 不追溯创建旧回执；当前同日已有的登记经本人重新确认可保存同一个冻结计划的回执，不重抽、不重复申请。客户端不能提交奖励、身份、补签或过去周期，原有跨周期确认校验仍在。

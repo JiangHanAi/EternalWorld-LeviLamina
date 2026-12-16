@@ -1,6 +1,7 @@
 #pragma once
 #include "EternalSDK/Life/native_makeup_material_abi.h"
 #include "runtime/Host.hpp"
+#include "NativeHandbookOriginal.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/native_makeup_fee_abi.h"
 #include "EternalSDK/Core/native_makeup_wallet_abi.h"
@@ -23,6 +24,8 @@ enum class PaidTitleAction { Read, Buy, Equip };
 bool paidTitleAvailable(eternal::host::Host&,const std::filesystem::path&,Level&) noexcept;
 EcStatus paidTitle(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::uint32_t rank,PaidTitleAction,EcPaidTitleOriginal&) noexcept;
+std::optional<native_handbook::Original> verifiedHandbookOriginal(eternal::host::Host&,const std::filesystem::path&,
+    Player&,EcPlayerId,const ItemStack* gesture=nullptr) noexcept;
 EcStatus pickupStarterItem(eternal::host::Host&,const std::filesystem::path&,Level&,EcPlayerId,
                            std::string_view claim,std::uint32_t line,std::int64_t attempt,
                            EcCommercePrepareClaim,EcCommerceApplyStack,void*) noexcept;
