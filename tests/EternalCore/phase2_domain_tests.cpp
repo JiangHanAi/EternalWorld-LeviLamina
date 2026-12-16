@@ -1219,10 +1219,10 @@ int main(int argc, char **argv) {
             const auto b = actor(core, {bobIdentity.uuid, bobIdentity.xuid, "客商"});
             const auto hidden = actor(core, {"dddddddd-dddd-dddd-dddd-dddddddddddd", "1003", ""});
             const auto rich = actor(core, {"eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "1004", "富商"});
-            equal(core.ownerGrant(owner, hidden.uuid(), Asset::Reputation, 9999, "rank-hidden", "rank").status, Status::Ok);
-            equal(core.ownerGrant(owner, a.uuid(), Asset::Reputation, 10, "rank-a", "rank").status, Status::Ok);
-            equal(core.ownerGrant(owner, b.uuid(), Asset::Reputation, 10, "rank-b", "rank").status, Status::Ok);
-            equal(core.ownerGrant(owner, rich.uuid(), Asset::Coin, 900, "rank-rich", "rank").status, Status::Ok);
+            equal(core.ownerGrant(owner, hidden.uuid(), Asset::Reputation, 9999, "rank", "rank-hidden").status, Status::Ok);
+            equal(core.ownerGrant(owner, a.uuid(), Asset::Reputation, 10, "rank", "rank-a").status, Status::Ok);
+            equal(core.ownerGrant(owner, b.uuid(), Asset::Reputation, 10, "rank", "rank-b").status, Status::Ok);
+            equal(core.ownerGrant(owner, rich.uuid(), Asset::Coin, 900, "rank", "rank-rich").status, Status::Ok);
             const auto aView=core.reputationLeaders(a), bView=core.reputationLeaders(b);
             equal(aView.status, Status::Ok);
             equal(bView.status, Status::Ok);

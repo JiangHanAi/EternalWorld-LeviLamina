@@ -298,6 +298,17 @@ EcStatus EM_CALL onGift(void *, const EcPhase2Invocation *invocation,
 
 EcStatus domainStatus(Status status);
 
+// A validation route may not bypass Host's isolated world proof by opening a menu.
+Status legacyConsignmentSweep(std::int64_t at) {
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+    (void)at;
+    return Status::Ok;
+#else
+    return commerce->returnDueConsignments(at);
+#endif
+}
+
+
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
 using ConsignmentTerms=eternal::commerce::ConsignmentCheckout;
 bool checkoutPositive(std::string_view text,std::int64_t& value) {
@@ -324,17 +335,6 @@ const EcNativeConsignmentExpiryApi consignmentExpiryApi{sizeof(consignmentExpiry
     EC_NATIVE_CONSIGNMENT_EXPIRY_VERSION,EC_NATIVE_CONSIGNMENT_EXPIRY_MAJOR,EC_NATIVE_CONSIGNMENT_EXPIRY_MINOR,
     nativeConsignmentExpiry};
 #endif
-// A validation route may not bypass Host's isolated world proof by opening a menu.
-Status legacyConsignmentSweep(std::int64_t at) {
-#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
-    (void)at;
-    return Status::Ok;
-#else
-    return commerce->returnDueConsignments(at);
-#endif
-}
-
-
 std::optional<ConsignmentTerms> parseConsignmentConfirmation(std::string_view fields) {
     std::array<std::string_view,5> parts{};
     for(std::size_t i=0;i<parts.size();++i) {

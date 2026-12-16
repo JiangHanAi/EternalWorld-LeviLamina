@@ -835,7 +835,7 @@ StreakBundleLifecycleProof Life::streakBundleLifecycle(const StreakBundleLifecyc
             tx->commit();
             return {Status::Ok,std::string(f.ticket),{},std::string(f.policyDigest),now,0,true};
         }
-        if(!already)return f.action?StreakBundleLifecycleProof{Status::NotFound}:result;
+        if(!already)return f.action?StreakBundleLifecycleProof{Status::Conflict}:result;
         Statement closed(db,"SELECT completion,closedAt,walletOrder,walletReceipt,xpAttempt,xpPermit,materialDigest "
                              "FROM lifeStreakBundleClosures WHERE player=? AND calendarMonth=? AND tier=?");
         closed.bind(1,f.player);closed.bind(2,f.month);closed.bind(3,f.tier);
@@ -1304,7 +1304,7 @@ SELECT a.attemptId,a.world,a.version,a.xp,a.beforeXp,a.startedAt,a.exactLiveAt,r
     q.bind(1,attempt);q.bind(2,attempt);q.bind(3,claim);q.bind(4,claim);
     if(!q.row())return {Status::Ok};
     return {Status::Ok,q.string(0),q.string(1),q.integer(2),q.integer(3),q.integer(4),
-            q.integer(5),q.integer(6),q.integer(7)!=0,q.string(8),q.integer(9),q.integer(10),q.integer(11)};
+            q.integer(5),q.integer(6),q.integer(7)!=0,false,q.string(8),q.integer(9),q.integer(10),q.integer(11)};
 }
 bool consumedXpEvidence(sqlite3* db,std::string_view trace,std::string_view reload) {
     Statement seen(db,R"SQL(

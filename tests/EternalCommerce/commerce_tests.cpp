@@ -2,6 +2,7 @@
 #include "Schema.hpp"
 #include "Sha256.hpp"
 #include "SystemMarket.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <sqlite3.h>
 #include <sstream>
 #include <stdexcept>
@@ -55,42 +57,29 @@ ConsignmentResult listFixture(Commerce &commerce, std::string_view seller, std::
     return commerce.listCustody(seller, reference, price, "list-" + reference, time);
 }
 
-// Synthetic fixtures reconstruct pre-custody schemas from the latest fresh DB.
-constexpr char downgradeBeforeCustody[] =
-    "DROP TABLE native_streak_package_lines;DROP TABLE native_streak_packages;"
-    "DROP TRIGGER native_makeup_material_content_fixed;"
-    "DROP TRIGGER native_makeup_material_saved_retained;DROP TABLE native_makeup_material_saved;"
-    "DROP TRIGGER native_makeup_material_attempt_retained;DROP TABLE native_makeup_material_attempts;"
-    "DROP TRIGGER native_makeup_material_retained;DROP TABLE native_makeup_materials;"
-    "DROP INDEX settlements_resource_history;"
-    "DROP TRIGGER acquisition_payout_receipt_retained;DROP TABLE acquisition_payout_receipts;"
-    "DROP TRIGGER acquisition_payout_attempt_retained;DROP TABLE acquisition_payout_attempts;"
-    "DROP TRIGGER acquisition_payout_approval_retained;DROP TABLE acquisition_payout_approvals;"
-    "DROP TRIGGER acquisition_payout_intake_world_retained;DROP TABLE acquisition_payout_intake_worlds;"
-    "DROP TRIGGER makeup_economy_review_retained;DROP TABLE makeup_economy_reviews;"
-    "DROP TABLE consignment_purchase_recoveries;"
-    "DROP TABLE acquisition_rejection_proofs;"
-    "DROP TRIGGER native_encounter_item_saved_retained;DROP TABLE native_encounter_item_saved_proofs;"
-    "DROP TRIGGER native_encounter_wallet_retained;DROP TABLE native_encounter_item_wallet;"
-    "DROP TRIGGER native_encounter_delivery_fixed;DROP TRIGGER native_encounter_origin_retained;"
-    "DROP TABLE native_encounter_items;"
-    "DROP TABLE native_checkin_material_saved_proofs;"
-    "DROP TRIGGER native_checkin_delivery_fixed;DROP TABLE native_checkin_materials;"
-    "DROP TRIGGER native_starter_delivery_fixed;"
-    "DROP TABLE native_starter_parcels;DROP TABLE native_starter_routes;"
-    "DROP TABLE native_parcel_slot_plans;"
-    "DROP TABLE system_market_recoveries;"
-    "DROP TABLE native_save_proof_bindings;"
-    "DROP TABLE native_parcel_save_reviews;"
-    "DROP TABLE native_custody_save_reviews;"
-    "DROP TABLE acquisition_custody;"
-    "DROP TABLE system_market_orders;"
-    "DROP TABLE system_market_reviews;"
-    "DROP TABLE native_custody_reviews;"
-    "DROP TABLE native_custody_attempts;"
-    "DROP INDEX delivery_native_return;"
-    "DROP INDEX delivery_by_player;"
-    "DROP INDEX delivery_system_market;";
+// Build actual legacy layouts; reverse-dropping a modern database retains
+// later changes to columns, constraints and checksums.
+void seedLegacyDatabase(const std::string& path, int version, const char* seed) {
+    sqlite3* raw{};
+    const int opened=sqlite3_open_v2(path.c_str(),&raw,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,nullptr);
+    std::unique_ptr<sqlite3,decltype(&sqlite3_close)> db(raw,sqlite3_close);
+    require(opened==SQLITE_OK,"Open legacy Commerce fixture");
+    const auto exec=[&](const std::string& sql) {
+        const int result=sqlite3_exec(db.get(),sql.c_str(),nullptr,nullptr,nullptr);
+        require(result==SQLITE_OK,sqlite3_errmsg(db.get()));
+    };
+    constexpr std::array schema{detail::schemaV1,detail::schemaV2,detail::schemaV3,detail::schemaV4,
+                                detail::schemaV5,detail::schemaV6,detail::schemaV7,detail::schemaV8};
+    require(version>0&&version<=static_cast<int>(schema.size()),"Unsupported fixture version");
+    exec("BEGIN");
+    for(int i=0;i<version;++i) {
+        exec(std::string(schema[i]));
+        exec("INSERT INTO schema_migration(version,checksum,appliedAt) VALUES("+
+             std::to_string(i+1)+",'"+detail::sha256(schema[i])+"',1)");
+    }
+    exec(seed);
+    exec("COMMIT");
+}
 std::string read(const fs::path &path) {
     std::ifstream stream(path, std::ios::binary);
     require(bool(stream), "Test file missing");
@@ -151,24 +140,9 @@ int main() {
 
     test("upgrade a populated v5 database without replaying prior migrations", [&] {
         const auto file = (root / "upgrade.sqlite").string();
-        {
-            Commerce commerce(file);
-            equal(commerce.createGift("seller", 1000, 3, 100).status, Status::Ok);
-        }
-        sqlite3 *db{};
-        require(sqlite3_open(file.c_str(), &db) == SQLITE_OK, "Open upgrade fixture");
-        const auto sql = std::string(downgradeBeforeCustody) + "DROP TABLE delivery_reviews;"
-                                           "DROP INDEX delivery_consignment;"
-                                           "DROP TABLE consignment_custody;"
-                                           "DROP TABLE commerce_events;"
-                                           "DROP TABLE gift_receipts;"
-                                           "DROP TABLE acquisition_details;"
-                                           "DROP TABLE settlements;"
-                                           "DELETE FROM schema_migration WHERE version>=6;"
-                                           "PRAGMA user_version=5";
-        const auto code=sqlite3_exec(db,sql.c_str(),nullptr,nullptr,nullptr);
-        sqlite3_close(db);
-        require(code == SQLITE_OK, "Prepare v5 fixture");
+        seedLegacyDatabase(file,5,
+            "INSERT INTO gifts(id,creatorUuid,shareMinor,recipients,totalMinor,feeMinor,expiresAtMs,createdAtMs)"
+            " VALUES(1,'seller',1000,3,3000,60,300100,100)");
         Commerce upgraded(file);
         equal(upgraded.gift(1).status, Status::Ok);
         equal(upgraded.settle("seller", "key", "gift", "order", 100,
@@ -715,24 +689,13 @@ int main() {
 
     test("v8 migration quarantines unverified origins without reopening finished items", [&] {
         const auto file = (root / "unverified.sqlite").string();
-        {
-            Commerce initial(file);
-        }
-        sqlite3 *db{};
-        require(sqlite3_open(file.c_str(), &db) == SQLITE_OK, "Open v8 fixture");
-        const auto sql = std::string(downgradeBeforeCustody) +
-            "DROP TABLE delivery_reviews;DROP INDEX delivery_consignment;"
-            "DROP TABLE consignment_custody;DROP TABLE commerce_events;"
-            "DELETE FROM schema_migration WHERE version>=9;PRAGMA user_version=8;"
+        seedLegacyDatabase(file,8,
             "INSERT INTO delivery_requests(playerUuid,item,nbt,source,status,attemptCount,"
             "createdAtMs,updatedAtMs) VALUES('alice','outbox','{}','outbox:4','pending',0,1,1),"
             "('alice','gem','{}','consignment','delivering',1,2,2),"
             "('bob','gem','{}','consignment','delivered',1,2,2);"
             "INSERT INTO consignments(sellerUuid,item,nbt,displayName,priceMinor,listedAtMs,"
-            "expiresAtMs) VALUES('alice','gem','{}','gem',100,1,100);";
-        const auto fixture=sqlite3_exec(db,sql.c_str(),nullptr,nullptr,nullptr);
-        sqlite3_close(db);
-        require(fixture == SQLITE_OK, "Prepare v8 fixture");
+            "expiresAtMs) VALUES('alice','gem','{}','gem',100,1,100);");
         Commerce upgraded(file);
         require(upgraded.pendingDeliveries().empty() && upgraded.reconcilingDeliveries().empty() &&
                 upgraded.reconcilingDeliveries(100, true).size() == 2,

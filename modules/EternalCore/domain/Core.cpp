@@ -2859,7 +2859,7 @@ SELECT t.operation,t.moduleId,t.status,t.resultCode,t.payload,t.requestHash,t.tr
         if(rejected) {
             // The receipt's ledgerRevision is a global watermark, not this
             // request's entry. A refusal must own no entries at all.
-            Statement entries(db,"SELECT 1 FROM entries WHERE transactionId=? LIMIT 1");
+            Statement entries(impl_->db,"SELECT 1 FROM entries WHERE transactionId=? LIMIT 1");
             entries.text(1,q.string(6));
             if(entries.row())
                 return {Status::StorageError,{},false,"Rejected acquisition owns a ledger entry"};

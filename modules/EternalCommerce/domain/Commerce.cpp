@@ -2049,7 +2049,7 @@ SELECT c.sellerUuid,c.item,c.listedAtMs,c.expiresAtMs,n.reference,n.slot,n.stack
  JOIN native_custody_save_reviews v ON v.reference=n.reference AND v.decision='taken'
  JOIN native_save_proof_bindings b ON b.intakeReference=n.reference AND b.evidenceRef=v.evidenceRef
  JOIN acquisition_payout_intake_worlds w ON w.reference=n.reference AND w.world=?2
- WHERE c.id=? AND c.status='listed' AND c.buyerUuid IS NULL AND c.soldAtMs IS NULL
+ WHERE c.id=?1 AND c.status='listed' AND c.buyerUuid IS NULL AND c.soldAtMs IS NULL
    AND NOT EXISTS(SELECT 1 FROM delivery_requests d WHERE d.source='consignment:'||c.id)
    AND NOT EXISTS(SELECT 1 FROM acquisition_custody a JOIN acquisitions r ON r.id=a.acquisitionId
        WHERE a.reference=n.reference AND r.status IN ('open','fulfilled'))
