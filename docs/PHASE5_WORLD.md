@@ -56,6 +56,31 @@
 
 锁定版事件来源：[破坏](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerDestroyBlockEvent.cpp)、[放置](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerPlaceBlockEvent.cpp)。
 
+## 隔离存档：主城及公共建筑地形保护
+
+仅在 World 已核实隔离存档的路径、真实 Level 与存档标记后，运营者才可额外提供
+普通文件 `config/world-public-terrain-validation.json`。三个且仅三个顶层字段：
+整数 `schema_version: 1`、同一个 `world_instance_id`、以及 `protected_bounds`。
+后者包含 1–64 个整数元组 `[维度, x0, z0, x1, z1]`：只接原版三维度，横向
+使用左闭右开区间，每个方向最多 4,096 格，覆盖该维度全部高度。按实际建筑核验
+边界后填写，仓库没有默认地图或坐标。旧宅地配置的 `reserved_bounds` 仍只是
+宅地申领排除条件，不会被静默升级成禁止施工。当前文件不存在时不增加拦截；已绑定
+隔离存档中若提供了无效文件，不启用缺少边界证明的 World 验证。
+
+- [固定版玩家破坏](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerDestroyBlockEvent.cpp)
+  与 [固定版玩家放置前置](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerPlaceBlockEvent.cpp)
+  依据引擎给出的事件位置而不是玩家脚下位置拦截。宅地主人、建造授权或当前玩家的
+  名称不能覆盖公共保护。申领首块宅地也核对整个矩形，碰到公共边界时拒绝登记，
+  不会撤销或移动已经登记的地块。
+- 已另外启用箱柜或床门范围核验时，检查已证实的关联格；不能把公共格内的另一半
+  当作可拆。已另外启用爆炸或火焰核验时，按同一份边界检查引擎实际爆炸清单、
+  燃烧的源与目标，以及原生扩散的已核验目标。
+- 保护只否决上述事件，不改变方块、不限制正常通行和一般交互，不代替已有宅地
+  权限。没有全玩法或管理员入口豁免，不覆盖未经证明的活塞、漏斗、多方块放置
+  侧效或其他插件直接改图。停用仅解除隔离拦截。源码未构建、未运行测试或 BDS；
+  集中验收应验证正负边界、不同维度、玩家站在界外时界内操作、边界接触与重叠、
+  关联格、旧配置兼容及无隔离标记不启用。
+
 ## 隔离存档：首块免费宅地试入口
 
 在上述隔离存档通过路径和标记核对后，可**另行**放置私有

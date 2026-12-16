@@ -7,6 +7,10 @@
 #include <optional>
 
 namespace eternal::adapter::native_player_xp {
+// Observations may nest with gameplay hooks. Distinct isolated reward
+// attempts already count only after save review; exclude them from orb XP.
+inline thread_local std::uint64_t directAwardSequence{};
+inline std::uint64_t directAwardEpoch() noexcept {return directAwardSequence;}
 // LeviLamina v26.51.6 Player.cpp uses a normalized EXPERIENCE fraction
 // and the LEVEL attribute. Do not confuse native levels with raw XP points.
 inline std::optional<std::int64_t> total(Player& player) {
@@ -36,6 +40,7 @@ inline std::int64_t applyExact(Player& player,Level& scope,std::int64_t before,
            amount<1||amount>1000000)return -1;
         const auto current=total(player);
         if(!current||*current!=before)return -1;
+        ++directAwardSequence;
         player.addExperience(static_cast<int>(amount));
         return total(player).value_or(-1); // Engine memory only.
     }catch(...){return -1;}

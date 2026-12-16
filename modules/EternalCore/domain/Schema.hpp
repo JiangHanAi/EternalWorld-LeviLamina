@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::core::detail {
-inline constexpr int schemaVersion = 9;
+inline constexpr int schemaVersion = 10;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -231,5 +231,24 @@ BEGIN SELECT RAISE(ABORT,'commission XP permit is immutable'); END;
 CREATE TRIGGER isolated_commission_xp_permit_retained BEFORE DELETE ON isolated_commission_xp_permits
 BEGIN SELECT RAISE(ABORT,'commission XP permit must be retained'); END;
 PRAGMA user_version=9;
+)SQL";
+inline constexpr std::string_view schemaV10 = R"SQL(
+-- A signed operator receipt is a workflow record, not a sanction.
+CREATE TABLE transfer_frequency_acknowledgements(
+    incidentId INTEGER PRIMARY KEY REFERENCES transfer_frequency_incidents(id),
+    operatorUuid TEXT NOT NULL REFERENCES players(uuid),
+    requestId TEXT NOT NULL CHECK(length(requestId)=32 AND requestId NOT GLOB '*[^0-9a-f]*'
+                                  AND requestId<>'00000000000000000000000000000000'),
+    identityVersion INTEGER NOT NULL CHECK(identityVersion>0),
+    permissionRevision INTEGER NOT NULL CHECK(permissionRevision>0),
+    reason TEXT NOT NULL CHECK(length(CAST(reason AS BLOB)) BETWEEN 1 AND 256),
+    acknowledgedAt INTEGER NOT NULL CHECK(acknowledgedAt>0),
+    UNIQUE(operatorUuid,requestId)
+) STRICT;
+CREATE TRIGGER transfer_frequency_acknowledgement_fixed BEFORE UPDATE ON transfer_frequency_acknowledgements
+BEGIN SELECT RAISE(ABORT,'transfer incident acknowledgement is immutable'); END;
+CREATE TRIGGER transfer_frequency_acknowledgement_retained BEFORE DELETE ON transfer_frequency_acknowledgements
+BEGIN SELECT RAISE(ABORT,'transfer incident acknowledgement is retained'); END;
+PRAGMA user_version=10;
 )SQL";
 } // namespace eternal::core::detail

@@ -19,6 +19,7 @@
 #include "WorldValidation.hpp"
 #include "WorldHomePanel.hpp"
 #include "LifeCommissionHooks.hpp"
+#include "LifeXpObserver.hpp"
 #include "FriendPresencePrompt.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/native_first_join_abi.h"
@@ -351,6 +352,7 @@ struct LLAdapter::Impl {
     WorldValidation worldValidation;
     EncountersValidation encountersValidation;
     LifeCommissionHooks commissionHooks;
+    LifeXpObserver orbXp;
     FriendPresencePrompt friendPresence;
     personal_hud::PersonalHud personalHud;
     presentation::LoginPoem loginPoem;
@@ -377,6 +379,11 @@ struct LLAdapter::Impl {
               return commissionHooks.commitEncounter(level,fact);
           }),
           commissionHooks(host,log,[this](Player& player) { return liveActor(player); }),
+          orbXp(host,log,[this](Player& player)->std::optional<LifeXpObserver::Session> {
+              const auto verified=liveSession(player);
+              if(!verified)return {};
+              return LifeXpObserver::Session{verified->id,verified->generation};
+          }),
           friendPresence(host,[this](Player& player)->std::optional<PresenceSession> {
               const auto session=liveSession(player);
               if (!session) return {};
@@ -529,6 +536,7 @@ struct LLAdapter::Impl {
             const auto found = sessions.find(&player);
             if (found == sessions.end()) return;
             const auto confirmed=found->second;
+            orbXp.flush(); // Actual disconnect of a current authenticated session.
             sessions.erase(found);
             personalHud.remove({confirmed.player,confirmed.generation});
             friendPresence.left({confirmed.player,confirmed.generation});
@@ -1826,6 +1834,7 @@ struct LLAdapter::Impl {
                     const auto epoch=api->instance_epoch;
                     api->tick(api->bridge_nonce, static_cast<uint64_t>(millis));
                     commissionHooks.onTick(event.level());
+                    orbXp.onTick(event.level());
                     friendPresence.tick(event.level(),epoch);
                     loginPoem.tick(event.level(),epoch,[this,epoch](Player& player)
                             ->std::optional<presentation::LoginPoemSession> {
@@ -2250,6 +2259,7 @@ struct LLAdapter::Impl {
             return false;
         }
         commissionHooks.enable(modDirectory);
+        orbXp.enable(modDirectory);
         friendPresence.enable();
         personalHud.start();
         loginPoem.start();
@@ -2265,6 +2275,7 @@ void LLAdapter::disable() noexcept {
     impl_->personalHud.revoke();
     impl_->friendPresence.revoke();
     impl_->encountersValidation.disable();
+    impl_->orbXp.disable();
     impl_->commissionHooks.disable();
     impl_->worldValidation.disable();
     impl_->active = false;

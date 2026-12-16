@@ -257,6 +257,49 @@ EcStatus EC_CALL queueUnmonitoredClosure(const EeNativeCloseUnmonitored* input,u
 }
 const EeNativeScopedRoundApi scopedRound{sizeof(EeNativeScopedRoundApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
     queueScopedSpawn<ScopedWork::Existing>,queueScopedSpawn<ScopedWork::Bind>,queueUnmonitoredClosure};
+template<bool binding>
+EcStatus EC_CALL queueHealthSpawn(const EeNativeHealthSpawn* input,uint64_t* ticket) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!input||!ticket||!valid(&input->scoped.instance)||input->scoped.instance.reserved||
+       !validText(input->scoped.instance.template_key)||!validText(input->scoped.instance.entity_type)||
+       zero(input->scoped.world_instance)||!input->scoped.canonical_storage.data||
+       !input->scoped.canonical_storage.length||input->scoped.canonical_storage.length>4096||
+       input->scoped.canonical_storage.reserved||input->current_hp<=0||input->maximum_hp<input->current_hp||
+       input->maximum_hp>16777216||
+       (binding?(!input->actor_unique_id||!input->actor_runtime_id):(input->actor_unique_id||input->actor_runtime_id)))
+        return EC_INVALID_ARGUMENT;
+    *ticket=0;
+    try {
+        const auto& s=input->scoped;
+        const auto& round=s.instance;
+        return inbox->post([db=repository.get(),rk=hex128(round.round_key),sk=hex128(round.spawn_key),
+            key=std::string(round.template_key.data,round.template_key.length),
+            type=std::string(round.entity_type.data,round.entity_type.length),
+            revision=round.template_revision,stamp=round.observed_at_unix_ms,world=hex128(s.world_instance),
+            path=std::string(s.canonical_storage.data,s.canonical_storage.length),
+            hp=SpawnHealthPlan{input->current_hp,input->maximum_hp},entity=input->actor_unique_id,
+            runtime=hex128({input->actor_runtime_id,0}).substr(16)] {
+            const SaveBinding scope{world,path};
+            const Spawn original{rk,sk,key,type,revision,stamp};
+            if constexpr(binding) {
+                const SpawnHealthProof proof{hp,entity,runtime};
+                return ec(db->spawn(original,true,&scope,&proof));
+            } else return ec(db->reserveIsolatedSpawn(original,&scope,&hp));
+        },ticket);
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL readHealthAudit(const EeNativeAuditRequest* request,EeNativeHealthAudit* out) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!valid(request)||!valid(out)||zero(request->round_key))return EC_INVALID_ARGUMENT;
+    try {
+        const auto result=repository->auditSpawnHealth(hex128(request->round_key));
+        if(result.status!=Result::Ok)return ec(result.status);
+        *out={sizeof(*out),EE_NATIVE_VERSION,result.requested.initial,result.requested.maximum,result.verifiedAt};
+        return EC_OK;
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+const EeNativeSpawnHealthApi spawnHealthApi{sizeof(EeNativeSpawnHealthApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,
+    EE_NATIVE_MINOR,queueHealthSpawn<false>,queueHealthSpawn<true>,readHealthAudit};
 EcId128 parseId(std::string_view text) {
     if(text.size()!=32)throw std::invalid_argument("Invalid stored commission ID");
     EcId128 value{};
@@ -738,6 +781,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer scopedOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SCOPED_ROUND_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&scopedRound,sizeof(scopedRound),0};
         if(const auto status=host.publish_service(host.instance,&scopedOffer);status!=EM_OK) {
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
+        }
+        const EmServiceOffer healthOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SPAWN_HEALTH_SERVICE_ID),
+            EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&spawnHealthApi,sizeof(spawnHealthApi),0};
+        if(const auto status=host.publish_service(host.instance,&healthOffer);status!=EM_OK) {
             removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         const EmServiceOffer commissionOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_COMMISSION_SERVICE_ID),

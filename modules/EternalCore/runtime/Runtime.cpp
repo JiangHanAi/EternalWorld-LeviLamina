@@ -1275,7 +1275,9 @@ struct Runtime::Impl {
             for(const auto& incident:page.incidents)
                 rows.push_back(Json{{"incidentId",incident.id},{"playerId",incident.playerId},
                                     {"fromExclusiveUnixMs",incident.fromExclusive},{"throughInclusiveUnixMs",incident.crossedAt},
-                                    {"committedTransfers",transferAlertThreshold+1}});
+                                    {"committedTransfers",transferAlertThreshold+1},
+                                    {"acknowledged",incident.acknowledgedAt>0},
+                                    {"acknowledgedAtUnixMs",incident.acknowledgedAt}});
             return result(EC_OK,Json{{"type","transfer_frequency_incidents"},{"incidents",std::move(rows)},
                                      {"nextBefore",page.nextBefore},{"status","recorded_history_only"}}.dump(),flags);
         }
@@ -1296,6 +1298,39 @@ struct Runtime::Impl {
                                  {"alerts",std::move(rows)},{"more",page.more},
                                  {"status","review_only"}}.dump(),flags);
     }
+    Cached acknowledgeTransferAlert(const EcNativeCommandRequest& request,std::istringstream& input) {
+        constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
+        if(!developmentAvailable()||!devValidation||!validatedAssets||!validationTransferIncidents)
+            return result(EC_UNSUPPORTED,"只有启用隔离转账预警时才能签收");
+        if(request.origin!=EC_NATIVE_ORIGIN_PLAYER)
+            return result(EC_DENIED,"签收需要真实在线的服主或 Core 管理员；控制台只能查看",flags);
+        Session* session=nullptr;
+        const auto checked=extract(request.player,session);
+        if(checked!=EC_OK||!session)
+            return result(checked==EC_OK?EC_DENIED:checked,"需要实时认证的玩家会话",flags);
+        std::string selector,reason;
+        std::int64_t incidentId{};
+        if(!(input>>selector)||selector.front()<'1'||selector.front()>'9')
+            return result(EC_INVALID_ARGUMENT,"用法：transfer-incident-ack <预警编号> <说明>",flags);
+        const auto* end=selector.data()+selector.size();
+        const auto parsed=std::from_chars(selector.data(),end,incidentId);
+        std::getline(input,reason);
+        if(!reason.empty()&&reason.front()==' ')reason.erase(0,1);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=end||incidentId<=0||reason.empty()||reason.size()>256)
+            return result(EC_INVALID_ARGUMENT,"请填写准确预警编号和不超过 256 字节的说明",flags);
+        const auto ack=core->acknowledgeTransferIncident(session->actor,incidentId,id(request.request_id),reason);
+        if(ack.status==Status::PermissionDenied)
+            return result(EC_DENIED,"需要当前服主或 Core 管理员权限",flags);
+        if(ack.status==Status::NotFound)
+            return result(EC_NOT_FOUND,"找不到该原始转账预警",flags);
+        if(ack.status==Status::Conflict)
+            return result(EC_CONFLICT,"无法改写原签收或当前时序不符，请重新查看原预警",flags);
+        if(ack.status!=Status::Ok)
+            return result(status(ack.status),"没有可核验的签收确认，请查看原预警后再判断",flags);
+        return result(EC_OK,Json{{"type","transfer_incident_acknowledgement"},{"incidentId",ack.incidentId},
+                                 {"acknowledgedAtUnixMs",ack.acknowledgedAt},
+                                 {"replay",ack.replayed},{"status","acknowledged_not_sanctioned"}}.dump(),flags);
+    }
     Cached execute(const EcNativeCommandRequest& request,std::string_view commandText){
         std::istringstream command{std::string(commandText)};std::string op;command>>op;
         if(op=="status"||op=="selfcheck"){std::string extra;if(command>>extra)return result(EC_INVALID_ARGUMENT,"Unexpected diagnostic arguments");return result(EC_OK,diagnostics());}
@@ -1306,6 +1341,7 @@ struct Runtime::Impl {
             // Console only reads the aggregate; it cannot act as a player or acquire a grant.
             return transferAlerts(request);
         }
+        if(op=="transfer-incident-ack")return acknowledgeTransferAlert(request,command);
         if(op=="transfer-incidents") {
             std::int64_t before=INT64_MAX;
             std::string cursor,extra;

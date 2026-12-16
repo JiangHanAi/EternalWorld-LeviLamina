@@ -7,6 +7,7 @@
 #include "EternalSDK/Life/native_checkin_material_proof_abi.h"
 #include "domain/Commerce.hpp"
 #include "domain/SystemMarket.hpp"
+#include "domain/MakeupEconomy.hpp"
 #include "domain/Sha256.hpp"
 #include <algorithm>
 #include <array>
@@ -41,6 +42,9 @@ Phase2Client client;
 std::unique_ptr<eternal::commerce::Commerce> commerce;
 eternal::commerce::SystemMarket systemMarket;
 std::string marketCandidateDigest;
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+std::optional<eternal::commerce::MakeupEconomyPolicy> makeupCandidate;
+#endif
 EcConsumerHandle deliveryConsumer{};
 uint64_t deliverySerial{};
 bool loaded{}, enabled{};
@@ -1315,6 +1319,48 @@ EcStatus EM_CALL onConsignmentShelf(void *, const EcPhase2Invocation *invocation
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
 
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus makeupReviewCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,std::string_view args) {
+    const auto authority=requireOwner(invocation);
+    if(authority!=EC_OK)return authority;
+    if(args=="makeup-audit"){
+        if(!makeupCandidate)return replyText(reply,"暂无通过算术上界的补签候选；未开放扣费。",EC_OK);
+        const auto& row=*makeupCandidate;
+        const auto bound=eternal::commerce::makeupExpectedUpperNumerator(row);
+        if(!bound)return EC_STORAGE_FAILURE;
+        const auto digest=eternal::commerce::detail::sha256(eternal::commerce::makeupEconomyCanonical(row));
+        const auto active=commerce->makeupEconomyApproval(row.world);
+        if(active.status!=eternal::commerce::Status::Ok&&active.status!=eternal::commerce::Status::NotFound)
+            return domainStatus(active.status);
+        const auto activeMatch=active.approved&&active.digest==digest;
+        return replyText(reply,"补签候选："+digest+"；隔离世界："+row.world+
+            "；执行服务日 ["+std::to_string(row.firstDay)+", "+std::to_string(row.endDay)+
+            ")；条件期望上界 "+std::to_string(*bound)+"/10 最小货币单位。"+
+            (activeMatch?"已记录服主批准。":"这份候选尚未批准。")+"审计不开放扣费或发奖。",EC_OK);
+    }
+    const bool approve=args.starts_with("makeup-approve ");
+    constexpr std::string_view approvalPrefix="makeup-approve ",revokePrefix="makeup-revoke ";
+    if(!approve&&!args.starts_with(revokePrefix))return EC_INVALID_ARGUMENT;
+    args.remove_prefix(approve?approvalPrefix.size():revokePrefix.size());
+    const auto f1=args.find(' ');
+    if(f1!=32)return EC_INVALID_ARGUMENT;
+    const auto world=args.substr(0,f1);
+    args.remove_prefix(f1+1);
+    const auto f2=args.find(' ');
+    if(f2!=64)return EC_INVALID_ARGUMENT;
+    const auto digest=args.substr(0,f2);
+    args.remove_prefix(f2+1);
+    const auto f3=args.find(' ');
+    if(f3==args.npos||args.substr(f3+1)!="confirm")return EC_INVALID_ARGUMENT;
+    const auto* candidate=approve&&makeupCandidate?&*makeupCandidate:nullptr;
+    const auto decision=commerce->reviewMakeupEconomy(candidate,world,digest,approve,
+        hex128(invocation.subject),hex128(invocation.request_id),args.substr(0,f3),wall());
+    if(decision!=Status::Ok)return replyText(reply,"证据候选、世界、现行规则或审批原单不符。",domainStatus(decision));
+    return replyText(reply,approve?"已封存算术审计的服主批准；未开放补签扣费。":
+        "已撤回该世界的当前补签审计批准。",EC_OK);
+}
+#endif
+
 EcStatus marketReviewCommand(const EcPhase2Invocation &invocation,EcUtf8Buffer *reply,std::string_view args) {
     const auto owner=requireOwner(invocation);
     if(owner!=EC_OK)return owner;
@@ -1488,6 +1534,13 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
         const auto length=invocation->arguments.length;
         if(length&&!invocation->arguments.data)return EC_INVALID_ARGUMENT;
         const auto args=length?std::string_view(invocation->arguments.data,length):std::string_view{};
+        if(args=="makeup-audit"||args.starts_with("makeup-approve ")||args.starts_with("makeup-revoke ")){
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+            return makeupReviewCommand(*invocation,reply,args);
+#else
+            return EC_UNSUPPORTED;
+#endif
+        }
         if(args=="audit" || args.starts_with("approve ") || args.starts_with("revoke "))
             return marketReviewCommand(*invocation,reply,args);
         if(args=="recover-approve"||args.starts_with("recover-approve ")){
@@ -1962,6 +2015,27 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             if(marketCandidateDigest.empty())
                 host.log(host.instance,EM_LOG_WARNING,view("Market price snapshot rejected; no offers"));
         }
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        makeupCandidate.reset();
+        const auto makeupPath=directory/"makeup-economy-v1.txt";
+        std::error_code makeupError;
+        if(std::filesystem::exists(makeupPath,makeupError)&&!makeupError){
+            const auto type=std::filesystem::symlink_status(makeupPath,makeupError);
+            if(!makeupError&&std::filesystem::is_regular_file(type)){
+                std::ifstream file(makeupPath,std::ios::binary);
+                std::array<char,4097> data{};
+                if(file){
+                    file.read(data.data(),static_cast<std::streamsize>(data.size()));
+                    if(file.eof()&&!file.bad()&&file.gcount()<=4096) {
+                        std::istringstream parsed(std::string(data.data(),static_cast<std::size_t>(file.gcount())));
+                        makeupCandidate=eternal::commerce::loadMakeupEconomy(parsed);
+                    }
+                }
+            }
+            if(!makeupCandidate)host.log(host.instance,EM_LOG_WARNING,
+                view("Makeup economy audit candidate rejected; no assessed policy"));
+        }
+#endif
         auto u8path = (directory / "commerce.sqlite3").u8string();
         commerce = std::make_unique<eternal::commerce::Commerce>(
             std::string(reinterpret_cast<const char *>(u8path.data()), u8path.size()));

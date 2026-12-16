@@ -11,6 +11,7 @@
 #include "WorldExplosionValidation.hpp"
 #include "WorldFireValidation.hpp"
 #include "WorldDeathValidation.hpp"
+#include "WorldPublicTerrain.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -61,6 +62,7 @@ constexpr char fixtureName[] = "world-fixture-validation.id";
 constexpr char blastName[] = "world-explosion-validation.id";
 constexpr char fireName[] = "world-fire-validation.id";
 constexpr char deathLogName[] = "world-death-validation.id";
+constexpr char publicTerrainName[] = "world-public-terrain-validation.json";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
 constexpr char publicHomeName[] = "world-public-home-validation.id";
@@ -263,6 +265,53 @@ std::int32_t boundedInteger(const nlohmann::json& value) {
     return static_cast<std::int32_t>(n);
 }
 
+public_terrain::Snapshot publicTerrainSettings(const fs::path& modDirectory,std::string_view instance) {
+    const auto file=modDirectory/"config"/publicTerrainName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return {};
+    if (error || status.type()!=fs::file_type::regular)
+        throw std::runtime_error("Cannot inspect isolated public terrain protection");
+    constexpr std::array<std::string_view,3> keys{"schema_version","world_instance_id","protected_bounds"};
+    std::array<bool,keys.size()> seen{};
+    auto inspect=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& value) {
+        if (depth>3) throw std::runtime_error("Nested public terrain setting");
+        if (event==nlohmann::json::parse_event_t::key) {
+            const auto& key=value.get_ref<const std::string&>();
+            const auto found=std::find(keys.begin(),keys.end(),key);
+            if (found==keys.end() || depth!=1 || seen[static_cast<std::size_t>(found-keys.begin())])
+                throw std::runtime_error("Unknown or duplicate public terrain setting");
+            seen[static_cast<std::size_t>(found-keys.begin())]=true;
+        }
+        return true;
+    };
+    const auto json=nlohmann::json::parse(readBounded(file),inspect);
+    if (!json.is_object() || json.size()!=keys.size() ||
+        !std::all_of(seen.begin(),seen.end(),[](bool present){return present;}) ||
+        !json.at("schema_version").is_number_integer() || json.at("schema_version")!=1 ||
+        !json.at("world_instance_id").is_string() ||
+        json.at("world_instance_id").get_ref<const std::string&>()!=instance)
+        throw std::runtime_error("Public terrain protection must name the same isolated save");
+    const auto& areas=json.at("protected_bounds");
+    if (!areas.is_array() || areas.empty() || areas.size()>64)
+        throw std::runtime_error("Expected one to sixty-four bounded public terrain areas");
+    std::vector<public_terrain::Bounds> bounds;
+    bounds.reserve(areas.size());
+    for (const auto& row:areas) {
+        if (!row.is_array() || row.size()!=5) throw std::runtime_error("Invalid public terrain bounds");
+        const public_terrain::Bounds area{boundedInteger(row[0]),boundedInteger(row[1]),boundedInteger(row[2]),
+            boundedInteger(row[3]),boundedInteger(row[4])};
+        constexpr int maxAxis=4096;
+        if (area.dimension<0 || area.dimension>2 || area.x0>=area.x1 || area.z0>=area.z1 ||
+            area.x1-area.x0>maxAxis || area.z1-area.z0>maxAxis ||
+            std::find(bounds.begin(),bounds.end(),area)!=bounds.end())
+            throw std::runtime_error("Invalid size, dimension or duplicate public terrain bounds");
+        bounds.push_back(area);
+    }
+    return std::make_shared<const public_terrain::Protection>(std::move(bounds));
+}
+
 std::optional<ClaimPolicy> claimSettings(const fs::path& modDirectory,std::string_view instance) {
     const auto file=modDirectory/"config"/claimsName;
     std::error_code error;
@@ -462,6 +511,7 @@ struct WorldValidation::State {
     std::string rawStorage;
     EcId128 instance{};
     std::optional<ClaimPolicy> claims;
+    public_terrain::Snapshot publicTerrain;
     bool claimCommandRegistered{};
     std::array<std::optional<PublicLanding>,freeLandmarks.size()> landings{};
     std::array<bool,freeLandmarks.size()> landmarkRegistered{};
@@ -1014,7 +1064,10 @@ struct WorldValidation::State {
             const PlotCenter center{static_cast<int>(player.getDimensionId()),
                                     static_cast<int>(std::floor(feet.x)),
                                     static_cast<int>(std::floor(feet.z))};
-            if (!claims->permits(center) || std::any_of(landings.begin(),landings.end(),
+            if (!claims->permits(center) ||
+                (publicTerrain && publicTerrain->intersects({center.dimension,center.x-plotHalf,center.z-plotHalf,
+                    center.x+plotHalf,center.z+plotHalf})) ||
+                std::any_of(landings.begin(),landings.end(),
                 [&](const auto& landing) { return landing && landing->intersects(center); })) {
                 output.error("请站在已核验的宅地中心；有禁区重叠的地块不能申领。");
                 return;
@@ -1223,12 +1276,17 @@ struct WorldValidation::State {
             if (!live || !api) { event.cancel(); return; }
             const auto& target=event.pos();
             const auto dimension=static_cast<int>(player.getDimensionId());
-            if (!allowed(*api,live->id,dimension,action,target)) { event.cancel(); return; }
+            const auto isPublic=[&](const BlockPos& at) {
+                return publicTerrain && publicTerrain->contains(dimension,at.x,at.z);
+            };
+            if (isPublic(target) || !allowed(*api,live->id,dimension,action,target)) {
+                event.cancel(); return;
+            }
             if (action==EW_BREAK && fixtureProtection) {
                 const auto proof=fixtures::inspect(player.getDimensionBlockSourceConst(),target);
                 if (proof.evidence==fixtures::Evidence::Uncertain ||
                     (proof.evidence==fixtures::Evidence::Verified && proof.count==2 &&
-                     !allowed(*api,live->id,dimension,EW_BREAK,proof.cells[1]))) {
+                     (isPublic(proof.cells[1]) || !allowed(*api,live->id,dimension,EW_BREAK,proof.cells[1])))) {
                     event.cancel();
                     return;
                 }
@@ -1240,7 +1298,7 @@ struct WorldValidation::State {
                 // alone do not grant access to either half of that inventory.
                 if (footprint.evidence!=ContainerEvidence::Verified ||
                     std::any_of(footprint.cells.begin(),footprint.cells.begin()+footprint.count,
-                        [&](const BlockPos& at) {return !allowed(*api,live->id,dimension,EW_TAKE,at);})) {
+                        [&](const BlockPos& at) {return isPublic(at) || !allowed(*api,live->id,dimension,EW_TAKE,at);})) {
                     event.cancel();
                     containerNotice(player);
                 }
@@ -1407,6 +1465,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
+        state.publicTerrain.reset();
         state.landings={};
         state.recentFreeTravel={};
         state.homeMarkEnabled=false;
@@ -1446,6 +1505,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         if (!state.destroy || !state.place || ((state.containerProtection || state.fixtureProtection) && !state.use))
             throw std::runtime_error("World validation listener registration failed");
         const bool identified=(state.instance.low || state.instance.high);
+        if (identified) state.publicTerrain=publicTerrainSettings(modDirectory,configured->instanceText);
         if (identified) {
             try {
                 state.claims=claimSettings(modDirectory,configured->instanceText);
@@ -1527,9 +1587,9 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.configurePublicHome(modDirectory,storage,configured->instanceText,access);
         }
         if (blastOptIn(modDirectory,configured->instanceText))
-            state.explosions.enable(*live,state.rawStorage,state.instance);
+            state.explosions.enable(*live,state.rawStorage,state.instance,state.publicTerrain);
         if (fireOptIn(modDirectory,configured->instanceText))
-            state.fire.enable(state.host,*live,state.rawStorage,state.instance);
+            state.fire.enable(state.host,*live,state.rawStorage,state.instance,state.publicTerrain);
         state.duel.enable(modDirectory,configured->instanceText,state.instance,*live,state.rawStorage);
         if (identified && findPolicy(state.host))
             state.log(EM_LOG_INFO,"Isolated World validation: block break and place policies armed");

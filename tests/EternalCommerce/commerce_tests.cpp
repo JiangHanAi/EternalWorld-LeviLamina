@@ -57,6 +57,7 @@ ConsignmentResult listFixture(Commerce &commerce, std::string_view seller, std::
 
 // Synthetic fixtures reconstruct pre-custody schemas from the latest fresh DB.
 constexpr char downgradeBeforeCustody[] =
+    "DROP TRIGGER makeup_economy_review_retained;DROP TABLE makeup_economy_reviews;"
     "DROP TABLE consignment_purchase_recoveries;"
     "DROP TABLE acquisition_rejection_proofs;"
     "DROP TRIGGER native_encounter_item_saved_retained;DROP TABLE native_encounter_item_saved_proofs;"

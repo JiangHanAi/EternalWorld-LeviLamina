@@ -137,7 +137,7 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if ((version<1||version>10) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version<1||version>11) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
             if(version<2)exec(db,detail::isolatedSpawnSchema.data());
             if(version<3)exec(db,detail::operatorAbortSchema.data());
             if(version<4)exec(db,detail::rewardConsentSchema.data());
@@ -147,6 +147,7 @@ struct Encounters::Impl {
             if(version<8)exec(db,detail::rewardPreparationSchema.data());
             if(version<9)exec(db,detail::rewardPayoutSchema.data());
             if(version<10)exec(db,detail::rewardItemSchema.data());
+            if(version<11)exec(db,detail::spawnHealthSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -174,6 +175,12 @@ bool validSave(const SaveBinding& save) {
     return id(save.worldKey)&&!save.storagePath.empty()&&save.storagePath.size()<=4096&&
            save.storagePath.find('\0')==save.storagePath.npos;
 }
+bool validHealth(const SpawnHealthPlan& plan) {
+    return plan.initial>=1&&plan.maximum>=plan.initial&&plan.maximum<=16777216;
+}
+bool validRuntime(std::string_view id) {
+    return id.size()==16&&id!="0000000000000000"&&id.find_first_not_of("0123456789abcdef")==id.npos;
+}
 bool validCommissionHandoff(const CommissionHandoff& handoff) {
     return id(handoff.world)&&id(handoff.killer)&&handoff.victim.size()==16&&
         handoff.victim!="0000000000000000"&&handoff.victim.find_first_not_of("0123456789abcdef")==handoff.victim.npos&&
@@ -193,8 +200,9 @@ bool namespacedClose(const Spawn& selection,std::string_view terminal) {
            selection.roundKey.substr(0,28)==terminal.substr(0,28);
 }
 }
-Result Encounters::reserveIsolatedSpawn(const Spawn& s) {
-    if(!validSpawn(s))return Result::Invalid;
+Result Encounters::reserveIsolatedSpawn(const Spawn& s,const SaveBinding* save,const SpawnHealthPlan* health) {
+    if(!validSpawn(s)||(save!=nullptr)!=(health!=nullptr)||
+       (health&&(!validHealth(*health)||!validSave(*save)||save->worldKey==s.roundKey)))return Result::Invalid;
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;Tx tx(db);
@@ -210,11 +218,19 @@ Result Encounters::reserveIsolatedSpawn(const Spawn& s) {
         Query lease(db,"INSERT INTO isolatedSpawnAttempts VALUES(?,?,?,?,?,?)");
         lease.bind(1,s.roundKey);lease.bind(2,s.spawnKey);lease.bind(3,s.templateKey);
         lease.bind(4,s.templateRevision);lease.bind(5,s.entityType);lease.bind(6,s.observedAt);
-        lease.done();tx.commit();return Result::Ok;
+        lease.done();
+        if(health) {
+            Query pin(db,"INSERT INTO isolatedSpawnHealthPlans VALUES(?,?,?,?,?)");
+            pin.bind(1,s.roundKey);pin.bind(2,save->worldKey);pin.bind(3,save->storagePath);
+            pin.bind(4,health->initial);pin.bind(5,health->maximum);pin.done();
+        }
+        tx.commit();return Result::Ok;
     } catch(const std::runtime_error&) {return Result::StorageError;}
 }
-Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBinding* save) {
-    if(!validSpawn(s)||(save&&(!validSave(*save)||save->worldKey==s.roundKey))) return Result::Invalid;
+Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBinding* save,const SpawnHealthProof* health) {
+    if(!validSpawn(s)||(save&&(!validSave(*save)||save->worldKey==s.roundKey))||
+       (health&&(!save||!reservedIsolatedSpawn||!validHealth(health->actual)||!health->entity||
+                 !validRuntime(health->runtime))))return Result::Invalid;
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;Tx tx(db);Round stored;
@@ -226,6 +242,14 @@ Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBin
         if(reserved&&(lease.text(0)!=s.roundKey||lease.text(1)!=s.spawnKey||lease.text(2)!=s.templateKey||
             lease.integer(3)!=s.templateRevision||lease.text(4)!=s.entityType||lease.integer(5)>s.observedAt))
             return Result::Conflict;
+        {
+            Query configured(db,"SELECT initialHp,maximumHp,worldKey,storagePath FROM isolatedSpawnHealthPlans WHERE roundKey=?");
+            configured.bind(1,s.roundKey);
+            const auto pinned=configured.row();
+            if(pinned!=(health!=nullptr))return Result::Denied;
+            if(pinned&&(SpawnHealthPlan{configured.integer(0),configured.integer(1)}!=health->actual||
+               configured.text(2)!=save->worldKey||configured.text(3)!=save->storagePath))return Result::Conflict;
+        }
         if (find(db,s.roundKey,stored)) {
             if (stored.spawn!=s.spawnKey||stored.key!=s.templateKey||stored.rev!=s.templateRevision||
                 stored.start!=s.observedAt||loadTemplate(db,stored.key,stored.rev).entityType!=s.entityType)
@@ -251,8 +275,38 @@ Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBin
             Query binding(db,"INSERT INTO isolatedRoundWorlds VALUES(?,?,?)");
             binding.bind(1,s.roundKey);binding.bind(2,save->worldKey);binding.bind(3,save->storagePath);binding.done();
         }
+        if(health) {
+            Query proof(db,"INSERT INTO isolatedSpawnHealthProofs VALUES(?,?,?,?,?,?,?) "
+                           "ON CONFLICT(worldKey,entityId) DO NOTHING");
+            proof.bind(1,s.roundKey);proof.bind(2,save->worldKey);proof.bind(3,health->entity);
+            proof.bind(4,health->runtime);proof.bind(5,s.observedAt);proof.bind(6,health->actual.initial);
+            proof.bind(7,health->actual.maximum);proof.done();
+            if(sqlite3_changes(db)!=1)return Result::Conflict;
+        }
         tx.commit();return Result::Ok;
     } catch (const std::runtime_error&) {return Result::StorageError;}
+}
+SpawnHealthAudit Encounters::auditSpawnHealth(std::string_view roundKey) const {
+    if(!id(roundKey))return {Result::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Query q(impl_->db,"SELECT p.initialHp,p.maximumHp,p.worldKey,p.storagePath,a.reservedAt,"
+                   "r.startedAt,w.worldKey,w.storagePath,v.actualHp,v.actualMaximum,v.worldKey,"
+                   "v.verifiedAt,v.entityId,v.runtimeId FROM isolatedSpawnHealthPlans p "
+                   "JOIN isolatedSpawnAttempts a USING(roundKey) LEFT JOIN rounds r USING(roundKey) "
+                   "LEFT JOIN isolatedRoundWorlds w USING(roundKey) LEFT JOIN isolatedSpawnHealthProofs v USING(roundKey) "
+                   "WHERE p.roundKey=?");
+        q.bind(1,roundKey);
+        if(!q.row())return {Result::NotFound};
+        const SpawnHealthPlan requested{q.integer(0),q.integer(1)};
+        if(!validHealth(requested)||!validSave({q.text(2),q.text(3)})||!timeValid(q.integer(4)))return {};
+        const auto verified=q.integer(11);
+        if(!verified)return q.integer(5)?SpawnHealthAudit{}:SpawnHealthAudit{Result::Ok,requested,0};
+        if(!timeValid(verified)||verified<q.integer(4)||verified!=q.integer(5)||q.text(2)!=q.text(6)||
+           q.text(3)!=q.text(7)||q.text(2)!=q.text(10)||!q.integer(12)||!validRuntime(q.text(13))||
+           SpawnHealthPlan{q.integer(8),q.integer(9)}!=requested)return {};
+        return {Result::Ok,requested,verified};
+    } catch(const std::runtime_error&) {return {};}
 }
 Result Encounters::hits(std::string_view roundKey,std::span<const Hit> events) {
     if (!id(roundKey)||events.empty()||events.size()>maxHitsPerBatch) return Result::Invalid;

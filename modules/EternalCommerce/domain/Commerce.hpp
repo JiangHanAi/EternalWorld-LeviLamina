@@ -179,6 +179,13 @@ struct QuotedAcquisitionResult {
     std::optional<QuotedAcquisition> order;
 };
 
+struct MakeupEconomyPolicy;
+struct MakeupEconomyApproval {
+    Status status{Status::NotFound};
+    bool approved{};
+    std::string digest,systemSnapshot,assessmentHash;
+    std::int64_t firstDay{},endDay{},expectedUpperNumerator{};
+};
 struct MarketApproval {
     Status status{Status::NotFound};
     std::int64_t revision{};
@@ -407,6 +414,10 @@ class Commerce {
     Status attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
                                     std::string_view reference, std::int64_t at);
     std::int64_t acquisitionCustodyCount(std::int64_t order) const;
+    MakeupEconomyApproval makeupEconomyApproval(std::string_view world) const;
+    Status reviewMakeupEconomy(const MakeupEconomyPolicy* candidate,std::string_view world,
+        std::string_view digest,bool approve,std::string_view reviewer,std::string_view requestId,
+        std::string_view evidenceRef,std::int64_t at);
     MarketApproval systemMarketApproval() const;
     Status reviewSystemMarket(std::string_view digest,bool approve,std::string_view reviewer,
                               std::string_view requestId,std::string_view evidenceRef,std::int64_t at);

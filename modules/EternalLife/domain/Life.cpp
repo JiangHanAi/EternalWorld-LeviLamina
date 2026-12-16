@@ -1,4 +1,5 @@
 #include "Life.hpp"
+#include "EternalSDK/Life/checkin_economy.hpp"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "Schema.hpp"
@@ -11,6 +12,7 @@
 #include <sqlite3.h>
 #include <stdexcept>
 #include <utility>
+#include <unordered_map>
 
 namespace eternal::life {
 namespace {
@@ -124,13 +126,8 @@ StarterClaim starterRecord(sqlite3* db,std::string_view player,I now) {
     if (q.integer(0)>now || welcome>now) return {Status::Conflict};
     return {Status::Ok,welcome?StarterState::Ready:StarterState::GuideRequired};
 }
-struct Drop { std::string_view id; int min, max; };
-constexpr std::array drops{
-    Drop{"minecraft:bread",3,6}, Drop{"minecraft:cooked_beef",2,4}, Drop{"minecraft:torch",8,16},
-    Drop{"minecraft:arrow",8,16}, Drop{"minecraft:iron_ingot",1,3}, Drop{"",50,100},
-    Drop{"healing_potion",1,1}, Drop{"night_vision_potion",1,1}, Drop{"minecraft:paper",4,8},
-    Drop{"minecraft:emerald",1,2},
-};
+constexpr const auto& drops=eternal::sdk::checkinV1Drops;
+static_assert(eternal::sdk::checkinV1Reputation==10); // v1 SQL reputation is fixed.
 bool ordinaryCheckinEligible(sqlite3* db,std::string_view player,I day,I now) {
     Statement q(db,"SELECT requestedAt,coinMinor,xp,reputation,item,itemCount,extraCoinMinor FROM checkins "
                    "WHERE player=? AND day=? AND settledAt IS NULL");
@@ -214,7 +211,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 18) || owner != appId) {
+            } else if ((version < 1 || version > 19) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -238,6 +235,7 @@ struct Life::Impl {
                 if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
                     throw std::runtime_error("Invalid proof relationships in migrated Life database");
             }
+            if (version < 19) execute(db,detail::nativeOrbXpSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -483,8 +481,8 @@ Checkin Life::requestCheckin(std::string_view player, I now) {
             const auto count=roll(drop.min,drop.max);
             Statement q(db, "INSERT INTO checkins(player,day,requestedAt,coinMinor,xp,reputation,item,itemCount,extraCoinMinor) "
                             "VALUES(?,?,?,?,?,10,?,?,?)");
-            q.bind(1,player); q.bind(2,cycle.day); q.bind(3,now); q.bind(4,100*roll(80,160));
-            q.bind(5,roll(60,120)); q.bind(6,drop.id); q.bind(7,drop.id.empty()?1:count);
+            q.bind(1,player); q.bind(2,cycle.day); q.bind(3,now); q.bind(4,100*roll(eternal::sdk::checkinV1BaseMin,eternal::sdk::checkinV1BaseMax));
+            q.bind(5,roll(eternal::sdk::checkinV1XpMin,eternal::sdk::checkinV1XpMax)); q.bind(6,drop.id); q.bind(7,drop.id.empty()?1:count);
             q.bind(8,drop.id.empty()?100*count:0); q.done();
         }
         // The authoritative source is the validated, persisted ordinary check-in
@@ -1096,6 +1094,42 @@ Status Life::applyVerifiedBatch(std::string_view key, std::span<const VerifiedPr
         id.bind(1,key); id.bind(2,payload); id.done(); tx.commit();
         return Status::Ok;
     } catch (const std::runtime_error&) { return Status::StorageError; }
+}
+OrbXpBatch Life::applyOrbXp(std::string_view world,std::span<const VerifiedOrbXp> facts,I now) {
+    if(!hexKey(world)||facts.empty()||facts.size()>256||!validTime(now))return {Status::Invalid};
+    for(const auto& f:facts)
+        if(!hexKey(f.player)||f.orb.size()!=16||f.orb=="0000000000000000"||f.orb=="ffffffffffffffff"||
+           f.orb.find_first_not_of("0123456789abcdef")!=f.orb.npos||
+           f.points<1||f.points>1000000||!validTime(f.observedAt)||f.observedAt>now)
+            return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        OrbXpBatch result{Status::Ok,0};
+        std::unordered_map<std::string,I> increments;
+        for(const auto& f:facts) {
+            Statement prior(db,"SELECT player,points FROM nativeOrbXpFacts WHERE world=? AND orb=?");
+            prior.bind(1,world);prior.bind(2,f.orb);
+            if(prior.row()) {
+                if(prior.string(0)!=f.player||prior.integer(1)!=f.points)++result.conflicting;
+                continue; // Time of retransmission never credits or moves an original fact.
+            }
+            auto& aggregate=increments[f.player];
+            if(!aggregate)ensurePlayer(db,f.player);
+            Statement record(db,"INSERT INTO nativeOrbXpFacts(world,orb,player,points,observedAt) VALUES(?,?,?,?,?)");
+            record.bind(1,world);record.bind(2,f.orb);record.bind(3,f.player);record.bind(4,f.points);
+            record.bind(5,f.observedAt);record.done();
+            aggregate+=f.points;
+        }
+        for(const auto& [player,points]:increments){
+            Statement xp(db,"UPDATE profiles SET xpEarned=xpEarned+? WHERE player=? AND xpEarned<=?");
+            xp.bind(1,points);xp.bind(2,player);xp.bind(3,maxCounter-points);xp.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        }
+        tx.commit();
+        return result;
+    }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 bool validCommissionPin(const CommissionPin& def,I observed) {
     const auto period=static_cast<int>(def.period);

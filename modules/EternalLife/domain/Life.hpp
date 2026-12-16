@@ -149,6 +149,14 @@ struct ProgressPage {
 
 // Reserved XP-only batch contract for a future trusted Host XP observer.
 // The legacy task fields must remain zero; commissions use actual Content pins.
+struct VerifiedOrbXp {
+    std::string player,orb;
+    std::int64_t points{},observedAt{};
+};
+struct OrbXpBatch {
+    Status status{Status::StorageError};
+    std::size_t conflicting{};
+};
 struct VerifiedProgress {
     std::string player;
     std::int64_t xpGained{}; // XP actually received from the engine; spending is not a change.
@@ -273,6 +281,7 @@ public:
     // The same key + bytes replays; a changed payload is a permanent conflict.
     // Neither this method nor a progress threshold issues currency/items/XP.
     Status applyVerifiedBatch(std::string_view key, std::span<const VerifiedProgress> progress);
+    OrbXpBatch applyOrbXp(std::string_view world,std::span<const VerifiedOrbXp> facts,std::int64_t now);
     Status applyCommissionKills(std::span<const VerifiedCommissionKill> facts);
 
 private:

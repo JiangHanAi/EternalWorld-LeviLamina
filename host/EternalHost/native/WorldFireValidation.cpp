@@ -23,6 +23,7 @@ struct Scope {
     Level& level;
     const std::string raw;
     const EcId128 instance;
+    const public_terrain::Snapshot publicTerrain;
 
     bool matches(BlockSource& source) const {
         const auto live=ll::service::getLevel();
@@ -36,6 +37,8 @@ struct Scope {
         if (!dispatch) return false;
         const auto dimension=static_cast<int>(source.getDimensionId());
         if (dimension<0 || dimension>2) return false;
+        if (publicTerrain && (publicTerrain->contains(dimension,target.x,target.z) ||
+            (igniter && publicTerrain->contains(dimension,igniter->x,igniter->z)))) return false;
         const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
             {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,minor,0,0};
         EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
@@ -85,11 +88,12 @@ LL_TYPE_INSTANCE_HOOK(
 
 WorldFireValidation::~WorldFireValidation() { disable(); }
 
-void WorldFireValidation::enable(eternal::host::Host& host,Level& live,std::string_view path,EcId128 world) {
+void WorldFireValidation::enable(eternal::host::Host& host,Level& live,std::string_view path,EcId128 world,
+                                 public_terrain::Snapshot protectedAreas) {
     disable();
     if (!host.onBoundThread() || path.empty() || (!world.low && !world.high))
         throw std::runtime_error("Fire validation requires a verified isolated save");
-    auto scope=std::make_shared<fire::Scope>(fire::Scope{host,live,std::string(path),world});
+    auto scope=std::make_shared<fire::Scope>(fire::Scope{host,live,std::string(path),world,std::move(protectedAreas)});
     auto expected=std::shared_ptr<fire::Scope>{};
     if (!activeFire.compare_exchange_strong(expected,scope,std::memory_order_acq_rel))
         throw std::runtime_error("An isolated fire scope is already active");

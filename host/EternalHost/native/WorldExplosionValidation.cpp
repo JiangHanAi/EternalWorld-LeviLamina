@@ -25,6 +25,7 @@ struct Scope {
     BlockEventCoordinator& coordinator;
     const std::string rawStorage;
     const EcId128 instance;
+    const public_terrain::Snapshot publicTerrain;
 
     bool matches(const ExplosionStartedEvent& event) const {
         const auto live=ll::service::getLevel();
@@ -72,6 +73,7 @@ bool allowsTerrain(const blast::Scope& scope,const ExplosionStartedEvent& event)
         const auto column=std::pair<int32_t,int32_t>{p.x,p.z};
         if (std::find(columns.begin(),columns.begin()+unique,column)!=columns.begin()+unique) continue;
         if (unique==columns.size()) return false;
+        if (scope.publicTerrain && scope.publicTerrain->contains(dimension,p.x,p.z)) return false;
         EwPolicyQuery query{};
         query.struct_size=sizeof(query);
         query.struct_version=EW_NATIVE_STRUCT_VERSION;
@@ -120,12 +122,13 @@ LL_TYPE_INSTANCE_HOOK(
 
 WorldExplosionValidation::~WorldExplosionValidation() { disable(); }
 
-void WorldExplosionValidation::enable(Level& live,std::string_view path,EcId128 world) {
+void WorldExplosionValidation::enable(Level& live,std::string_view path,EcId128 world,
+                                      public_terrain::Snapshot protectedAreas) {
     disable();
     if (!host_.onBoundThread() || path.empty() || (!world.low && !world.high))
         throw std::runtime_error("Explosion validation requires a verified isolated save");
     auto scope=std::make_shared<blast::Scope>(
-        blast::Scope{host_,live,live.getBlockEventCoordinator(),std::string(path),world});
+        blast::Scope{host_,live,live.getBlockEventCoordinator(),std::string(path),world,std::move(protectedAreas)});
     auto expected=std::shared_ptr<blast::Scope>{};
     if (!activeBlast.compare_exchange_strong(expected,scope,std::memory_order_acq_rel))
         throw std::runtime_error("An isolated explosion scope is already active");

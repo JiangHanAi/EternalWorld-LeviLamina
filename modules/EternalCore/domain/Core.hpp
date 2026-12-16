@@ -138,6 +138,12 @@ struct TransferFrequencyPage {
 struct TransferFrequencyIncident {
     std::int64_t id{}, fromExclusive{}, crossedAt{};
     std::string playerId;
+    std::int64_t acknowledgedAt{}; // No operator identity or internal reason in this projection.
+};
+struct TransferIncidentAcknowledgement {
+    Status status{Status::Invalid};
+    std::int64_t incidentId{}, acknowledgedAt{};
+    bool replayed{};
 };
 struct TransferIncidentPage {
     Status status{Status::Invalid};
@@ -302,6 +308,8 @@ class Core {
     // dedicated console origin. Non-null subjects are checked against Core roles.
     TransferFrequencyPage transferFrequencyAlerts(const Actor *operatorActor) const;
     TransferIncidentPage transferFrequencyHistory(const Actor *operatorActor,std::int64_t before) const;
+    TransferIncidentAcknowledgement acknowledgeTransferIncident(const Actor& operatorActor,
+        std::int64_t incidentId,std::string_view requestId,std::string_view reason);
     // Trusted opt-in runtime tick only. Reserve a bounded console notice
     // batch before attempting anonymous emission; no replay after restart.
     std::optional<unsigned> reserveTransferIncidentNotices();

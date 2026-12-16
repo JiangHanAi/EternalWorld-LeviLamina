@@ -1,5 +1,6 @@
 #include "EternalSDK/Encounters/encounter_item.hpp"
 #include "Commerce.hpp"
+#include "MakeupEconomy.hpp"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "Schema.hpp"
 #include "Sha256.hpp"
@@ -524,7 +525,7 @@ struct Commerce::Impl {
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
                                             detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23, detail::schemaV24, detail::schemaV25,
-                                            detail::schemaV26, detail::schemaV27};
+                                            detail::schemaV26, detail::schemaV27, detail::schemaV28};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -2541,6 +2542,94 @@ bool marketDigest(std::string_view digest) {
     return digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==digest.npos;
 }
 }
+namespace {
+bool meetsCurrentDirectRecycleFloor(const MakeupEconomyPolicy& rule) {
+    for(std::size_t i=0;i<makeupBranchCount;++i){
+        const auto& drop=eternal::sdk::checkinV1Drops[i];
+        for(const auto& buy:recyclePrices){
+            // A player can aggregate prior draws/bought surplus to make
+            // whole batches. Compute a conservative proportional ceiling.
+            if(buy.item==drop.id&&rule.branchMinor[i]<(buy.priceMinor*drop.max+buy.batch-1)/buy.batch)
+                return false;
+        }
+    }
+    return true;
+}
+}
+MakeupEconomyApproval Commerce::makeupEconomyApproval(std::string_view world) const {
+    if(!makeupHex(world,32))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,"SELECT decision,scopeDigest,systemSnapshot,assessmentHash,firstDay,endDay,"
+                             "expectedUpperNumerator,canonicalPlan FROM makeup_economy_reviews "
+                             "WHERE worldId=? ORDER BY reviewId DESC LIMIT 1");
+        q.text(1,world);
+        if(!q.row())return {};
+        const auto digest=q.string(1);
+        if(!makeupHex(digest,64)||digest!=detail::sha256(q.string(7)))return {Status::StorageError};
+        return {Status::Ok,q.string(0)=="approve",digest,q.string(2),q.string(3),q.integer(4),q.integer(5),q.integer(6)};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+Status Commerce::reviewMakeupEconomy(const MakeupEconomyPolicy* candidate,std::string_view world,
+        std::string_view digest,bool approve,std::string_view reviewer,std::string_view requestId,
+        std::string_view evidenceRef,std::int64_t at) {
+    if(!makeupHex(world,32)||!makeupHex(digest,64)||!acquisitionProofId(reviewer)||
+       !acquisitionProofId(requestId)||!saveEvidenceValid(evidenceRef)||at<=0||at>253402271999999LL)
+        return Status::Invalid;
+    const auto day=(at+14400000)/86400000;
+    std::string canonical;
+    std::int64_t upper=0;
+    if(approve){
+        if(!candidate||candidate->world!=world||candidate->endDay<=day)return Status::Conflict;
+        const auto assessed=makeupExpectedUpperNumerator(*candidate);
+        if(!assessed||!meetsCurrentDirectRecycleFloor(*candidate))return Status::Invalid;
+        canonical=makeupEconomyCanonical(*candidate);
+        if(detail::sha256(canonical)!=digest)return Status::Conflict;
+        upper=*assessed;
+    }
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return Status::Busy;
+        Transaction tx(db);
+        const auto decision=approve?"approve":"revoke";
+        Statement replay(db,"SELECT worldId,scopeDigest,decision,evidenceRef FROM makeup_economy_reviews "
+                            "WHERE reviewer=? AND requestId=?");
+        replay.text(1,reviewer);replay.text(2,requestId);
+        if(replay.row())return replay.string(0)==world&&replay.string(1)==digest&&replay.string(2)==decision&&
+                                replay.string(3)==evidenceRef?Status::Ok:Status::Conflict;
+        if(approve){
+            Statement latest(db,"SELECT reviewedAtMs FROM makeup_economy_reviews "
+                                "WHERE worldId=? ORDER BY reviewId DESC LIMIT 1");
+            latest.text(1,world);
+            if(latest.row()&&latest.integer(0)>at)return Status::Conflict;
+            Statement add(db,"INSERT INTO makeup_economy_reviews(worldId,firstDay,endDay,scopeDigest,systemSnapshot,"
+                "assessmentHash,expectedUpperNumerator,canonicalPlan,decision,reviewer,requestId,evidenceRef,reviewedAtMs) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            add.text(1,world);add.number(2,candidate->firstDay);add.number(3,candidate->endDay);add.text(4,digest);
+            add.text(5,candidate->systemSnapshot);add.text(6,candidate->proofHash);add.number(7,upper);add.text(8,canonical);
+            add.text(9,decision);add.text(10,reviewer);add.text(11,requestId);add.text(12,evidenceRef);add.number(13,at);
+            add.done();
+        }else{
+            // Revocation remains available even when the private file is absent.
+            Statement add(db,R"SQL(
+INSERT INTO makeup_economy_reviews(worldId,firstDay,endDay,scopeDigest,systemSnapshot,assessmentHash,
+ expectedUpperNumerator,canonicalPlan,decision,reviewer,requestId,evidenceRef,reviewedAtMs)
+ SELECT worldId,firstDay,endDay,scopeDigest,systemSnapshot,assessmentHash,
+        expectedUpperNumerator,canonicalPlan,'revoke',?1,?2,?3,?4
+   FROM makeup_economy_reviews r
+ WHERE r.reviewId=(SELECT max(reviewId) FROM makeup_economy_reviews WHERE worldId=?5)
+       AND r.scopeDigest=?6 AND r.decision='approve' AND r.reviewedAtMs<=?4
+)SQL");
+            add.text(1,reviewer);add.text(2,requestId);add.text(3,evidenceRef);add.number(4,at);
+            add.text(5,world);add.text(6,digest);add.done();
+        }
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const SqlError& e){return sqlStatus(e);}
+}
+
 MarketApproval Commerce::systemMarketApproval() const {
     std::lock_guard lock(impl_->mutex);
     try {

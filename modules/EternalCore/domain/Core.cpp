@@ -440,6 +440,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV9))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=10){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=10");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV10))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -451,7 +456,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -518,11 +523,18 @@ struct Core::Impl {
                     rewardMigration.number(2,now());
                     rewardMigration.done();
                 }
-                execute(db,detail::schemaV9.data());
-                Statement xpMigration(db,"INSERT INTO schema_migration VALUES(9,?,?)");
-                xpMigration.text(1,detail::sha256(detail::schemaV9));
-                xpMigration.number(2,now());
-                xpMigration.done();
+                if(version<9){
+                    execute(db,detail::schemaV9.data());
+                    Statement xpMigration(db,"INSERT INTO schema_migration VALUES(9,?,?)");
+                    xpMigration.text(1,detail::sha256(detail::schemaV9));
+                    xpMigration.number(2,now());
+                    xpMigration.done();
+                }
+                execute(db,detail::schemaV10.data());
+                Statement ackMigration(db,"INSERT INTO schema_migration VALUES(10,?,?)");
+                ackMigration.text(1,detail::sha256(detail::schemaV10));
+                ackMigration.number(2,now());
+                ackMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1310,10 +1322,12 @@ TransferIncidentPage Core::transferFrequencyHistory(const Actor *operatorActor,s
         if (operatorActor && !impl_->role(*operatorActor,Role::Admin))
             return {Status::PermissionDenied};
         Statement q(impl_->db,R"SQL(
-SELECT i.id,i.fromExclusive,i.crossedAt,p.playerId,t.operation,t.status,t.resultCode,t.createdAt
+SELECT i.id,i.fromExclusive,i.crossedAt,p.playerId,t.operation,t.status,t.resultCode,t.createdAt,
+       coalesce(a.acknowledgedAt,0)
 FROM transfer_frequency_incidents i
 LEFT JOIN transactions t ON t.transactionId=i.transactionId
 LEFT JOIN players p ON p.uuid=t.actorUuid
+LEFT JOIN transfer_frequency_acknowledgements a ON a.incidentId=i.id
 WHERE i.id<? ORDER BY i.id DESC LIMIT ?
 )SQL");
         q.number(1,before);
@@ -1329,13 +1343,72 @@ WHERE i.id<? ORDER BY i.id DESC LIMIT ?
                 id.find_first_not_of("0123456789abcdef",7)!=std::string::npos ||
                 id.find_first_not_of('0',7)==std::string::npos ||
                 q.string(4)!="transfer" || q.string(5)!="committed" || q.integer(6)!=0 ||
-                q.integer(7)!=q.integer(2)) return {Status::StorageError};
-            page.incidents.push_back({q.integer(0),q.integer(1),q.integer(2),std::move(id)});
+                q.integer(7)!=q.integer(2)||(q.integer(8)&&q.integer(8)<q.integer(2)))
+                return {Status::StorageError};
+            page.incidents.push_back({q.integer(0),q.integer(1),q.integer(2),std::move(id),q.integer(8)});
         }
         return page;
     } catch (const SqlError& e) {
         return {sqlStatus(e)};
     }
+}
+
+TransferIncidentAcknowledgement Core::acknowledgeTransferIncident(const Actor& operatorActor,
+    std::int64_t incidentId,std::string_view requestId,std::string_view reason) {
+    if(!impl_->isolatedTransferIncidents)return {Status::PermissionDenied};
+    if(incidentId<=0||requestId.size()!=32||requestId.find_first_not_of("0123456789abcdef")!=requestId.npos||
+       requestId.find_first_not_of('0')==requestId.npos||reason.size()>256||!reasonValid(reason))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto *db=impl_->db;
+    try {
+        Transaction tx(db);
+        if(!impl_->role(operatorActor,Role::Admin))return {Status::PermissionDenied};
+        std::int64_t crossedAt{},revision{};
+        {
+            Statement source(db,R"SQL(
+SELECT i.crossedAt,t.operation,t.status,t.resultCode,t.createdAt,t.actorUuid,
+       r.transactionId,coalesce(r.requestHash,'')=t.requestHash
+ FROM transfer_frequency_incidents i
+ LEFT JOIN transactions t ON t.transactionId=i.transactionId
+ LEFT JOIN receipts r ON r.transactionId=t.transactionId
+ WHERE i.id=?
+)SQL");
+            source.number(1,incidentId);
+            if(!source.row())return {Status::NotFound};
+            crossedAt=source.integer(0);
+            if(crossedAt<=0||source.string(1)!="transfer"||source.string(2)!="committed"||
+               source.integer(3)!=0||source.integer(4)!=crossedAt||source.string(5).empty()||
+               source.string(6).empty()||source.integer(7)!=1)return {Status::StorageError};
+            Statement permission(db,"SELECT permissionRevision FROM players WHERE uuid=?");
+            permission.text(1,operatorActor.uuid());
+            if(!permission.row()||(revision=permission.integer(0))<=0)return {Status::StorageError};
+        }
+        {
+            Statement request(db,"SELECT incidentId FROM transfer_frequency_acknowledgements "
+                                 "WHERE operatorUuid=? AND requestId=?");
+            request.text(1,operatorActor.uuid());request.text(2,requestId);
+            if(request.row()&&request.integer(0)!=incidentId)return {Status::Conflict};
+        }
+        {
+            Statement prior(db,"SELECT operatorUuid,reason,acknowledgedAt FROM transfer_frequency_acknowledgements "
+                               "WHERE incidentId=?");
+            prior.number(1,incidentId);
+            if(prior.row()){
+                if(prior.integer(2)<crossedAt)return {Status::StorageError};
+                if(prior.string(0)!=operatorActor.uuid()||prior.string(1)!=reason)return {Status::Conflict};
+                return {Status::Ok,incidentId,prior.integer(2),true}; // No second audit row, even with a new Host request.
+            }
+        }
+        const auto at=now();
+        if(at<crossedAt)return {Status::Conflict};
+        Statement add(db,"INSERT INTO transfer_frequency_acknowledgements VALUES(?,?,?,?,?,?,?)");
+        add.number(1,incidentId);add.text(2,operatorActor.uuid());add.text(3,requestId);
+        add.number(4,static_cast<std::int64_t>(operatorActor.identityVersion()));add.number(5,revision);add.text(6,reason);add.number(7,at);
+        add.done();
+        tx.commit();
+        return {Status::Ok,incidentId,at,false};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 
 std::optional<unsigned> Core::reserveTransferIncidentNotices() {

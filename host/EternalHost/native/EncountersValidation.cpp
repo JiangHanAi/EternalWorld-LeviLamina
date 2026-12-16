@@ -22,7 +22,10 @@
 #include "mc/deps/nbt/CompoundTag.h"
 #include "mc/world/attribute/AttributeInstance.h"
 #include "mc/world/attribute/AttributeInstanceConstRef.h"
+#include "mc/world/attribute/AttributeModifier.h"
+#include "mc/world/attribute/BaseAttributeMap.h"
 #include "mc/world/attribute/SharedAttributes.h"
+#include "mc/world/attribute/TemporalAttributeBuff.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/Spawner.h"
@@ -50,6 +53,7 @@ constexpr auto configFile="encounters-validation.json";
 constexpr auto markerFile=".eternalworld-encounters-validation-id";
 constexpr auto flushInterval=std::chrono::seconds(60);
 constexpr auto workDeadline=std::chrono::seconds(10);
+struct HealthPlan {int64_t initial{},maximum{};};
 struct Settings {
     fs::path storage;
     std::string marker,definition,entityType;
@@ -57,6 +61,7 @@ struct Settings {
     ActorUniqueID entity{};
     int64_t revision{};
     bool consoleSpawn{};
+    std::optional<HealthPlan> spawnHealth;
 };
 bool same(EcId128 a,EcId128 b){return a.low==b.low&&a.high==b.high;}
 bool zero(EcId128 a){return !a.low&&!a.high;}
@@ -95,9 +100,9 @@ std::optional<Settings> readSettings(const fs::path& config) {
     if(fs::symlink_status(file,error).type()==fs::file_type::not_found&&
         (!error||error==std::errc::no_such_file_or_directory))return {};
     if(error)throw std::runtime_error("Cannot inspect Encounters validation configuration");
-    constexpr std::array<std::string_view,8> keys{
+    constexpr std::array<std::string_view,10> keys{
         "mode","storage_path","world_instance_id","round_key","actor_unique_id",
-        "template_key","template_revision","entity_type"};
+        "template_key","template_revision","entity_type","spawn_initial_health","spawn_maximum_health"};
     bool malformed=false;
     std::array<bool,keys.size()> seen{};
     auto onKey=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& key){
@@ -112,13 +117,27 @@ std::optional<Settings> readSettings(const fs::path& config) {
         return true;
     };
     const auto j=nlohmann::json::parse(readBounded(file),onKey);
-    if(malformed||!j.is_object()||j.size()!=keys.size())
+    if(malformed||!j.is_object()||(j.size()!=8&&j.size()!=10)||seen[8]!=seen[9])
         throw std::runtime_error("Invalid Encounters validation configuration");
     Settings out;
     const auto mode=j.at("mode").get<std::string>();
     if(mode!="isolated-test"&&mode!="isolated-spawn-test")
         throw std::runtime_error("Invalid Encounters validation mode");
     out.consoleSpawn=mode=="isolated-spawn-test";
+    if(seen[8]) {
+        if(!out.consoleSpawn)throw std::runtime_error("Health plan requires explicit isolated console spawn");
+        const auto readHp=[&](const char* name) {
+            const auto text=j.at(name).get<std::string>();
+            if(text.empty()||text.size()>8||text.find_first_not_of("0123456789")!=text.npos||
+               text.front()=='0')throw std::runtime_error("Health requires exact positive decimal values");
+            const auto hp=integer(text);
+            if(hp<1||hp>16777216)throw std::runtime_error("Health is outside the exact native float integer range");
+            return hp;
+        };
+        const HealthPlan hp{readHp("spawn_initial_health"),readHp("spawn_maximum_health")};
+        if(hp.initial>hp.maximum)throw std::runtime_error("Initial health exceeds approved maximum");
+        out.spawnHealth=hp;
+    }
     const auto path=j.at("storage_path").get<std::string>();
     if(path.empty()||path.size()>1024||path.find('\0')!=path.npos)
         throw std::runtime_error("Invalid Encounters validation path");
@@ -234,6 +253,11 @@ const Api* payoutService(eternal::host::Host& host,std::string_view name,uint32_
     generation=ref.generation;
     return api;
 }
+const EeNativeSpawnHealthApi* healthService(eternal::host::Host& host,uint64_t& generation) {
+    const auto* api=payoutService<EeNativeSpawnHealthApi>(host,EE_NATIVE_SPAWN_HEALTH_SERVICE_ID,
+        EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,generation);
+    return api&&api->reserve&&api->bind&&api->audit?api:nullptr;
+}
 struct Anchor {
     Level* level{};
     BlockSource* region{};
@@ -265,6 +289,24 @@ std::optional<float> health(Actor& mob) {
     const auto hp=*value->mCurrentValue;
     return std::isfinite(hp)&&hp>=0?std::optional<float>{hp}:std::nullopt;
 }
+struct HealthValues {float current{},maximum{},defaultMaximum{},minimum{};};
+std::optional<HealthValues> nativeHealth(Actor& mob,bool verifyNoModifiers=false) {
+    const auto& attribute=SharedAttributes::HEALTH();
+    const auto ref=mob.getAttribute(attribute);
+    const auto* data=*ref.mPtr;
+    if(!data||data->mAttribute.get()!=&attribute)return {};
+    if(verifyNoModifiers&&(!data->mModifierList->empty()||!data->mTemporalBuffs->empty()))return {};
+    const HealthValues out{*data->mCurrentValue,*data->mCurrentMaxValue,*data->mDefaultMaxValue,*data->mCurrentMinValue};
+    if(!std::isfinite(out.current)||!std::isfinite(out.maximum)||!std::isfinite(out.defaultMaximum)||
+       !std::isfinite(out.minimum)||out.minimum<0||out.current<out.minimum||out.current>out.maximum)return {};
+    return out;
+}
+bool exactHealthMaximum(Actor& actor,const std::optional<HealthPlan>& approved) {
+    if(!approved)return true;
+    const auto observed=nativeHealth(actor);
+    return observed&&observed->maximum==static_cast<float>(approved->maximum)&&
+        observed->defaultMaximum==observed->maximum&&actor.getMaxHealth()==approved->maximum;
+}
 EcUtf8View view(std::string_view text){return {text.data(),static_cast<uint32_t>(text.size()),0};}
 std::optional<std::string> storageBinding(const Settings& settings,std::string_view raw) {
     if(raw.empty())return {};
@@ -278,6 +320,59 @@ EeNativeScopedRound selectedRound(const Settings& settings,std::string_view path
     return {{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,settings.round,
              {settings.round.low|1,settings.round.high},view(settings.definition),view(settings.entityType),
              settings.revision,now,0},id(settings.marker),view(path)};
+}
+bool applyApprovedHealth(Level& level,Actor* spawned,const Settings& settings,uint64_t runtime) {
+    if(!spawned||!settings.spawnHealth||!runtime)return false;
+    const auto current=static_cast<float>(settings.spawnHealth->initial);
+    const auto maximum=static_cast<float>(settings.spawnHealth->maximum);
+    const auto fresh=[&]()->Actor* {
+        const auto live=ll::service::getLevel();
+        if(!live||&*live!=&level||!storageBinding(settings,live->getLevelStorage().getFullPath().value))return nullptr;
+        auto* entity=level.fetchEntity(settings.entity,false);
+        if(!entity||entity!=spawned||entity->getRuntimeID().rawID!=runtime||!entity->isInWorld()||
+           entity->isClientSide()||entity->isPlayer()||!entity->isAlive()||entity->isDead()||
+           &entity->getLevel()!=&level||!entity->hasCategory(ActorCategory::Monster)||
+           entity->getTypeName()!=settings.entityType)return nullptr;
+        return entity;
+    };
+    const auto observe=[&]()->std::optional<HealthValues> {
+        auto* actor=fresh();
+        return actor?nativeHealth(*actor,true):std::nullopt;
+    };
+    const auto original=observe();
+    if(!original||original->current<=0||original->defaultMaximum!=original->maximum||
+       current<original->minimum||maximum<original->minimum)return false;
+    const auto setCurrent=[&](float value) {
+        auto* actor=fresh();
+        return actor&&actor->getAttributes()->setCurrentValue(SharedAttributes::HEALTH(),value);
+    };
+    const auto setMaximum=[&](float value) {
+        auto* actor=fresh();
+        return actor&&actor->getAttributes()->setMaxValue(SharedAttributes::HEALTH(),value);
+    };
+    // The pinned LL setMaxValue does not clamp values down to the new
+    // maximum. Lower the actual value first only if decreasing would make
+    // it invalid. Re-fetch identity after every potentially reentrant setter.
+    float expectedCurrent=original->current;
+    if(expectedCurrent>maximum) {
+        if(!setCurrent(current))return false;
+        const auto checked=observe();
+        if(!checked||checked->current!=current||checked->maximum!=original->maximum||
+           checked->defaultMaximum!=original->maximum||checked->minimum!=original->minimum)return false;
+        expectedCurrent=current;
+    }
+    if(original->maximum!=maximum) {
+        if(!setMaximum(maximum))return false;
+        const auto checked=observe();
+        if(!checked||checked->current!=expectedCurrent||checked->maximum!=maximum||
+           checked->defaultMaximum!=maximum||checked->minimum!=original->minimum)return false;
+    }
+    if(expectedCurrent!=current&&!setCurrent(current))return false;
+    const auto final=observe();
+    auto* actor=fresh();
+    return final&&actor&&final->minimum==original->minimum&&final->current==current&&
+        final->maximum==maximum&&final->defaultMaximum==maximum&&
+        actor->getHealth()==settings.spawnHealth->initial&&actor->getMaxHealth()==settings.spawnHealth->maximum;
 }
 std::string bossStackFingerprint(const ItemStack& stack) {
     const auto tag=stack.save(SaveContext{SaveContext::SaveUseCase::SaveToDisk});
@@ -486,12 +581,14 @@ struct Run final {
                                        mob.mTargetId.get()==ongoing->attribution->responsible;
     }
     Observation begin(Mob& mob,const ActorDamageSource& source) {
-        return {attacker(mob,source),health(mob),false,false};
+        return {attacker(mob,source),health(mob),false,!exactHealthMaximum(mob,settings.spawnHealth)};
     }
     void observed(Mob& mob,const Observation& obs,const ActorHurtResult& applied) {
         if(terminal)return;
         const auto after=health(mob);
-        if(!after||!obs.before||obs.disputed||*obs.before!=expectedHp) {abort();return;}
+        if(!after||!obs.before||obs.disputed||*obs.before!=expectedHp||!exactHealthMaximum(mob,settings.spawnHealth)) {
+            abort();return;
+        }
         expectedHp=*after;
         const double loss=*obs.before-*after;
         // Unknown applied damage invalidates the round, rather than shrinking
@@ -549,13 +646,24 @@ struct Run final {
         if(status!=EC_PENDING||!pending)return false;
         ticket=pending;work=type;sentAt=Clock::now();replayed=false;return true;
     }
-    bool spawn(EeScopedSpawnFn submit) {
+    bool spawn(EeScopedSpawnFn submit,EeHealthSpawnFn submitHealth) {
         if(!scope())return false;
         const auto save=storageBinding(settings,storage);
         if(!save)return false;
         const auto spawn=selectedRound(settings,*save,startedAt);
         uint64_t pending{};
-        const auto status=submit(&spawn,&pending);
+        EcStatus status=EC_NOT_READY;
+        if(settings.spawnHealth) {
+            auto* mob=level->fetchEntity(settings.entity,false);
+            if(!submitHealth||!mob||!exact(*mob)||!mob->isInWorld()||!mob->isAlive()||mob->isDead()||
+               !exactHealthMaximum(*mob,settings.spawnHealth))return false;
+            const auto actual=nativeHealth(*mob,true);
+            if(!actual||actual->current!=static_cast<float>(settings.spawnHealth->initial)||
+               mob->getHealth()!=settings.spawnHealth->initial)return false;
+            const EeNativeHealthSpawn verified{spawn,static_cast<int64_t>(actual->current),
+                static_cast<int64_t>(actual->maximum),settings.entity.rawID,runtimeId};
+            status=submitHealth(&verified,&pending);
+        } else if(submit)status=submit(&spawn,&pending);
         return request(Work::Spawn,status,pending);
     }
     EcStatus submitTerminal(const EeNativeApi& api,const EeNativeTerminal& event,uint64_t& pending) {
@@ -643,7 +751,7 @@ struct Run final {
             if(!actor||!exact(*actor)||!actor->isAlive()||actor->isDead())abort();
             else {
                 const auto hp=health(*actor);
-                if(!hp||*hp!=expectedHp)abort(); // An unobserved change cannot shrink the attribution denominator.
+                if(!hp||*hp!=expectedHp||!exactHealthMaximum(*actor,settings.spawnHealth))abort();
             }
         }
         uint64_t pending{};
@@ -713,7 +821,7 @@ struct EncountersValidation::Impl {
     std::optional<Settings> spawnSettings,recoverySettings;
     std::optional<Anchor> pendingAnchor;
     Clock::time_point reserveAt{},recoveryAt{};
-    uint64_t reserveTicket{},pendingIngressGeneration{},pendingSpawnGeneration{},pendingScopedGeneration{};
+    uint64_t reserveTicket{},pendingIngressGeneration{},pendingSpawnGeneration{},pendingScopedGeneration{},pendingHealthGeneration{};
     uint64_t recoveryTicket{},recoveryIngress{},recoveryScope{};
     bool spawnRequested{},recoveryRequested{};
     ll::event::ListenerPtr death,tick;
@@ -724,6 +832,7 @@ struct EncountersValidation::Impl {
          commitCommission(std::move(commit)){}
     void stop() noexcept {
         reserveTicket=0;pendingIngressGeneration=pendingSpawnGeneration=pendingScopedGeneration=0;
+        pendingHealthGeneration=0;
         recoveryTicket=recoveryIngress=recoveryScope=0;recoverySettings.reset();recoveryRequested=false;
         pendingAnchor.reset();spawnSettings.reset();spawnRequested=false;
         if(run) {
@@ -739,7 +848,8 @@ struct EncountersValidation::Impl {
         } catch(...) {}
         death.reset();tick.reset();run.reset();
     }
-    void arm(Settings settings,Level& level,std::string raw,Actor& entity,uint64_t generation,EeScopedSpawnFn submit) {
+    void arm(Settings settings,Level& level,std::string raw,Actor& entity,uint64_t generation,EeScopedSpawnFn submit,
+             EeHealthSpawnFn submitHealth=nullptr) {
         auto& self=*this;
         if(!entity.isInWorld()||!entity.isAlive()||entity.isDead()||entity.isPlayer()||
            &entity.getLevel()!=&level||!entity.hasCategory(ActorCategory::Monster)||
@@ -766,7 +876,7 @@ struct EncountersValidation::Impl {
         if(EncounterObservedMobHurt::hook()!=0)throw std::runtime_error("Could not attach Encounters validation damage hook");
         self.hooked=true;
         activeRun.store(self.run,std::memory_order_release);
-        if(!self.run->spawn(submit))throw std::runtime_error("Could not queue the verified encounter registration");
+        if(!self.run->spawn(submit,submitHealth))throw std::runtime_error("Could not queue the verified encounter registration");
     }
 
 };
@@ -812,18 +922,28 @@ bool EncountersValidation::requestConsoleSpawn() {
     auto& self=*impl_;
     if(!self.host.onBoundThread()||!self.spawnSettings||self.spawnRequested||self.recoveryRequested||self.run)return false;
     auto anchor=anchorInVerifiedSave(*self.spawnSettings);
-    uint64_t spawnGeneration{},ingressGeneration{},scopeGeneration{};
+    uint64_t spawnGeneration{},ingressGeneration{},scopeGeneration{},healthGeneration{};
     const auto* spawn=isolatedService(self.host,spawnGeneration);
     if(!anchor||!spawn||!service(self.host,ingressGeneration)||!scopedService(self.host,scopeGeneration))return false;
     const auto& config=*self.spawnSettings;
     const EeNativeSpawn request{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,config.round,
        {config.round.low|1,config.round.high},view(config.definition),view(config.entityType),config.revision,unixMs(),0};
     uint64_t pending{};
-    if(spawn->reserve(&request,&pending)!=EC_PENDING||!pending)return false;
+    EcStatus reserved=EC_NOT_READY;
+    if(config.spawnHealth) {
+        const auto path=storageBinding(config,anchor->storage);
+        const auto* health=healthService(self.host,healthGeneration);
+        if(!path||!health)return false;
+        const EeNativeHealthSpawn condition{{request,id(config.marker),view(*path)},
+            config.spawnHealth->initial,config.spawnHealth->maximum,0,0};
+        reserved=health->reserve(&condition,&pending);
+    } else reserved=spawn->reserve(&request,&pending);
+    if(reserved!=EC_PENDING||!pending)return false;
     self.pendingAnchor=std::move(anchor);
     self.reserveTicket=pending;self.reserveAt=Clock::now();
     self.pendingIngressGeneration=ingressGeneration;self.pendingSpawnGeneration=spawnGeneration;
     self.pendingScopedGeneration=scopeGeneration;
+    self.pendingHealthGeneration=healthGeneration;
     self.spawnRequested=true;
     return true;
 }
@@ -831,12 +951,15 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
     auto& self=*impl_;
     if(!self.host.onBoundThread()||!self.reserveTicket||!self.spawnSettings||!self.pendingAnchor)return;
     try {
-        uint64_t ingressGeneration{},spawnGeneration{},scopeGeneration{};
+        uint64_t ingressGeneration{},spawnGeneration{},scopeGeneration{},healthGeneration{};
         const auto* api=service(self.host,ingressGeneration);
         const auto* lease=isolatedService(self.host,spawnGeneration);
         if(!api||!lease||!scopedService(self.host,scopeGeneration)||scopeGeneration!=self.pendingScopedGeneration||
            ingressGeneration!=self.pendingIngressGeneration||spawnGeneration!=self.pendingSpawnGeneration)
             throw std::runtime_error("Isolated spawn service revoked or changed generation");
+        const auto* configured=self.spawnSettings->spawnHealth?healthService(self.host,healthGeneration):nullptr;
+        if(self.spawnSettings->spawnHealth&&(!configured||healthGeneration!=self.pendingHealthGeneration))
+            throw std::runtime_error("Isolated configured health service unavailable");
         EcStatus result=EC_INTERNAL_ERROR;
         const auto polled=api->poll(self.reserveTicket,&result);
         if(polled==EC_PENDING&&Clock::now()-self.reserveAt<=workDeadline)return;
@@ -852,7 +975,7 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
         auto* mob=anchor->level->getSpawner().spawnMob(*anchor->region,type,nullptr,anchor->position,false,false,false);
         if(!mob)throw std::runtime_error("Engine did not confirm the requested entity");
         settings.entity=mob->getOrCreateUniqueID();
-        if(!settings.entity.rawID||settings.entity.rawID==self.spawnSettings->entity.rawID||
+        if(!settings.entity.rawID||settings.entity==ActorUniqueID::INVALID_ID()||settings.entity.rawID==self.spawnSettings->entity.rawID||
            anchor->level->fetchEntity(settings.entity,false)!=mob)
             throw std::runtime_error("Engine did not register a distinct live entity");
         const auto rechecked=anchorInVerifiedSave(*self.spawnSettings);
@@ -863,7 +986,19 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
            !isolatedService(self.host,spawnGeneration)||spawnGeneration!=self.pendingSpawnGeneration||!service(self.host,ingressGeneration)||
            ingressGeneration!=self.pendingIngressGeneration)
             throw std::runtime_error("Isolated spawn provider changed during engine action");
-        self.arm(std::move(settings),*anchor->level,anchor->storage,*mob,ingressGeneration,binding->bind_reserved);
+        if(settings.spawnHealth) {
+            const auto* health=healthService(self.host,healthGeneration);
+            if(!health||healthGeneration!=self.pendingHealthGeneration||
+               !applyApprovedHealth(*anchor->level,mob,settings,mob->getRuntimeID().rawID))
+                throw std::runtime_error("Isolated spawned health not confirmed");
+            const auto after=anchorInVerifiedSave(*self.spawnSettings);
+            const auto* sameHealth=healthService(self.host,healthGeneration);
+            if(!after||!after->matches(*anchor)||!sameHealth||healthGeneration!=self.pendingHealthGeneration||
+               !service(self.host,ingressGeneration)||ingressGeneration!=self.pendingIngressGeneration||
+               anchor->level->fetchEntity(settings.entity,false)!=mob)
+                throw std::runtime_error("Isolated health write lost its original scope");
+            self.arm(std::move(settings),*anchor->level,anchor->storage,*mob,ingressGeneration,nullptr,sameHealth->bind);
+        } else self.arm(std::move(settings),*anchor->level,anchor->storage,*mob,ingressGeneration,binding->bind_reserved);
         self.log(EM_LOG_INFO,"Isolated engine entity confirmed; encounter registration queued");
     } catch(...) {
         self.stop(); // A committed reservation still prevents replay after restart.
@@ -1241,6 +1376,19 @@ std::string EncountersValidation::consoleAudit(std::string_view roundKey) const 
     if(report.reserved_at_unix_ms)out+=" ｜ 预留 "+auditTime(report.reserved_at_unix_ms);
     if(report.started_at_unix_ms)out+=" ｜ 登记 "+auditTime(report.started_at_unix_ms);
     if(report.ended_at_unix_ms)out+=" ｜ 终态 "+auditTime(report.ended_at_unix_ms);
+    uint64_t healthGeneration{};
+    if(const auto* configured=healthService(host,healthGeneration)) {
+        EeNativeHealthAudit hp{sizeof(hp),EE_NATIVE_VERSION};
+        const auto observed=configured->audit(&query,&hp);
+        if(observed==EC_OK&&hp.struct_size==sizeof(hp)&&hp.struct_version==EE_NATIVE_VERSION&&
+           hp.requested_current>0&&hp.requested_maximum>=hp.requested_current&&
+           (!hp.verified_at_unix_ms||hp.verified_at_unix_ms==report.started_at_unix_ms)) {
+            out+=hp.verified_at_unix_ms?" ｜ 登记时已核验生命 ":" ｜ 配置计划生命 ";
+            out+=std::to_string(hp.requested_current)+"/"+std::to_string(hp.requested_maximum);
+            if(hp.verified_at_unix_ms)out+="（引擎读回已持久化，非实时）";
+            else out+="（实际值未核验）";
+        } else if(observed!=EC_NOT_FOUND)out+=" ｜ 生成生命计划状态暂不可核验";
+    }
     return out;
 }
 } // namespace eternal::adapter

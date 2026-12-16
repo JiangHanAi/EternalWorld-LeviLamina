@@ -3,6 +3,7 @@
 #include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
+#include "EternalSDK/Life/native_orb_xp_abi.h"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_checkin_finalize_abi.h"
@@ -54,6 +55,7 @@ bool loaded{}, enabled{};
 thread_local const unsigned char thisThread{};
 std::atomic<const void*> nativeOwner{};
 EcId128 commissionWorld{};
+EcId128 orbXpWorld{};
 std::vector<VerifiedCommissionKill> pendingDefeats; // Only the bound Host thread touches this.
 
 std::string playerKey(EcPlayerId id) {
@@ -374,6 +376,34 @@ EcStatus EC_CALL issueCommissionXp(const ElCommissionXpPlan* plan,EcId128 attemp
 }
 const ElCommissionXpApi commissionXpApi{sizeof(commissionXpApi),EL_COMMISSION_XP_VERSION,
     EL_COMMISSION_XP_MAJOR,EL_COMMISSION_XP_MINOR,previewCommissionXp,stageCommissionXp,issueCommissionXp};
+EcStatus EC_CALL bindOrbXpWorld(EcId128 world) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!world.low&&!world.high)return EC_INVALID_ARGUMENT;
+    if((orbXpWorld.low||orbXpWorld.high)&&!sameClosureId(orbXpWorld,world))return EC_CONFLICT;
+    orbXpWorld=world;
+    return EC_OK;
+}
+EcStatus EC_CALL submitOrbXp(EcId128 world,const ElVerifiedOrbXp* rows,uint32_t count,uint32_t* conflicts) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!rows||!count||count>256||!conflicts||!sameClosureId(orbXpWorld,world)||(!world.low&&!world.high))
+        return EC_INVALID_ARGUMENT;
+    try {
+        std::vector<VerifiedOrbXp> facts;
+        facts.reserve(count);
+        constexpr char hex[]="0123456789abcdef";
+        for(uint32_t i=0;i<count;++i) {
+            const auto& f=rows[i];
+            if(f.struct_size!=sizeof(f)||f.struct_version!=EL_ORB_XP_VERSION)return EC_INVALID_ARGUMENT;
+            std::string orb(16,'0');
+            for(unsigned digit=0;digit<16;++digit)orb[digit]=hex[(f.orb_id>>((15-digit)*4))&15];
+            facts.push_back({playerKey(f.player_id),std::move(orb),f.points,f.observed_at_unix_ms});
+        }
+        const auto result=life->applyOrbXp(playerKey(world),facts,wall());
+        if(result.status==Status::Ok)*conflicts=static_cast<uint32_t>(result.conflicting);
+        return ec(result.status);
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElOrbXpApi orbXpApi{sizeof(orbXpApi),EL_ORB_XP_VERSION,EL_ORB_XP_MAJOR,EL_ORB_XP_MINOR,bindOrbXpWorld,submitOrbXp};
 EcStatus EC_CALL issueCheckinXp(const ElCheckinXpRequest* request,ElCheckinXpLiveApply apply,void* context) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_XP_VERSION||
@@ -1394,6 +1424,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if(const auto status=host.publish_service(host.instance,&commissionXpOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
+        const EmServiceOffer orbXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_ORB_XP_SERVICE),
+            EL_ORB_XP_MAJOR,EL_ORB_XP_MINOR,0,&orbXpApi,sizeof(orbXpApi),0};
+        if(const auto status=host.publish_service(host.instance,&orbXpOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
         const EmServiceOffer xpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_CHECKIN_XP_SERVICE),
             EL_CHECKIN_XP_MAJOR,EL_CHECKIN_XP_MINOR,0,&checkinXpApi,sizeof(checkinXpApi),0};
         if(const auto status=host.publish_service(host.instance,&xpOffer);status!=EM_OK) {
@@ -1420,6 +1455,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
     if (enabled) removeRoutes(std::size(routes));
     nativeOwner.store(nullptr,std::memory_order_release);
+    orbXpWorld={};
     if (enabled && life) {
         try {
             if (persistDefeats()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life defeat batch not saved"));

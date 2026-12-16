@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EternalSDK/World/native_world_abi.h"
+#include "WorldPublicTerrain.hpp"
 #include <memory>
 #include <string_view>
 
@@ -22,7 +23,8 @@ public:
     ~WorldFireValidation();
     WorldFireValidation(const WorldFireValidation&)=delete;
     WorldFireValidation& operator=(const WorldFireValidation&)=delete;
-    void enable(eternal::host::Host&,Level&,std::string_view storage,EcId128 instance);
+    void enable(eternal::host::Host&,Level&,std::string_view storage,EcId128 instance,
+                public_terrain::Snapshot protectedAreas={});
     void disable() noexcept;
 };
 } // namespace eternal::adapter

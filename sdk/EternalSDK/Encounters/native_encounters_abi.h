@@ -16,6 +16,7 @@ extern "C" {
 #define EE_NATIVE_COMMISSION_SERVICE_ID "encounters.native.commission-handoff.v1"
 #define EE_NATIVE_PAYOUT_SERVICE_ID "encounters.native.reward-payout.v1"
 #define EE_NATIVE_ITEM_PAYOUT_SERVICE_ID "encounters.native.reward-item-payout.v1"
+#define EE_NATIVE_SPAWN_HEALTH_SERVICE_ID "encounters.native.spawn-health.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -117,6 +118,26 @@ typedef struct EeNativeScopedRoundApi {
     EeScopedSpawnFn bind_reserved;
     EeCloseUnmonitoredFn close_unmonitored;
 } EeNativeScopedRoundApi;
+/* Only for an explicitly configured isolated console spawn. Reserve pins the
+ * requested pair and save atomically, with engine identity fields zero. Bind
+ * requires a new hostile engine actor and its exact post-write health reads.
+ * No legacy bind may bypass a configured reservation. */
+typedef struct EeNativeHealthSpawn {
+    EeNativeScopedRound scoped;
+    int64_t current_hp,maximum_hp,actor_unique_id;
+    uint64_t actor_runtime_id;
+} EeNativeHealthSpawn;
+typedef struct EeNativeHealthAudit {
+    uint32_t struct_size,struct_version;
+    int64_t requested_current,requested_maximum,verified_at_unix_ms;
+} EeNativeHealthAudit;
+typedef EcStatus (EC_CALL *EeHealthSpawnFn)(const EeNativeHealthSpawn*,uint64_t*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EeReadHealthAuditFn)(const EeNativeAuditRequest*,EeNativeHealthAudit*) EC_NOEXCEPT;
+typedef struct EeNativeSpawnHealthApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeHealthSpawnFn reserve,bind;
+    EeReadHealthAuditFn audit;
+} EeNativeSpawnHealthApi;
 /* Private kill/commission handoff: proof and terminal are one durable write.
  * Reads disclose a strictly scoped transfer only to the Host, never a player. */
 typedef struct EeNativeCommissionTerminal {
@@ -191,6 +212,9 @@ EC_STATIC_ASSERT(sizeof(EeNativeIsolatedSpawnApi)==32, "Isolated Boss spawn Host
 EC_STATIC_ASSERT(sizeof(EeNativeScopedRound)==128, "Boss scoped round layout");
 EC_STATIC_ASSERT(sizeof(EeNativeCloseUnmonitored)==144, "Boss close unmonitored layout");
 EC_STATIC_ASSERT(sizeof(EeNativeScopedRoundApi)==40, "Boss scoped round service layout");
+EC_STATIC_ASSERT(sizeof(EeNativeHealthSpawn)==160, "Boss health spawn layout");
+EC_STATIC_ASSERT(sizeof(EeNativeHealthAudit)==32, "Boss health audit layout");
+EC_STATIC_ASSERT(sizeof(EeNativeSpawnHealthApi)==40, "Boss health spawn service layout");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionTerminal)==2840, "Boss typed commission terminal");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionLookup)==56, "Boss commission read scope");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionApi)==32, "Boss commission service layout");
