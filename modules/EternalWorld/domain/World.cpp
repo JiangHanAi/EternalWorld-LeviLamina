@@ -1,5 +1,6 @@
 #include "World.hpp"
 #include "Schema.hpp"
+#include "LandExpansionSchema.hpp"
 #include <sqlite3.h>
 #include <algorithm>
 #include <array>
@@ -111,6 +112,56 @@ Time scalar(sqlite3* db,const char* sql) {
     if (!q.row()) throw std::runtime_error("Missing world scalar");
     return q.num(0);
 }
+void verifyWorldSchema(sqlite3* db,int version) {
+    if (scalar(db,"PRAGMA application_id")!=1163349079 || scalar(db,"PRAGMA user_version")!=version)
+        throw std::runtime_error("World database identity or version mismatch");
+    {
+        Query integrity(db,"PRAGMA integrity_check"),fk(db,"PRAGMA foreign_key_check");
+        if (!integrity.row() || integrity.str(0)!="ok" || integrity.row() || fk.row())
+            throw std::runtime_error("World database is inconsistent");
+    }
+    {
+        Query history(db,"SELECT version,checksum FROM schema_migration ORDER BY version");
+        if (!history.row() || history.num(0)!=1 || history.str(1)!=checksum ||
+            (version==2 && (!history.row() || history.num(0)!=2 || history.str(1)!=expansionChecksum)) ||
+            history.row()) throw std::runtime_error("World migration checksum mismatch");
+    }
+    if (scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")!=
+            (version==1?9:10) ||
+        scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
+                  "('schema_migration','known_players','native_events','lands','land_cells','members',"
+                  "'member_changes','homes','deaths')")!=9 ||
+        scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='view'")!=0 ||
+        scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='trigger'")!=(version==1?0:4))
+        throw std::runtime_error("World schema objects do not match");
+    if (version==2 &&
+        (scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='land_expansion_orders'")!=1 ||
+         scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN "
+                   "('land_expansion_terms_immutable','land_expansion_keep_original',"
+                   "'land_expansion_reserved_new_land','land_expansion_exact_shape')")!=4))
+        throw std::runtime_error("World expansion schema is incomplete");
+}
+void backupWorldV1(sqlite3* source,const std::string& path,Time appliedAt) {
+    auto dir=std::filesystem::u8path(path);
+    dir+=std::filesystem::u8path(".pre-migration-002-"+std::to_string(appliedAt));
+    if (!std::filesystem::create_directory(dir)) throw std::runtime_error("World backup target already exists");
+    const auto utf8=(dir/"world.sqlite3").u8string();
+    const std::string name(reinterpret_cast<const char*>(utf8.data()),utf8.size());
+    struct Handle {
+        sqlite3* db{};
+        ~Handle(){if (db)sqlite3_close_v2(db);}
+    } out;
+    check(sqlite3_open_v2(name.c_str(),&out.db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,nullptr));
+    check(sqlite3_busy_timeout(out.db,100));
+    exec(out.db,"PRAGMA synchronous=FULL");
+    auto* copy=sqlite3_backup_init(out.db,"main",source,"main");
+    if (!copy) throw std::runtime_error("Cannot initialize World backup");
+    const auto copied=sqlite3_backup_step(copy,-1);
+    const auto finished=sqlite3_backup_finish(copy);
+    if (copied!=SQLITE_DONE || finished!=SQLITE_OK) throw std::runtime_error("World backup did not finish");
+    verifyWorldSchema(out.db,1);
+}
+
 void playerRecord(sqlite3* db,Text who) {
     Query q(db,"INSERT INTO known_players(player) VALUES(?) ON CONFLICT(player) DO NOTHING");
     q.put(1,who); q.done();
@@ -188,6 +239,12 @@ EcStatus firstLand(sqlite3* db,const EwBlock& p,Text owner,Text event) {
     overlap.put(5,cz0); overlap.put(6,cz1); overlap.put(7,x+width); overlap.put(8,x);
     overlap.put(9,z+width); overlap.put(10,z);
     if (overlap.row()) return EC_CONFLICT;
+    Query reserved(db,"SELECT 1 FROM land_expansion_orders WHERE world=? AND dimension=? AND state IN (1,2,3) "
+                      "AND centerX-newWidth/2<? AND centerX+newWidth/2>? "
+                      "AND centerZ-newWidth/2<? AND centerZ+newWidth/2>? LIMIT 1");
+    reserved.put(1,world);reserved.put(2,p.dimension);reserved.put(3,x+width);reserved.put(4,x);
+    reserved.put(5,z+width);reserved.put(6,z);
+    if (reserved.row()) return EC_CONFLICT;
     Query add(db,"INSERT INTO lands(owner,world,dimension,x0,z0,width,source) VALUES(?,?,?,?,?,?,?)");
     add.put(1,owner); add.put(2,world); add.put(3,p.dimension); add.put(4,x); add.put(5,z);
     add.put(6,width); add.put(7,event); add.done();
@@ -234,35 +291,30 @@ World::World(const std::string& path,Time appliedAt):state(std::make_unique<Stat
     auto* db=state->db;
     check(sqlite3_busy_timeout(db,100));
     const auto version=scalar(db,"PRAGMA user_version");
-    // This batch introduces only v1. Never adopt an unknown, empty pre-existing
-    // file or upgrade in place without the project's backup flow.
     if (version==0) {
         if (existed || scalar(db,"SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))
             throw std::runtime_error("Unrecognized World store");
-    } else if (version!=1 || scalar(db,"PRAGMA application_id")!=1163349079)
-        throw std::runtime_error("Unsupported World schema");
+    } else if (version!=1 && version!=2) throw std::runtime_error("Unsupported World schema");
+    if (version) verifyWorldSchema(db,static_cast<int>(version));
+    if (version==1) backupWorldV1(db,path,appliedAt);
     exec(db,"PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF");
     {
         Query mode(db,"PRAGMA journal_mode=WAL");
         if (!mode.row() || mode.str(0)!="wal") throw std::runtime_error("World WAL required");
     }
-    if (!version) {
+    if (version<2) {
         Tx tx(db);
-        exec(db,schema);
-        Query add(db,"INSERT INTO schema_migration(version,checksum,appliedAt) VALUES(1,?,?)");
-        add.put(1,checksum); add.put(2,appliedAt); add.done();
+        if (!version) {
+            exec(db,schema);
+            Query base(db,"INSERT INTO schema_migration(version,checksum,appliedAt) VALUES(1,?,?)");
+            base.put(1,checksum);base.put(2,appliedAt);base.done();
+        }
+        exec(db,expansionSchema);
+        Query add(db,"INSERT INTO schema_migration(version,checksum,appliedAt) VALUES(2,?,?)");
+        add.put(1,expansionChecksum);add.put(2,appliedAt);add.done();
+        verifyWorldSchema(db,2);
         tx.commit();
     }
-    Query integrity(db,"PRAGMA integrity_check"), fk(db,"PRAGMA foreign_key_check");
-    Query history(db,"SELECT version,checksum FROM schema_migration");
-    if (!integrity.row() || integrity.str(0)!="ok" || fk.row() ||
-        !history.row() || history.num(0)!=1 || history.str(1)!=checksum || history.row() ||
-        scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")!=9 ||
-        scalar(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
-                  "('schema_migration','known_players','native_events','lands','land_cells','members',"
-                  "'member_changes','homes','deaths')")!=9 ||
-        scalar(db,"SELECT count(*) FROM sqlite_master WHERE type IN ('view','trigger')")!=0)
-        throw std::runtime_error("World integrity check failed");
 }
 World::~World()=default;
 
@@ -467,32 +519,61 @@ Result World::duel(EcPlayerId player,Text args) {
     return {EC_OK,duelEnabled(db,who) ? "比武切磋：开启，仍须双方同意。" : "比武切磋：关闭。"};
 }
 
-EcStatus World::inspectLandExpansion(const EwLandExpansionQuery& q,EwLandExpansionCandidate& out) {
+namespace {
+bool sameExpansionGeometry(const EwLandExpansionCandidate& a,const EwLandExpansionCandidate& b) {
+    return same(a.owner,b.owner) && same(a.world_instance,b.world_instance) && same(a.original_claim,b.original_claim) &&
+        a.land_id==b.land_id && a.dimension==b.dimension && a.center_x==b.center_x && a.center_z==b.center_z &&
+        a.x0==b.x0 && a.z0==b.z0 && a.next_x0==b.next_x0 && a.next_z0==b.next_z0 &&
+        a.width==b.width && a.next_width==b.next_width && a.price_minor==b.price_minor &&
+        a.reputation_threshold==b.reputation_threshold;
+}
+std::optional<EcId128> exactKey(Text wire) {
+    if (!playerKey(wire)) return {};
+    EcId128 id{};
+    const auto h=std::from_chars(wire.data(),wire.data()+16,id.high,16);
+    const auto l=std::from_chars(wire.data()+16,wire.data()+32,id.low,16);
+    return h.ec==std::errc{} && l.ec==std::errc{} && nonzero(id)?std::optional<EcId128>{id}:std::nullopt;
+}
+bool correctLandCells(sqlite3* db,Time land,Text world,int dim,int x0,int z0,int width) {
+    Query index(db,"SELECT world,dimension,cx,cz FROM land_cells WHERE land=? ORDER BY cx,cz");
+    index.put(1,land);
+    for (int x=cell(x0);x<=cell(x0+width-1);++x)
+        for (int z=cell(z0);z<=cell(z0+width-1);++z)
+            if (!index.row() || index.str(0)!=world || index.num(1)!=dim || index.num(2)!=x || index.num(3)!=z)
+                return false;
+    return !index.row();
+}
+EcStatus calculateExpansion(sqlite3* db,const EwLandExpansionQuery& q,EwLandExpansionCandidate& out,EcRequestId& revision) {
     if (!nonzero(q.actor) || !valid(q.at) || q.at.dimension!=0 ||
         q.at.y < -2048 || q.at.y>=2048) return EC_INVALID_ARGUMENT;
-    auto* db=state->db;
     const auto owner=key(q.actor),world=key(q.at.world_instance);
-    Tx tx(db,false);
     if (!hasPlayer(db,owner)) return EC_DENIED;
     const auto lot=findLand(db,q.at);
     // A builder or manager may not view, quote or reserve another owner's expansion.
     if (!lot.id || lot.owner!=owner) return EC_NOT_FOUND;
-    Query row(db,"SELECT owner,world,dimension,x0,z0,width,source FROM lands WHERE id=?");
+    Query row(db,"SELECT owner,world,dimension,x0,z0,width,source,coalesce(expansionRevision,source) FROM lands WHERE id=?");
     row.put(1,lot.id);
     if (!row.row() || row.str(0)!=owner || row.str(1)!=world || row.num(2)!=0) return EC_CONFLICT;
     const auto x0=row.num(3),z0=row.num(4),width=row.num(5);
-    const auto source=row.str(6);
+    const auto source=row.str(6),rev=row.str(7);
     if (row.row() || !playerKey(source) || x0 < -blockLimit || z0 < -blockLimit ||
         x0>=blockLimit || z0>=blockLimit) return EC_STORAGE_FAILURE;
     const auto current=std::find_if(std::begin(tiers),std::end(tiers),[&](const auto& t){return t.width==width;});
     if (current==std::end(tiers) || x0+width>blockLimit || z0+width>blockLimit ||
         q.at.x<x0 || q.at.x>=x0+width || q.at.z<z0 || q.at.z>=z0+width) return EC_STORAGE_FAILURE;
-    if (current+1==std::end(tiers)) return EC_LIMIT_EXCEEDED;
-    const auto nextTier=*(current+1);
     const auto cx=static_cast<int>(x0+width/2),cz=static_cast<int>(z0+width/2);
-    const auto nx=cx-nextTier.width/2,nz=cz-nextTier.width/2;
-    const auto x1=nx+nextTier.width,z1=nz+nextTier.width;
-    if (nx < -blockLimit || nz < -blockLimit || x1>blockLimit || z1>blockLimit) return EC_DENIED;
+    if (width==32 && source!=rev) return EC_STORAGE_FAILURE;
+    if (width>32) {
+        Query history(db,"SELECT 1 FROM land_expansion_orders WHERE orderId=? AND land=? "
+                         "AND owner=? AND world=? AND firstSource=? AND dimension=0 AND state IN (3,5) "
+                         "AND centerX=? AND centerZ=? AND newWidth=?");
+        history.put(1,rev);history.put(2,lot.id);history.put(3,owner);history.put(4,world);history.put(5,source);
+        history.put(6,cx);history.put(7,cz);history.put(8,width);
+        if (!history.row()) return EC_STORAGE_FAILURE;
+    }
+    const auto stable=exactKey(rev);
+    if (!stable) return EC_STORAGE_FAILURE;
+    revision=*stable;
     // The immutable first-claim event supplies the original center. Recover its
     // elevation only from the stored exact fingerprint, not from current feet.
     EcId128 evidence{};
@@ -518,13 +599,13 @@ EcStatus World::inspectLandExpansion(const EwLandExpansionQuery& q,EwLandExpansi
     // Verify the candidate's existing index is complete, then compare the new
     // rectangle against the authoritative parcels (not only an index that
     // could have a missing entry). Closed-open sides may touch, never overlap.
-    Query index(db,"SELECT world,dimension,cx,cz FROM land_cells WHERE land=? ORDER BY cx,cz");
-    index.put(1,lot.id);
-    for (int x=cell(static_cast<int>(x0));x<=cell(static_cast<int>(x0+width-1));++x)
-        for (int z=cell(static_cast<int>(z0));z<=cell(static_cast<int>(z0+width-1));++z)
-            if (!index.row() || index.str(0)!=world || index.num(1)!=0 || index.num(2)!=x || index.num(3)!=z)
-                return EC_STORAGE_FAILURE;
-    if (index.row()) return EC_STORAGE_FAILURE;
+    if (!correctLandCells(db,lot.id,world,0,static_cast<int>(x0),static_cast<int>(z0),static_cast<int>(width)))
+        return EC_STORAGE_FAILURE;
+    if (current+1==std::end(tiers)) return EC_LIMIT_EXCEEDED;
+    const auto nextTier=*(current+1);
+    const auto nx=cx-nextTier.width/2,nz=cz-nextTier.width/2;
+    const auto x1=nx+nextTier.width,z1=nz+nextTier.width;
+    if (nx < -blockLimit || nz < -blockLimit || x1>blockLimit || z1>blockLimit) return EC_DENIED;
     Query overlap(db,"SELECT 1 FROM lands WHERE id!=? AND world=? AND dimension=? "
                      "AND x0<? AND x0+width>? AND z0<? AND z0+width>? LIMIT 1");
     overlap.put(1,lot.id);overlap.put(2,world);overlap.put(3,0);
@@ -533,8 +614,218 @@ EcStatus World::inspectLandExpansion(const EwLandExpansionQuery& q,EwLandExpansi
     out={sizeof(out),EW_LAND_EXPANSION_VERSION,q.actor,evidence,q.at.world_instance,lot.id,
         nextTier.requiredReputation,nextTier.priceMinor,0,cx,cz,static_cast<int>(x0),static_cast<int>(z0),
         nx,nz,static_cast<uint32_t>(width),static_cast<uint32_t>(nextTier.width),0};
-    tx.commit();
     return EC_OK;
+}
+
+bool sameExpansionOriginal(const LandExpansionOriginal& a,const LandExpansionOriginal& b) {
+    return same(a.order,b.order) && same(a.baseRevision,b.baseRevision) && sameExpansionGeometry(a.geometry,b.geometry);
+}
+bool overlappingReservation(sqlite3* db,const EwLandExpansionCandidate& c,EcRequestId excluded) {
+    const auto w=static_cast<int>(c.next_width);
+    Query other(db,"SELECT 1 FROM land_expansion_orders WHERE world=? AND dimension=? AND state IN (1,2,3) "
+                   "AND orderId!=? AND centerX-newWidth/2<? AND centerX+newWidth/2>? "
+                   "AND centerZ-newWidth/2<? AND centerZ+newWidth/2>? LIMIT 1");
+    other.put(1,key(c.world_instance));other.put(2,c.dimension);other.put(3,key(excluded));
+    other.put(4,c.next_x0+w);other.put(5,c.next_x0);
+    other.put(6,c.next_z0+w);other.put(7,c.next_z0);
+    return other.row();
+}
+EcStatus expansionRow(sqlite3* db,EcPlayerId actor,EcId128 world,EcRequestId order,LandExpansionOriginal& out) {
+    if (!nonzero(actor) || !nonzero(world)) return EC_INVALID_ARGUMENT;
+    std::string id;
+    if (!nonzero(order)) {
+        Query pending(db,"SELECT orderId FROM land_expansion_orders WHERE owner=? AND world=? AND state IN (1,2,3)");
+        pending.put(1,key(actor));pending.put(2,key(world));
+        if (!pending.row()) return EC_NOT_FOUND;
+        id=pending.str(0);
+        if (pending.row()) return EC_STORAGE_FAILURE;
+    } else id=key(order);
+    Query q(db,"SELECT land,firstSource,baseRevision,dimension,centerX,centerZ,oldWidth,newWidth,reqRep,priceMinor,"
+               "state,coalesce(walletHold,''),coalesce(walletAttempt,''),coalesce(cancelProof,''),"
+               "coalesce(captureProof,''),createdAt,updatedAt FROM land_expansion_orders WHERE orderId=? AND owner=? AND world=?");
+    q.put(1,id);q.put(2,key(actor));q.put(3,key(world));
+    if (!q.row()) return EC_NOT_FOUND;
+    const auto canonical=exactKey(id),source=exactKey(q.str(1)),rev=exactKey(q.str(2));
+    if (!canonical || !source || !rev || q.num(3)!=0 || q.num(0)<=0 || q.num(10)<1 || q.num(10)>5)
+        return EC_STORAGE_FAILURE;
+    const auto cx=static_cast<int>(q.num(4)),cz=static_cast<int>(q.num(5));
+    const auto old=static_cast<int>(q.num(6)),next=static_cast<int>(q.num(7));
+    const auto getId=[&](int i)->EcRequestId {
+        const auto s=q.str(i);
+        if (s.empty()) return {};
+        const auto checked=exactKey(s);
+        if (!checked) throw std::runtime_error("Invalid expansion receipt ID");
+        return *checked;
+    };
+    out.geometry={sizeof(out.geometry),EW_LAND_EXPANSION_VERSION,actor,*source,world,q.num(0),
+                  q.num(8),q.num(9),0,cx,cz,cx-old/2,cz-old/2,cx-next/2,cz-next/2,
+                  static_cast<uint32_t>(old),static_cast<uint32_t>(next),0};
+    out.order=*canonical;out.baseRevision=*rev;
+    out.state=static_cast<LandExpansionState>(q.num(10));
+    out.walletHold=getId(11);out.walletAttempt=getId(12);out.cancelProof=getId(13);out.captureProof=getId(14);
+    out.createdAt=q.num(15);out.changedAt=q.num(16);
+    if (q.row()) return EC_STORAGE_FAILURE;
+    if (out.state==LandExpansionState::Applied) {
+        // This is the only positive world-leg evidence allowed to reach Core.
+        // Later settled-history lookups do not pretend to show present geometry.
+        Query applied(db,"SELECT 1 FROM lands WHERE id=? AND owner=? AND world=? AND dimension=0 AND source=? "
+                         "AND x0=? AND z0=? AND width=? AND expansionRevision=?");
+        applied.put(1,out.geometry.land_id);applied.put(2,key(actor));applied.put(3,key(world));
+        applied.put(4,key(*source));applied.put(5,out.geometry.next_x0);applied.put(6,out.geometry.next_z0);
+        applied.put(7,next);applied.put(8,id);
+        if (!applied.row() || !correctLandCells(db,out.geometry.land_id,key(world),0,
+                out.geometry.next_x0,out.geometry.next_z0,next)) return EC_STORAGE_FAILURE;
+    }
+    return EC_OK;
+}
+} // namespace
+
+EcStatus World::inspectLandExpansion(const EwLandExpansionQuery& q,EwLandExpansionCandidate& out) {
+    auto* db=state->db; Tx snapshot(db,false);
+    EcRequestId revision{};
+    const auto status=calculateExpansion(db,q,out,revision);
+    if (status==EC_OK && overlappingReservation(db,out,{})) return EC_CONFLICT;
+    if (status==EC_OK) snapshot.commit();
+    return status;
+}
+EcStatus World::readLandExpansion(EcPlayerId actor,EcId128 world,EcRequestId order,LandExpansionOriginal& out) {
+    auto* db=state->db; Tx snapshot(db,false);
+    const auto status=expansionRow(db,actor,world,order,out);
+    if (status==EC_OK) snapshot.commit();
+    return status;
+}
+EcStatus World::reserveLandExpansion(const EwLandExpansionQuery& q,const EwLandExpansionCandidate& confirmed,
+                                      EcRequestId order,Time now,LandExpansionOriginal& out) {
+    if (!nonzero(order) || !validTime(now) || now==0) return EC_INVALID_ARGUMENT;
+    auto* db=state->db; Tx tx(db);
+    const auto prior=expansionRow(db,q.actor,q.at.world_instance,order,out);
+    if (prior==EC_OK) {
+        if (!sameExpansionGeometry(confirmed,out.geometry)) return EC_CONFLICT;
+        tx.commit();return EC_OK;
+    }
+    if (prior!=EC_NOT_FOUND) return prior;
+    EwLandExpansionCandidate current{};
+    EcRequestId rev{};
+    const auto status=calculateExpansion(db,q,current,rev);
+    if (status!=EC_OK) return status;
+    if (!sameExpansionGeometry(confirmed,current) || same(rev,order) || overlappingReservation(db,current,order))
+        return EC_CONFLICT;
+    Query existing(db,"SELECT 1 FROM land_expansion_orders WHERE orderId=? OR "
+                      "(state IN (1,2,3) AND (land=? OR owner=?)) LIMIT 1");
+    existing.put(1,key(order));existing.put(2,current.land_id);existing.put(3,key(q.actor));
+    if (existing.row()) return EC_CONFLICT;
+    Query add(db,"INSERT INTO land_expansion_orders(orderId,land,owner,world,dimension,firstSource,baseRevision,"
+                  "centerX,centerZ,oldWidth,newWidth,reqRep,priceMinor,state,createdAt,updatedAt) "
+                  "VALUES(?,?,?,?,0,?,?,?,?,?,?,?,?,1,?,?)");
+    add.put(1,key(order));add.put(2,current.land_id);add.put(3,key(q.actor));add.put(4,key(q.at.world_instance));
+    add.put(5,key(current.original_claim));add.put(6,key(rev));add.put(7,current.center_x);add.put(8,current.center_z);
+    add.put(9,current.width);add.put(10,current.next_width);add.put(11,current.reputation_threshold);
+    add.put(12,current.price_minor);add.put(13,now);add.put(14,now);add.done();
+    if (expansionRow(db,q.actor,q.at.world_instance,order,out)!=EC_OK) return EC_STORAGE_FAILURE;
+    tx.commit();return EC_OK;
+}
+EcStatus World::armLandExpansion(const LandExpansionOriginal& expected,EcRequestId hold,EcRequestId attempt,
+                                 Time now,LandExpansionOriginal& out) {
+    if (!nonzero(expected.order) || !nonzero(hold) || !nonzero(attempt) ||
+        same(hold,attempt) || same(hold,expected.order) || same(attempt,expected.order) || !validTime(now))
+        return EC_INVALID_ARGUMENT;
+    auto* db=state->db; Tx tx(db);
+    const auto& g=expected.geometry;
+    const auto found=expansionRow(db,g.owner,g.world_instance,expected.order,out);
+    if (found!=EC_OK) return found;
+    if (!sameExpansionOriginal(expected,out)) return EC_CONFLICT;
+    if (out.state==LandExpansionState::Armed || out.state==LandExpansionState::Applied ||
+        out.state==LandExpansionState::Settled) {
+        if (!same(hold,out.walletHold) || !same(attempt,out.walletAttempt)) return EC_CONFLICT;
+        tx.commit();return EC_OK;
+    }
+    if (out.state!=LandExpansionState::Reserved) return EC_CONFLICT;
+    Query update(db,"UPDATE land_expansion_orders SET state=2,walletHold=?,walletAttempt=?,updatedAt=? "
+                    "WHERE orderId=? AND state=1");
+    update.put(1,key(hold));update.put(2,key(attempt));update.put(3,std::max(now,out.changedAt));
+    update.put(4,key(expected.order));update.done();
+    if (sqlite3_changes(db)!=1 || expansionRow(db,g.owner,g.world_instance,expected.order,out)!=EC_OK) return EC_STORAGE_FAILURE;
+    tx.commit();return EC_OK;
+}
+EcStatus World::applyLandExpansion(const EwLandExpansionQuery& q,const LandExpansionOriginal& expected,
+                                   Time now,LandExpansionOriginal& out) {
+    if (!nonzero(expected.order) || !validTime(now)) return EC_INVALID_ARGUMENT;
+    auto* db=state->db; Tx tx(db);
+    const auto found=expansionRow(db,q.actor,q.at.world_instance,expected.order,out);
+    if (found!=EC_OK) return found;
+    if (!sameExpansionOriginal(expected,out) || !same(expected.walletHold,out.walletHold) ||
+        !same(expected.walletAttempt,out.walletAttempt)) return EC_CONFLICT;
+    if (out.state==LandExpansionState::Applied || out.state==LandExpansionState::Settled) {tx.commit();return EC_OK;}
+    if (out.state!=LandExpansionState::Armed) return EC_CONFLICT;
+    EwLandExpansionCandidate g{};
+    EcId128 revision{};
+    const auto current=calculateExpansion(db,q,g,revision);
+    if (current!=EC_OK || !sameExpansionGeometry(out.geometry,g) || !same(revision,out.baseRevision) ||
+        overlappingReservation(db,g,expected.order)) return EC_CONFLICT;
+    const auto newRev=key(expected.order),world=key(g.world_instance);
+    Query update(db,"UPDATE lands SET x0=?,z0=?,width=?,expansionRevision=? "
+                    "WHERE id=? AND owner=? AND world=? AND dimension=0 AND source=? "
+                    "AND coalesce(expansionRevision,source)=? AND width=? AND x0=? AND z0=?");
+    update.put(1,g.next_x0);update.put(2,g.next_z0);update.put(3,g.next_width);update.put(4,newRev);
+    update.put(5,g.land_id);update.put(6,key(g.owner));update.put(7,world);update.put(8,key(g.original_claim));
+    update.put(9,key(revision));update.put(10,g.width);update.put(11,g.x0);update.put(12,g.z0);update.done();
+    if (sqlite3_changes(db)!=1) return EC_CONFLICT;
+    Query clear(db,"DELETE FROM land_cells WHERE land=?");clear.put(1,g.land_id);clear.done();
+    const auto w=static_cast<int>(g.next_width);
+    for (int cx=cell(g.next_x0);cx<=cell(g.next_x0+w-1);++cx) for (int cz=cell(g.next_z0);cz<=cell(g.next_z0+w-1);++cz) {
+        Query row(db,"INSERT INTO land_cells(world,dimension,cx,cz,land) VALUES(?,0,?,?,?)");
+        row.put(1,world);row.put(2,cx);row.put(3,cz);row.put(4,g.land_id);row.done();
+    }
+    Query finish(db,"UPDATE land_expansion_orders SET state=3,updatedAt=? WHERE orderId=? AND state=2");
+    finish.put(1,std::max(now,out.changedAt));finish.put(2,newRev);finish.done();
+    if (sqlite3_changes(db)!=1 || expansionRow(db,q.actor,q.at.world_instance,expected.order,out)!=EC_OK)
+        return EC_STORAGE_FAILURE;
+    tx.commit();return EC_OK;
+}
+EcStatus World::cancelLandExpansion(const LandExpansionOriginal& expected,EcRequestId coreClosed,Time now,
+                                    LandExpansionOriginal& out) {
+    if (!nonzero(coreClosed) || !nonzero(expected.order) || same(coreClosed,expected.order) || !validTime(now))
+        return EC_INVALID_ARGUMENT;
+    auto* db=state->db; Tx tx(db);
+    const auto& g=expected.geometry;
+    const auto status=expansionRow(db,g.owner,g.world_instance,expected.order,out);
+    if (status!=EC_OK) return status;
+    if (!sameExpansionOriginal(expected,out)) return EC_CONFLICT;
+    if (out.state==LandExpansionState::Cancelled) {
+        if (!same(coreClosed,out.cancelProof)) return EC_CONFLICT;
+        tx.commit();return EC_OK;
+    }
+    if (out.state!=LandExpansionState::Reserved) return EC_CONFLICT;
+    // The future trusted adapter must have reread an exact unattempted Core
+    // release OR no-hold tombstone; absence of a row is never a proof.
+    Query change(db,"UPDATE land_expansion_orders SET state=4,cancelProof=?,updatedAt=? WHERE orderId=? AND state=1");
+    change.put(1,key(coreClosed));change.put(2,std::max(now,out.changedAt));change.put(3,key(expected.order));
+    change.done();
+    if (sqlite3_changes(db)!=1 || expansionRow(db,g.owner,g.world_instance,expected.order,out)!=EC_OK)
+        return EC_STORAGE_FAILURE;
+    tx.commit();return EC_OK;
+}
+EcStatus World::settleLandExpansion(const LandExpansionOriginal& expected,EcRequestId coreCaptured,Time now,
+                                    LandExpansionOriginal& out) {
+    if (!nonzero(coreCaptured) || !nonzero(expected.order) || same(coreCaptured,expected.order) || !validTime(now))
+        return EC_INVALID_ARGUMENT;
+    auto* db=state->db; Tx tx(db);
+    const auto& g=expected.geometry;
+    const auto status=expansionRow(db,g.owner,g.world_instance,expected.order,out);
+    if (status!=EC_OK) return status;
+    if (!sameExpansionOriginal(expected,out) || !same(expected.walletHold,out.walletHold) ||
+        !same(expected.walletAttempt,out.walletAttempt)) return EC_CONFLICT;
+    if (out.state==LandExpansionState::Settled) {
+        if (!same(coreCaptured,out.captureProof)) return EC_CONFLICT;
+        tx.commit();return EC_OK;
+    }
+    if (out.state!=LandExpansionState::Applied) return EC_CONFLICT;
+    Query change(db,"UPDATE land_expansion_orders SET state=5,captureProof=?,updatedAt=? WHERE orderId=? AND state=3");
+    change.put(1,key(coreCaptured));change.put(2,std::max(now,out.changedAt));change.put(3,key(expected.order));
+    change.done();
+    if (sqlite3_changes(db)!=1 || expansionRow(db,g.owner,g.world_instance,expected.order,out)!=EC_OK)
+        return EC_STORAGE_FAILURE;
+    tx.commit();return EC_OK;
 }
 
 Result World::land(EcPlayerId player,EcRequestId request,Text args,Time now) {

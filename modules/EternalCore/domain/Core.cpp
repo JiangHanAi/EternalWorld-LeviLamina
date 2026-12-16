@@ -527,6 +527,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV24))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=25){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=25");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV25))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -538,7 +543,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : version == 23 ? "024-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : version == 23 ? "024-" : version == 24 ? "025-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -717,6 +722,11 @@ struct Core::Impl {
                     gainMigration.number(2,now());
                     gainMigration.done();
                 }
+                execute(db,detail::schemaV25.data());
+                Statement expandableMigration(db,"INSERT INTO schema_migration VALUES(25,?,?)");
+                expandableMigration.text(1,detail::sha256(detail::schemaV25));
+                expandableMigration.number(2,now());
+                expandableMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1587,6 +1597,19 @@ SELECT 1 FROM world_pair_holds h WHERE
 LIMIT 1
 )SQL");
         if (pairFareEscrow.row()) value.ledgerConsistent=false;
+        Statement landEscrow(impl_->db,R"SQL(
+SELECT 1 FROM world_land_expansion_holds h WHERE
+ (h.state!=5 AND ((SELECT count(*) FROM entries e WHERE e.transactionId=h.holdTx)!=1 OR
+  NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+    WHERE t.transactionId=h.holdTx AND t.actorUuid=h.playerUuid AND t.operation='world_land_hold'
+      AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=-h.price))) OR
+ (h.state=4 AND ((SELECT count(*) FROM entries e WHERE e.transactionId=h.releaseTx)!=1 OR
+  NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+    WHERE t.transactionId=h.releaseTx AND t.actorUuid=h.playerUuid AND t.operation='world_land_release'
+      AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=h.price)))
+LIMIT 1
+)SQL");
+        if (landEscrow.row()) value.ledgerConsistent=false;
         Statement receipts(
             impl_->db,
             "SELECT 1 FROM transactions t LEFT JOIN receipts r ON r.transactionId=t.transactionId "
@@ -5040,6 +5063,248 @@ WorldPairFareProof Core::worldPairFare(const Actor& actor,WorldPairFareAction ac
         impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
         // State 3 consumes the already removed hold. Only the sender pays.
         auto out=proof;out.state=WorldPairFareState::Captured;out.arrival=f.arrival;out.changedAt=stamp;return out;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+    catch(...){return {Status::StorageError};}
+}
+
+namespace {
+constexpr std::string_view expansionModule="core.world-land-expansion";
+constexpr std::string_view expansionHold="world_land_hold",expansionRelease="world_land_release";
+struct ExpansionTier {std::int64_t reputation{},fee{};};
+ExpansionTier expansionTier(std::uint32_t from,std::uint32_t to) noexcept {
+    if(from==32&&to==48)return {100,80000};
+    if(from==48&&to==64)return {300,200000};
+    if(from==64&&to==96)return {800,500000};
+    return {};
+}
+struct ExpansionWalletRow {
+    std::string owner;
+    WorldLandFareIntent terms;
+    WorldLandFareProof proof;
+    std::int64_t reputation{};
+};
+std::optional<ExpansionWalletRow> expansionWalletRow(sqlite3* db,std::string_view order) {
+    Statement q(db,"SELECT playerUuid,worldId,sourceId,baseRevision,epoch,session,land,centerX,centerZ,oldWidth,newWidth,"
+                   "state,price,repMin,coalesce(holdTx,''),coalesce(releaseTx,''),coalesce(attemptId,''),"
+                   "coalesce(worldReceipt,''),coalesce(finalKey,''),openedAt,changedAt "
+                   "FROM world_land_expansion_holds WHERE orderId=?");
+    q.text(1,order);
+    if(!q.row())return {};
+    ExpansionWalletRow r;
+    r.owner=q.string(0);
+    r.terms={std::string(order),q.string(1),q.string(2),q.string(3),q.string(4),{}, {},
+             static_cast<std::uint64_t>(q.integer(5)),q.integer(6),static_cast<int32_t>(q.integer(7)),
+             static_cast<int32_t>(q.integer(8)),static_cast<uint32_t>(q.integer(9)),static_cast<uint32_t>(q.integer(10))};
+    r.proof={Status::Ok,static_cast<WorldLandFareState>(q.integer(11)),q.string(14),q.string(15),q.string(16),
+             q.string(17),q.string(18),q.integer(12),q.integer(19),q.integer(20),false};
+    r.reputation=q.integer(13);
+    return r;
+}
+bool sameExpansionTerms(const WorldLandFareIntent& a,const WorldLandFareIntent& b) {
+    return a.order==b.order&&a.world==b.world&&a.first==b.first&&a.revision==b.revision&&
+           a.land==b.land&&a.centerX==b.centerX&&a.centerZ==b.centerZ&&a.oldWidth==b.oldWidth&&a.newWidth==b.newWidth;
+}
+std::string expansionFingerprint(const ExpansionWalletRow& r) {
+    const auto& f=r.terms;
+    return detail::sha256(fields({"land-expansion-original-v1",r.owner,f.order,f.world,f.first,f.revision,
+        f.epoch,std::to_string(f.session),std::to_string(f.land),std::to_string(f.centerX),std::to_string(f.centerZ),
+        std::to_string(f.oldWidth),std::to_string(f.newWidth),std::to_string(r.reputation),std::to_string(r.proof.price)}));
+}
+std::string expansionPayload(std::string_view operation,std::string_view fingerprint,std::string_view original,
+                             std::int64_t amount) {
+    return fields({operation,fingerprint,original,std::to_string(amount)});
+}
+std::string expansionWalletReceipt(std::string_view tx,std::string_view req,std::string_view hash,
+        std::string_view op,std::string_view fingerprint,std::string_view hold,std::int64_t delta) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(req)+
+        ",\"requestHash\":"+quote(hash)+",\"operation\":"+quote(op)+",\"status\":\"committed\","+
+        "\"landExpansionFingerprint\":"+quote(fingerprint)+",\"originalHold\":"+quote(hold)+
+        ",\"deltaMinor\":"+std::to_string(delta)+"}";
+}
+bool expansionLegProof(sqlite3* db,const ExpansionWalletRow& r,bool release) {
+    const auto& proof=r.proof;
+    const std::string_view transaction=release?proof.releaseTx:proof.holdTx;
+    const auto op=release?expansionRelease:expansionHold;
+    const auto key=(release?"land-release:":"land-hold:")+r.terms.order;
+    const auto fp=expansionFingerprint(r);
+    const auto terms=expansionPayload(op,fp,release?std::string_view(proof.holdTx):std::string_view{},proof.price);
+    const auto hash=detail::sha256(terms);
+    if(!giftIdValid(transaction))return false;
+    Statement q(db,"SELECT r.payload FROM transactions t JOIN receipts r ON r.transactionId=t.transactionId "
+                   "WHERE t.transactionId=? AND t.actorUuid=? AND t.operation=? AND t.executorScope=? "
+                   "AND t.moduleId=? AND t.idempotencyKey=? AND t.requestId=? AND t.payload=? "
+                   "AND t.requestHash=? AND r.requestHash=t.requestHash AND t.status='committed' AND t.resultCode=0");
+    q.text(1,transaction);q.text(2,r.owner);q.text(3,op);q.text(4,requestScope({std::string(expansionModule)}));
+    q.text(5,expansionModule);q.text(6,key);q.text(7,key);q.text(8,terms);q.text(9,hash);
+    const auto delta=release?proof.price:-proof.price;
+    auto expected=expansionWalletReceipt(transaction,key,hash,op,fp,proof.holdTx,delta);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(expansionModule)+",\"requestId\":"+quote(key)+"}";
+    if(!q.row()||q.string(0)!=expected||q.row())return false;
+    Statement posting(db,"SELECT uuid,asset,delta FROM entries WHERE transactionId=? LIMIT 2");
+    posting.text(1,transaction);
+    return posting.row()&&posting.string(0)==r.owner&&posting.string(1)=="coin"&&posting.integer(2)==delta&&!posting.row();
+}
+} // namespace
+
+std::pair<Status,WorldLandFareIntent> Core::worldLandFareJournal(const Actor& actor,std::string_view world,
+                                                                std::string_view order) const {
+    if(!rewardId(world)||(!order.empty()&&!rewardId(order)))return {Status::Invalid,{}};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!authenticated(db,actor))return {Status::PermissionDenied,{}};
+        std::string exact(order);
+        if(exact.empty()) {
+            Statement q(db,"SELECT orderId FROM world_land_expansion_holds WHERE playerUuid=? AND worldId=? AND state IN (1,2)");
+            q.text(1,actor.uuid());q.text(2,world);
+            if(!q.row())return {Status::NotFound,{}};
+            exact=q.string(0);
+            if(!rewardId(exact)||q.row())return {Status::StorageError,{}};
+        }
+        const auto r=expansionWalletRow(db,exact);
+        if(!r||r->owner!=actor.uuid()||r->terms.world!=world)return {Status::NotFound,{}};
+        return {Status::Ok,r->terms};
+    }catch(const SqlError& e){return {sqlStatus(e),{}};}
+    catch(...){return {Status::StorageError,{}};}
+}
+
+WorldLandFareProof Core::worldLandFare(const Actor& actor,WorldLandFareAction action,const WorldLandFareIntent& f) {
+    const auto tier=expansionTier(f.oldWidth,f.newWidth);
+    if(action<WorldLandFareAction::Read||action>WorldLandFareAction::CloseBeforeAttempt||!tier.fee ||
+       !rewardId(f.order)||!rewardId(f.world)||!rewardId(f.first)||!rewardId(f.revision)||!rewardId(f.epoch)||
+       f.order==f.first||f.order==f.revision||!f.session||f.session>INT64_MAX||f.land<=0||
+       f.centerX < -1048573 || f.centerX>1048573 || f.centerZ < -1048573 || f.centerZ>1048573)
+        return {Status::Invalid};
+    const bool capturing=action==WorldLandFareAction::Capture;
+    if(capturing?(!rewardId(f.attempt)||f.worldReceipt!=f.order):(!f.attempt.empty()||!f.worldReceipt.empty()))
+        return {Status::Invalid};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Transaction tx(db);
+        if(!authenticated(db,actor))return {Status::PermissionDenied};
+        const auto nowAt=now();
+        if(nowAt<=0)return {Status::StorageError};
+        const auto existing=expansionWalletRow(db,f.order);
+        if(!existing) {
+            const bool voidOnly=action==WorldLandFareAction::CloseBeforeAttempt;
+            if(!voidOnly&&action!=WorldLandFareAction::Hold)return {Status::NotFound};
+            const auto before=voidOnly?0:amount(db,actor.uuid(),Asset::Coin);
+            if(!voidOnly) {
+                Statement busy(db,"SELECT 1 FROM world_land_expansion_holds WHERE "
+                    "(playerUuid=? AND state IN (1,2)) OR (worldId=? AND land=? AND baseRevision=? AND state IN (1,2,3))");
+                busy.text(1,actor.uuid());busy.text(2,f.world);busy.number(3,f.land);busy.text(4,f.revision);
+                if(busy.row())return {Status::Conflict};
+                if(amount(db,actor.uuid(),Asset::Reputation)<tier.reputation)return {Status::PermissionDenied};
+                if(before<tier.fee)return {Status::InsufficientFunds};
+                if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+            }
+            ExpansionWalletRow r{actor.uuid(),f,{},tier.reputation};
+            r.proof.status=Status::Ok;
+            r.proof.state=voidOnly?WorldLandFareState::Void:WorldLandFareState::Held;
+            r.proof.price=tier.fee;r.proof.openedAt=nowAt;r.proof.changedAt=nowAt;
+            if(voidOnly) {
+                r.proof.finalKey=randomId(db).substr(3);
+                if(!rewardId(r.proof.finalKey)||r.proof.finalKey==f.order)return {Status::StorageError};
+            } else {
+                r.proof.holdTx=randomId(db);
+                const auto key="land-hold:"+f.order,fp=expansionFingerprint(r);
+                const auto payload=expansionPayload(expansionHold,fp,{},tier.fee),hash=detail::sha256(payload);
+                const DomainRequestMetadata meta{std::string(expansionModule),"world.land-expansion.held",key};
+                impl_->record(r.proof.holdTx,key,hash,payload,expansionHold,actor,
+                              "Reserved fixed fare for an exact World land expansion",nowAt,meta,actor.uuid());
+            }
+            Statement add(db,"INSERT INTO world_land_expansion_holds(orderId,playerUuid,worldId,sourceId,baseRevision,"
+                             "land,centerX,centerZ,oldWidth,newWidth,repMin,price,epoch,session,state,holdTx,finalKey,openedAt,changedAt) "
+                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,nullif(?,''),nullif(?,''),?,?)");
+            add.text(1,f.order);add.text(2,actor.uuid());add.text(3,f.world);add.text(4,f.first);add.text(5,f.revision);
+            add.number(6,f.land);add.number(7,f.centerX);add.number(8,f.centerZ);add.number(9,f.oldWidth);
+            add.number(10,f.newWidth);add.number(11,tier.reputation);add.number(12,tier.fee);add.text(13,f.epoch);
+            add.number(14,static_cast<int64_t>(f.session));add.number(15,static_cast<int64_t>(r.proof.state));
+            add.text(16,r.proof.holdTx);add.text(17,r.proof.finalKey);add.number(18,nowAt);add.number(19,nowAt);add.done();
+            if(voidOnly) {
+                impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+            } else {
+                const auto key="land-hold:"+f.order,fp=expansionFingerprint(r);
+                const auto payload=expansionPayload(expansionHold,fp,{},tier.fee),hash=detail::sha256(payload);
+                const DomainRequestMetadata meta{std::string(expansionModule),"world.land-expansion.held",key};
+                const auto after=before-tier.fee;
+                writeBalance(db,actor.uuid(),Asset::Coin,after);
+                impl_->inject(FaultPoint::AfterDebit);
+                impl_->entry(r.proof.holdTx,actor.uuid(),Asset::Coin,-tier.fee,after,nowAt);
+                (void)impl_->complete(tx,r.proof.holdTx,hash,expansionWalletReceipt(r.proof.holdTx,key,hash,
+                    expansionHold,fp,r.proof.holdTx,-tier.fee),nowAt,Status::Ok,meta);
+            }
+            return r.proof;
+        }
+        const auto& r=*existing;
+        const auto& old=r.proof;
+        if(r.owner!=actor.uuid())return {Status::NotFound};
+        if(!sameExpansionTerms(f,r.terms)||old.price!=tier.fee||r.reputation!=tier.reputation)return {Status::Conflict};
+        if((old.state!=WorldLandFareState::Void&&!expansionLegProof(db,r,false))||
+           (old.state==WorldLandFareState::Released&&!expansionLegProof(db,r,true)))return {Status::StorageError};
+        if(action==WorldLandFareAction::Read){tx.commit();return old;}
+        const auto stamp=std::max(nowAt,old.changedAt);
+        const bool sameSession=f.session==r.terms.session&&f.epoch==r.terms.epoch;
+        if(action==WorldLandFareAction::Hold) {
+            if(!sameSession||old.state!=WorldLandFareState::Held)return {Status::Conflict};
+            tx.commit();return old;
+        }
+        if(action==WorldLandFareAction::CloseBeforeAttempt) {
+            if(old.state==WorldLandFareState::Released||old.state==WorldLandFareState::Void){tx.commit();return old;}
+            if(old.state!=WorldLandFareState::Held)return {Status::Conflict};
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if(before>INT64_MAX-tier.fee||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+            const auto returned=randomId(db),final=returned.substr(3),key="land-release:"+f.order,fp=expansionFingerprint(r);
+            if(!rewardId(final)||final==f.order)return {Status::StorageError};
+            const auto payload=expansionPayload(expansionRelease,fp,old.holdTx,tier.fee),hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{std::string(expansionModule),"world.land-expansion.released",key};
+            impl_->record(returned,key,hash,payload,expansionRelease,actor,
+                          "Released the exact unattempted land expansion fare",stamp,meta,actor.uuid());
+            Statement update(db,"UPDATE world_land_expansion_holds SET state=4,releaseTx=?,finalKey=?,changedAt=? "
+                                "WHERE orderId=? AND state=1");
+            update.text(1,returned);update.text(2,final);update.number(3,stamp);update.text(4,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            const auto after=before+tier.fee;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->entry(returned,actor.uuid(),Asset::Coin,tier.fee,after,stamp);
+            (void)impl_->complete(tx,returned,hash,expansionWalletReceipt(returned,key,hash,
+                expansionRelease,fp,old.holdTx,tier.fee),stamp,Status::Ok,meta);
+            auto out=old;out.state=WorldLandFareState::Released;out.releaseTx=returned;
+            out.finalKey=final;out.changedAt=stamp;return out;
+        }
+        if(action==WorldLandFareAction::Begin) {
+            if(!sameSession)return {Status::Conflict};
+            if(old.state==WorldLandFareState::Begun){tx.commit();return old;}
+            if(old.state!=WorldLandFareState::Held||
+               amount(db,actor.uuid(),Asset::Reputation)<tier.reputation)return {Status::PermissionDenied};
+            const auto permit=randomId(db).substr(3);
+            if(!rewardId(permit)||permit==f.order)return {Status::StorageError};
+            Statement update(db,"UPDATE world_land_expansion_holds SET state=2,attemptId=?,changedAt=? WHERE orderId=? AND state=1");
+            update.text(1,permit);update.number(2,stamp);update.text(3,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+            auto out=old;out.state=WorldLandFareState::Begun;out.attempt=permit;out.changedAt=stamp;out.fresh=true;return out;
+        }
+        if(old.attempt!=f.attempt)return {Status::Conflict};
+        if(old.state==WorldLandFareState::Captured) {
+            if(old.worldReceipt!=f.worldReceipt)return {Status::Conflict};
+            tx.commit();return old;
+        }
+        if(old.state!=WorldLandFareState::Begun)return {Status::Conflict};
+        // At this point the future native bridge must have re-read the same
+        // committed World geometry+index and exact original/attempt. The
+        // funds already left spendable coin; capture never posts a second debit.
+        const auto final=randomId(db).substr(3);
+        if(!rewardId(final)||final==f.order||final==f.attempt)return {Status::StorageError};
+        Statement update(db,"UPDATE world_land_expansion_holds SET state=3,worldReceipt=?,finalKey=?,changedAt=? "
+                            "WHERE orderId=? AND state=2");
+        update.text(1,f.worldReceipt);update.text(2,final);update.number(3,stamp);update.text(4,f.order);update.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+        auto out=old;out.state=WorldLandFareState::Captured;out.worldReceipt=f.worldReceipt;
+        out.finalKey=final;out.changedAt=stamp;return out;
     }catch(const SqlError& e){return {sqlStatus(e)};}
     catch(...){return {Status::StorageError};}
 }

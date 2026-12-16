@@ -23,6 +23,14 @@ struct LandTier {
 // expansion and additional purchase cannot run until Core can reserve funds.
 inline constexpr LandTier tiers[]{{32,0,80000},{48,100,80000},{64,300,200000},{96,800,500000}};
 inline constexpr Time invitationCost = 500;
+enum class LandExpansionState:uint32_t { Reserved=1, Armed, Applied, Cancelled, Settled };
+struct LandExpansionOriginal {
+    EwLandExpansionCandidate geometry{};
+    EcRequestId order{},baseRevision{},walletHold{},walletAttempt{},cancelProof{},captureProof{};
+    LandExpansionState state{};
+    Time createdAt{},changedAt{};
+};
+
 class World final {
     struct State;
     std::unique_ptr<State> state;
@@ -39,6 +47,17 @@ public:
     Result duel(EcPlayerId player, std::string_view args);
     Result land(EcPlayerId player, EcRequestId request, std::string_view args, Time now);
     EcStatus inspectLandExpansion(const EwLandExpansionQuery&,EwLandExpansionCandidate&);
+    // Staged cross-store journal, not exposed through gameplay or native SDK.
+    // Future Host may only pass real Core originals from its trusted bridge.
+    EcStatus reserveLandExpansion(const EwLandExpansionQuery&,const EwLandExpansionCandidate& confirmed,
+                                  EcRequestId order,Time now,LandExpansionOriginal&);
+    EcStatus readLandExpansion(EcPlayerId,EcId128 world,EcRequestId order,LandExpansionOriginal&);
+    EcStatus armLandExpansion(const LandExpansionOriginal& expected,EcRequestId hold,EcRequestId attempt,
+                              Time now,LandExpansionOriginal&);
+    EcStatus applyLandExpansion(const EwLandExpansionQuery&,const LandExpansionOriginal& expected,
+                                Time now,LandExpansionOriginal&);
+    EcStatus cancelLandExpansion(const LandExpansionOriginal& expected,EcRequestId coreClosed,Time now,LandExpansionOriginal&);
+    EcStatus settleLandExpansion(const LandExpansionOriginal& expected,EcRequestId coreCaptured,Time now,LandExpansionOriginal&);
     Result homes(EcPlayerId player, std::string_view args);
     EcStatus resolvePrivateHome(const EwPrivateHomeQuery&,EwBlock& candidate,bool ordinaryOnly=false);
     EcStatus resolvePrimaryHome(const EwPrimaryHomeQuery&,EwPrimaryHomeLocation&);

@@ -289,6 +289,23 @@ struct WorldPairFareProof {
     bool fresh{};
 };
 
+enum class WorldLandFareAction : std::uint32_t { Read=1, Hold, Begin, Capture, CloseBeforeAttempt };
+enum class WorldLandFareState : std::uint32_t { Held=1, Begun, Captured, Released, Void };
+struct WorldLandFareIntent {
+    std::string order,world,first,revision,epoch,attempt,worldReceipt;
+    std::uint64_t session{};
+    std::int64_t land{};
+    std::int32_t centerX{},centerZ{};
+    std::uint32_t oldWidth{},newWidth{};
+};
+struct WorldLandFareProof {
+    Status status{Status::Invalid};
+    WorldLandFareState state{};
+    std::string holdTx,releaseTx,attempt,worldReceipt,finalKey;
+    std::int64_t price{},openedAt{},changedAt{};
+    bool fresh{};
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -536,6 +553,10 @@ class Core {
                                                                 std::string_view order) const;
     // Journal lookup by the authenticated owner: one active row, or exact code.
     std::pair<Status,WorldHomeIntent> worldHomeJournal(const Actor&,std::string_view world,std::string_view order) const;
+    // Staged Host-only cross-store expansion, not a public or role-based wallet action.
+    WorldLandFareProof worldLandFare(const Actor&,WorldLandFareAction,const WorldLandFareIntent&);
+    std::pair<Status,WorldLandFareIntent> worldLandFareJournal(const Actor&,std::string_view world,
+                                                              std::string_view order) const;
     Result marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,
                        const DomainRequestMetadata &metadata);
     // Indexed read of the existing actor/order key; never calls mutation/replay.
