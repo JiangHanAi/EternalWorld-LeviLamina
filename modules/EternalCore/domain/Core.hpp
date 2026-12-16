@@ -130,6 +130,18 @@ struct CoinLedger {
 inline constexpr std::int64_t transferAlertWindowMs=300000;
 inline constexpr std::int64_t transferAlertThreshold=10;
 inline constexpr unsigned transferAlertPageSize=8;
+inline constexpr std::int64_t rapidGainThresholdMinor=5000000;
+struct RapidGainIncident {
+    std::int64_t id{},triggerWallMs{},fromExclusiveMs{},throughInclusiveMs{},priorMinor{},triggerMinor{};
+    std::string playerId,source;
+};
+struct RapidGainPage {
+    Status status{Status::Invalid};
+    std::vector<RapidGainIncident> incidents;
+    std::int64_t nextBefore{};
+    bool warming{};
+};
+
 struct TransferFrequencyAlert {
     std::string playerId;
     std::int64_t committedTransfers{};
@@ -454,7 +466,7 @@ class Core {
     explicit Core(std::string dbPath, std::string ownerXuid, FaultHook fault = {},
                   bool isolatedTransferIncidents = false,
                   std::uint32_t isolatedTransferHoldMs = 0,
-                  bool isolatedGiftFundingHold = false);
+                  bool isolatedGiftFundingHold = false,bool isolatedRapidGain = false);
     ~Core();
     Core(const Core &) = delete;
     Core &operator=(const Core &) = delete;
@@ -485,6 +497,8 @@ class Core {
     // Trusted opt-in runtime tick only. Reserve a bounded console notice
     // batch before attempting anonymous emission; no replay after restart.
     std::optional<unsigned> reserveTransferIncidentNotices();
+    RapidGainPage rapidGainHistory(const Actor& operatorActor,std::int64_t before) const;
+    std::optional<unsigned> reserveRapidGainNotices();
     BalanceResult balance(std::string_view uuid, Asset asset = Asset::Coin) const;
     bool hasRole(const Actor &actor, Role role) const;
     // Action capability only. Runtime must additionally enforce self/target scopes.

@@ -86,6 +86,7 @@ struct Runtime::Impl {
     TestClock clock;std::string failure;std::unique_ptr<Core> core;
     bool loaded{},enabled{},devValidation{},validatedAssets{},validationTransferIncidents{};
     std::uint32_t validationTransferHoldMs{};
+    bool validationRapidCoinGain{};
     bool validationGiftFundingHold{};
     EmHostContext host{};std::thread::id thread;std::uint64_t epoch{};HANDLE ownerThread{};
     EternalCorePhase2Api shared{};EcNativeIngressApi ingress{};
@@ -556,6 +557,7 @@ struct Runtime::Impl {
     bool load(){
         if(loaded){failure="Already loaded";return false;}
         validationTransferIncidents=false;
+        validationRapidCoinGain=false;
         validationTransferHoldMs=0;
         validationGiftFundingHold=false;
         try{
@@ -564,11 +566,11 @@ struct Runtime::Impl {
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationGiftFundingSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="validationAcquisitionPayout"&&it.key()!="validationMakeupFee"&&it.key()!="validationPaidTitleWorld"&&it.key()!="validationFenghuaWorld"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationRapidCoinGain"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationGiftFundingSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="validationAcquisitionPayout"&&it.key()!="validationMakeupFee"&&it.key()!="validationPaidTitleWorld"&&it.key()!="validationFenghuaWorld"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationGiftFundingSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp")||config.contains("validationAcquisitionPayout")||config.contains("validationMakeupFee")||config.contains("validationPaidTitleWorld")||config.contains("validationFenghuaWorld"))
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationRapidCoinGain")||config.contains("validationTransferSoftFreeze")||config.contains("validationGiftFundingSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp")||config.contains("validationAcquisitionPayout")||config.contains("validationMakeupFee")||config.contains("validationPaidTitleWorld")||config.contains("validationFenghuaWorld"))
                     throw std::runtime_error("Validation settings are prohibited in a production build");
 #else
                 if(config.contains("validationAcquisitionPayout"))
@@ -592,6 +594,12 @@ struct Runtime::Impl {
                     loadCommissionXpPolicies(config.at("validationCommissionXp"));
                 if(config.contains("validationAuthorizedRewards"))
                     loadAuthorizedRewardPolicies(config.at("validationAuthorizedRewards"));
+                if(config.contains("validationRapidCoinGain")){
+                    const auto& node=config.at("validationRapidCoinGain");
+                    if(!node.is_boolean()||!devValidation||!validatedAssets)
+                        throw std::runtime_error("Rapid coin gain detection requires isolated validation settings");
+                    validationRapidCoinGain=node.get<bool>();
+                }
                 if(config.contains("validationTransferIncidents")) {
                     const auto& node=config.at("validationTransferIncidents");
                     if(!devValidation||!validatedAssets||!node.is_boolean())
@@ -643,7 +651,7 @@ struct Runtime::Impl {
                 if(config.contains("roleDisplayNames")){if(!config["roleDisplayNames"].is_object())throw std::runtime_error("Invalid role display names");for(auto it=config["roleDisplayNames"].begin();it!=config["roleDisplayNames"].end();++it)if(!role(it.key())||!it.value().is_string()||!textValid(it.value().get<std::string>(),128))throw std::runtime_error("Invalid role display name");}
                 if(config.contains("ownerXuid")){
                     if(!config["ownerXuid"].is_string())throw std::runtime_error("Owner identifier must be a canonical string");auto owner=config["ownerXuid"].get<std::string>();std::uint64_t numeric=0;auto result=std::from_chars(owner.data(),owner.data()+owner.size(),numeric);if(result.ec!=std::errc{}||result.ptr!=owner.data()+owner.size()||!numeric||std::to_string(numeric)!=owner)throw std::runtime_error("Invalid Owner identifier");
-                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner,FaultHook{},validationTransferIncidents,validationTransferHoldMs,validationGiftFundingHold);
+                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner,FaultHook{},validationTransferIncidents,validationTransferHoldMs,validationGiftFundingHold,validationRapidCoinGain);
                     if(core->registerConsumer("core.notice")!=Status::Ok)throw std::runtime_error("Core notice consumer unavailable");
                 }
             }
@@ -2473,6 +2481,42 @@ struct Runtime::Impl {
                                  {"alerts",std::move(rows)},{"more",page.more},
                                  {"status","review_only"}}.dump(),flags);
     }
+    Cached rapidGainAlerts(const EcNativeCommandRequest& request,std::istringstream& input) {
+        constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
+        if(!developmentAvailable()||!devValidation||!validatedAssets||!validationRapidCoinGain)
+            return result(EC_UNSUPPORTED,"快速入账预警需单独启用隔离验证策略",flags);
+        if(request.origin!=EC_NATIVE_ORIGIN_PLAYER)
+            return result(EC_DENIED,"需真实在线的服主或 Core 管理员；控制台只接收匿名提醒",flags);
+        Session* session=nullptr;
+        const auto code=extract(request.player,session);
+        if(code!=EC_OK||!session)return result(code==EC_OK?EC_DENIED:code,"需要实时认证的玩家会话",flags);
+        std::int64_t before=INT64_MAX;
+        std::string cursor,extra;
+        if(input>>cursor){
+            const auto* end=cursor.data()+cursor.size();
+            const auto parsed=std::from_chars(cursor.data(),end,before);
+            if(cursor.empty()||cursor.front()<'1'||cursor.front()>'9'||parsed.ec!=std::errc{}||
+               parsed.ptr!=end||before<=0||input>>extra)
+                return result(EC_INVALID_ARGUMENT,"rapid-gain-incidents [更早事件游标]",flags);
+        }
+        const auto page=core->rapidGainHistory(session->actor,before);
+        if(page.status==Status::PermissionDenied)return result(EC_DENIED,"需要当前服主或 Core 管理员权限",flags);
+        if(page.status!=Status::Ok)return result(status(page.status),"无法核验预警历史，不代表没有异常",flags);
+        Json rows=Json::array();
+        for(const auto& incident:page.incidents){
+            const auto total=static_cast<std::uint64_t>(incident.priorMinor)+
+                static_cast<std::uint64_t>(incident.triggerMinor);
+            rows.push_back(Json{{"incidentId",incident.id},{"playerId",incident.playerId},
+                {"triggerWallUnixMs",incident.triggerWallMs},{"source",incident.source},
+                {"observedFromExclusiveMs",incident.fromExclusiveMs},
+                {"observedThroughInclusiveMs",incident.throughInclusiveMs},
+                {"eligibleTotalMinor",std::to_string(total)}});
+        }
+        return result(EC_OK,Json{{"type","rapid_peer_coin_gain_incidents"},{"incidents",std::move(rows)},
+            {"nextBefore",page.nextBefore},{"thresholdExclusiveMinor",rapidGainThresholdMinor},
+            {"windowMs",transferAlertWindowMs},{"currentEpochWarming",page.warming},
+            {"coverage","observed_peer_credits_only"},{"status","recorded_history_only"}}.dump(),flags);
+    }
     Cached manageTransferAlert(const EcNativeCommandRequest& request,std::istringstream& input,bool release) {
         constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
         if(!developmentAvailable()||!devValidation||!validatedAssets||!validationTransferIncidents)
@@ -2524,6 +2568,7 @@ struct Runtime::Impl {
         std::istringstream command{std::string(commandText)};std::string op;command>>op;
         if(op=="status"||op=="selfcheck"){std::string extra;if(command>>extra)return result(EC_INVALID_ARGUMENT,"Unexpected diagnostic arguments");return result(EC_OK,diagnostics());}
         if(!core)return result(EC_UNSUPPORTED,"Core health-only mode: private Owner configuration required");
+        if(op=="rapid-gain-incidents")return rapidGainAlerts(request,command);
         if(op=="transfer-alerts") {
             std::string extra;
             if(command>>extra)return result(EC_INVALID_ARGUMENT,"transfer-alerts 不接受参数");
@@ -2671,6 +2716,12 @@ struct Runtime::Impl {
                 // before emission; it is not a guarantee of console receipt.
                 constexpr std::string_view message="Core transfer frequency incident recorded; authorized operators can use transfer-incidents";
                 self.host.log(self.host.instance,EM_LOG_WARNING,{message.data(),static_cast<uint32_t>(message.size()),0});
+            }
+        }
+        if(self.validationRapidCoinGain&&self.host.log){
+            if(const auto batch=self.core->reserveRapidGainNotices();batch&&*batch){
+                constexpr std::string_view notice="Core rapid peer coin gain recorded; authorized staff: rapid-gain-incidents";
+                self.host.log(self.host.instance,EM_LOG_WARNING,{notice.data(),static_cast<uint32_t>(notice.size()),0});
             }
         }
         const auto holdSweep=self.validationTransferIncidents?status(self.core->expireTransferHolds(8)):EC_OK;

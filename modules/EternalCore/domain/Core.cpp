@@ -360,7 +360,10 @@ struct Core::Impl {
     const bool isolatedTransferIncidents;
     const std::uint32_t isolatedTransferHoldMs;
     const bool isolatedGiftFundingHold;
-    Impl(std::string p, std::string o, FaultHook f,bool transferIncidents,std::uint32_t holdMs,bool giftFundingHold)
+    std::string rapidGainEpoch;
+    std::chrono::steady_clock::time_point rapidGainAnchor{};
+    Impl(std::string p, std::string o, FaultHook f,bool transferIncidents,std::uint32_t holdMs,
+         bool giftFundingHold,bool rapidGain)
         : path(std::move(p)), owner(std::move(o)), fault(std::move(f)),
           isolatedTransferIncidents(transferIncidents),isolatedTransferHoldMs(holdMs),
           isolatedGiftFundingHold(giftFundingHold) {
@@ -519,6 +522,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV23))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=24){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=24");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV24))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -530,7 +538,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : version == 23 ? "024-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -695,11 +703,20 @@ struct Core::Impl {
                     pairFareMigration.number(2,now());
                     pairFareMigration.done();
                 }
-                execute(db,detail::schemaV23.data());
-                Statement streak15Migration(db,"INSERT INTO schema_migration VALUES(23,?,?)");
-                streak15Migration.text(1,detail::sha256(detail::schemaV23));
-                streak15Migration.number(2,now());
-                streak15Migration.done();
+                if(version<23){
+                    execute(db,detail::schemaV23.data());
+                    Statement streak15Migration(db,"INSERT INTO schema_migration VALUES(23,?,?)");
+                    streak15Migration.text(1,detail::sha256(detail::schemaV23));
+                    streak15Migration.number(2,now());
+                    streak15Migration.done();
+                }
+                if(version<24){
+                    execute(db,detail::schemaV24.data());
+                    Statement gainMigration(db,"INSERT INTO schema_migration VALUES(24,?,?)");
+                    gainMigration.text(1,detail::sha256(detail::schemaV24));
+                    gainMigration.number(2,now());
+                    gainMigration.done();
+                }
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -717,6 +734,18 @@ struct Core::Impl {
                     throw std::runtime_error("Schema migration checksum mismatch");
             }
             verifyDatabase(db);
+            if(rapidGain){
+                Transaction tx(db);
+                {
+                    Statement open(db,"INSERT INTO rapid_gain_epochs VALUES(lower(hex(randomblob(16))),?) RETURNING epoch");
+                    open.number(1,now());
+                    if(!open.row())throw SqlError(SQLITE_CORRUPT,"Missing rapid gain observation epoch");
+                    rapidGainEpoch=open.string(0);
+                    if(rapidGainEpoch.size()!=32||open.row())throw SqlError(SQLITE_CORRUPT,"Invalid rapid gain observation epoch");
+                }
+                tx.commit();
+                rapidGainAnchor=std::chrono::steady_clock::now();
+            }
         } catch (...) {
             sqlite3_close(db);
             db = nullptr;
@@ -864,6 +893,83 @@ ORDER BY createdAt DESC LIMIT ?
                 giftScope.number(1,id);giftScope.done();
             }
         }
+    }
+    enum class RapidSource { Transfer, PeerGift };
+    struct RapidPosting { RapidSource source; std::int64_t entryId; };
+    struct RapidPrefix { std::uint64_t high{},low{}; };
+    static constexpr std::uint64_t rapidLimb=UINT64_C(1)<<63;
+    std::int64_t rapidElapsed() const noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-rapidGainAnchor).count();
+    }
+    void recordRapidGain(std::string_view txId,RapidPosting posting) {
+        if(rapidGainEpoch.empty())return;
+        std::string recipient;
+        std::int64_t delta{};
+        const auto transfer=posting.source==RapidSource::Transfer;
+        {
+            // Only the explicit new posting call sites below can feed this
+            // detector. Reconfirm actual positive ledger entry and receipt;
+            // gift escrow funding must be another authenticated player's.
+            Statement source(db,R"SQL(
+ SELECT e.uuid,e.delta,t.actorUuid,t.moduleId,t.operation,
+       EXISTS(SELECT 1 FROM coin_gift_claims c JOIN coin_gift_escrow g ON g.giftId=c.giftId
+              WHERE c.transactionId=t.transactionId AND c.recipient=e.uuid AND g.sender<>e.uuid)
+ FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+ JOIN receipts r ON r.transactionId=t.transactionId AND r.requestHash=t.requestHash
+ WHERE e.id=? AND t.transactionId=? AND e.asset='coin' AND e.delta>0
+   AND t.status='committed' AND t.resultCode=0
+)SQL");
+            source.number(1,posting.entryId);source.text(2,txId);
+            if(!source.row())throw SqlError(SQLITE_CORRUPT,"Missing rapid gain ledger source");
+            recipient=source.string(0);delta=source.integer(1);
+            if(transfer&&(source.string(4)!="transfer"||source.string(2)==recipient))
+                throw SqlError(SQLITE_CORRUPT,"Invalid peer transfer gain source");
+            if(!transfer&&(source.string(4)!="gift_claim"||source.string(3)!="commerce"||
+                          source.string(2)!=recipient||source.integer(5)!=1))
+                throw SqlError(SQLITE_CORRUPT,"Invalid peer gift gain source");
+            if(transfer&&source.string(3)!="core"&&source.string(3)!="commerce")return;
+        }
+        const auto at=rapidElapsed();
+        if(at<0)throw SqlError(SQLITE_CORRUPT,"Invalid rapid gain monotonic time");
+        RapidPrefix tip,base;
+        {
+            Statement last(db,"SELECT prefixHigh,prefixLow,observedMs FROM rapid_gain_postings "
+                              "WHERE epoch=? AND recipient=? ORDER BY observedMs DESC,entryId DESC LIMIT 1");
+            last.text(1,rapidGainEpoch);last.text(2,recipient);
+            if(last.row()){
+                if(last.integer(2)>at)throw SqlError(SQLITE_CORRUPT,"Rapid gain observation clock regressed");
+                tip={static_cast<std::uint64_t>(last.integer(0)),static_cast<std::uint64_t>(last.integer(1))};
+            }
+        }
+        const auto warmed=at>=transferAlertWindowMs;
+        const auto from=warmed?at-transferAlertWindowMs:0;
+        if(warmed){
+            Statement boundary(db,"SELECT prefixHigh,prefixLow FROM rapid_gain_postings "
+                                  "WHERE epoch=? AND recipient=? AND observedMs<=? "
+                                  "ORDER BY observedMs DESC,entryId DESC LIMIT 1");
+            boundary.text(1,rapidGainEpoch);boundary.text(2,recipient);boundary.number(3,from);
+            if(boundary.row())base={static_cast<std::uint64_t>(boundary.integer(0)),
+                                    static_cast<std::uint64_t>(boundary.integer(1))};
+        }
+        const auto borrow=tip.low<base.low?1u:0u;
+        if(tip.high<base.high+borrow)throw SqlError(SQLITE_CORRUPT,"Invalid rapid gain cumulative evidence");
+        const auto priorHigh=tip.high-base.high-borrow;
+        const auto priorLow=(tip.low+borrow*rapidLimb)-base.low;
+        const auto summed=tip.low+static_cast<std::uint64_t>(delta);
+        const auto high=tip.high+(summed>=rapidLimb?1u:0u);
+        if(high>=rapidLimb)throw SqlError(SQLITE_TOOBIG,"Rapid gain cumulative evidence overflow");
+        Statement log(db,"INSERT INTO rapid_gain_postings VALUES(?,?,?,?,?,?,?,?,?)");
+        log.number(1,posting.entryId);log.text(2,txId);log.text(3,rapidGainEpoch);log.text(4,recipient);
+        log.text(5,transfer?"peer_transfer":"peer_gift");log.number(6,at);log.number(7,delta);
+        log.number(8,static_cast<std::int64_t>(high));log.number(9,static_cast<std::int64_t>(summed%rapidLimb));
+        log.done();
+        if(!warmed||priorHigh||priorLow>static_cast<std::uint64_t>(rapidGainThresholdMinor)||
+           delta<=rapidGainThresholdMinor-static_cast<std::int64_t>(priorLow))return;
+        Statement add(db,"INSERT INTO rapid_gain_incidents(postingId,fromExclusiveMs,throughInclusiveMs,"
+                         "priorMinor,triggerMinor) VALUES(?,?,?,?,?)");
+        add.number(1,posting.entryId);add.number(2,from);add.number(3,at);
+        add.number(4,static_cast<std::int64_t>(priorLow));add.number(5,delta);add.done();
     }
     bool owns(const Actor &actor) const {
         return actor.xuid() == owner && authenticated(db, actor);
@@ -1073,7 +1179,7 @@ ORDER BY createdAt DESC LIMIT ?
     }
     Result complete(Transaction &tx, std::string_view id, std::string_view hash,
                     std::string receipt, std::int64_t time, Status result = Status::Ok,
-                    const DomainRequestMetadata &metadata = {}) {
+                    const DomainRequestMetadata &metadata = {},std::optional<RapidPosting> rapidPosting = {}) {
         if (metadata.moduleId != "core" || !metadata.requestId.empty()) {
             receipt.pop_back();
             receipt += ",\"moduleId\":" + quote(metadata.moduleId) +
@@ -1125,6 +1231,7 @@ ORDER BY createdAt DESC LIMIT ?
         q.text(2, hash);
         q.text(3, receipt);
         q.done();
+        if(result==Status::Ok&&rapidPosting)recordRapidGain(id,*rapidPosting);
         if (result == Status::Ok) {
             Statement pending(
                 db, "INSERT INTO pending_receipt(transactionId,status,payload,createdAt,updatedAt) "
@@ -1232,9 +1339,9 @@ ORDER BY createdAt DESC LIMIT ?
 };
 
 Core::Core(std::string p, std::string o, FaultHook f,bool isolatedTransferIncidents,std::uint32_t holdMs,
-           bool giftFundingHold)
+           bool giftFundingHold,bool rapidGain)
     : impl_(std::make_unique<Impl>(std::move(p), std::move(o), std::move(f),isolatedTransferIncidents,
-                                    holdMs,giftFundingHold)) {}
+                                    holdMs,giftFundingHold,rapidGain)) {}
 Core::~Core() = default;
 IdentityResult Core::ensurePlayer(const VerifiedIdentity &identity) {
     const auto id = uuid(identity.uuid);
@@ -1882,6 +1989,83 @@ std::optional<unsigned> Core::reserveTransferIncidentNotices() {
         tx.commit();
         return count;
     } catch (const SqlError&) { return {}; }
+}
+
+RapidGainPage Core::rapidGainHistory(const Actor& operatorActor,std::int64_t before) const {
+    if(impl_->rapidGainEpoch.empty()||before<=0)return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!impl_->role(operatorActor,Role::Admin))return {Status::PermissionDenied};
+        Statement q(impl_->db,R"SQL(
+SELECT i.id,t.createdAt,i.fromExclusiveMs,i.throughInclusiveMs,i.priorMinor,i.triggerMinor,p.playerId,
+       a.source,a.observedMs,a.deltaMinor,a.recipient,e.uuid,e.asset,e.delta,e.transactionId,
+       t.status,t.resultCode,t.operation,t.actorUuid,t.moduleId,r.transactionId,a.transactionId,
+       g.sender,c.recipient,z.epoch
+ FROM rapid_gain_incidents i
+ LEFT JOIN rapid_gain_postings a ON a.entryId=i.postingId
+ LEFT JOIN rapid_gain_epochs z ON z.epoch=a.epoch
+ LEFT JOIN players p ON p.uuid=a.recipient
+ LEFT JOIN entries e ON e.id=a.entryId
+ LEFT JOIN transactions t ON t.transactionId=a.transactionId
+ LEFT JOIN receipts r ON r.transactionId=t.transactionId AND r.requestHash=t.requestHash
+ LEFT JOIN coin_gift_claims c ON c.transactionId=a.transactionId
+ LEFT JOIN coin_gift_escrow g ON g.giftId=c.giftId
+ WHERE i.id<? ORDER BY i.id DESC LIMIT ?
+)SQL");
+        q.number(1,before);q.number(2,transferAlertPageSize+1);
+        RapidGainPage page{Status::Ok};
+        page.warming=impl_->rapidElapsed()<transferAlertWindowMs;
+        while(q.row()){
+            if(page.incidents.size()==transferAlertPageSize){
+                page.nextBefore=page.incidents.back().id;break;
+            }
+            const auto player=q.string(6),source=q.string(7),recipient=q.string(10),tx=q.string(21);
+            const auto id=q.integer(0),wallAt=q.integer(1),from=q.integer(2),through=q.integer(3),
+                prior=q.integer(4),trigger=q.integer(5);
+            const bool transfer=source=="peer_transfer"&&q.string(17)=="transfer"&&q.string(18)!=recipient&&
+                !q.string(18).empty()&&(q.string(19)=="core"||q.string(19)=="commerce");
+            const bool gift=source=="peer_gift"&&q.string(17)=="gift_claim"&&q.string(18)==recipient&&
+                q.string(19)=="commerce"&&q.string(23)==recipient&&!q.string(22).empty()&&q.string(22)!=recipient;
+            if(id<=0||wallAt<=0||from<0||through<from||through-from!=transferAlertWindowMs||
+               prior<0||prior>rapidGainThresholdMinor||trigger<=rapidGainThresholdMinor-prior||
+               !player.starts_with("player_")||player.size()!=39||
+               player.find_first_not_of("0123456789abcdef",7)!=player.npos||player.find_first_not_of('0',7)==player.npos||
+               q.integer(8)!=through||q.integer(9)!=trigger||recipient.empty()||q.string(11)!=recipient||
+               q.string(12)!="coin"||q.integer(13)!=trigger||tx.empty()||q.string(14)!=tx||
+               q.string(15)!="committed"||q.integer(16)!=0||q.string(20)!=tx||q.string(24).empty()||(!transfer&&!gift))
+                return {Status::StorageError};
+            page.incidents.push_back({id,wallAt,from,through,prior,trigger,player,source});
+        }
+        return page;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+std::optional<unsigned> Core::reserveRapidGainNotices() {
+    if(impl_->rapidGainEpoch.empty())return {};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        std::int64_t before{};
+        {
+            Statement cursor(db,"SELECT reservedThrough FROM rapid_gain_console_cursor WHERE id=1");
+            if(!cursor.row())return {};
+            before=cursor.integer(0);
+        }
+        unsigned count=0;
+        auto last=before;
+        {
+            Statement pending(db,"SELECT id FROM rapid_gain_incidents WHERE id>? ORDER BY id LIMIT ?");
+            pending.number(1,before);pending.number(2,transferAlertPageSize);
+            while(pending.row()){++count;last=pending.integer(0);}
+        }
+        if(!count)return 0u;
+        Transaction tx(db);
+        Statement claim(db,"UPDATE rapid_gain_console_cursor SET reservedThrough=? WHERE id=1 AND reservedThrough=?");
+        claim.number(1,last);claim.number(2,before);claim.done();
+        if(sqlite3_changes(db)!=1)return {};
+        tx.commit();
+        return count;
+    }catch(const SqlError&){return {};}
 }
 
 BalanceResult Core::balance(std::string_view value, Asset asset) const {
@@ -3592,7 +3776,7 @@ Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int
         impl_->entry(id, actor.uuid(), Asset::Coin, -value, after, time);
         impl_->inject(FaultPoint::AfterDebit);
         writeBalance(impl_->db, *target, Asset::Coin, targetAfter);
-        impl_->entry(id, *target, Asset::Coin, net, targetAfter, time);
+        const auto credit=impl_->entry(id, *target, Asset::Coin, net, targetAfter, time);
         impl_->recordTransferCrossing(id,actor.uuid(),time);
         return impl_->complete(
             tx, id, hash,
@@ -3604,7 +3788,7 @@ Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int
                                                        ",\"netMinor\":" + std::to_string(net) : "") +
                 ",\"sourceBalance\":" + std::to_string(after) +
                 ",\"targetBalance\":" + std::to_string(targetAfter) + "}",
-            time, Status::Ok, metadata);
+            time, Status::Ok, metadata,Impl::RapidPosting{Impl::RapidSource::Transfer,credit});
     } catch (const SqlError &e) {
         return {sqlStatus(e), {}, false, e.what()};
     }
@@ -3863,9 +4047,11 @@ Result Core::claimGift(const Actor &recipient, std::string_view giftId,
         consume.text(1,giftId); consume.number(2,funding->remaining); consume.done();
         if(sqlite3_changes(db)!=1)return {Status::Conflict};
         writeBalance(db,recipient.uuid(),Asset::Coin,before+share);
-        impl_->entry(txId,recipient.uuid(),Asset::Coin,share,before+share,time);
+        const auto credit=impl_->entry(txId,recipient.uuid(),Asset::Coin,share,before+share,time);
+        std::optional<Impl::RapidPosting> observed;
+        if(funding->sender!=recipient.uuid())observed=Impl::RapidPosting{Impl::RapidSource::PeerGift,credit};
         return impl_->complete(tx,txId,hash,giftReceiptPayload(txId,key,hash,op,giftId,share,0,expires),
-                               time,Status::Ok,meta);
+                               time,Status::Ok,meta,observed);
     } catch (const SqlError &e) {
         return {sqlStatus(e),{},false,e.what()};
     }

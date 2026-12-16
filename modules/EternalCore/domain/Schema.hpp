@@ -9,11 +9,12 @@
 #include "MakeupXpPermitSchema.hpp"
 #include "FenghuaSchema.hpp"
 #include <string_view>
+#include "RapidGainSchema.hpp"
 #include "WorldPairFareSchema.hpp"
 #include "Streak15WalletSchema.hpp"
 
 namespace eternal::core::detail {
-inline constexpr int schemaVersion = 23;
+inline constexpr int schemaVersion = 24;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
