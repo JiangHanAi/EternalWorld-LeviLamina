@@ -104,9 +104,18 @@ struct ConsignmentResult {
     std::string error;
 };
 
+struct ConsignmentCheckout {
+    std::int64_t id{},priceMinor{},stackCount{};
+    std::string item, seller,termsHash;
+};
+struct ConsignmentCheckoutPage {
+    Status status{Status::Invalid};
+    std::vector<ConsignmentCheckout> rows;
+};
+
 struct ConsignmentRecoveryIntent {
     Status status{Status::Invalid};
-    std::string settlementKey,seller;
+    std::string settlementKey,seller,settlementDigest;
     std::int64_t grossMinor{},startedAtMs{},deliveryId{};
 };
 
@@ -234,6 +243,11 @@ struct ParcelSlotPlan {
 };
 enum class DeliveryReview { Delivered, NotDelivered };
 
+struct CheckinMaterialKey {
+    std::string player,claim,world,coreReceipt;
+    std::int64_t day{},originalId{};
+    std::uint32_t code{},count{};
+};
 struct StarterItemKey {
     std::string player,claim,world;
     std::int64_t line{},originalId{};
@@ -309,6 +323,7 @@ class Commerce {
     // Viewer is the Core-derived subject. The read model never contains owner IDs,
     // counterparty data, NBT, evidence refs, staff notes or financial receipt payloads.
     // Host-only validation flow. A nonzero original ID is never replaced or re-created.
+    DeliveryResult reserveCheckinMaterial(const CheckinMaterialKey&,std::int64_t nowMs);
     DeliveryResult reserveStarterItem(const StarterItemKey&,std::int64_t nowMs);
     DeliveryResult pendingNativeParcel(std::string_view player,std::int64_t id) const;
     InboxPage personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
@@ -332,6 +347,10 @@ class Commerce {
                                         std::int64_t nowMs) const;
     Status buyConsignment(std::int64_t id, std::string_view buyerUuid, std::int64_t nowMs);
     Status returnDueConsignments(std::int64_t nowMs, std::size_t limit = 100);
+    // View only exact verified native custody which can be bought by this player.
+    // ownPendingKey is private to the current write transaction's confirmation.
+    ConsignmentCheckoutPage consignmentCheckout(std::string_view buyer,std::int64_t nowMs,
+        std::int64_t id=0,std::string_view ownPendingKey={}) const;
     ConsignmentRecoveryIntent consignmentRecoveryIntent(std::int64_t id,std::string_view buyer) const;
     Status recoverConsignment(std::int64_t id,std::string_view buyer,
                               const ConsignmentRecoveryIntent& original,std::string_view receipt,
@@ -398,7 +417,7 @@ class Commerce {
     DeliveryResult deliveryBySource(std::string_view source) const;
     Status beginDelivery(std::int64_t id,std::int64_t nowMs,
                          std::optional<std::int64_t> expectedAttempt={},const ParcelSlotPlan* plan=nullptr,
-                         const StarterItemKey* starter=nullptr);
+                         const StarterItemKey* starter=nullptr,const CheckinMaterialKey* material=nullptr);
     Status completeDelivery(std::int64_t id, std::int64_t nowMs);
     Status failDelivery(std::int64_t id, std::string_view error, std::int64_t nowMs);
     Status recordCoreEvent(std::uint64_t eventId, std::string_view receiptId, std::int64_t nowMs);

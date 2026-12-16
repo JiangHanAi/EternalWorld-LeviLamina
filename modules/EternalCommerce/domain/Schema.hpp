@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 23;
+inline constexpr int schemaVersion = 24;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -353,5 +353,25 @@ CREATE TABLE consignment_purchase_recoveries(
 CREATE TRIGGER consignment_purchase_recovery_fixed BEFORE UPDATE ON consignment_purchase_recoveries
 BEGIN SELECT RAISE(ABORT,'consignment recovery is immutable'); END;
 PRAGMA user_version=23;
+)SQL";
+inline constexpr std::string_view schemaV24 = R"SQL(
+-- A separate trusted origin: never adopt an unlinked generic delivery row.
+CREATE TABLE native_checkin_materials(
+    playerUuid TEXT NOT NULL CHECK(length(playerUuid)=32),
+    day INTEGER NOT NULL CHECK(day>=0),
+    worldId TEXT NOT NULL CHECK(length(worldId)=32),
+    claimId TEXT NOT NULL UNIQUE CHECK(length(claimId)=32),
+    coreReceipt TEXT NOT NULL UNIQUE CHECK(length(coreReceipt)=32),
+    itemCode INTEGER NOT NULL CHECK(itemCode BETWEEN 1 AND 7),
+    quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 16),
+    deliveryId INTEGER NOT NULL UNIQUE REFERENCES delivery_requests(id),
+    PRIMARY KEY(playerUuid,day)
+) STRICT;
+CREATE TRIGGER native_checkin_material_fixed BEFORE UPDATE ON native_checkin_materials
+BEGIN SELECT RAISE(ABORT,'check-in material origin is immutable'); END;
+CREATE TRIGGER native_checkin_delivery_fixed BEFORE UPDATE OF playerUuid,item,nbt,source,createdAtMs ON delivery_requests
+WHEN EXISTS(SELECT 1 FROM native_checkin_materials WHERE deliveryId=OLD.id)
+BEGIN SELECT RAISE(ABORT,'check-in delivery content is immutable'); END;
+PRAGMA user_version=24;
 )SQL";
 } // namespace eternal::commerce::detail

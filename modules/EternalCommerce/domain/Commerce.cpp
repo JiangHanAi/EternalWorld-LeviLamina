@@ -1,4 +1,5 @@
 #include "Commerce.hpp"
+#include "EternalSDK/Life/checkin_material.hpp"
 #include "Schema.hpp"
 #include "Sha256.hpp"
 #include "SystemMarket.hpp"
@@ -203,6 +204,31 @@ INSERT INTO native_save_proof_bindings(evidenceRef,attemptHash,intakeReference,d
     return sqlite3_changes(db)==1?Status::Ok:Status::Conflict;
 }
 constexpr std::string_view starterPrefix="starter-v1:";
+constexpr std::string_view checkinPrefix="checkin-v1:";
+bool materialKeyValid(const CheckinMaterialKey& k) {
+    const auto hex=[](std::string_view id) {
+        return id.size()==32&&id.find_first_not_of('0')!=id.npos&&
+            id.find_first_not_of("0123456789abcdef")==id.npos;
+    };
+    return hex(k.player)&&hex(k.world)&&hex(k.claim)&&hex(k.coreReceipt)&&k.day>=0&&k.originalId>=0&&
+        eternal::sdk::checkinMaterial(k.code,k.count);
+}
+std::string materialSource(const CheckinMaterialKey& k) {
+    return std::string(checkinPrefix)+detail::sha256(k.player+":"+k.world+":"+k.claim+":"+k.coreReceipt+
+        ":"+std::to_string(k.day)).substr(0,48);
+}
+std::string materialStack(const CheckinMaterialKey& k) {
+    return std::string(checkinPrefix)+std::to_string(k.count);
+}
+bool materialProof(sqlite3* db,const Delivery& row,const CheckinMaterialKey& k) {
+    if(!materialKeyValid(k)||k.originalId!=row.id||k.player!=row.playerUuid||row.source!=materialSource(k)||
+       row.item!=eternal::sdk::checkinMaterial(k.code,k.count)->item||row.nbt!=materialStack(k))return false;
+    Statement q(db,"SELECT 1 FROM native_checkin_materials WHERE playerUuid=? AND day=? AND worldId=? "
+                   "AND claimId=? AND coreReceipt=? AND itemCode=? AND quantity=? AND deliveryId=?");
+    q.text(1,k.player);q.number(2,k.day);q.text(3,k.world);q.text(4,k.claim);q.text(5,k.coreReceipt);
+    q.number(6,k.code);q.number(7,k.count);q.number(8,row.id);
+    return q.row();
+}
 struct StarterStack { std::string_view item, instruction; };
 constexpr std::array<StarterStack,4> starterStacks{{
     {"minecraft:bread","starter-v1:8"},{"minecraft:torch","starter-v1:16"},
@@ -232,7 +258,7 @@ bool starterProof(sqlite3* db,const Delivery& row,const StarterItemKey& k) {
     return q.row();
 }
 bool isNativeParcel(std::string_view source,std::string_view stack) {
-    if(source.starts_with(starterPrefix))return true; // Never use generic completion/retry.
+    if(source.starts_with(starterPrefix)||source.starts_with(checkinPrefix))return true; // Never use generic completion/retry.
     return ((source.starts_with("consignment:") || source.starts_with("custody-return:native:")) &&
             stack.starts_with("bds-le1:")) ||
            (source.starts_with("market:") && stack.starts_with("market-v1:"));
@@ -243,7 +269,7 @@ bool inventoryReviewPending(sqlite3 *db,std::string_view player) {
                    "AND status IN ('delivering','reconciling') AND ("
                    "((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*') "
                    "OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*') "
-                   "OR source GLOB 'starter-v1:*') LIMIT 1");
+                   "OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*') LIMIT 1");
     q.text(1,player);
     return q.row();
 }
@@ -404,7 +430,7 @@ struct Commerce::Impl {
                                             detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
-                                            detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23};
+                                            detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23, detail::schemaV24};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1027,6 +1053,43 @@ DeliveryResult Commerce::returnUnlistedNativeCustody(std::string_view reference,
     } catch (const SqlError &e) { return {sqlStatus(e), {}, "Return unavailable"}; }
 }
 
+DeliveryResult Commerce::reserveCheckinMaterial(const CheckinMaterialKey& k,std::int64_t at) {
+    if(!materialKeyValid(k)||at<0)return {Status::Invalid,{},"Invalid check-in material route"};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return {Status::Conflict,{},"Nested check-in material transaction"};
+        Transaction tx(db);
+        Statement prior(db,"SELECT deliveryId FROM native_checkin_materials WHERE playerUuid=? AND day=?");
+        prior.text(1,k.player);prior.number(2,k.day);
+        std::int64_t id{};
+        if(prior.row()) {
+            id=prior.integer(0);
+            if(k.originalId&&k.originalId!=id)return {Status::Conflict,{},"Check-in parcel original mismatch"};
+        }else{
+            // If Life knows the original and Commerce lost it: fail closed, not another item.
+            if(k.originalId)return {Status::Conflict,{},"Check-in parcel original missing"};
+            const auto source=materialSource(k);
+            Statement old(db,"SELECT 1 FROM delivery_requests WHERE source=?");
+            old.text(1,source);
+            if(old.row())return {Status::Conflict,{},"Unlinked check-in parcel"};
+            Statement add(db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
+                             "VALUES(?,?,?,?,?,?)");
+            add.text(1,k.player);add.text(2,eternal::sdk::checkinMaterial(k.code,k.count)->item);
+            add.text(3,materialStack(k));add.text(4,source);add.number(5,at);add.number(6,at);add.done();
+            id=sqlite3_last_insert_rowid(db);
+            Statement pin(db,"INSERT INTO native_checkin_materials VALUES(?,?,?,?,?,?,?,?)");
+            pin.text(1,k.player);pin.number(2,k.day);pin.text(3,k.world);pin.text(4,k.claim);
+            pin.text(5,k.coreReceipt);pin.number(6,k.code);pin.number(7,k.count);pin.number(8,id);pin.done();
+        }
+        auto row=delivery(id);
+        if(!row.delivery)return row;
+        auto key=k;key.originalId=id;
+        if(!materialProof(db,*row.delivery,key))return {Status::Conflict,{},"Check-in parcel source mismatch"};
+        tx.commit();
+        return row;
+    }catch(const SqlError& e){return {sqlStatus(e),{},"Check-in parcel unavailable"};}
+}
 DeliveryResult Commerce::reserveStarterItem(const StarterItemKey& k,std::int64_t at) {
     if(!starterKeyValid(k)||at<0)return {Status::Invalid,{},"Invalid starter route"};
     std::lock_guard lock(impl_->mutex);
@@ -1080,7 +1143,7 @@ DeliveryResult Commerce::pendingNativeParcel(std::string_view player,std::int64_
         auto row=delivery(id);
         if(!row.delivery)return row;
         const auto& item=*row.delivery;
-        if(item.playerUuid!=player||item.source.starts_with(starterPrefix)||!isNativeParcel(item.source,item.nbt))
+        if(item.playerUuid!=player||item.source.starts_with(starterPrefix)||item.source.starts_with(checkinPrefix)||!isNativeParcel(item.source,item.nbt))
             return {Status::NotFound,{},"Parcel not found"};
         if(item.status!="pending"||!parcelHasVerifiedSource(impl_->db,item)||
            inventoryReviewPending(impl_->db,player))
@@ -1224,7 +1287,7 @@ SELECT id,attemptCount,item FROM delivery_requests
  WHERE (?1=0 OR id<?1) AND status='reconciling' AND attemptCount>0
  AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
       OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*')
-      OR source GLOB 'starter-v1:*')
+      OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*')
  AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews v
                 WHERE v.deliveryId=delivery_requests.id AND v.attempt=delivery_requests.attemptCount)
  ORDER BY id DESC LIMIT ?2
@@ -1289,7 +1352,7 @@ SELECT item,updatedAtMs,
  WHERE d.id=? AND d.attemptCount=? AND d.status='reconciling'
  AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
       OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*')
-      OR source GLOB 'starter-v1:*')
+      OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*')
  AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews v WHERE v.deliveryId=d.id AND v.attempt=d.attemptCount)
 )SQL");
         q.number(1,id);q.number(2,attempt);
@@ -1297,9 +1360,9 @@ SELECT item,updatedAtMs,
         const auto payload=q.string(3);
         constexpr std::string_view market="market-v1:";
         std::int64_t quantity{};
-        if(payload.starts_with(market)||payload.starts_with(starterPrefix)){
-            const auto value=std::string_view(payload).substr(
-                payload.starts_with(market)?market.size():starterPrefix.size());
+        if(payload.starts_with(market)||payload.starts_with(starterPrefix)||payload.starts_with(checkinPrefix)){
+            const auto prefix=payload.starts_with(market)?market:payload.starts_with(starterPrefix)?starterPrefix:checkinPrefix;
+            const auto value=std::string_view(payload).substr(prefix.size());
             const auto parsed=std::from_chars(value.data(),value.data()+value.size(),quantity);
             if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||quantity<1||quantity>64)
                 quantity=0;
@@ -1604,13 +1667,73 @@ Status Commerce::buyConsignment(std::int64_t id, std::string_view buyerUuid, std
     }
 }
 
+namespace {
+std::string consignmentTermsHash(std::string_view buyer,std::int64_t id,std::string_view seller,
+        std::string_view item,std::int64_t price,std::int64_t qty,std::string_view reference,
+        std::string_view payload,std::int64_t listed,std::int64_t expires) {
+    std::string terms="native-consignment-checkout-v1";
+    const auto add=[&](std::string_view field) {
+        terms+=':'; terms+=std::to_string(field.size()); terms+=':'; terms+=field;
+    };
+    add(buyer);add(std::to_string(id));add(seller);add(item);add(std::to_string(price));
+    add(std::to_string(qty));add(reference);add(detail::sha256(payload));
+    add(std::to_string(listed));add(std::to_string(expires));
+    return detail::sha256(terms);
+}
+}
+
+ConsignmentCheckoutPage Commerce::consignmentCheckout(std::string_view buyer,std::int64_t at,
+        std::int64_t id,std::string_view ownPendingKey) const {
+    if(!acquisitionProofId(buyer)||id<0||at<0||
+       (!ownPendingKey.empty()&&(!id||!acquisitionProofId(ownPendingKey))))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!ownPendingKey.empty()&&sqlite3_get_autocommit(db))return {Status::Conflict};
+        // The game-thread shelf reads at most twelve 64-KiB canonical snapshots.
+        // Larger custody remains in the existing inventory flow, not this form.
+        Statement quote(db,R"SQL(
+SELECT c.id,c.sellerUuid,c.item,c.priceMinor,n.stackCount,n.reference,n.nbt,c.listedAtMs,c.expiresAtMs
+ FROM consignments c
+ JOIN consignment_custody k ON k.consignmentId=c.id AND k.sellerUuid=c.sellerUuid AND k.item=c.item AND k.nbt=c.nbt
+ JOIN native_custody_attempts n ON n.reference=k.reference AND n.sellerUuid=k.sellerUuid
+      AND n.item=k.item AND n.nbt=k.nbt AND n.state='held' AND n.stackCount BETWEEN 1 AND 64
+ JOIN native_custody_save_reviews v ON v.reference=n.reference AND v.decision='taken'
+ WHERE (?1=0 OR c.id=?1) AND c.status='listed' AND c.sellerUuid<>?2
+   AND c.listedAtMs<=?3 AND c.expiresAtMs>?3 AND length(CAST(n.nbt AS BLOB))<=65536
+   AND NOT EXISTS(SELECT 1 FROM settlements s WHERE s.resource='buy:'||c.id AND s.committed=0
+       AND (?4='' OR s.actor<>?2 OR s.requestId<>?4))
+   AND NOT EXISTS(SELECT 1 FROM delivery_requests d WHERE d.source='consignment:'||c.id)
+   AND (?4='' OR EXISTS(SELECT 1 FROM settlements s WHERE s.resource='buy:'||c.id
+       AND s.actor=?2 AND s.requestId=?4 AND s.committed=0))
+ ORDER BY c.id DESC LIMIT 12
+)SQL");
+        quote.number(1,id);quote.text(2,buyer);quote.number(3,at);quote.text(4,ownPendingKey);
+        ConsignmentCheckoutPage page{Status::Ok,{}};
+        while(quote.row()){
+            const auto number=quote.integer(0),price=quote.integer(3),qty=quote.integer(4);
+            const auto seller=quote.string(1),item=quote.string(2),reference=quote.string(5),payload=quote.string(6);
+            if(number<=0||price<=0||qty<1||qty>64||
+               !acquisitionProofId(seller)||!nativeAuditReference(reference)||!canonicalStack(payload)||
+               item.empty()||item.size()>96||item.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")!=item.npos)
+                continue;
+            page.rows.push_back({number,price,qty,item,seller,
+                consignmentTermsHash(buyer,number,seller,item,price,qty,reference,payload,
+                                     quote.integer(7),quote.integer(8))});
+        }
+        return page;
+    } catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
 ConsignmentRecoveryIntent Commerce::consignmentRecoveryIntent(std::int64_t id,std::string_view buyer) const {
     if(id<=0||!acquisitionProofId(buyer))return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
     try {
         Statement q(impl_->db,R"SQL(
 SELECT s.requestId,c.sellerUuid,c.priceMinor,s.createdAtMs,s.payloadHash,
-       c.listedAtMs,c.expiresAtMs,coalesce(r.deliveryId,0)
+       c.listedAtMs,c.expiresAtMs,coalesce(r.deliveryId,0),
+       c.item,n.stackCount,n.reference,
+       CASE WHEN length(CAST(n.nbt AS BLOB))<=65536 THEN n.nbt ELSE '' END
   FROM consignments c JOIN settlements s ON s.resource=? AND s.actor=?
   JOIN consignment_custody k ON k.consignmentId=c.id AND k.sellerUuid=c.sellerUuid
        AND k.item=c.item AND k.nbt=c.nbt
@@ -1631,9 +1754,19 @@ SELECT s.requestId,c.sellerUuid,c.priceMinor,s.createdAtMs,s.payloadHash,
         const auto gross=q.integer(2),started=q.integer(3),listed=q.integer(5),
                    expiry=q.integer(6),delivery=q.integer(7);
         if(!acquisitionProofId(key)||!acquisitionProofId(seller)||seller==buyer||gross<=0||
-           digest!=detail::sha256(order)||started<listed||started>=expiry||q.row())
-            return {Status::Conflict};
-        return {Status::Ok,key,seller,gross,started,delivery};
+           started<listed||started>=expiry)return {Status::Conflict};
+        // Old text purchases signed the canonical order ID. New form
+        // purchases also sign the original verified whole-stack terms; a
+        // recovery may never replace them with a different sale's custody.
+        if(digest!=detail::sha256(order)){
+            const auto item=q.string(8),reference=q.string(10),payload=q.string(11);
+            const auto qty=q.integer(9);
+            if(qty<1||qty>64||!nativeAuditReference(reference)||!canonicalStack(payload)||
+               digest!=detail::sha256("consignment-checkout:"+consignmentTermsHash(
+                   buyer,id,seller,item,gross,qty,reference,payload,listed,expiry)))return {Status::Conflict};
+        }
+        if(q.row())return {Status::Conflict};
+        return {Status::Ok,key,seller,digest,gross,started,delivery};
     } catch(const SqlError& e) {return {sqlStatus(e)};}
 }
 
@@ -1651,8 +1784,8 @@ Status Commerce::recoverConsignment(std::int64_t id,std::string_view buyer,
         const auto current=consignmentRecoveryIntent(id,buyer);
         if(current.status!=Status::Ok)return current.status;
         if(current.settlementKey!=original.settlementKey||current.seller!=original.seller||
-           current.grossMinor!=original.grossMinor||current.startedAtMs!=original.startedAtMs)
-            return Status::Conflict;
+           current.grossMinor!=original.grossMinor||current.startedAtMs!=original.startedAtMs||
+           current.settlementDigest!=original.settlementDigest)return Status::Conflict;
         if(current.deliveryId) {
             Statement replay(db,"SELECT 1 FROM consignment_purchase_recoveries WHERE consignmentId=? "
                 "AND buyer=? AND settlementKey=? AND receiptId=? AND deliveryId=? AND completedAtMs=?");
@@ -1678,7 +1811,7 @@ Status Commerce::recoverConsignment(std::int64_t id,std::string_view buyer,
         Statement finish(db,"UPDATE settlements SET committed=1 WHERE actor=? AND requestId=? "
             "AND resource=? AND committed=0 AND createdAtMs=? AND payloadHash=?");
         finish.text(1,buyer); finish.text(2,current.settlementKey); finish.text(3,"buy:"+order);
-        finish.number(4,current.startedAtMs); finish.text(5,detail::sha256(order)); finish.done();
+        finish.number(4,current.startedAtMs); finish.text(5,current.settlementDigest); finish.done();
         if(sqlite3_changes(db)!=1)return Status::Conflict;
         tx.commit();
         return Status::Ok;
@@ -2500,7 +2633,7 @@ DeliveryResult Commerce::createDelivery(std::string_view playerUuid, std::string
     try {
         if (!textValid(playerUuid, 64) || !textValid(item, 256) || !textValid(nbt, 1048576) ||
             !textValid(source, 64) || source == "consignment" || source.starts_with("consignment:") ||
-            source.starts_with("custody-return:") || source.starts_with("market:") || source.starts_with(starterPrefix) ||
+            source.starts_with("custody-return:") || source.starts_with("market:") || source.starts_with(starterPrefix) || source.starts_with(checkinPrefix) ||
             source == "outbox" || source.starts_with("outbox:") || nowMs < 0)
             return {Status::Invalid, std::nullopt, "Invalid or reserved delivery source"};
         Transaction tx(impl_->db);
@@ -2567,7 +2700,7 @@ DeliveryResult Commerce::deliveryBySource(std::string_view source) const {
 
 Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
                                std::optional<std::int64_t> expectedAttempt,const ParcelSlotPlan* plan,
-                               const StarterItemKey* starter) {
+                               const StarterItemKey* starter,const CheckinMaterialKey* material) {
     std::lock_guard lock(impl_->mutex);
     try {
         if (id<=0||nowMs<0||(expectedAttempt&&*expectedAttempt<0)||
@@ -2583,8 +2716,11 @@ Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
         if(plan&&!native)return Status::Invalid;
         if(starter&&(!expectedAttempt||!plan||!starterProof(impl_->db,*row.delivery,*starter)))
             return Status::Conflict;
+        if(material&&(starter||!expectedAttempt||!plan||nowMs<259200000||nowMs>253402271999999LL||
+                     (nowMs+14400000)/86400000!=material->day||!materialProof(impl_->db,*row.delivery,*material)))
+            return Status::Conflict;
         if (native) {
-            if (!starter&&!parcelHasVerifiedSource(impl_->db,*row.delivery))return Status::Conflict;
+            if (!starter&&!material&&!parcelHasVerifiedSource(impl_->db,*row.delivery))return Status::Conflict;
             if (inventoryReviewPending(impl_->db,row.delivery->playerUuid))return Status::Busy;
         }
         Statement update(impl_->db,

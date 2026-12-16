@@ -1,6 +1,7 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
+#include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "domain/Commerce.hpp"
 #include "domain/SystemMarket.hpp"
 #include "domain/Sha256.hpp"
@@ -181,7 +182,7 @@ struct Charge {
         EcPhase2Submission submission{};
         status = client.submit(mutation, submission);
         if (status == EC_OK && submission.state == EC_RECEIPT_COMMITTED) {
-            // Only the acquisition caller asks for durable provenance. Keep
+            // Acquisition and confirmed consignment may require durable provenance. Keep
             // the result of this exact actor/module/idempotency-key submission.
             if(evidence) {
                 if(submission.struct_size!=sizeof(submission)||submission.struct_version!=EC_PHASE2_STRUCT_VERSION||
@@ -270,11 +271,38 @@ EcStatus EM_CALL onGift(void *, const EcPhase2Invocation *invocation,
 EcStatus domainStatus(Status status);
 
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
-EcStatus recoverConsignmentPurchase(const EcPhase2Invocation& invocation,std::int64_t order,EcUtf8Buffer* reply) {
+using ConsignmentTerms=eternal::commerce::ConsignmentCheckout;
+bool checkoutPositive(std::string_view text,std::int64_t& value) {
+    if(text.empty()||text.front()<'1'||text.front()>'9')return false;
+    const auto end=std::from_chars(text.data(),text.data()+text.size(),value);
+    return end.ec==std::errc{}&&end.ptr==text.data()+text.size()&&value>0;
+}
+std::optional<ConsignmentTerms> parseConsignmentConfirmation(std::string_view fields) {
+    std::array<std::string_view,5> parts{};
+    for(std::size_t i=0;i<parts.size();++i) {
+        const auto split=fields.find(' ');
+        if(i+1<parts.size()){
+            if(split==0||split==fields.npos)return {};
+            parts[i]=fields.substr(0,split);fields.remove_prefix(split+1);
+        }else{
+            if(split!=fields.npos)return {};
+            parts[i]=fields;
+        }
+    }
+    ConsignmentTerms terms{};
+    if(!checkoutPositive(parts[0],terms.id)||!checkoutPositive(parts[2],terms.stackCount)||
+       terms.stackCount>64||!checkoutPositive(parts[3],terms.priceMinor)||
+       parts[1].empty()||parts[1].size()>96||
+       parts[1].find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")!=parts[1].npos||
+       parts[4].size()!=64||parts[4].find_first_not_of("0123456789abcdef")!=parts[4].npos)return {};
+    terms.item=parts[1];terms.termsHash=parts[4];
+    return terms;
+}
+EcStatus readConsignmentDebitProof(const EcPhase2Invocation& invocation,std::string_view settlementKey,
+        std::string_view seller,std::int64_t gross,EcPhase2Receipt& proof) {
     const auto buyer=hex128(invocation.subject);
-    const auto original=commerce->consignmentRecoveryIntent(order,buyer);
-    if(original.status!=Status::Ok)
-        return replyText(reply,"未找到本人可核验的原寄售结算。未变更物品和款项。",domainStatus(original.status));
+    const auto key=parse128(settlementKey);
+    if(zero(key)||zero(parse128(seller))||gross<=0)return EC_INVALID_ARGUMENT;
     EcPhase2InvocationAuthorization auth{};
     auth.invocation=invocation.invocation;auth.target=invocation.subject;auth.operation=EC_P2_OP_RECEIPT_READ;
     EcPhase2InvocationGrant grant{};
@@ -282,26 +310,74 @@ EcStatus recoverConsignmentPurchase(const EcPhase2Invocation& invocation,std::in
     if(status!=EC_OK)return status;
     if(hex128(grant.subject)!=buyer)return EC_DENIED;
     EcPhase2ReceiptRequest query{};
-    const auto key=parse128(original.settlementKey);
     query.meta.capability=grant.capability;query.receipt_id=key;
     query.reserved=EC_P2_RECEIPT_CONSIGNMENT_BUY_V1;
-    EcPhase2Receipt proof{};
     status=client.receipt(query,proof);
-    if(status!=EC_OK)return replyText(reply,"未证实原寄售款已扣，保留原单，不另扣款或发货。",
-        status==EC_NOT_FOUND||status==EC_CONFLICT?EC_PENDING:status);
+    if(status!=EC_OK)return status;
     if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_PHASE2_STRUCT_VERSION||
        proof.reserved0||proof.reserved1||proof.flags||zero(proof.receipt_id)||
-       hex128(proof.request_id)!=original.settlementKey||
+       hex128(proof.request_id)!=settlementKey||
        proof.operation!=EC_P2_OP_TRANSFER||proof.asset!=EC_P2_ASSET_MONEY||proof.result!=EC_OK||
-       proof.state!=EC_RECEIPT_COMMITTED||hex128(proof.target)!=buyer||hex128(proof.recipient)!=original.seller||
-       proof.minor_units!=original.grossMinor||proof.completed_at_unix_ms==0||
-       proof.completed_at_unix_ms>static_cast<uint64_t>(INT64_MAX))
-        return replyText(reply,"Core 原收据与寄售或权限不符；不恢复。",EC_CONFLICT);
+       proof.state!=EC_RECEIPT_COMMITTED||hex128(proof.target)!=buyer||hex128(proof.recipient)!=seller||
+       proof.minor_units!=gross||proof.completed_at_unix_ms==0||
+       proof.completed_at_unix_ms>static_cast<uint64_t>(INT64_MAX))return EC_CONFLICT;
+    return EC_OK;
+}
+EcStatus recoverConsignmentPurchase(const EcPhase2Invocation& invocation,std::int64_t order,EcUtf8Buffer* reply) {
+    const auto buyer=hex128(invocation.subject);
+    const auto original=commerce->consignmentRecoveryIntent(order,buyer);
+    if(original.status!=Status::Ok)
+        return replyText(reply,"未找到本人可核验的原寄售结算。未变更物品和款项。",domainStatus(original.status));
+    EcPhase2Receipt proof{};
+    const auto status=readConsignmentDebitProof(invocation,original.settlementKey,original.seller,original.grossMinor,proof);
+    if(status!=EC_OK)return replyText(reply,"未证实原寄售款已扣，保留原单，不另扣款或发货。",
+        status==EC_NOT_FOUND||status==EC_CONFLICT?EC_PENDING:status);
     const auto done=commerce->recoverConsignment(order,buyer,original,hex128(proof.receipt_id),
         static_cast<std::int64_t>(proof.completed_at_unix_ms),wall());
     return replyText(reply,done==Status::Ok?
         "原寄售结算已补记或此前已完成，可在取件箱查看。没有重复付款或补发。":
         "Core 已确认原付款，但本地订单或托管核验未通过。未补发。",domainStatus(done));
+}
+EcStatus buyConfirmedConsignment(const EcPhase2Invocation& invocation,const ConsignmentTerms& chosen,
+                                  EcUtf8Buffer* reply) {
+    const auto buyer=hex128(invocation.subject),key=hex128(invocation.request_id);
+    const auto id=std::to_string(chosen.id);
+    Charge charge{invocation};
+    bool changed=false;
+    const auto outcome=commerce->settle(buyer,key,"buy:"+id,"consignment-checkout:"+chosen.termsHash,
+        wall(),[&](std::int64_t time) {
+        const auto offer=commerce->consignmentCheckout(buyer,time,chosen.id,key);
+        if(offer.status!=Status::Ok||offer.rows.size()!=1){changed=true;return Payment::Rejected;}
+        const auto& current=offer.rows.front();
+        const auto seller=parse128(current.seller);
+        if(current.id!=chosen.id||current.item!=chosen.item||current.stackCount!=chosen.stackCount||
+           current.priceMinor!=chosen.priceMinor||current.termsHash!=chosen.termsHash||zero(seller)||
+           commerce->buyConsignment(chosen.id,buyer,time)!=Status::Ok){
+            changed=true;return Payment::Rejected;
+        }
+        EcPhase2Submission submitted{};
+        const auto paid=charge.submit(EC_P2_OP_TRANSFER,seller,current.priceMinor,
+            "Commerce buy",current.priceMinor/20,{},invocation.request_id,&submitted);
+        if(paid!=Payment::Committed){
+            // A transport or original-key mismatch is not evidence of zero debit.
+            if(charge.status==EC_CONFLICT||charge.status==EC_ABI_MISMATCH)return Payment::Unknown;
+            return paid;
+        }
+        // Keep the existing pending original if Core paid but local proof or
+        // commit fails. buy recover revalidates the exact original terms hash.
+        EcPhase2Receipt proof{};
+        if(submitted.flags!=0||readConsignmentDebitProof(invocation,key,current.seller,current.priceMinor,proof)!=EC_OK||
+           hex128(proof.receipt_id)!=hex128(submitted.receipt_id)||
+           proof.completed_at_unix_ms<static_cast<uint64_t>(time))return Payment::Unknown;
+        return Payment::Committed;
+    },eternal::commerce::PendingSettlementReplay::ReconcileOnly);
+    if(outcome==Status::Ok)return replyText(reply,"原寄售单已记账。可在取件箱查看。",EC_OK);
+    if(outcome==Status::Busy||outcome==Status::Conflict){
+        if(commerce->consignmentRecoveryIntent(chosen.id,buyer).status==Status::Ok)
+            return replyText(reply,"原寄售结算待核对。请用 buy recover "+id+"，不要重复购买。",EC_PENDING);
+    }
+    if(changed)return replyText(reply,"寄售条款、托管或状态不再吻合，未提交新扣款。",EC_CONFLICT);
+    return charge.result(reply,outcome,"原寄售单已记账。");
 }
 #endif
 
@@ -314,6 +390,15 @@ EcStatus EM_CALL onBuy(void *, const EcPhase2Invocation *invocation,
             return replyText(reply, "Commerce not ready", EC_NOT_READY);
         if(!invocation->arguments.data||!invocation->arguments.length)return EC_INVALID_ARGUMENT;
         const std::string_view args(invocation->arguments.data, invocation->arguments.length);
+        if(args.starts_with("confirm ")){
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+            const auto terms=parseConsignmentConfirmation(args.substr(8));
+            if(!terms)return EC_INVALID_ARGUMENT;
+            return buyConfirmedConsignment(*invocation,*terms,reply);
+#else
+            return EC_UNSUPPORTED;
+#endif
+        }
         auto field=args;
         const auto recovering=field.starts_with("recover ");
         if(recovering)field.remove_prefix(8);
@@ -784,7 +869,8 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
 }
 EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack apply,
     void* context,std::optional<std::int64_t> expectedAttempt,EcCommercePrepareClaim prepare=nullptr,
-    const eternal::commerce::StarterItemKey* starter=nullptr) noexcept {
+    const eternal::commerce::StarterItemKey* starter=nullptr,
+    const eternal::commerce::CheckinMaterialKey* material=nullptr) noexcept {
     try {
         if (!enabled || !commerce) return EC_NOT_READY;
         if (!id || id > INT64_MAX || zero(player) || !apply) return EC_INVALID_ARGUMENT;
@@ -793,7 +879,9 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const auto& row = *delivery.delivery;
         // Generic custody commands and older clients cannot claim a world-bound Life parcel.
         if (row.source.starts_with("starter-v1:")!=(starter!=nullptr)) return EC_NOT_FOUND;
+        if(row.source.starts_with("checkin-v1:")!=(material!=nullptr))return EC_NOT_FOUND;
         if (starter&&(!prepare||!expectedAttempt||starter->originalId!=row.id))return EC_CONFLICT;
+        if (material&&(!prepare||!expectedAttempt||material->originalId!=row.id))return EC_CONFLICT;
         if (row.status == "delivered") return EC_OK;
         if (row.status=="delivering"||row.status=="reconciling")return EC_PENDING;
         if (expectedAttempt&&row.attemptCount!=*expectedAttempt)return EC_CONFLICT;
@@ -802,7 +890,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const bool market=row.source.starts_with("market:") && row.nbt.starts_with("market-v1:") &&
             std::any_of(eternal::commerce::marketItems.begin(),eternal::commerce::marketItems.end(),
                 [&](const auto& item){ return item.id==row.item; });
-        if (row.status != "pending" || (!custody && !market && !starter) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
+        if (row.status != "pending" || (!custody && !market && !starter && !material) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
             return EC_CONFLICT;
         std::optional<eternal::commerce::ParcelSlotPlan> slot;
         if(prepare){
@@ -826,7 +914,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const auto started = wall();
         // Pin the observed attempt even when the direct command had no prior form.
         const auto began = commerce->beginDelivery(row.id,started,
-            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr,starter);
+            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr,starter,material);
         if (began != Status::Ok) return domainStatus(began);
         const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
         const auto note=outcome==EC_COMMERCE_INVENTORY_APPLIED
@@ -888,6 +976,43 @@ EcStatus EC_CALL pickupStarter(const ElStarterItemRequest* request,EcCommercePre
                                request->expected_attempt,prepare,&key);
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
+bool validCheckinMaterial(const ElCheckinMaterial* request) {
+    const auto at=wall();
+    return request&&request->struct_size==sizeof(*request)&&request->struct_version==EL_CHECKIN_MATERIAL_VERSION&&
+           request->original_id>=0&&request->expected_attempt>=0&&
+           !zero(request->player_id)&&!zero(request->world_instance)&&!zero(request->claim_id)&&!zero(request->core_receipt)&&
+           at>=259200000&&at<=253402271999999LL&&(at+14400000)/86400000==request->day;
+}
+eternal::commerce::CheckinMaterialKey checkinMaterialKey(const ElCheckinMaterial& r) {
+    return {hex128(r.player_id),hex128(r.claim_id),hex128(r.world_instance),hex128(r.core_receipt),
+        r.day,r.original_id,r.item_code,r.count};
+}
+EcStatus EC_CALL reserveCheckinMaterial(const ElCheckinMaterial* request,int64_t* id) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        if(!validCheckinMaterial(request)||!id||(!request->original_id&&request->expected_attempt))
+            return EC_INVALID_ARGUMENT;
+        const auto result=commerce->reserveCheckinMaterial(checkinMaterialKey(*request),wall());
+        if(!result.delivery)return domainStatus(result.status);
+        *id=result.delivery->id;
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL pickupCheckinMaterial(const ElCheckinMaterial* request,EcCommercePrepareClaim prepare,
+    EcCommerceApplyStack apply,void* context) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        if(!validCheckinMaterial(request)||!request->original_id||!prepare||!apply||!context)
+            return EC_INVALID_ARGUMENT;
+        const auto key=checkinMaterialKey(*request);
+        const auto row=commerce->reserveCheckinMaterial(key,wall());
+        if(!row.delivery)return domainStatus(row.status);
+        return nativeClaimImpl(request->player_id,static_cast<uint64_t>(key.originalId),apply,context,
+                              request->expected_attempt,prepare,nullptr,&key);
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const EcCheckinMaterialApi checkinMaterialApi{sizeof(checkinMaterialApi),EL_CHECKIN_MATERIAL_VERSION,
+    EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,reserveCheckinMaterial,pickupCheckinMaterial};
 const EcStarterItemsApi starterApi{sizeof(starterApi),EL_STARTER_ITEMS_VERSION,
     EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,reserveStarter,pickupStarter};
 #endif
@@ -997,6 +1122,22 @@ EcStatus EM_CALL onConsignmentShelf(void *, const EcPhase2Invocation *invocation
             if (!invocation->arguments.data) return EC_INVALID_ARGUMENT;
             args = {invocation->arguments.data, invocation->arguments.length};
         }
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        if(args=="ui catalog"){
+            const auto offers=commerce->consignmentCheckout(hex128(invocation->subject),wall());
+            if(offers.status!=Status::Ok)return domainStatus(offers.status);
+            std::string json="{\"v\":1,\"view\":\"consignment-catalog\",\"rows\":[";
+            bool first=true;
+            for(const auto& offer:offers.rows){
+                if(!first)json+=',';
+                first=false;
+                json+="{\"id\":"+std::to_string(offer.id)+",\"item\":\""+offer.item+
+                    "\",\"quantity\":"+std::to_string(offer.stackCount)+",\"grossMinor\":"+
+                    std::to_string(offer.priceMinor)+",\"terms\":\""+offer.termsHash+"\"}";
+            }
+            return replyText(reply,json+"]}",EC_OK);
+        }
+#endif
         const bool mine = args == "mine";
         if (!args.empty() && !mine && (!args.starts_with("search ") || args.size() <= 7))
             return replyText(reply,"用法：stalls [mine | search <关键词>]",EC_INVALID_ARGUMENT);
@@ -1708,6 +1849,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         }
 #endif
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        const EmServiceOffer checkinMaterialOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_CHECKIN_MATERIAL_SERVICE),EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,0,
+            &checkinMaterialApi,sizeof(checkinMaterialApi),0};
+        if(host.publish_service(host.instance,&checkinMaterialOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
         const EmServiceOffer starterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_STARTER_ITEMS_SERVICE),
             EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,0,&starterApi,sizeof(starterApi),0};
         if (host.publish_service(host.instance,&starterOffer)!=EM_OK) {

@@ -105,6 +105,12 @@ std::optional<Commission> commissionSpec(sqlite3 *db, std::string_view key, std:
     return Commission{static_cast<CommissionPeriod>(q.number(0)),static_cast<CommissionEvent>(q.number(1)),
                       q.number(2),q.number(3),q.number(4)};
 }
+std::optional<CommissionReward> commissionRewardSpec(sqlite3* db,std::string_view key,std::int64_t version) {
+    Statement q(db,"SELECT coinMinor,xp,reputation FROM commission_reward_terms WHERE kind=5 AND key=? AND version=?");
+    q.text(1,key);q.number(2,version);
+    if (!q.row()) return {};
+    return CommissionReward{q.number(0),q.number(1),q.number(2)};
+}
 CommissionRecord commissionResult(const Statement &q) {
     return {{Kind::Activity,q.text(0),q.number(1),q.text(2),q.text(3),q.number(4)},
             {static_cast<CommissionPeriod>(q.number(5)),static_cast<CommissionEvent>(q.number(6)),
@@ -207,10 +213,12 @@ struct Content::Impl {
             if (!version && !application && !scalar(db, "SELECT count(*) FROM sqlite_master")) {
                 execute(db, detail::schemaV1.data());
                 execute(db, detail::schemaV2.data());
-            } else if (application != 0x4557434e || version < 1 || version > 2) {
-                throw std::runtime_error("Unrecognized Content store schema");
-            } else if (version == 1) {
-                execute(db, detail::schemaV2.data());
+                execute(db, detail::schemaV3.data());
+            } else {
+                if (application != 0x4557434e || version < 1 || version > 3)
+                    throw std::runtime_error("Unrecognized Content store schema");
+                if (version==1) execute(db,detail::schemaV2.data());
+                if (version<=2) execute(db,detail::schemaV3.data());
             }
             if (scalar(db, "SELECT count(*) FROM pragma_foreign_key_check"))
                 throw std::runtime_error("Foreign key failure in Content store");
@@ -241,6 +249,7 @@ Result Content::change(const Write &input) {
             !w.title.empty() || !w.body.empty() || !validKey(Kind::Activity,rollover->sourceKey) ||
             !commissionKey(rollover->sourceKey) || rollover->sourceKey==w.key ||
             rollover->sourceVersion<=0 || rollover->startsAt<=0)) ||
+        (w.reward && (!draft || !structured || !w.commission || rollover || !validCommissionReward(*w.reward))) ||
         (w.commission && (!draft || !structured || !validCommission(*w.commission))) ||
         (draft && structured && !w.commission && !rollover) ||
         !(draft || publish || w.action == Action::Withdraw) ||
@@ -294,7 +303,8 @@ Result Content::change(const Write &input) {
                 const auto same = prior.number(0) == num(w.action) && prior.number(1) == num(w.kind) &&
                     prior.text(2) == w.key && prior.number(3) == w.expected && prior.text(5) == w.reason &&
                     (draft ? (prior.text(6) == w.title && prior.text(7) == w.body &&
-                              (!structured || commissionSpec(db,w.key,prior.number(4))==w.commission))
+                              (!structured || (commissionSpec(db,w.key,prior.number(4))==w.commission &&
+                                commissionRewardSpec(db,w.key,prior.number(4))==w.reward)))
                            : prior.number(4) == w.version);
                 return same ? Result{Status::Ok, prior.number(4), true} : Result{Status::Conflict};
             }
@@ -345,6 +355,13 @@ Result Content::change(const Write &input) {
                 typed.number(4,static_cast<std::int64_t>(d.event));
                 typed.number(5,d.goal); typed.number(6,d.startsAt); typed.number(7,d.endsAt); typed.done();
             }
+            if (w.reward) {
+                const auto& terms=*w.reward;
+                Statement addTerms(db,"INSERT INTO commission_reward_terms(key,version,coinMinor,xp,reputation) "
+                                      "VALUES(?,?,?,?,?)");
+                addTerms.text(1,w.key);addTerms.number(2,version);addTerms.number(3,terms.coinMinor);
+                addTerms.number(4,terms.xp);addTerms.number(5,terms.reputation);addTerms.done();
+            }
         } else if (publish) {
             if (!latest)
                 return {Status::NotFound};
@@ -355,19 +372,26 @@ Result Content::change(const Write &input) {
                 if (!definition || !validCommission(*definition) || w.atMs>=definition->endsAt)
                     return {Status::Invalid};
                 {
-                    Statement activeRule(db,"SELECT d.period,d.eventKind,d.goal,d.startsAt,d.endsAt "
-                                           "FROM commission_definitions d JOIN publication_audit a "
-                                           "USING(kind,key,version) WHERE d.kind=5 AND d.key=? "
-                                           "AND a.action=2 AND d.startsAt<=? AND d.endsAt>?");
+                    const auto terms=commissionRewardSpec(db,w.key,version);
+                    if (terms && !validCommissionReward(*terms)) return {Status::StorageError};
+                    Statement activeRule(db,"SELECT d.period,d.eventKind,d.goal,d.startsAt,d.endsAt,"
+                                           "coalesce(t.coinMinor,0),coalesce(t.xp,0),coalesce(t.reputation,0) "
+                                           "FROM commission_definitions d JOIN publication_audit a USING(kind,key,version) "
+                                           "LEFT JOIN commission_reward_terms t USING(kind,key,version) "
+                                           "WHERE d.kind=5 AND d.key=? AND a.action=2 AND d.endsAt>? "
+                                           "AND (d.startsAt<=? OR (d.startsAt<? AND d.endsAt>?))");
                     activeRule.text(1,w.key);activeRule.number(2,w.atMs);activeRule.number(3,w.atMs);
-                    // A published, not-yet-expired contract owns this key/window
-                    // even if withdrawn. A copy edit is fine; another rule needs
-                    // a distinct ID or the end of this cycle.
+                    activeRule.number(4,definition->endsAt);activeRule.number(5,definition->startsAt);
+                    // An active or overlapping scheduled publication with
+                    // this ID keeps its contract even after withdrawal.
+                    // A copy edit can only carry the exact same terms.
                     while (activeRule.row()) {
                         const Commission previous{static_cast<CommissionPeriod>(activeRule.number(0)),
                             static_cast<CommissionEvent>(activeRule.number(1)),activeRule.number(2),
                             activeRule.number(3),activeRule.number(4)};
-                        if (previous!=*definition) return {Status::Conflict};
+                        const CommissionReward previousTerms{activeRule.number(5),activeRule.number(6),activeRule.number(7)};
+                        if (previous!=*definition || previousTerms!=terms.value_or(CommissionReward{}))
+                            return {Status::Conflict};
                     }
                 }
                 if (definition->period!=CommissionPeriod::Event) {
@@ -516,7 +540,8 @@ std::optional<CommissionRecord> Content::latestCommission(std::string_view key) 
     if (!latest)
         return {};
     const auto definition=commissionSpec(impl_->db,key,latest->version);
-    return definition ? std::optional{CommissionRecord{*latest,*definition}} : std::nullopt;
+    return definition ? std::optional{CommissionRecord{*latest,*definition,
+        commissionRewardSpec(impl_->db,key,latest->version)}} : std::nullopt;
 }
 std::optional<CommissionRecord> Content::activeCommission(std::string_view key, std::int64_t nowMs) const {
     if (!validKey(Kind::Activity,key) || !commissionKey(key) || nowMs<0)
@@ -561,5 +586,16 @@ std::optional<CommissionRecord> Content::releasedCommission(std::string_view key
                           "ORDER BY a.rowid LIMIT 1");
     q.text(1,key); q.number(2,version);
     return q.row() ? std::optional{commissionResult(q)} : std::nullopt;
+}
+std::optional<CommissionReward> Content::releasedCommissionReward(std::string_view key,std::int64_t version) const {
+    if (!validKey(Kind::Activity,key) || !commissionKey(key) || version<=0) return {};
+    std::lock_guard lock(impl_->mutex);
+    Statement q(impl_->db,"SELECT t.coinMinor,t.xp,t.reputation FROM commission_reward_terms t "
+                          "WHERE t.kind=5 AND t.key=? AND t.version=? AND EXISTS "
+                          "(SELECT 1 FROM publication_audit a WHERE a.kind=t.kind AND a.key=t.key "
+                          "AND a.version=t.version AND a.action=2)");
+    q.text(1,key);q.number(2,version);
+    if (!q.row()) return {};
+    return CommissionReward{q.number(0),q.number(1),q.number(2)};
 }
 } // namespace eternal::content

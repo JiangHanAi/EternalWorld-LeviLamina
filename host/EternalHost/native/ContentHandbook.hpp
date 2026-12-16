@@ -4,6 +4,7 @@
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
 #include <array>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -48,14 +49,17 @@ inline const EternalContentApi* readApi(Host& host) {
     return api && api->struct_size>=sizeof(*api) && api->struct_version==EM_STRUCT_VERSION &&
         api->api_major==ETERNAL_CONTENT_API_MAJOR && api->read_published && api->list_published ? api : nullptr;
 }
-inline bool home(Host&, Player&) noexcept;
-inline bool browse(Host&, Player&, Section, std::string) noexcept;
+// Existing public callers need no private lease. A private entry may
+// supply a short, same-session verifier for every downstream transition.
+using Access=std::function<bool(Player&)>;
+inline bool home(Host&, Player&, Access={}) noexcept;
+inline bool browse(Host&, Player&, Section, std::string, Access) noexcept;
 
 inline void article(Host& host, Player& player, Section section,
-                    std::string key, std::string backCursor) noexcept {
+                    std::string key, std::string backCursor,Access access) noexcept {
     try {
         auto trusted=host.guardTrustedDispatch();
-        if (!trusted || player.isSimulated()) return;
+        if (!trusted || player.isSimulated() || (access && !access(player))) return;
         const auto* api=readApi(host);
         if (!api) return;
         EwContentSummary item{};
@@ -72,19 +76,19 @@ inline void article(Host& host, Player& player, Section section,
         ll::form::SimpleForm form(colored(title,theme.heading),
             colored(std::string(body.data(),length-1),bodyColor));
         button(form,"返回上一级",theme.back,theme.backIcon);
-        form.sendTo(player,[&host,section,backCursor=std::move(backCursor)](
+        form.sendTo(player,[&host,section,backCursor=std::move(backCursor),access=std::move(access)](
             Player& sender,int selection,ll::form::FormCancelReason reason) {
-            if (reason || selection!=0) return;
-            if (section.kind==ETERNAL_CONTENT_NOTICE) (void)home(host,sender);
-            else (void)browse(host,sender,section,backCursor);
+            if (reason || selection!=0 || (access && !access(sender))) return;
+            if (section.kind==ETERNAL_CONTENT_NOTICE) (void)home(host,sender,access);
+            else (void)browse(host,sender,section,backCursor,access);
         });
     } catch (...) { /* Engine forms can disappear on disconnect. */ }
 }
 
-inline bool browse(Host& host, Player& player, Section section, std::string after) noexcept {
+inline bool browse(Host& host, Player& player, Section section, std::string after,Access access) noexcept {
     try {
         auto trusted=host.guardTrustedDispatch();
-        if (!trusted || player.isSimulated()) return false;
+        if (!trusted || player.isSimulated() || (access && !access(player))) return false;
         const auto* api=readApi(host);
         if (!api) return false;
         constexpr uint32_t pageSize=8;
@@ -106,22 +110,22 @@ inline bool browse(Host& host, Player& player, Section section, std::string afte
         const bool more=count>pageSize;
         if (more) button(form,"下一页",theme.button);
         button(form,"返回江湖告示",theme.back,theme.backIcon);
-        form.sendTo(player,[&host,section,after=std::move(after),keys=std::move(keys),shown,more](
-            Player& sender,int selection,ll::form::FormCancelReason reason) {
-            if (reason || selection<0) return;
+        form.sendTo(player,[&host,section,after=std::move(after),keys=std::move(keys),shown,more,
+                            access=std::move(access)](Player& sender,int selection,ll::form::FormCancelReason reason) {
+            if (reason || selection<0 || (access && !access(sender))) return;
             const auto index=static_cast<uint32_t>(selection);
-            if (index<shown) article(host,sender,section,keys[index],after);
-            else if (more && index==shown) (void)browse(host,sender,section,keys[shown-1]);
-            else if (index==shown+(more ? 1u : 0u)) (void)home(host,sender);
+            if (index<shown) article(host,sender,section,keys[index],after,access);
+            else if (more && index==shown) (void)browse(host,sender,section,keys[shown-1],access);
+            else if (index==shown+(more ? 1u : 0u)) (void)home(host,sender,access);
         });
         return true;
     } catch (...) { return false; }
 }
 
-inline bool home(Host& host, Player& player) noexcept {
+inline bool home(Host& host, Player& player,Access access) noexcept {
     try {
         auto trusted=host.guardTrustedDispatch();
-        if (!trusted || player.isSimulated() || !readApi(host)) return false;
+        if (!trusted || player.isSimulated() || (access && !access(player)) || !readApi(host)) return false;
         const auto theme=presentation::formTheme(host);
         ll::form::SimpleForm form(colored("江湖告示",theme.heading),
             colored("查看已发布的公告、规矩、须知、更新和活动。",theme.body));
@@ -130,11 +134,12 @@ inline bool home(Host& host, Player& player) noexcept {
                 button(form,section.label,theme.button,theme.noticeIcon);
             else button(form,section.label,theme.button);
         }
-        form.sendTo(player,[&host](Player& sender,int selection,ll::form::FormCancelReason reason) {
-            if (reason || selection<0 || static_cast<size_t>(selection)>=sections.size()) return;
+        form.sendTo(player,[&host,access=std::move(access)](Player& sender,int selection,ll::form::FormCancelReason reason) {
+            if (reason || selection<0 || static_cast<size_t>(selection)>=sections.size() ||
+                (access && !access(sender))) return;
             const auto section=sections[static_cast<size_t>(selection)];
-            if (section.kind==ETERNAL_CONTENT_NOTICE) article(host,sender,section,"current",{});
-            else (void)browse(host,sender,section,{});
+            if (section.kind==ETERNAL_CONTENT_NOTICE) article(host,sender,section,"current",{},access);
+            else (void)browse(host,sender,section,{},access);
         });
         return true;
     } catch (...) { return false; }

@@ -3,6 +3,7 @@
 #include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
+#include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_friend_presence_abi.h"
@@ -194,6 +195,29 @@ EcStatus EC_CALL verifyStarterSilver(const EcStarterSilverQuery* query,const EcS
 }
 const ElStarterSilverApi starterSilverApi{sizeof(starterSilverApi),EC_STARTER_SILVER_VERSION,
     EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR,verifyStarterSilver};
+EcStatus EC_CALL bindCheckinMaterial(ElCheckinMaterial* request) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_MATERIAL_VERSION||
+       request->original_id<0||request->expected_attempt<0)return EC_INVALID_ARGUMENT;
+    try {
+        const auto row=life->checkinMaterialRoute(playerKey(request->player_id),playerKey(request->claim_id),
+            playerKey(request->world_instance),wall(),request->original_id,request->day,
+            request->original_id?playerKey(request->core_receipt):std::string{},request->item_code,request->count);
+        if(row.status!=Status::Ok)return ec(row.status);
+        if(!row.code)return EC_UNSUPPORTED;
+        if(row.coreReceipt.size()!=32)return EC_STORAGE_FAILURE;
+        EcId128 id{};
+        const auto* text=row.coreReceipt.data();
+        const auto high=std::from_chars(text,text+16,id.high,16), low=std::from_chars(text+16,text+32,id.low,16);
+        if(high.ec!=std::errc{}||low.ec!=std::errc{}||high.ptr!=text+16||low.ptr!=text+32||(!id.high&&!id.low))
+            return EC_STORAGE_FAILURE;
+        request->core_receipt=id;request->day=row.day;request->original_id=row.originalId;
+        request->item_code=row.code;request->count=row.count;
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElCheckinMaterialApi checkinMaterialApi{sizeof(checkinMaterialApi),EL_CHECKIN_MATERIAL_VERSION,
+    EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,bindCheckinMaterial};
 EcStatus EC_CALL issueCheckinXp(const ElCheckinXpRequest* request,ElCheckinXpLiveApply apply,void* context) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_XP_VERSION||
@@ -1020,6 +1044,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,0,&starterItemsApi,sizeof(starterItemsApi),0};
         if (const auto status=host.publish_service(host.instance,&starterOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer materialOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_CHECKIN_MATERIAL_SERVICE),
+            EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,0,&checkinMaterialApi,sizeof(checkinMaterialApi),0};
+        if(const auto status=host.publish_service(host.instance,&materialOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer xpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_CHECKIN_XP_SERVICE),
             EL_CHECKIN_XP_MAJOR,EL_CHECKIN_XP_MINOR,0,&checkinXpApi,sizeof(checkinXpApi),0};

@@ -10,6 +10,7 @@
 #include "WorldDuelValidation.hpp"
 #include "WorldExplosionValidation.hpp"
 #include "WorldFireValidation.hpp"
+#include "WorldDeathValidation.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -59,6 +60,7 @@ constexpr char containerName[] = "world-container-validation.id";
 constexpr char fixtureName[] = "world-fixture-validation.id";
 constexpr char blastName[] = "world-explosion-validation.id";
 constexpr char fireName[] = "world-fire-validation.id";
+constexpr char deathLogName[] = "world-death-validation.id";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
 // Only the five free, operator-provisioned landmarks. No raw coordinates,
@@ -449,6 +451,7 @@ struct WorldValidation::State {
     WorldDuelValidation duel;
     WorldExplosionValidation explosions;
     WorldFireValidation fire;
+    WorldDeathValidation deathLog;
     WorldServiceNpc serviceNpc;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
@@ -1143,6 +1146,7 @@ void WorldValidation::disable() noexcept {
     state_->duel.disable();
     state_->explosions.disable();
     state_->fire.disable();
+    state_->deathLog.disable();
     state_->active.store(false,std::memory_order_release);
 }
 std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player) noexcept {
@@ -1208,6 +1212,7 @@ EcStatus WorldValidation::inspectPrivateHomeSlot(Player& player,uint32_t slot,Ec
 void WorldValidation::onTravelTick(Level& level) noexcept {
     auto& state=*state_;
     state.travel.onTick(level);
+    state.deathLog.onTick(level);
     // Always give an off-thread disable an opportunity to restore while a
     // live bound game thread exists, even when the World gate is now closed.
     state.runtimeMotd.tick(level,[&] {
@@ -1226,6 +1231,7 @@ void WorldValidation::onTravelTick(Level& level) noexcept {
 }
 void WorldValidation::onTravelDisconnect(WorldTravelSession session) noexcept {
     state_->travel.onDisconnect(session);
+    state_->deathLog.onDisconnect(session);
 }
 
 bool WorldValidation::enable(const fs::path& modDirectory) {
@@ -1378,7 +1384,24 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         else
             state.log(EM_LOG_WARNING,"Isolated World validation: block edits denied until identity and policy are ready");
         state.active.store(true,std::memory_order_release);
-        if (identified) state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
+        if (identified) {
+            state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
+            try {
+                const auto file=modDirectory/"config"/deathLogName;
+                std::error_code error;
+                const auto status=fs::symlink_status(file,error);
+                if (status.type()!=fs::file_type::not_found ||
+                    (error && error!=std::errc::no_such_file_or_directory)) {
+                    if (error || status.type()!=fs::file_type::regular ||
+                        !matchesMarkerFile(file,configured->instanceText))
+                        throw std::runtime_error("Invalid isolated death-log identifier");
+                    state.deathLog.enable(state.host,*live,state.rawStorage,state.instance,state.actor,state.issue);
+                }
+            } catch (...) {
+                state.deathLog.disable();
+                state.log(EM_LOG_WARNING,"Isolated death log inactive: identifier or observer unavailable");
+            }
+        }
         if (identified) {
             try {
                 const auto path=modDirectory/"config"/motdName;
@@ -1413,6 +1436,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.duel.disable();
         state.explosions.disable();
         state.fire.disable();
+        state.deathLog.disable();
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");
         // No matching save is known: do not deny play in an unrelated world.
         // Registration failure for an exact opted-in world fails Host Enable.

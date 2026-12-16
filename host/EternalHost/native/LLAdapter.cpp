@@ -4,9 +4,12 @@
 #include "SelfLedgerHud.hpp"
 #include "DefaultTitle.hpp"
 #include "ContentEditorPanel.hpp"
+#include "ContentHandbook.hpp"
+#include "MobileMenuCommands.hpp"
 #include "CommissionHall.hpp"
 #include "CommerceInbox.hpp"
 #include "CommerceMarket.hpp"
+#include "CommerceConsignments.hpp"
 #include "CommerceAudit.hpp"
 #include "EncountersValidation.hpp"
 #include "ManagementPanel.hpp"
@@ -19,6 +22,7 @@
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
+#include "EternalSDK/Life/checkin_material.hpp"
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/World/native_world_abi.h"
 #include <algorithm>
@@ -30,6 +34,7 @@
 #include "ll/api/event/world/ServerLevelTickEvent.h"
 #include "ll/api/form/SimpleForm.h"
 #include "ll/api/service/Bedrock.h"
+#include "ll/api/service/GamingStatus.h"
 #include "mc/entity/components/UserEntityIdentifierComponent.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/server/commands/CommandOrigin.h"
@@ -112,6 +117,8 @@ struct InventoryWork {
     std::string expectedAfter;
     std::uint32_t starterLine{};
     int sourceCount{};
+    Level* checkinLevel{};
+    std::int64_t checkinDay{-1};
 };
 uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUtf8View nbt) noexcept {
     bool touched = false;
@@ -143,6 +150,17 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
             std::optional<ItemStack> stack;
             std::string expected(encoded);
             constexpr std::string_view starterPrefix="starter-v1:";
+            constexpr std::string_view checkinPrefix="checkin-v1:";
+            if(work.checkinLevel) {
+                const auto mode=player.getPlayerGameType();
+                const auto at=std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                if(work.starterLine||!encoded.starts_with(checkinPrefix)||
+                   player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||!player.isAlive()||
+                   &player.getLevel()!=work.checkinLevel||(mode!=GameType::Survival&&mode!=GameType::Adventure)||
+                   at<259200000||at>253402271999999LL||(at+14400000)/86400000!=work.checkinDay)
+                    return EC_COMMERCE_INVENTORY_UNCHANGED;
+            }
             if (work.starterLine) {
                 // This callback accepts no generic stack, market instruction or client-supplied quantity.
                 struct Entry {std::string_view item,nbt;};
@@ -153,11 +171,16 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                 if(work.starterLine>exact.size()||exact[work.starterLine-1].item!=itemId||
                    exact[work.starterLine-1].nbt!=encoded)return EC_COMMERCE_INVENTORY_UNCHANGED;
             }
-            if (work.starterLine || encoded.starts_with(marketPrefix)) {
-                const auto amount=encoded.substr(work.starterLine?starterPrefix.size():marketPrefix.size());
+            if (work.checkinLevel||work.starterLine||encoded.starts_with(marketPrefix)) {
+                const auto prefix=work.checkinLevel?checkinPrefix:work.starterLine?starterPrefix:marketPrefix;
+                const auto amount=encoded.substr(prefix.size());
                 int count{};
                 const auto number=std::from_chars(amount.data(),amount.data()+amount.size(),count);
                 if (number.ec!=std::errc{} || number.ptr!=amount.data()+amount.size() || count<1 || count>64)
+                    return EC_COMMERCE_INVENTORY_UNCHANGED;
+                if(work.checkinLevel&&std::none_of(eternal::sdk::checkinMaterials.begin(),eternal::sdk::checkinMaterials.end(),
+                    [&](const auto& spec){return spec.item==itemId&&static_cast<uint32_t>(count)>=spec.minimum&&
+                                                      static_cast<uint32_t>(count)<=spec.maximum;}))
                     return EC_COMMERCE_INVENTORY_UNCHANGED;
                 stack.emplace();
                 stack->reinit(itemId,count,0);
@@ -274,6 +297,7 @@ struct LLAdapter::Impl {
     eternal::host::LogSink log;
     std::atomic_bool active{false};
     bool registered{};
+    bool mobileMenuScanned{}; // bound game thread only
     uint64_t sequence{};
     struct Session { EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid; };
     // Associate the accepted generation with this actual engine connection.
@@ -938,6 +962,55 @@ struct LLAdapter::Impl {
             }
         }catch(...){output.error("银两结果未确认。请只用 recover 核对原单。");}
     }
+    void checkinItemsCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            const std::string_view action=params.request.mText;
+            if(!action.starts_with("confirm ")||action.size()<40) {
+                output.error("隔离服用 /ecore life-items confirm <本人今日签到回执> [已核实未送达的尝试号]。");return;
+            }
+            std::int64_t attempt{};
+            if(action.size()>40) {
+                if(action.size()<42||action[40]!=' '||action[41]<'1'||action[41]>'9') {
+                    output.error("尝试号无效。");return;
+                }
+                const auto r=std::from_chars(action.data()+41,action.data()+action.size(),attempt);
+                if(r.ec!=std::errc{}||r.ptr!=action.data()+action.size()||attempt<=0) {
+                    output.error("尝试号无效。");return;
+                }
+            }
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("隔离签到物资仅限本人已认证的游戏会话。");return;
+            }
+            auto* actor=origin.getEntity();
+            if(!actor||!actor->isPlayer()){output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(actor);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("请从本人客户端确认领取签到物资。");return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            const auto session=liveSession(player);
+            auto identity=authenticated(player);
+            if(!api||!session||!identity||!inventoryMode(player)||!player.isPlayerInitialized()||
+               player.isLoading()||!player.isAlive()) {
+                output.error("当前会话不符合隔离验证要求。");return;
+            }
+            identity->bindName();
+            InventoryWork work{&player,-1,false};
+            work.checkinLevel=&player.getLevel();
+            std::int64_t original{};
+            const auto status=life_ledger::claimCheckinMaterial(host,modDirectory,player.getLevel(),*api,
+                identity->value,session->id,session->generation,action.substr(8,32),attempt,
+                prepareClaimStack,applyStack,&work,work.checkinDay,original);
+            const auto ref=original>0?" 原包裹 #"+std::to_string(original)+"。":std::string{};
+            if(status==EC_OK)output.success("签到物资原包裹已核验送达，不重复发放。未结算整笔签到。"+ref);
+            else if(status==EC_PENDING)output.error("存在待核验背包操作或队列繁忙，请查实际存档，不要重复领取。"+ref);
+            else if(status==EC_NOT_READY)output.error("本次未交接，请预留一个空背包格。"+ref);
+            else if(status==EC_UNSUPPORTED)output.error("这份冻结申请没有物资腿，或物资尚无获准的原版映射；未改动原计划。");
+            else if(status==EC_DENIED)output.error("隔离签到物资未启用或存档未通过核验。");
+            else output.error("没有符合条件的本人今日原单，或尝试号不匹配。请先核对。"+ref);
+        }catch(...){output.error("物资结果未确认，请核对原包裹。");}
+    }
     void checkinXpCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             const std::string_view action=params.request.mText;
@@ -1114,6 +1187,96 @@ struct LLAdapter::Impl {
         };
         return commission_hall::open(player,std::move(invoke));
     }
+    void openMobileMenu(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !active || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("快捷菜单仅供本人客户端打开。");return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("快捷菜单需要玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId() ||
+                !player.isPlayerInitialized() || player.isLoading() || !player.isInWorld()) {
+                output.error("请在本人客户端加载完成后打开菜单。");return;
+            }
+            const auto opened=liveSession(player);
+            const auto* core=opened?ingress():nullptr;
+            if (!core || !core->instance_epoch || !presentation::readApi(host)) {
+                output.error("快捷菜单暂不可用。可用 /ecore life 或 /eternal handbook。");return;
+            }
+            const std::weak_ptr<PanelAccess> weak=panelAccess;
+            const auto epoch=core->instance_epoch;
+            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            const auto mine=[weak,opened=*opened,epoch,expires](Player& sender) noexcept {
+                try {
+                    const auto lease=weak.lock();
+                    if (!lease) return false;
+                    const std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    if (!self || !self->active || !self->host.onBoundThread() ||
+                        std::chrono::steady_clock::now()>=expires ||
+                        !sender.isPlayerInitialized() || sender.isLoading() || !sender.isInWorld()) return false;
+                    const auto current=self->liveSession(sender);
+                    const auto* ingress=current?self->ingress():nullptr;
+                    return ingress && ingress->instance_epoch==epoch &&
+                        current->id.low==opened.id.low && current->id.high==opened.id.high &&
+                        current->generation==opened.generation && presentation::readApi(self->host);
+                } catch (...) {return false;}
+            };
+            const auto theme=presentation::formTheme(host);
+            ll::form::SimpleForm form(presentation::styled("江湖快捷菜单",theme.heading),
+                presentation::styled("选择已有入口，不会直接发放物品或更改账号。",theme.body));
+            handbook::button(form,"我的江湖档案",theme.button);
+            handbook::button(form,"江湖手册与公告",theme.button,theme.noticeIcon);
+            handbook::button(form,"关闭",theme.back);
+            const auto used=std::make_shared<std::atomic_bool>(false);
+            form.sendTo(player,[weak,mine,used](Player& sender,int choice,ll::form::FormCancelReason reason) {
+                try {
+                    if (reason || choice<0 || choice>1 || used->exchange(true) || !mine(sender)) return;
+                    const auto lease=weak.lock();
+                    if (!lease) return;
+                    const std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    if (!self || !self->active) return;
+                    auto guard=self->host.guardTrustedDispatch();
+                    if (!guard || !mine(sender)) return;
+                    bool shown=false;
+                    if (choice==0) {
+                        auto invoke=self->makeLifeInvoke(sender);
+                        shown=invoke && life_panel::open(sender,std::move(invoke));
+                    } else shown=handbook::home(self->host,sender,mine);
+                    if (!shown) sender.sendMessage("该入口暂不可用，请稍后重新打开快捷菜单。");
+                } catch (...) {}
+            });
+            output.success("已打开本人快捷菜单。");
+        } catch (...) {output.error("快捷菜单暂不可用。");}
+    }
+
+    void scanMobileMenu() noexcept {
+        if (mobileMenuScanned || !active || !host.onBoundThread() ||
+            ll::getGamingStatus()!=ll::GamingStatus::Running) return;
+        mobileMenuScanned=true;
+        try {
+            auto guard=host.guardTrustedDispatch();
+            if (!guard || !presentation::readApi(host)) return;
+            const std::weak_ptr<PanelAccess> weak=panelAccess;
+            const auto installed=mobile_menu::registerAvailable([weak](CommandOrigin const& origin,CommandOutput& output) {
+                const auto lease=weak.lock();
+                if (!lease) {output.error("快捷菜单暂不可用。");return;}
+                const std::lock_guard lock(lease->mutex);
+                if (lease->owner) lease->owner->openMobileMenu(origin,output);
+                else output.error("快捷菜单暂不可用。");
+            });
+            if (!installed.entry || !installed.alias[0] || !installed.alias[1])
+                log(EM_LOG_INFO,"Mobile menu skipped unavailable/reserved command names; original menu routes are unchanged");
+        } catch (...) {
+            try {log(EM_LOG_WARNING,"Mobile menu registration could not complete; original menu routes are unchanged");}
+            catch (...) {}
+        }
+    }
+
     void openLife(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -1259,7 +1422,7 @@ struct LLAdapter::Impl {
             else output.error("个人商贸记录暂不可用。");
         } catch(...) { output.error("个人商贸记录暂不可用。"); }
     }
-    void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output) {
+    void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output,bool stalls=false) {
         try {
             if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
                 output.error("江湖集市需要已认证的在线玩家。");return;
@@ -1286,11 +1449,14 @@ struct LLAdapter::Impl {
             const auto epoch=api->instance_epoch;
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
             std::weak_ptr<PanelAccess> weak=panelAccess;
-            auto invoke=[weak,opened,epoch,deadline](Player& sender,std::string_view command)
+            auto invoke=[weak,opened,epoch,deadline,stalls](Player& sender,std::string_view command)
                     ->std::optional<commerce_market::Reply> {
-                if(command!="invoke commerce market ui catalog"&&
-                   !command.starts_with("invoke commerce market ui quote ")&&
-                   !command.starts_with("invoke commerce market-buy "))return {};
+                if(stalls){
+                    if(command!="invoke commerce stalls ui catalog"&&
+                       !command.starts_with("invoke commerce buy confirm "))return {};
+                }else if(command!="invoke commerce market ui catalog"&&
+                         !command.starts_with("invoke commerce market ui quote ")&&
+                         !command.starts_with("invoke commerce market-buy "))return {};
                 auto lease=weak.lock();
                 if(!lease)return {};
                 const std::lock_guard lock(lease->mutex);
@@ -1301,8 +1467,10 @@ struct LLAdapter::Impl {
                 // form cannot rebind to a reconnected player or restarted Core.
                 return self->dispatchCommerceCommand(sender,opened,epoch,deadline,command);
             };
-            if(commerce_market::open(player,std::move(invoke)))output.success("江湖集市已打开。");
-            else output.error("江湖集市暂不可用。");
+            const auto openedPanel=stalls?commerce_consignments::open(player,std::move(invoke)):
+                                         commerce_market::open(player,std::move(invoke));
+            if(openedPanel)output.success(stalls?"大侠商铺已打开。":"江湖集市已打开。");
+            else output.error(stalls?"大侠商铺暂不可用。":"江湖集市暂不可用。");
         } catch(...) {output.error("江湖集市暂不可用。");}
     }
     void openCommerceAudit(CommandOrigin const& origin,CommandOutput& output) {
@@ -1458,6 +1626,7 @@ struct LLAdapter::Impl {
     }
 
     bool enable() {
+        mobileMenuScanned=false;
         active = true;
         if (!registered) {
             auto& bus = ll::event::EventBus::getInstance();
@@ -1487,6 +1656,7 @@ struct LLAdapter::Impl {
                         return resolveHudPlayer(player,authenticate);
                     });
                 }
+                scanMobileMenu();
                 worldValidation.onTravelTick(event.level());
                 if(active) {
                     encountersValidation.pollConsoleSpawn();
@@ -1524,6 +1694,16 @@ struct LLAdapter::Impl {
                     openLife(origin,output);
                 });
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("life-items").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if(!lease){output.error("隔离签到物资暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->checkinItemsCommand(origin,output,params);
+                    else output.error("隔离签到物资暂不可用。");
+                });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-xp").required("request")
@@ -1647,6 +1827,16 @@ struct LLAdapter::Impl {
                     const std::lock_guard lock(lease->mutex);
                     if(lease->owner)lease->owner->openCommerceMarket(origin,output);
                     else output.error("江湖集市暂不可用。");
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("stalls")
+                .execute([weakMarket](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakMarket.lock();
+                    if(!lease){output.error("大侠商铺暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->openCommerceMarket(origin,output,true);
+                    else output.error("大侠商铺暂不可用。");
                 });
             const std::weak_ptr<PanelAccess> weakAudit=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

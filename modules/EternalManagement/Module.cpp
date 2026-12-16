@@ -37,7 +37,7 @@ bool loaded{}, enabled{};
 constexpr View routeName="cases";
 enum class ReviewChannel { Command, Panel };
 struct Review {
-    Number id;
+    Number id, latestEvent;
     std::string state, owner, code, verdict;
     uint64_t session, permissionRevision, identityRevision, targetRoleRevision, moduleGeneration;
     std::chrono::steady_clock::time_point expires;
@@ -156,10 +156,10 @@ std::string confirmationCode() {
     for (auto byte:random) { code+=digits[byte>>4]; code+=digits[byte&15]; }
     return code;
 }
-bool mirrorChange(const Change& result) {
+bool mirrorChange(const Change& result,bool warningReminder=true) {
     const auto batch=journal->flushAudit();
     if (!batch) host.log(host.instance,EM_LOG_ERROR,view("Management journal committed; file mirror pending"));
-    if (!result.replay && (result.state=="unread" || result.state=="appealed"))
+    if (warningReminder && !result.replay && (result.state=="unread" || result.state=="appealed"))
         host.log(host.instance,EM_LOG_WARNING,view("Management warning requires review; see management cases alerts"));
     return batch && batch->caughtUp;
 }
@@ -466,7 +466,7 @@ Case beginReview(const EcPhase2Invocation& inv,View actor,Number id,ReviewChanne
     const auto row=reviewableCase(id,actor);
     if (!correctVerdict(verdict,row.kind=="warning")) throw Fault::Invalid;
     const auto targetVersion=targetRevision(inv,playerId(row.player),true);
-    review=Review{row.id,row.state,std::string(actor),confirmationCode(),std::string(verdict),
+    review=Review{row.id,journal->latestEvent(row.id),row.state,std::string(actor),confirmationCode(),std::string(verdict),
         inv.session_generation,inv.permission_revision,inv.identity_revision,targetVersion,
         inv.module_generation,std::chrono::steady_clock::now()+std::chrono::seconds(60),channel};
     return row;
@@ -490,7 +490,7 @@ Change consumeReview(const EcPhase2Invocation& inv,Number id,View code,ReviewCha
     if (!correctVerdict(event.verb,c.kind=="warning")) throw Fault::Invalid;
     // Commits the decision to the journal only. No sanction or asset path is
     // registered or reachable via this review token.
-    return journal->transition(event,id,ticket.state);
+    return journal->transition(event,id,ticket.state,ticket.latestEvent);
 }
 
 EcStatus reviewSnapshot(const Case& c,View verdict,View code,View viewer,EcUtf8Buffer* out) {
@@ -630,7 +630,7 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     if (verb=="clock") {
         if (!args.empty()) throw Fault::Invalid;
         std::string menu="我的戒律：mine / ack / appeal";
-        if (staff) menu+=" ｜ 管理：warn / request / withdraw / alerts / pending / decisions / show / panel status";
+        if (staff) menu+=" ｜ 管理：warn / request / triage / withdraw / alerts / pending / decisions / show / panel status";
         if (owner) menu+=" ｜ 服主：review / confirm / audit-sync";
         return reply(out,menu);
     }
@@ -664,6 +664,17 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
         if (!validKind(kind,delta) || !validReason(args)) throw Fault::Invalid;
         (void)targetRevision(inv,target,owner);
         return changed(journal->open(event("open",args),key(target),kind,delta),out);
+    }
+    if (verb=="triage") {
+        const auto id=number(word(args));
+        if (!validReason(args)) throw Fault::Invalid;
+        const auto row=journal->get(id);
+        (void)targetRevision(inv,playerId(row.player),owner);
+        const auto note=journal->recordTriage(event("triage",args),id,row.state);
+        const bool mirrored=mirrorChange(note,false);
+        auto response="案件 #"+std::to_string(note.id)+" 已登记初核备注；未改变决定或处罚。";
+        if (!mirrored) response+=" 审计镜像待同步，请勿重复提交。";
+        return reply(out,response);
     }
     if (verb=="withdraw") {
         const auto id=number(word(args));
@@ -721,7 +732,8 @@ EcStatus EM_CALL onCases(void*,const EcPhase2Invocation* inv,EcUtf8Buffer* out) 
         case Fault::Invalid: return reply(out,"参数无效，操作原因必填且最多 256 字节",EC_INVALID_ARGUMENT);
         case Fault::Forbidden: return reply(out,"没有此案件的操作权限",EC_DENIED);
         case Fault::Missing: return reply(out,"找不到案件",EC_NOT_FOUND);
-        case Fault::Conflict: return reply(out,"已有待审记录或案件状态已变，请重新查询",EC_CONFLICT);
+        case Fault::Conflict: return reply(out,"已有相同阶段记录或案件内容已变，请重新查询或复核",EC_CONFLICT);
+        case Fault::TriageUnavailable: return reply(out,"当前管理私库未启用初核版本；既有案件操作仍可使用",EC_UNSUPPORTED);
         case Fault::Busy: return reply(out,"管理队列繁忙，请稍后查询",EC_NOT_READY);
         default: return reply(out,"管理日志不可用",EC_STORAGE_FAILURE);
         }

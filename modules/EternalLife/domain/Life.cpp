@@ -1,4 +1,5 @@
 #include "Life.hpp"
+#include "EternalSDK/Life/checkin_material.hpp"
 #include "Schema.hpp"
 #include <algorithm>
 #include <array>
@@ -211,7 +212,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 12) || owner != appId) {
+            } else if ((version < 1 || version > 13) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -225,6 +226,7 @@ struct Life::Impl {
             if (version < 10) execute(db,detail::starterSilverSchema.data());
             if (version < 11) execute(db,detail::starterHandbookSchema.data());
             if (version < 12) execute(db,detail::checkinNativeXpSchema.data());
+            if (version < 13) execute(db,detail::checkinMaterialSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -612,6 +614,52 @@ bool xpEvidenceHash(std::string_view value) {
     return value.size()==64&&value.find_first_not_of("0123456789abcdef")==value.npos&&
         value.find_first_not_of('0')!=value.npos;
 }
+}
+CheckinMaterialRoute Life::checkinMaterialRoute(std::string_view player,std::string_view claim,
+    std::string_view world,I now,I originalId,I day,std::string_view coreReceipt,
+    std::uint32_t itemCode,std::uint32_t count) {
+    if(!hexKey(player)||!hexKey(claim)||!hexKey(world)||!validTime(now)||originalId<0)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto ledger=checkinLedgerRow(db,player,claim);
+        if(!ledger.plan.found||ledger.world!=world||!hexKey(ledger.coreReceipt)||
+           ledger.completedAt<ledger.boundAt||ledger.completedAt>now||ledger.settled||
+           ledger.plan.day!=shanghaiCycle(ledger.completedAt).day||
+           ledger.plan.day!=shanghaiCycle(now).day)
+            return {Status::Conflict};
+        Statement source(db,R"SQL(
+SELECT c.item,c.itemCount FROM checkinClaims c
+ JOIN checkinSettlementLegs l ON l.player=c.player AND l.day=c.day AND l.kind=3
+ AND l.item=c.item AND l.itemCount=c.itemCount AND l.intentKey='life.checkin.v1/'||c.receipt||'/item'
+ WHERE c.player=? AND c.day=? AND c.receipt=? AND c.planVersion=1
+)SQL");
+        source.bind(1,player);source.bind(2,ledger.plan.day);source.bind(3,claim);
+        if(!source.row())return {Status::Ok}; // No material leg (coin already handled), never invent one.
+        const auto item=source.string(0);
+        const auto units=source.integer(1);
+        if(units<1||units>16)return {Status::Conflict};
+        std::uint32_t code{};
+        for(std::uint32_t i=1;i<=eternal::sdk::checkinMaterials.size();++i)
+            if(const auto* spec=eternal::sdk::checkinMaterial(i,static_cast<std::uint32_t>(units));
+               spec&&spec->item==item){code=i;break;}
+        if(!code)return {Status::Ok}; // No approved native stack mapping. Keep the original freeze intact.
+        if(originalId) {
+            if(day!=ledger.plan.day||coreReceipt!=ledger.coreReceipt||itemCode!=code||count!=units)
+                return {Status::Conflict};
+            Statement link(db,"INSERT INTO checkinMaterialRoutes(player,day,originalId) VALUES(?,?,?) "
+                              "ON CONFLICT(player,day) DO NOTHING");
+            link.bind(1,player);link.bind(2,day);link.bind(3,originalId);link.done();
+        }
+        Statement old(db,"SELECT originalId FROM checkinMaterialRoutes WHERE player=? AND day=?");
+        old.bind(1,player);old.bind(2,ledger.plan.day);
+        const auto original=old.row()?old.integer(0):0;
+        if(originalId&&originalId!=original)return {Status::Conflict};
+        tx.commit();
+        return {Status::Ok,ledger.plan.day,original,ledger.coreReceipt,code,static_cast<std::uint32_t>(units)};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 NativeCheckinXp Life::beginCheckinXp(std::string_view player,std::string_view claim,std::string_view world,
                                      I before,I now) {

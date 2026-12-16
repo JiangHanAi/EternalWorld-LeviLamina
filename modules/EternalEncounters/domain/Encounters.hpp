@@ -13,6 +13,7 @@ enum class DamageSource { Direct=1, OwnedProjectile=2 };
 enum class TerminalState { Killed=1, Aborted=2 };
 enum class AuditState { ReservedUnbound=1, Active=2, Killed=3, Aborted=4, OperatorAborted=5, OperatorClosedUnmonitored=6 };
 enum class RewardDecision { None=0, Approved=1, Revoked=2 };
+enum class PreparationState { None=0, Unposted=1, Voided=2 };
 struct EncounterAudit {
     Result status{Result::StorageError};
     AuditState state{};
@@ -65,6 +66,7 @@ struct PendingRewardView {
     std::string claimRef; // Opaque caller-scoped selector, not a round ID.
     std::int64_t confirmedAt{};
     RewardDecision decision{};
+    PreparationState preparation{};
 };
 struct RewardConsent {
     Result status{Result::StorageError};
@@ -83,6 +85,12 @@ struct RewardReview {
     std::int64_t revision{},decidedAt{};
     Reward reward;
     RewardDecision decision{};
+};
+struct RewardPreparation {
+    Result status{Result::StorageError};
+    std::string orderKey; // Internal Encounters order reference, never a Core receipt.
+    std::int64_t preparedAt{};
+    PreparationState state{};
 };
 
 class Encounters final {
@@ -115,6 +123,10 @@ public:
     RewardReview reviewReward(std::string_view owner,std::string_view claimRef,std::int64_t now);
     RewardReview decideReward(std::string_view owner,std::string_view planKey,std::string_view requestKey,
                               RewardDecision,std::int64_t roleRevision,std::int64_t now);
+    // Owner approval remains revocable. Preparing an order is not obtaining
+    // a settlement lease, issuing permission, or calling the Core wallet.
+    RewardPreparation prepareReward(std::string_view authenticatedPlayer,std::string_view claimRef,
+                                    std::string_view requestKey,std::int64_t now);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

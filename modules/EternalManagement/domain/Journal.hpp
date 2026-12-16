@@ -35,7 +35,7 @@ struct AuditMirrorBatch {
     Number appended{};
     bool caughtUp{};
 };
-enum class Fault { Invalid, Forbidden, Missing, Conflict, Busy, Storage };
+enum class Fault { Invalid, Forbidden, Missing, Conflict, Busy, Storage, TriageUnavailable };
 enum class Inbox { Personal, Pending, Alerts, Decisions };
 
 // Private to this DLL. Only server-thread callbacks use this instance.
@@ -43,6 +43,7 @@ enum class Inbox { Personal, Pending, Alerts, Decisions };
 class Journal final {
     sqlite3* db_{};
     std::filesystem::path log_;
+    bool triageAvailable_{};
 public:
     explicit Journal(const std::filesystem::path& directory);
     ~Journal();
@@ -52,9 +53,12 @@ public:
     Case get(Number id) const;
     std::vector<Case> inbox(Inbox view, std::string_view subject, Number before, uint32_t limit=8) const;
     std::string history(Number id,std::string_view viewer) const;
+    Number latestEvent(Number id) const;
     QueueHealth queueHealth() const;
     Change open(const Event& event, std::string_view target, std::string_view kind, Number delta);
-    Change transition(const Event& event, Number id, std::string_view expectedState);
+    Change transition(const Event& event, Number id, std::string_view expectedState,
+                      std::optional<Number> expectedEvent={});
+    Change recordTriage(const Event& event,Number id,std::string_view expectedState);
     // The DB decision is authoritative. Append one bounded batch from the
     // committed cursor. A crash can repeat a line, never an approval.
     // Failure reports no progress, while a successful batch can leave backlog.

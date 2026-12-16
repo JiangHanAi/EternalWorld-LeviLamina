@@ -79,37 +79,61 @@ Change replay(sqlite3* db,const Event& e) {
     return {row.integer(0),row.text(3),true};
 }
 
-void configure(sqlite3* db,bool existing) {
+void verifyIntegrity(sqlite3* db) {
+    Query checkDb(db,"PRAGMA integrity_check");
+    if (!checkDb.row() || checkDb.text(0)!="ok" || checkDb.row()) throw Fault::Storage;
+    Query checkFk(db,"PRAGMA foreign_key_check");
+    if (checkFk.row()) throw Fault::Storage;
+}
+
+bool configure(sqlite3* db,bool existing) {
     check(sqlite3_busy_timeout(db,100));
     sql(db,"PRAGMA foreign_keys=ON;PRAGMA trusted_schema=OFF;");
-    { Query v(db,"PRAGMA user_version");
-      if (!v.row() || v.integer(0)!=(existing?1:0)) throw Fault::Storage; }
+    Number version{};
+    {
+        Query v(db,"PRAGMA user_version");
+        if (!v.row()) throw Fault::Storage;
+        version=v.integer(0);
+    }
+    if ((!existing && version!=0) || (existing && version!=1 && version!=2)) throw Fault::Storage;
     if (existing) {
-        Query schemaRow(db,"SELECT version,checksum FROM schema_migration");
-        if (!schemaRow.row() || schemaRow.integer(0)!=1 || schemaRow.text(1)!=schema::sha256 || schemaRow.row())
+        Query schemaRow(db,"SELECT version,checksum FROM schema_migration ORDER BY version");
+        if (!schemaRow.row() || schemaRow.integer(0)!=1 || schemaRow.text(1)!=schema::sha256)
             throw Fault::Storage;
+        if (version==2 && (!schemaRow.row() || schemaRow.integer(0)!=2 ||
+                          schemaRow.text(1)!=schema::triageSha256)) throw Fault::Storage;
+        if (schemaRow.row()) throw Fault::Storage;
         Query foreign(db,"SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' "
                          "AND name NOT IN ('cases','schema_migration','case_events','audit_cursor') LIMIT 1");
         if (foreign.row()) throw Fault::Storage;
         Query cursor(db,"SELECT exported FROM audit_cursor WHERE id=1");
         if (!cursor.row()) throw Fault::Storage;
+        if (version==2) {
+            Query triageIndex(db,"SELECT 1 FROM sqlite_schema WHERE type='index' AND "
+                                 "name='one_triage_per_reviewer_state' AND tbl_name='case_events'");
+            if (!triageIndex.row()) throw Fault::Storage;
+        }
     }
     { Query mode(db,"PRAGMA journal_mode=WAL"); if (!mode.row() || mode.text(0)!="wal") throw Fault::Storage; }
     sql(db,"PRAGMA synchronous=FULL;");
     if (!existing) {
         Write tx(db);
         sql(db,schema::sql);
-        Query add(db,"INSERT INTO schema_migration VALUES(1,?,?)");
+        sql(db,schema::triageSql);
+        const auto nowMs=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        Query add(db,"INSERT INTO schema_migration VALUES(1,?,?),(2,?,?)");
         add.bind(1,schema::sha256);
-        add.bind(2,std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
+        add.bind(2,nowMs);
+        add.bind(3,schema::triageSha256);
+        add.bind(4,nowMs);
         add.execute();
+        verifyIntegrity(db);
         tx.commit();
-    }
-    Query checkDb(db,"PRAGMA integrity_check");
-    if (!checkDb.row() || checkDb.text(0)!="ok") throw Fault::Storage;
-    Query checkFk(db,"PRAGMA foreign_key_check");
-    if (checkFk.row()) throw Fault::Storage;
+        version=2;
+    } else verifyIntegrity(db);
+    // Opening a verified v1 remains supported without mutating its schema.
+    return version==2;
 }
 } // namespace
 
@@ -157,7 +181,7 @@ Journal::Journal(const std::filesystem::path& directory) {
     try {
         check(sqlite3_open_v2(reinterpret_cast<const char*>(path.c_str()),&db_,
              SQLITE_OPEN_READWRITE | (existing?0:SQLITE_OPEN_CREATE) | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW,nullptr));
-        configure(db_,existing);
+        triageAvailable_=configure(db_,existing);
     } catch (...) {
         if (db_) sqlite3_close_v2(db_);
         db_=nullptr;
@@ -190,13 +214,24 @@ std::vector<Case> Journal::inbox(Inbox view, std::string_view subject, Number be
 std::string Journal::history(Number id,std::string_view viewer) const {
     Query q(db_,"SELECT verb,actor,reason,"
                 "strftime('%Y-%m-%d %H:%M:%S',recordedAt/1000.0,'unixepoch','+8 hours') "
-                "FROM case_events WHERE caseId=? AND verb<>'open' ORDER BY seq LIMIT 8");
+                "FROM case_events WHERE caseId=? AND verb<>'open' "
+                "AND (verb<>'triage' OR seq IN (SELECT seq FROM case_events "
+                "WHERE caseId=? AND verb='triage' ORDER BY seq DESC LIMIT 3)) ORDER BY seq LIMIT 8");
     q.bind(1,id);
+    q.bind(2,id);
     std::string timeline;
     while (q.row()) {
-        timeline+=" ｜ "+q.text(3)+" "+q.text(0)+(q.text(1)==viewer?"（本人）":"")+"："+q.text(2);
+        auto action=q.text(0);
+        if (action=="triage") action="初核备注";
+        timeline+=" ｜ "+q.text(3)+" "+action+(q.text(1)==viewer?"（本人）":"")+"："+q.text(2);
     }
     return timeline;
+}
+Number Journal::latestEvent(Number id) const {
+    Query q(db_,"SELECT seq FROM case_events WHERE caseId=? ORDER BY seq DESC LIMIT 1");
+    q.bind(1,id);
+    if (!q.row() || q.integer(0)<=0) throw Fault::Storage;
+    return q.integer(0);
 }
 QueueHealth Journal::queueHealth() const {
     // Count only as far as the display cap + 1; viewers must not scan an
@@ -235,7 +270,8 @@ Change Journal::open(const Event& e,std::string_view target,std::string_view kin
     tx.commit();
     return {id,std::string(initial),false};
 }
-Change Journal::transition(const Event& e, Number id,std::string_view expectedState) {
+Change Journal::transition(const Event& e, Number id,std::string_view expectedState,
+                           std::optional<Number> expectedEvent) {
     validate(e);
     if (id<=0) throw Fault::Invalid;
     Write tx(db_);
@@ -245,7 +281,8 @@ Change Journal::transition(const Event& e, Number id,std::string_view expectedSt
         return old;
     }
     const auto row=get(id);
-    if (row.state!=expectedState) throw Fault::Conflict;
+    if (row.state!=expectedState || (expectedEvent && latestEvent(id)!=*expectedEvent))
+        throw Fault::Conflict;
     std::string result;
     if (e.verb=="ack" || e.verb=="appeal") {
         if (row.player!=e.actor || row.kind!="warning") throw Fault::Forbidden;
@@ -271,6 +308,29 @@ Change Journal::transition(const Event& e, Number id,std::string_view expectedSt
     append(db_,e,id,expectedState,result);
     tx.commit();
     return {id,result,false};
+}
+
+Change Journal::recordTriage(const Event& e,Number id,std::string_view expectedState) {
+    if (!triageAvailable_) throw Fault::TriageUnavailable;
+    validate(e);
+    if (id<=0 || e.verb!="triage") throw Fault::Invalid;
+    Write tx(db_);
+    const auto row=get(id);
+    if (row.requester==e.actor || row.player==e.actor) throw Fault::Forbidden;
+    const auto old=replay(db_,e);
+    if (old.replay) {
+        if (old.id!=id) throw Fault::Conflict;
+        return old;
+    }
+    const bool open=row.kind=="warning" ?
+        (row.state=="unread" || row.state=="acknowledged" || row.state=="appealed") : row.state=="pending";
+    if (!open || row.state!=expectedState) throw Fault::Conflict;
+    // No UPDATE on cases: the original state and terms stay intact.
+    // The private partial unique index prevents repeated notes by the same
+    // actor at this stage even if a fresh native request ID is used.
+    append(db_,e,id,row.state,row.state);
+    tx.commit();
+    return {id,row.state,false};
 }
 
 std::optional<AuditMirrorBatch> Journal::flushAudit() noexcept {

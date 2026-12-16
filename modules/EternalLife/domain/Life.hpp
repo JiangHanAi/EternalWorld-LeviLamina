@@ -89,6 +89,12 @@ struct CheckinLedgerPlan {
     bool found{};
     std::int64_t day{}, baseCoinMinor{}, extraCoinMinor{}, reputation{};
 };
+struct CheckinMaterialRoute {
+    Status status{Status::StorageError};
+    std::int64_t day{},originalId{};
+    std::string coreReceipt;
+    std::uint32_t code{},count{};
+};
 struct NativeCheckinXp {
     Status status{Status::StorageError};
     std::string attempt,world;
@@ -168,6 +174,9 @@ public:
                                            std::int64_t now,CheckinLedgerAccess);
     Status recordCheckinLedger(std::string_view player,std::string_view receipt,std::string_view world,
                                const CheckinLedgerPlan&,std::string_view coreReceipt,std::int64_t completedAt);
+    CheckinMaterialRoute checkinMaterialRoute(std::string_view player,std::string_view claim,std::string_view world,
+        std::int64_t now,std::int64_t originalId=0,std::int64_t day=-1,std::string_view coreReceipt={},
+        std::uint32_t itemCode=0,std::uint32_t count=0);
     NativeCheckinXp beginCheckinXp(std::string_view player,std::string_view claim,std::string_view world,
                                    std::int64_t before,std::int64_t now);
     Status observeCheckinXp(std::string_view attempt,std::int64_t exactAfter,std::int64_t now);

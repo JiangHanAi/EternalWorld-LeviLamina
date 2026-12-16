@@ -1,4 +1,5 @@
 #include "EternalSDK/Content/commissions_abi.h"
+#include "EternalSDK/Content/commission_rewards_abi.h"
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/UI/content_editor.hpp"
 #include "domain/Content.hpp"
@@ -151,6 +152,12 @@ std::string describeCommission(const CommissionRecord &row) {
     return row.content.key+" v"+std::to_string(row.content.version)+" "+row.content.title+
            " ["+std::string(eventLabel(row.definition.event))+" ×"+std::to_string(row.definition.goal)+"]";
 }
+std::string describeReward(const std::optional<CommissionReward>& reward) {
+    if (!reward) return "未公布结构化奖励条款";
+    if (!validCommissionReward(*reward)) return "奖励条款暂无法核验";
+    return "奖励条款：银两最小单位 "+std::to_string(reward->coinMinor)+"（100 = 1 两），经验 "+
+        std::to_string(reward->xp)+"，声望 "+std::to_string(reward->reputation)+"；非结算凭证";
+}
 EcStatus commissionCommand(std::string_view args, EcUtf8Buffer &out) {
     const auto section=token(args);
     const auto cursor=token(args);
@@ -158,7 +165,9 @@ EcStatus commissionCommand(std::string_view args, EcUtf8Buffer &out) {
         if (!args.empty() || !validKey(Kind::Activity,cursor) || !commissionKey(cursor))
             return EC_INVALID_ARGUMENT;
         const auto result=store->activeCommission(cursor,nowMs());
-        return result ? reply(out,describeCommission(*result)) : reply(out,"该悬赏当前未生效",EC_NOT_FOUND);
+        if (!result) return reply(out,"该悬赏当前未生效",EC_NOT_FOUND);
+        return reply(out,describeCommission(*result)+" ｜ "+
+                         describeReward(store->releasedCommissionReward(cursor,result->content.version)));
     }
     const auto period=periodOf(section);
     if (!args.empty() || !validPeriod(period) ||
@@ -378,7 +387,7 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
                     std::replace(body.begin(),body.end(),'\n',' ');
                     return reply(*out,describeCommission(*draft)+" starts="+
                         std::to_string(draft->definition.startsAt)+" ends="+
-                        std::to_string(draft->definition.endsAt)+" ｜ "+body);
+                        std::to_string(draft->definition.endsAt)+" ｜ 草稿："+describeReward(draft->reward)+" ｜ "+body);
                 }
             }
             return show(*out, store->latest(kind,key));
@@ -404,11 +413,11 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
                     EC_INVALID_ARGUMENT);
             action.rollover=rollover;
             action.reason=args;
-        } else if (operation == "draft" || operation == "commission-draft") {
+        } else if (operation=="draft" || operation=="commission-draft" || operation=="commission-reward-draft") {
             action.action = Action::Draft;
             if (!integer(token(args), action.expected))
                 return EC_INVALID_ARGUMENT;
-            if (operation=="commission-draft") {
+            if (operation!="draft") {
                 if (kind!=Kind::Activity || !commissionKey(key))
                     return EC_INVALID_ARGUMENT;
                 Commission definition{};
@@ -418,6 +427,13 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
                     !integer(token(args),definition.endsAt) || !validCommission(definition))
                     return reply(*out,"悬赏需可信事件、目标和有效周期",EC_INVALID_ARGUMENT);
                 action.commission=definition;
+                if (operation=="commission-reward-draft") {
+                    CommissionReward terms{};
+                    if (!integer(token(args),terms.coinMinor) || !integer(token(args),terms.xp) ||
+                        !integer(token(args),terms.reputation) || !validCommissionReward(terms))
+                        return reply(*out,"请显式填写银两最小单位、经验、声望，至少一项为正且在协议范围内",EC_INVALID_ARGUMENT);
+                    action.reward=terms;
+                }
             }
             const auto titleEnd = args.find(" | ");
             const auto bodyEnd = titleEnd == std::string_view::npos ? titleEnd : args.find(" | ", titleEnd+3);
@@ -608,6 +624,28 @@ static_assert(static_cast<std::uint32_t>(CommissionEvent::NaturalLogBroken)==ETE
 constexpr EternalCommissionsApi commissionsApi{sizeof(EternalCommissionsApi), EM_STRUCT_VERSION,
     ETERNAL_COMMISSIONS_API_MAJOR, ETERNAL_COMMISSIONS_API_MINOR,
     commissionActive,commissionList,commissionReleased};
+static_assert(commissionCoinLimit==ETERNAL_COMMISSION_REWARD_MAX_COIN_MINOR &&
+              commissionXpLimit==ETERNAL_COMMISSION_REWARD_MAX_XP &&
+              commissionReputationLimit==ETERNAL_COMMISSION_REWARD_MAX_REPUTATION);
+EmStatus EM_CALL commissionReward(EmUtf8View key,std::uint64_t version,EwCommissionRewardTerms* out) noexcept {
+    if (!enabled) return EM_NOT_READY;
+    if (!out || !abiCommissionKey(key) || !version ||
+        version>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return EM_INVALID_ARGUMENT;
+    *out={};
+    try {
+        const auto terms=store->releasedCommissionReward(str(key),static_cast<std::int64_t>(version));
+        if (!terms) return EM_NOT_FOUND;
+        if (!validCommissionReward(*terms)) return EM_INTERNAL_ERROR;
+        out->version=version;
+        out->coin_minor=static_cast<std::uint64_t>(terms->coinMinor);
+        out->xp=static_cast<std::uint64_t>(terms->xp);
+        out->reputation=static_cast<std::uint64_t>(terms->reputation);
+        std::memcpy(out->key,key.data,key.length);
+        return EM_OK;
+    } catch (...) { return EM_INTERNAL_ERROR; }
+}
+constexpr EternalCommissionRewardsApi commissionRewardsApi{sizeof(EternalCommissionRewardsApi),EM_STRUCT_VERSION,
+    ETERNAL_COMMISSION_REWARDS_API_MAJOR,ETERNAL_COMMISSION_REWARDS_API_MINOR,commissionReward};
 struct Route { const char *id; std::uint64_t mask; EcPhase2CommandCallback callback; };
 constexpr Route routes[]{
     {"read", UINT64_C(1) << (EC_P2_OP_ROLE_READ-1), readCommand},
@@ -682,6 +720,13 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if (offered!=EM_OK) {
             cleanup(registered);
             return offered;
+        }
+        const EmServiceOffer rewardTerms{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(ETERNAL_COMMISSION_REWARDS_SERVICE_ID),ETERNAL_COMMISSION_REWARDS_API_MAJOR,
+            ETERNAL_COMMISSION_REWARDS_API_MINOR,0,&commissionRewardsApi,sizeof(commissionRewardsApi),0};
+        if (const auto result=host.publish_service(host.instance,&rewardTerms);result!=EM_OK) {
+            cleanup(registered);
+            return result;
         }
         enabled = true;
         return EM_OK;

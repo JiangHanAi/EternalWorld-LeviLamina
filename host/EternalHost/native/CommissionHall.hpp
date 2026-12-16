@@ -2,6 +2,7 @@
 
 #include "ContentHandbook.hpp"
 #include "EternalSDK/Content/commissions_abi.h"
+#include "EternalSDK/Content/commission_rewards_abi.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +76,35 @@ inline const EternalCommissionsApi* api(Host& host) {
         table->read_active && table->list_active ? table : nullptr;
 }
 
+inline std::string rewardSummary(Host& host,const Task& task) {
+    constexpr const char* unavailable="公开奖励条款暂无法核验。";
+    const EmServiceRequest req{sizeof(req),EM_STRUCT_VERSION,handbook::view(ETERNAL_COMMISSION_REWARDS_SERVICE_ID),
+        ETERNAL_COMMISSION_REWARDS_API_MAJOR,ETERNAL_COMMISSION_REWARDS_API_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if (host.queryService(req,ref)!=EM_OK || ref.table_size<sizeof(EternalCommissionRewardsApi) || !ref.generation)
+        return unavailable;
+    const auto* table=static_cast<const EternalCommissionRewardsApi*>(ref.table);
+    if (!table || table->struct_size<sizeof(*table) || table->struct_size>ref.table_size ||
+        table->struct_version!=EM_STRUCT_VERSION || table->api_major!=ETERNAL_COMMISSION_REWARDS_API_MAJOR ||
+        !table->read_released_terms) return unavailable;
+    EwCommissionRewardTerms terms{};
+    const auto status=table->read_released_terms(handbook::view(task.key),task.version,&terms);
+    if (status==EM_NOT_FOUND) return "本版本未公布结构化奖励条款。";
+    if (status!=EM_OK || terms.version!=task.version || handbook::bounded(terms.key)!=task.key ||
+        terms.coin_minor>ETERNAL_COMMISSION_REWARD_MAX_COIN_MINOR || terms.xp>ETERNAL_COMMISSION_REWARD_MAX_XP ||
+        terms.reputation>ETERNAL_COMMISSION_REWARD_MAX_REPUTATION ||
+        (!terms.coin_minor && !terms.xp && !terms.reputation)) return unavailable;
+    auto amount=std::to_string(terms.coin_minor/100);
+    const auto remainder=terms.coin_minor%100;
+    if (remainder) {
+        amount+='.';
+        if (remainder<10) amount+='0';
+        amount+=std::to_string(remainder);
+    }
+    return "公开条款（不代表可领取）："+amount+" 两，经验 "+std::to_string(terms.xp)+
+        "，声望 "+std::to_string(terms.reputation)+"。";
+}
+
 inline std::optional<Reply> read(Host& host,const Request& request) {
     const auto* service=api(host);
     const auto* articles=handbook::readApi(host);
@@ -127,7 +157,7 @@ inline std::optional<Reply> read(Host& host,const Request& request) {
         return Reply{{},"悬赏刚刚发生变化，请返回当前列表。"};
     return Reply{{},task->title+" · v"+std::to_string(task->version)+"\n目标："+eventName(task->event)+
         " "+std::to_string(task->goal)+"\n\n"+handbook::plain(std::move(text))+
-        "\n\n进度以本人已核验记录为准。此页不登记或发奖。"};
+        "\n\n"+rewardSummary(host,*task)+"\n进度以本人已核验记录为准。此页不登记或发奖。"};
 }
 
 inline bool open(Player&,Invoke) noexcept;

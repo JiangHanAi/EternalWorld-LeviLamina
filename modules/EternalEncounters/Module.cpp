@@ -411,7 +411,9 @@ std::string pendingDescription(const PendingRewards& pending) {
         reply+=" ｜ "+registeredAt(row.queuedAt)+"："+(row.mode==Mode::FinalHit?"末击资格":"伤害贡献资格")+
             "（本人已核验伤害 "+std::to_string(row.damageMilli/1000)+"."+pad(row.damageMilli%1000,3)+
             "，模板版本 "+std::to_string(row.templateRevision)+"）；";
-        if(row.decision==RewardDecision::Approved)reply+="已记录运营批准，未发放；";
+        if(row.preparation==PreparationState::Voided)reply+="运营批准已撤销，准备单失效，未发放；";
+        else if(row.preparation==PreparationState::Unposted)reply+="已保存结算准备单，未入账；";
+        else if(row.decision==RewardDecision::Approved)reply+="已记录运营批准，未发放；";
         else if(row.decision==RewardDecision::Revoked)reply+="运营批准已撤销，未发放；";
         else if(row.confirmedAt)reply+="已确认申请，待运营审阅（"+registeredAt(row.confirmedAt)+"）；";
         else reply+="可确认申请；";
@@ -479,7 +481,7 @@ std::string reviewDescription(const RewardReview& review) {
     if(review.reward.itemCount)reply+=review.reward.itemKey+" × "+std::to_string(review.reward.itemCount)+"；";
     else reply+="无物品；";
     if(review.decision==RewardDecision::Approved)reply+="运营批准已记录";
-    else if(review.decision==RewardDecision::Revoked)reply+="运营批准已撤销";
+    else if(review.decision==RewardDecision::Revoked)reply+="运营批准已撤销，已存在的准备单一并永久失效";
     else reply+="待运营决定";
     if(review.decidedAt)reply+="（"+registeredAt(review.decidedAt)+" 北京时间）";
     reply+="。未发放，无资产授权。";
@@ -553,12 +555,38 @@ EcStatus EM_CALL onRequestReward(void*,const EcPhase2Invocation* input,EcUtf8Buf
         return pendingReply(*reply,text,EC_OK);
     } catch(...) {return EC_INTERNAL_ERROR;}
 }
+EcStatus EM_CALL onPrepareReward(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
+    try {
+        if(!input||!reply||!enabled||!repository)return EC_NOT_READY;
+        EcPhase2InvocationGrant grant{};
+        if(const auto status=selfIdentity(*input,grant);status!=EC_OK)return status;
+        constexpr std::string_view confirmation=" confirm";
+        if(!input->arguments.data||input->arguments.length!=32+confirmation.size())
+            return pendingReply(*reply,"使用 prepare-settlement <本人记录号> confirm。此命令只保存准备单，不发放。",EC_INVALID_ARGUMENT);
+        const std::string_view args(input->arguments.data,input->arguments.length),ref=args.substr(0,32);
+        if(args.substr(32)!=confirmation||!opaqueId(ref)||zero(input->request_id))
+            return pendingReply(*reply,"未识别本人记录号或确认指令。",EC_INVALID_ARGUMENT);
+        const auto result=repository->prepareReward(hex128(grant.subject),ref,hex128(input->request_id),currentWall());
+        if(result.status==Result::NotFound)
+            return pendingReply(*reply,"未找到这笔本人的首领申请。",EC_NOT_FOUND);
+        if(result.status==Result::Denied)
+            return pendingReply(*reply,"仅本人的已批准、绑定原隔离存档且不含物品的原单可以准备。未发放。",EC_DENIED);
+        if(result.status!=Result::Ok)
+            return pendingReply(*reply,"未能保存或核验原准备单；没有资产变动。",ec(result.status));
+        if(result.state==PreparationState::Voided)
+            return pendingReply(*reply,"原准备单已随运营批准撤销而永久失效，未入账。",EC_OK);
+        if(result.state!=PreparationState::Unposted)return EC_STORAGE_FAILURE;
+        return pendingReply(*reply,"本人的结算准备单 "+result.orderKey+"（"+registeredAt(result.preparedAt)+
+            " 北京时间）。未入账，不是支付回执或资产许可。",EC_OK);
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
 struct RewardRoute {std::string_view name;EcPhase2CommandCallback callback;};
 constexpr RewardRoute rewardRoutes[]{
     {"pending-rewards",onPending},
     {"request-reward",onRequestReward},
     {"review-reward",onReviewReward},
     {"reward-decision",onDecideReward},
+    {"prepare-settlement",onPrepareReward},
 };
 void removeRoutes(std::size_t count) noexcept {
     while(count) {

@@ -3,6 +3,8 @@
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
+#include "EternalSDK/Life/native_checkin_material_abi.h"
+#include "EternalSDK/Life/checkin_material.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/world/level/Level.h"
@@ -49,14 +51,15 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp };
+enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::CheckinXp?"checkin-xp.json":
+    const auto configName=scope==LedgerScope::CheckinMaterial?"checkin-items.json":
+                          scope==LedgerScope::CheckinXp?"checkin-xp.json":
                           scope==LedgerScope::StarterItems?"starter-items.json":
                           scope==LedgerScope::StarterSilver?"starter-silver.json":"checkin-ledger.json";
     const auto config=nlohmann::json::parse(readPrivate(mod/"config"/"life"/configName),
@@ -80,7 +83,8 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::CheckinXp?".eternalworld-checkin-xp-id":
+    const auto markerName=scope==LedgerScope::CheckinMaterial?".eternalworld-checkin-items-id":
+                          scope==LedgerScope::CheckinXp?".eternalworld-checkin-xp-id":
                           scope==LedgerScope::StarterItems?".eternalworld-starter-items-id":
                           scope==LedgerScope::StarterSilver?".eternalworld-starter-silver-id":".eternalworld-life-ledger-id";
     auto observed=readPrivate(actual/markerName);
@@ -133,6 +137,49 @@ EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& 
         if(!current||!same(*current,*world))return EC_DENIED;
         return commerce->pickup(&request,prepare,applyStack,context);
     } catch (...) {return EC_DENIED;}
+}
+EcStatus claimCheckinMaterial(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
+    const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,std::string_view receipt,
+    std::int64_t attempt,EcCommercePrepareClaim prepare,EcCommerceApplyStack applyStack,void* context,
+    std::int64_t& day,std::int64_t& original) noexcept {
+    try {
+        const auto claim=key(receipt);
+        if(!host.onBoundThread()||!present(player)||!generation||!claim||attempt<0||
+           !prepare||!applyStack||!context)return EC_INVALID_ARGUMENT;
+        const auto* life=service<ElCheckinMaterialApi>(host,EL_CHECKIN_MATERIAL_SERVICE,
+            EL_CHECKIN_MATERIAL_VERSION,EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR);
+        const auto* commerce=service<EcCheckinMaterialApi>(host,EC_CHECKIN_MATERIAL_SERVICE,
+            EL_CHECKIN_MATERIAL_VERSION,EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR);
+        if(!life||!life->bind||!commerce||!commerce->reserve||!commerce->pickup)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::CheckinMaterial);
+        const auto ledgerWorld=isolatedWorld(mod,level);
+        if(!world||!ledgerWorld||!same(*world,*ledgerWorld))return EC_DENIED;
+        // Only use the actual combined Core original. The recover path cannot issue currency.
+        if(apply(host,mod,level,ingress,identity,player,generation,"recover "+std::string(receipt))!=Outcome::Linked)
+            return EC_CONFLICT;
+        ElCheckinMaterial request{sizeof(request),EL_CHECKIN_MATERIAL_VERSION,player,*world,*claim,{},-1,0,attempt,0,0};
+        const auto valid=[&](const ElCheckinMaterial& r) {
+            return r.struct_size==sizeof(r)&&r.struct_version==EL_CHECKIN_MATERIAL_VERSION&&same(r.player_id,player)&&
+                same(r.world_instance,*world)&&same(r.claim_id,*claim)&&present(r.core_receipt)&&r.original_id>=0&&
+                cycle(wall())==r.day&&r.day>=0&&r.expected_attempt==attempt&&eternal::sdk::checkinMaterial(r.item_code,r.count);
+        };
+        const auto resolved=life->bind(&request);
+        if(resolved!=EC_OK)return resolved;
+        if(!valid(request))return EC_CONFLICT;
+        std::int64_t reserved{};
+        if(const auto status=commerce->reserve(&request,&reserved);status!=EC_OK)return status;
+        if(reserved<=0||(request.original_id&&request.original_id!=reserved))return EC_CONFLICT;
+        const auto pinned=request;
+        request.original_id=reserved;
+        if(life->bind(&request)!=EC_OK||!valid(request)||request.original_id!=reserved||
+           !same(request.core_receipt,pinned.core_receipt)||request.day!=pinned.day||
+           request.item_code!=pinned.item_code||request.count!=pinned.count)return EC_CONFLICT;
+        const auto current=isolatedWorld(mod,level,LedgerScope::CheckinMaterial);
+        const auto currentLedger=isolatedWorld(mod,level);
+        if(!current||!currentLedger||!same(*current,*world)||!same(*currentLedger,*world))return EC_DENIED;
+        day=request.day;original=reserved;
+        return commerce->pickup(&request,prepare,applyStack,context);
+    }catch(...){return EC_DENIED;}
 }
 EcStatus claimCheckinXp(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
                         const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,

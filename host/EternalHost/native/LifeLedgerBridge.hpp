@@ -12,6 +12,9 @@ namespace eternal::adapter::life_ledger {
 EcStatus pickupStarterItem(eternal::host::Host&,const std::filesystem::path&,Level&,EcPlayerId,
                            std::string_view claim,std::uint32_t line,std::int64_t attempt,
                            EcCommercePrepareClaim,EcCommerceApplyStack,void*) noexcept;
+EcStatus claimCheckinMaterial(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t,EcCommercePrepareClaim,
+    EcCommerceApplyStack,void*,std::int64_t& day,std::int64_t& original) noexcept;
 EcStatus claimCheckinXp(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                         const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,
                         std::int64_t,ElCheckinXpLiveApply,void*) noexcept;

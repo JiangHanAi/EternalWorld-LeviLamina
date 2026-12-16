@@ -8,7 +8,7 @@
 - `duel [on|off]` 查询 / 记录本人意愿；无记录默认关闭。此标记不是引擎已拦截伤害的证明。
 - `land [mine]`、`land quote <宅地号>` 查本人宅地和下一阶报价；`land grant <宅地号> <成员键> builder|manager`、`land revoke <宅地号> <成员键>` 仅对已有可信记录的成员生效。开发接口的成员键取 Core 稳定玩家 ID 的小写 32 位十六进制部分，未来界面应由知己选择器解析，不向玩家广播。共同管理者只能增加新建造成员；庄主可以调整、撤销，不能改写唯一所有者。变更及请求号一同落库。
 - `homes` 查询私人标记，`homes main|private|remove <1–4>` 设置主居所、撤销公开、移除标记。公开化只能在 Host 取得本人对当前指定标记的确认后发出可信事件，不能在聊天中提交任意坐标。位置变化清除公开标记。此批不实现公开浏览。
-- `deaths` 仅查询本人最近十条可信死亡记录，显示北京时间与维度坐标。未接入死亡监听前没有记录。
+- `deaths` 仅查询本人最近十条可信死亡记录，显示北京时间与维度坐标。隔离存档的记录接入见下；未启用入口不自动记录。
 - 身份签发、权限、货币与声望仍归 Core；没有新建余额副本或新增写权限。第二块及扩建仅计价，未获可靠的 Core 预留/扣款接口前不更改边界。上限按项目公开需求为四块，扩建不扣声望。
 
 ## 原生适配约定
@@ -137,6 +137,28 @@
 
 原生依据：[固定版 Player::die 前置通知](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerDieEvent.cpp#L14-L24)、
 [固定版 ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/world/ServerLevelTickEvent.cpp)。
+
+## 隔离存档：本人的真实死亡记录
+
+在路径、存档标记已匹配的隔离存档中，另在 Host 的私有
+`config/world-death-validation.id` 写同一存档 ID（普通文件，仅一行）。连接中的
+认证玩家可用现有 `/ecore native invoke world deaths` 查本人最近十条已记录死亡，
+包括北京时间（到秒）、维度和 X/Y/Z 方块坐标；不会向公屏、他人或事件日志披露。
+没有新增查询他人或从文本指定死亡身份的入口。
+
+固定版 [PlayerDieEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerDieEvent.cpp#L14-L24)
+在原生 `Player::die` 前触发，因此这里只记录候选：从真实玩家脚位向下取整并保存
+事件时刻、已认证会话和查看到的 World 服务代数。后续
+[ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/world/ServerLevelTickEvent.cpp#L6-L8)
+必须在同一存档和维度观察到同一认证会话已进入
+[引擎死亡状态](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.cpp#L268)
+才通过既有 `EW_OBS_DEATH` 写入。持续验证的同一会话中，重生前的重复回调不会
+创建独立条目。挂起队列与写入预算有上限；存储瞬时失败只用原事件键重试，身份或
+模块版本变更、断线、换档或三秒内未确认则不补造记录。
+
+这只是死亡地点查询，不创建魂冢、认领掉落、改变原版死亡流程、开放传送或收费。
+未运行构建、测试或 BDS。集中验收应覆盖死亡后查询、真正重生后下一次死亡、重复
+回调与存储重放、负坐标、断线或换档、普通伤害不会留下记录，以及跨账号拒绝。
 
 ## 隔离存档：箱柜右击与拆除保护
 

@@ -31,9 +31,24 @@ struct Commission {
     std::int64_t goal{}, startsAt{}, endsAt{};
     bool operator==(const Commission&) const = default;
 };
+// Storage/wire ceilings, not awards or approved Core budgets. No term is
+// created unless a ContentManage operator explicitly supplies its amounts.
+inline constexpr std::int64_t commissionCoinLimit=1000000, commissionXpLimit=2147483647,
+                              commissionReputationLimit=10000;
+struct CommissionReward {
+    std::int64_t coinMinor{}, xp{}, reputation{};
+    bool operator==(const CommissionReward&) const=default;
+};
+constexpr bool validCommissionReward(const CommissionReward& reward) {
+    return reward.coinMinor>=0 && reward.coinMinor<=commissionCoinLimit &&
+           reward.xp>=0 && reward.xp<=commissionXpLimit &&
+           reward.reputation>=0 && reward.reputation<=commissionReputationLimit &&
+           (reward.coinMinor || reward.xp || reward.reputation);
+}
 struct CommissionRecord {
     Record content;
     Commission definition;
+    std::optional<CommissionReward> reward{};
 };
 constexpr bool commissionKey(std::string_view key) {
     return key.size()>11 && key.starts_with("commission-");
@@ -72,6 +87,7 @@ struct Write {
     std::optional<NoticeFence> noticeFence{};
     // Only a create-only structured draft, copied from an exact release.
     std::optional<CommissionRollover> rollover{};
+    std::optional<CommissionReward> reward{};
 };
 struct Result {
     Status status{Status::Invalid};
@@ -138,6 +154,7 @@ class Content {
                                                         std::size_t count, std::int64_t nowMs) const;
     // Only previously published versions are visible here; never expose a draft.
     std::optional<CommissionRecord> releasedCommission(std::string_view key, std::int64_t version) const;
+    std::optional<CommissionReward> releasedCommissionReward(std::string_view key,std::int64_t version) const;
 
   private:
     struct Impl;
