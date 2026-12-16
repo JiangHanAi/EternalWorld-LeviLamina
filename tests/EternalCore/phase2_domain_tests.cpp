@@ -162,12 +162,14 @@ int main(int argc, char **argv) {
         const fs::path root = fs::temp_directory_path() / ("EternalCorePhase2Tests-" + suffix);
         fs::create_directories(root);
         std::cout << "TEST_DIRECTORY " << root.string() << '\n';
-        test("002 and 003 migration sources exactly equal embedded SQL", [&] {
+        test("002, 003 and 004 migration sources exactly equal embedded SQL", [&] {
             const auto sql = fs::path(__FILE__).parent_path().parent_path().parent_path() /
                              "migrations/EternalCore/002_identity_permissions_delivery.sql";
             require(read(sql) == detail::schemaV2, "002 SQL differs from embedded schema");
             require(read(sql.parent_path()/"003_coin_gift_escrow.sql")==detail::schemaV3,
                     "003 SQL differs from embedded schema");
+            require(read(sql.parent_path()/"004_life_checkin_ledger.sql")==detail::schemaV4,
+                    "004 SQL differs from embedded schema");
         });
         test("coin gift escrow conserves principal and excludes fee from restart refund", [&] {
             const auto path=root/"gift-escrow.sqlite";

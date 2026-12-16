@@ -89,6 +89,17 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         };
         const auto nativeResult = host.publish_service(host.instance, &ingress);
         if (nativeResult != EM_OK) { runtime->disable(); return nativeResult; }
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if (const auto* ledger = runtime->lifeCheckinLedgerApi()) {
+            const EmServiceOffer offerLedger{
+                sizeof(EmServiceOffer), EM_STRUCT_VERSION,
+                view(EC_NATIVE_LIFE_CHECKIN_LEDGER_SERVICE_ID,sizeof(EC_NATIVE_LIFE_CHECKIN_LEDGER_SERVICE_ID)-1),
+                EC_NATIVE_LIFE_CHECKIN_LEDGER_MAJOR,EC_NATIVE_LIFE_CHECKIN_LEDGER_MINOR,0,
+                ledger,sizeof(*ledger),0};
+            const auto ledgerResult = host.publish_service(host.instance,&offerLedger);
+            if (ledgerResult != EM_OK) { runtime->disable(); return ledgerResult; }
+        }
+#endif
         eternal::native::setLifecycle(EC_LIFECYCLE_READY);
         enabled = true;
         return EM_OK;

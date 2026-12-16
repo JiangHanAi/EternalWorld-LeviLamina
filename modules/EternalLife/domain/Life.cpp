@@ -127,6 +127,31 @@ std::string checkinReceipt(sqlite3* db,std::string_view player,I day) {
     if (!hexKey(receipt)) throw std::runtime_error("Invalid check-in claim receipt");
     return receipt;
 }
+struct LedgerRow {
+    CheckinLedgerPlan plan{Status::Ok};
+    std::string world,coreReceipt;
+    I boundAt{}, completedAt{}, submittedAt{};
+    bool settled{};
+};
+LedgerRow checkinLedgerRow(sqlite3* db,std::string_view player,std::string_view receipt) {
+    Statement q(db,
+        "SELECT c.day,c.coinMinor,c.extraCoinMinor,c.reputation,c.submittedAt,"
+        "s.settledAt IS NOT NULL,a.world,a.boundAt,a.coreReceipt,a.completedAt "
+        "FROM checkinClaims c JOIN checkins s ON s.player=c.player AND s.day=c.day "
+        "JOIN checkinSettlementLegs l ON l.player=c.player AND l.day=c.day AND l.kind=1 "
+        "LEFT JOIN checkinCoreLedger a ON a.player=c.player AND a.day=c.day "
+        "WHERE c.player=? AND c.receipt=? AND c.planVersion=1 AND l.intentKey='life.checkin.v1/'||c.receipt||'/ledger' "
+        "AND l.coinMinor=c.coinMinor+c.extraCoinMinor AND l.reputation=c.reputation "
+        "AND c.requestedAt=s.requestedAt AND c.coinMinor=s.coinMinor AND c.extraCoinMinor=s.extraCoinMinor "
+        "AND c.reputation=s.reputation AND c.xp=s.xp AND c.item=s.item AND c.itemCount=s.itemCount "
+        "AND ((c.item='' AND c.itemCount=1 AND c.extraCoinMinor BETWEEN 5000 AND 10000) "
+        "OR (c.item<>'' AND c.extraCoinMinor=0)) AND c.coinMinor%100=0 AND c.extraCoinMinor%100=0 "
+        "AND (c.requestedAt+14400000)/86400000=c.day AND (c.submittedAt+14400000)/86400000=c.day");
+    q.bind(1,player); q.bind(2,receipt);
+    if (!q.row()) return {};
+    return {{Status::Ok,true,q.integer(0),q.integer(1),q.integer(2),q.integer(3)},
+             q.string(6),q.string(8),q.integer(7),q.integer(9),q.integer(4),q.integer(5)!=0};
+}
 constexpr std::array titleTable{
     Title{"初入江湖",0,0}, Title{"江湖新秀",100,30000}, Title{"小有名气",300,80000},
     Title{"一方侠客",800,200000}, Title{"名动江湖",1500,500000},
@@ -162,7 +187,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 7) || owner != appId) {
+            } else if ((version < 1 || version > 8) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -171,6 +196,7 @@ struct Life::Impl {
             if (version < 5) execute(db,detail::starterClaimSchema.data());
             if (version < 6) execute(db,detail::checkinClaimSchema.data());
             if (version < 7) execute(db,detail::checkinSettlementSchema.data());
+            if (version < 8) execute(db,detail::checkinCoreLedgerSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -350,6 +376,56 @@ CheckinProofPlan Life::checkinProofPlan(std::string_view player,std::string_view
             q.string(10)==key+"/xp"&&q.integer(11)==plan.xp&&itemExact;
         return plan;
     } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+CheckinLedgerPlan Life::prepareCheckinLedger(std::string_view player,std::string_view receipt,std::string_view world,
+                                             I now,CheckinLedgerAccess access) {
+    if (!hexKey(player)||!hexKey(receipt)||!hexKey(world)||!validTime(now)) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto db=impl_->db;
+        if (access!=CheckinLedgerAccess::BindToday) {
+            const auto row=checkinLedgerRow(db,player,receipt);
+            if (!row.plan.found) return {Status::Ok};
+            if (access==CheckinLedgerAccess::FindBound&&row.world.empty()) return {Status::Ok};
+            if ((!row.world.empty()&&row.world!=world)||(access==CheckinLedgerAccess::PreviewToday&&
+                (row.settled||row.submittedAt>now||row.plan.day!=shanghaiCycle(now).day))) return {Status::Conflict};
+            return row.plan;
+        }
+        Transaction tx(db);
+        const auto row=checkinLedgerRow(db,player,receipt);
+        if (!row.plan.found) return row.plan;
+        if (row.settled || row.submittedAt>now || row.plan.day!=shanghaiCycle(now).day ||
+            (!row.world.empty() && row.world!=world)) return {Status::Conflict};
+        if (row.world.empty()) {
+            Statement pin(db,"INSERT INTO checkinCoreLedger(player,day,world,boundAt) VALUES(?,?,?,?)");
+            pin.bind(1,player); pin.bind(2,row.plan.day); pin.bind(3,world); pin.bind(4,now); pin.done();
+            tx.commit();
+        }
+        return row.plan;
+    } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+Status Life::recordCheckinLedger(std::string_view player,std::string_view receipt,std::string_view world,
+                                 const CheckinLedgerPlan& plan,std::string_view coreReceipt,I completedAt) {
+    if (!hexKey(player)||!hexKey(receipt)||!hexKey(world)||!hexKey(coreReceipt)||!validTime(completedAt)||
+        shanghaiCycle(completedAt).day!=plan.day) return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto db=impl_->db;
+        Transaction tx(db);
+        const auto row=checkinLedgerRow(db,player,receipt);
+        if (!row.plan.found||row.world!=world||row.plan.day!=plan.day||row.plan.baseCoinMinor!=plan.baseCoinMinor||
+            row.plan.extraCoinMinor!=plan.extraCoinMinor||row.plan.reputation!=plan.reputation||completedAt<row.boundAt)
+            return Status::Conflict;
+        if (!row.coreReceipt.empty())
+            return row.coreReceipt==coreReceipt&&row.completedAt==completedAt?Status::Ok:Status::Conflict;
+        Statement link(db,"UPDATE checkinCoreLedger SET coreReceipt=?,completedAt=? WHERE player=? AND day=? "
+                          "AND world=? AND coreReceipt IS NULL");
+        link.bind(1,coreReceipt); link.bind(2,completedAt); link.bind(3,player); link.bind(4,plan.day); link.bind(5,world);
+        link.done();
+        if (sqlite3_changes(db)!=1) return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch (const std::runtime_error&) {return Status::StorageError;}
 }
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {
     const auto cycle=shanghaiCycle(now);

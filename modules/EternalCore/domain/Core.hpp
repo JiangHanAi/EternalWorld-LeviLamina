@@ -128,6 +128,20 @@ struct Result {
     std::string error;
 };
 
+// Private frozen ordinary Life check-in ledger leg. The caller is the
+// isolated Host bridge, not an arbitrary module or a command argument.
+struct LifeCheckinLedgerIntent {
+    std::string worldInstance,claimId;
+    std::int64_t serviceDay{},baseCoinMinor{},extraCoinMinor{},reputation{};
+    std::uint32_t planVersion{};
+};
+struct LifeCheckinLedgerProof {
+    Status status{Status::Invalid};
+    std::string transactionId;
+    std::int64_t committedAt{};
+    bool replayed{};
+};
+
 struct OutboxEvent {
     std::int64_t id{};
     std::string txId;
@@ -234,6 +248,10 @@ class Core {
     Result acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
                                     std::string_view sellerUuid,std::int64_t amount,
                                     std::string_view canonicalRequest) const;
+    // Host-only isolated validation ledger; a single exact durable credit per
+    // authenticated player and UTC+8 04:00 service day, regardless of save.
+    LifeCheckinLedgerProof readLifeCheckinLedger(const Actor&,const LifeCheckinLedgerIntent&) const;
+    LifeCheckinLedgerProof settleLifeCheckinLedger(const Actor&,const LifeCheckinLedgerIntent&);
     // Only Runtime's validated Commerce invocation may call the player operations.
     // No caller-supplied debit target, claim beneficiary, payout or expiry amount.
     Result fundGift(const Actor &sender, std::int64_t shareMinor, unsigned slots,

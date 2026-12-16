@@ -405,6 +405,11 @@ struct Core::Impl {
                     if (!q.row() || q.string(0) != detail::sha256(detail::schemaV3))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if (version >= 4) {
+                    Statement q(db, "SELECT checksum FROM schema_migration WHERE version=4");
+                    if (!q.row() || q.string(0) != detail::sha256(detail::schemaV4))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -415,7 +420,8 @@ struct Core::Impl {
             execute(db, "PRAGMA synchronous=FULL");
             if (version < detail::schemaVersion) {
                 if (existed)
-                    onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" : "003-") +
+                    onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
+                                                         version == 2 ? "003-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -440,9 +446,16 @@ struct Core::Impl {
                     migration.number(2, now());
                     migration.done();
                 }
-                execute(db, detail::schemaV3.data());
-                Statement migration(db, "INSERT INTO schema_migration VALUES(3,?,?)");
-                migration.text(1, detail::sha256(detail::schemaV3));
+                if (version < 3) {
+                    execute(db, detail::schemaV3.data());
+                    Statement migration(db, "INSERT INTO schema_migration VALUES(3,?,?)");
+                    migration.text(1, detail::sha256(detail::schemaV3));
+                    migration.number(2, now());
+                    migration.done();
+                }
+                execute(db, detail::schemaV4.data());
+                Statement migration(db, "INSERT INTO schema_migration VALUES(4,?,?)");
+                migration.text(1, detail::sha256(detail::schemaV4));
                 migration.number(2, now());
                 migration.done();
                 verifyDatabase(db);
@@ -702,7 +715,7 @@ struct Core::Impl {
         audit(id, actor.uuid(), target, attributionAction(metadata, op), reason, hash, result,
               metadata, time);
     }
-    void entry(std::string_view id, std::string_view target, Asset asset, std::int64_t delta,
+    std::int64_t entry(std::string_view id, std::string_view target, Asset asset, std::int64_t delta,
                std::int64_t after, std::int64_t time) {
         Statement q(
             db,
@@ -713,9 +726,11 @@ struct Core::Impl {
         q.number(4, delta);
         q.number(5, after);
         q.done();
+        const auto entryId=sqlite3_last_insert_rowid(db);
         event(id, target, "balance_changed",
               "{\"asset\":" + quote(name(asset)) + ",\"balance\":" + std::to_string(after) + "}",
               time);
+        return entryId;
     }
     void event(std::string_view id, std::string_view target, std::string_view type,
                std::string_view payload, std::int64_t time) {
@@ -1247,6 +1262,153 @@ SELECT t.operation,t.moduleId,t.status,t.resultCode,t.payload,t.requestHash,t.tr
         return {sqlStatus(e),{},false,e.what()};
     }
 }
+
+namespace {
+constexpr std::string_view lifeLedgerOp="life.checkin.ledger.v1";
+constexpr std::string_view lifeLedgerModule="core.life-checkin-ledger";
+constexpr std::string_view lifeLedgerReason="Ordinary Life check-in combined ledger";
+bool lifeLedgerId(std::string_view value) {
+    return value.size()==32&&value.find_first_not_of("0123456789abcdef")==value.npos&&
+           value!="00000000000000000000000000000000";
+}
+bool lifeLedgerValid(const LifeCheckinLedgerIntent& f) {
+    return lifeLedgerId(f.worldInstance)&&lifeLedgerId(f.claimId)&&f.planVersion==1&&
+        f.serviceDay>=0&&f.baseCoinMinor>=8000&&f.baseCoinMinor<=16000&&f.baseCoinMinor%100==0&&
+        (f.extraCoinMinor==0||(f.extraCoinMinor>=5000&&f.extraCoinMinor<=10000&&f.extraCoinMinor%100==0))&&
+        f.reputation==10;
+}
+std::int64_t lifeLedgerDay(std::int64_t time) {
+    constexpr std::int64_t shift=14400000,day=86400000;
+    return time>0&&time<=INT64_MAX-shift?(time+shift)/day:-1;
+}
+std::string lifeLedgerKey(const LifeCheckinLedgerIntent& f) {
+    return "life.checkin.v1/"+f.claimId+"/ledger";
+}
+std::string lifeLedgerPayload(const Actor& actor,const LifeCheckinLedgerIntent& f) {
+    return fields({lifeLedgerOp,actor.uuid(),actor.playerId(),f.worldInstance,f.claimId,
+        std::to_string(f.serviceDay),std::to_string(f.planVersion),std::to_string(f.baseCoinMinor),
+        std::to_string(f.extraCoinMinor),std::to_string(f.reputation)});
+}
+std::string lifeLedgerReceipt(std::string_view txId,std::string_view key,std::string_view hash,
+                              const Actor& actor,const LifeCheckinLedgerIntent& f,std::int64_t time) {
+    return "{\"transactionId\":"+quote(txId)+",\"idempotencyKey\":"+quote(key)+
+        ",\"operation\":"+quote(lifeLedgerOp)+",\"status\":\"committed\",\"requestHash\":"+quote(hash)+
+        ",\"targetUuid\":"+quote(actor.uuid())+",\"worldInstance\":"+quote(f.worldInstance)+
+        ",\"claimId\":"+quote(f.claimId)+",\"serviceDay\":"+std::to_string(f.serviceDay)+
+        ",\"planVersion\":"+std::to_string(f.planVersion)+",\"baseCoinMinor\":"+std::to_string(f.baseCoinMinor)+
+        ",\"extraCoinMinor\":"+std::to_string(f.extraCoinMinor)+",\"reputation\":"+std::to_string(f.reputation)+
+        ",\"completedAt\":"+std::to_string(time)+"}";
+}
+LifeCheckinLedgerProof priorLifeLedger(sqlite3* db,const Actor& actor,const LifeCheckinLedgerIntent& f) {
+    const DomainRequestMetadata meta{std::string(lifeLedgerModule)};
+    const auto key=lifeLedgerKey(f);
+    // Player/day is intentionally independent of World, so neither changing
+    // saves nor a regenerated Life claim after a restore may credit twice.
+    Statement q(db,R"SQL(
+SELECT l.worldInstance,l.claimId,l.planVersion,l.baseCoinMinor,l.extraCoinMinor,l.reputation,
+       l.transactionId,l.committedAt,t.executorScope,t.actorUuid,t.moduleId,t.operation,
+       t.requestId,t.idempotencyKey,t.status,t.resultCode,t.createdAt,t.payload,t.requestHash,r.requestHash,
+       r.payload,c.transactionId,c.uuid,c.asset,c.delta,p.transactionId,p.uuid,p.asset,p.delta
+  FROM life_checkin_ledger l
+  LEFT JOIN transactions t ON t.transactionId=l.transactionId
+  LEFT JOIN receipts r ON r.transactionId=l.transactionId
+  LEFT JOIN entries c ON c.id=l.coinEntryId
+  LEFT JOIN entries p ON p.id=l.reputationEntryId
+ WHERE l.playerUuid=? AND l.serviceDay=?
+)SQL");
+    q.text(1,actor.uuid());q.number(2,f.serviceDay);
+    if(!q.row()) {
+        Statement existing(db,"SELECT 1 FROM life_checkin_ledger WHERE claimId=? "
+                              "UNION ALL SELECT 1 FROM transactions WHERE executorScope=? "
+                              "AND actorUuid=? AND idempotencyKey=? LIMIT 1");
+        existing.text(1,f.claimId);existing.text(2,requestScope(meta));existing.text(3,actor.uuid());
+        existing.text(4,key);
+        return {existing.row()?Status::Conflict:Status::NotFound};
+    }
+    if(q.string(0)!=f.worldInstance||q.string(1)!=f.claimId||q.integer(2)!=f.planVersion||
+       q.integer(3)!=f.baseCoinMinor||q.integer(4)!=f.extraCoinMinor||q.integer(5)!=f.reputation)
+        return {Status::Conflict};
+    const auto txId=q.string(6);
+    const auto at=q.integer(7);
+    const auto payload=lifeLedgerPayload(actor,f),hash=detail::sha256(payload);
+    if(txId.size()!=35||!txId.starts_with("tx_")||!lifeLedgerId(std::string_view(txId).substr(3))||
+       lifeLedgerDay(at)!=f.serviceDay||q.string(8)!=requestScope(meta)||q.string(9)!=actor.uuid()||
+       q.string(10)!=lifeLedgerModule||q.string(11)!=lifeLedgerOp||q.string(12)!=f.claimId||
+       q.string(13)!=key||q.string(14)!="committed"||q.integer(15)!=static_cast<std::int64_t>(Status::Ok)||
+       q.integer(16)!=at||q.string(17)!=payload||q.string(18)!=hash||q.string(19)!=hash||
+       q.string(21)!=txId||q.string(22)!=actor.uuid()||q.string(23)!="coin"||
+       q.integer(24)!=f.baseCoinMinor+f.extraCoinMinor||q.string(25)!=txId||q.string(26)!=actor.uuid()||
+       q.string(27)!="reputation"||q.integer(28)!=f.reputation)return {Status::StorageError};
+    auto expected=lifeLedgerReceipt(txId,key,hash,actor,f,at);
+    // Core::complete appends these two fields to the exact stored receipt.
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(lifeLedgerModule)+",\"requestId\":"+quote(f.claimId)+"}";
+    if(q.string(20)!=expected)return {Status::StorageError};
+    return {Status::Ok,txId,at,true};
+}
+} // namespace
+
+LifeCheckinLedgerProof Core::readLifeCheckinLedger(const Actor& actor,const LifeCheckinLedgerIntent& f) const {
+    if(!lifeLedgerValid(f))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!authenticated(impl_->db,actor))return {Status::PermissionDenied};
+        return priorLifeLedger(impl_->db,actor,f);
+    } catch(const SqlError& e) {return {sqlStatus(e)};}
+}
+
+LifeCheckinLedgerProof Core::settleLifeCheckinLedger(const Actor& actor,const LifeCheckinLedgerIntent& f) {
+    if(!lifeLedgerValid(f))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        Transaction tx(db);
+        if(!authenticated(db,actor))return {Status::PermissionDenied};
+        const auto time=now();
+        if(lifeLedgerDay(time)!=f.serviceDay)return {Status::Conflict};
+        auto proof=priorLifeLedger(db,actor,f);
+        if(proof.status!=Status::NotFound) {
+            if(proof.status==Status::Ok)tx.commit();
+            return proof;
+        }
+        const auto coin=f.baseCoinMinor+f.extraCoinMinor;
+        const auto oldCoin=amount(db,actor.uuid(),Asset::Coin);
+        const auto oldRep=amount(db,actor.uuid(),Asset::Reputation);
+        if(oldCoin>INT64_MAX-coin||oldRep>INT64_MAX-f.reputation||
+           accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX||
+           accountRevision(db,actor.uuid(),Asset::Reputation)==INT64_MAX)return {Status::Overflow};
+        const auto key=lifeLedgerKey(f),payload=lifeLedgerPayload(actor,f),hash=detail::sha256(payload);
+        std::uint64_t revision{};
+        {
+            Statement q(db,"SELECT permissionRevision FROM players WHERE uuid=?");
+            q.text(1,actor.uuid());
+            if(!q.row()||q.integer(0)<=0)return {Status::StorageError};
+            revision=static_cast<std::uint64_t>(q.integer(0));
+        }
+        const DomainRequestMetadata meta{std::string(lifeLedgerModule),std::string(lifeLedgerOp),f.claimId,revision};
+        const auto txId=randomId(db);
+        impl_->record(txId,key,hash,payload,lifeLedgerOp,actor,lifeLedgerReason,time,meta,actor.uuid());
+        writeBalance(db,actor.uuid(),Asset::Coin,oldCoin+coin);
+        const auto coinEntry=impl_->entry(txId,actor.uuid(),Asset::Coin,coin,oldCoin+coin,time);
+        impl_->inject(FaultPoint::AfterDebit); // Both credits roll back if interrupted here.
+        writeBalance(db,actor.uuid(),Asset::Reputation,oldRep+f.reputation);
+        const auto repEntry=impl_->entry(txId,actor.uuid(),Asset::Reputation,f.reputation,oldRep+f.reputation,time);
+        Statement save(db,R"SQL(
+INSERT INTO life_checkin_ledger(playerUuid,serviceDay,worldInstance,claimId,planVersion,baseCoinMinor,
+       extraCoinMinor,reputation,transactionId,coinEntryId,reputationEntryId,committedAt)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+)SQL");
+        save.text(1,actor.uuid());save.number(2,f.serviceDay);save.text(3,f.worldInstance);
+        save.text(4,f.claimId);save.number(5,f.planVersion);save.number(6,f.baseCoinMinor);
+        save.number(7,f.extraCoinMinor);save.number(8,f.reputation);save.text(9,txId);
+        save.number(10,coinEntry);save.number(11,repEntry);save.number(12,time);save.done();
+        const auto final=impl_->complete(tx,txId,hash,lifeLedgerReceipt(txId,key,hash,actor,f,time),
+                                          time,Status::Ok,meta);
+        if(final.status!=Status::Ok)return {final.status};
+        return {Status::Ok,txId,time,false};
+    } catch(const SqlError& e) {return {sqlStatus(e)};}
+}
+
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,
                       std::string_view reason, std::string_view key,
                       const DomainRequestMetadata &metadata, std::int64_t taxMinor) {

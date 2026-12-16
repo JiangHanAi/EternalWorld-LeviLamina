@@ -7,6 +7,7 @@
 #include "EncountersValidation.hpp"
 #include "ManagementPanel.hpp"
 #include "LifePanel.hpp"
+#include "LifeLedgerBridge.hpp"
 #include "WorldValidation.hpp"
 #include "WorldHomePanel.hpp"
 #include "LifeCommissionHooks.hpp"
@@ -225,7 +226,8 @@ struct LLAdapter::Impl {
     Impl(eternal::host::Host& h, eternal::host::LogSink sink, std::filesystem::path directory)
         : host(h), log(std::move(sink)), modDirectory(std::move(directory)),
           worldValidation(host,log,[this](Player& player) { return liveSession(player); },
-                          [this] { return requestId(); }),
+                          [this] { return requestId(); },
+                          [this](Player& player) { return readServiceNpcBank(player); }),
           encountersValidation(host,log,[this](Player& player) { return liveActor(player); }),
           commissionHooks(host,log,[this](Player& player) { return liveActor(player); }),
           friendPresence(host,[this](Player& player)->std::optional<PresenceSession> {
@@ -703,6 +705,42 @@ struct LLAdapter::Impl {
         } catch (...) {output.error("居所表单暂不可用。");}
     }
 
+    void lifeLedgerCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            if (!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("隔离签到账本仅供当前认证玩家操作。"); return;
+            }
+            auto* actor=origin.getEntity();
+            if (!actor||!actor->isPlayer()) {output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(actor);
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch||!player.isPlayerInitialized()||player.isLoading()||!inventoryMode(player)) {
+                output.error("当前游戏会话不可用。");return;
+            }
+            const auto session=liveSession(player);
+            auto identity=authenticated(player);
+            const auto* api=ingress();
+            if (!session||!identity||!api) {output.error("当前游戏会话未验证。");return;}
+            identity->bindName();
+            using Outcome=life_ledger::Outcome;
+            const auto outcome=life_ledger::apply(host,modDirectory,player.getLevel(),*api,identity->value,
+                session->id,session->generation,params.request.mText);
+            switch (outcome) {
+            case Outcome::Linked:
+                output.success("已核对隔离账本的原始银两与声望单。经验及物品未处理，签到未标记结算。");break;
+            case Outcome::OriginalNeedsLink:
+                output.error("找到原始账本单，但本地关联未确认；仅用 recover 核对，不要重复申请。");break;
+            case Outcome::Invalid:
+                output.error("用 /ecore life-ledger confirm <本人今日回执> 或 /ecore life-ledger recover <本人回执>。");break;
+            case Outcome::NoMatch:
+                output.error("没有符合条件的本人回执或原单；未确认任何新入账。");break;
+            case Outcome::Unconfirmed:
+                output.error("账本结果未确认；仅用 recover 核对原单。");break;
+            case Outcome::Disabled:
+                output.error("隔离签到账本未启用或当前存档未通过核验。");break;
+            }
+        } catch (...) {output.error("账本结果未确认；仅用 recover 核对原单。");}
+    }
     void openLife(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -801,6 +839,31 @@ struct LLAdapter::Impl {
            text.data!=storage.data()||!text.required||text.required>storage.size()||
            storage[text.required-1]!=0)return {};
         return std::string(storage.data(),text.required-1);
+    }
+    std::optional<std::string> readServiceNpcBank(Player& player) {
+        auto dispatch=host.guardTrustedDispatch();
+        const auto* api=dispatch?ingress():nullptr;
+        if (!api || !api->instance_epoch || !liveSession(player)) return {};
+        const auto opened=sessions.at(&player);
+        const auto epoch=api->instance_epoch;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+        // Fixed existing self-only routes. No parameters from an actor, player,
+        // NPC dialogue, or private configuration feed a native invocation.
+        const auto balance=readCommerceInbox(player,opened,epoch,deadline,"invoke commerce balance");
+        if (!balance || balance->empty() || balance->size()>256 || balance->find(char{})!=balance->npos)
+            return {};
+        auto ledger=readCommerceInbox(player,opened,epoch,deadline,"invoke commerce ledger");
+        if (!ledger || ledger->empty() || ledger->size()>2048 || ledger->find(char{})!=ledger->npos)
+            ledger="近期账簿暂不可用。";
+        else {
+            constexpr std::string_view separator=" ｜ ";
+            auto pos=ledger->find(separator);
+            while (pos!=ledger->npos) {
+                ledger->replace(pos,separator.size(),"\n");
+                pos=ledger->find(separator,pos+1);
+            }
+        }
+        return *balance+"\n\n"+*ledger+"\n\n此处仅查询本人银两，不办理转账。";
     }
     EcStatus confirmCommercePickup(Player& player,const Session& opened,std::uint64_t coreEpoch,
         std::chrono::steady_clock::time_point deadline,const commerce_inbox::PickupTarget& expected) {
@@ -993,6 +1056,17 @@ struct LLAdapter::Impl {
                 .overload().text("life")
                 .execute([this](CommandOrigin const& origin,CommandOutput& output) {
                     openLife(origin,output);
+                });
+            const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("life-ledger").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if (!lease) {output.error("隔离签到账本暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->lifeLedgerCommand(origin,output,params);
+                    else output.error("隔离签到账本暂不可用。");
                 });
             const std::weak_ptr<PanelAccess> weakHud=panelAccess;
             auto& hud=ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

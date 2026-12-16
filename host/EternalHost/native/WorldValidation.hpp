@@ -22,7 +22,8 @@ class WorldValidation final {
 public:
     using ResolveActor = TravelValidation::Resolve;
     using IssueRequest = std::function<EcRequestId()>;
-    WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor, IssueRequest);
+    using ReadNpcBank = std::function<std::optional<std::string>(Player&)>;
+    WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor, IssueRequest, ReadNpcBank);
     ~WorldValidation();
     WorldValidation(const WorldValidation&) = delete;
     WorldValidation& operator=(const WorldValidation&) = delete;

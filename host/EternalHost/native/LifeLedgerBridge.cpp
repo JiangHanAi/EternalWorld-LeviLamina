@@ -1,0 +1,169 @@
+#include "LifeLedgerBridge.hpp"
+#include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
+#include "EternalSDK/Life/native_checkin_ledger_abi.h"
+#include "ll/api/service/Bedrock.h"
+#include "mc/deps/core/file/PathBuffer.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/storage/LevelStorage.h"
+#include <nlohmann/json.hpp>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+
+namespace eternal::adapter::life_ledger {
+namespace {
+namespace fs=std::filesystem;
+bool same(EcId128 a,EcId128 b) {return a.low==b.low&&a.high==b.high;}
+bool present(EcId128 a) {return a.low||a.high;}
+std::optional<EcId128> key(std::string_view raw) {
+    if (raw.size()!=32||raw.find_first_not_of("0123456789abcdef")!=raw.npos) return {};
+    EcId128 out{};
+    const auto* ptr=raw.data();
+    if (std::from_chars(ptr,ptr+16,out.high,16).ec!=std::errc{}||
+        std::from_chars(ptr+16,ptr+32,out.low,16).ec!=std::errc{}||!present(out)) return {};
+    return out;
+}
+std::uint64_t wall() {
+    const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return now>0?static_cast<std::uint64_t>(now):0;
+}
+constexpr std::int64_t cycle(std::uint64_t ms) {
+    return ms>=259200000&&ms<=253402271999999ULL?
+        static_cast<std::int64_t>((ms+14400000)/86400000):-1;
+}
+std::string readPrivate(const fs::path& path) {
+    if (fs::symlink_status(path).type()!=fs::file_type::regular)
+        throw std::runtime_error("Expected regular Life ledger configuration");
+    std::array<char,4097> buffer{};
+    std::ifstream file(path,std::ios::binary);
+    if (!file) throw std::runtime_error("Unreadable Life ledger configuration");
+    file.read(buffer.data(),static_cast<std::streamsize>(buffer.size()));
+    const auto used=file.gcount();
+    if (file.bad()||!file.eof()||used<1||used>=static_cast<std::streamsize>(buffer.size()))
+        throw std::runtime_error("Invalid Life ledger configuration");
+    return {buffer.data(),static_cast<std::size_t>(used)};
+}
+std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel) {
+    const auto live=ll::service::getLevel();
+    if (!live||&*live!=&callerLevel) return {};
+    std::array<bool,3> seen{};
+    bool malformed{};
+    const auto config=nlohmann::json::parse(readPrivate(mod/"config"/"life"/"checkin-ledger.json"),
+        [&](int,nlohmann::json::parse_event_t event,nlohmann::json& token) {
+            if (event==nlohmann::json::parse_event_t::key) {
+                const auto& name=token.get_ref<const std::string&>();
+                const auto field=name=="mode"?0u:name=="storage_path"?1u:name=="world_instance_id"?2u:3u;
+                if (field>=seen.size()||seen[field]) malformed=true;
+                else seen[field]=true;
+            }
+            return true;
+        });
+    if (malformed||!config.is_object()||config.size()!=3||config.at("mode")!="isolated-test") return {};
+    const auto marker=config.at("world_instance_id").get<std::string>();
+    const auto id=key(marker);
+    const auto storagePath=config.at("storage_path").get<std::string>();
+    if (!id||storagePath.empty()||storagePath.size()>1024||storagePath.find('\0')!=std::string::npos) return {};
+    const auto configured=fs::path(std::u8string(storagePath.begin(),storagePath.end()));
+    if (!configured.is_absolute()) return {};
+    const auto raw=callerLevel.getLevelStorage().getFullPath().value;
+    if (raw.empty()) return {};
+    const auto actual=fs::canonical(fs::u8path(raw));
+    if (!fs::equivalent(configured,actual)) return {};
+    auto observed=readPrivate(actual/".eternalworld-life-ledger-id");
+    if (!observed.empty()&&observed.back()=='\n') {
+        observed.pop_back();
+        if (!observed.empty()&&observed.back()=='\r') observed.pop_back();
+    }
+    return observed==marker?id:std::nullopt;
+}
+template<class T>
+const T* service(eternal::host::Host& host,std::string_view name,std::uint32_t version,
+                 std::uint32_t major,std::uint32_t minor) {
+    const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+        {name.data(),static_cast<std::uint32_t>(name.size()),0},major,minor,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if (host.queryService(request,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(T)||
+        ref.api_major!=major||ref.api_minor<minor) return nullptr;
+    const auto* api=static_cast<const T*>(ref.table);
+    return api->struct_size>=sizeof(T)&&api->struct_size<=ref.table_size&&api->struct_version==version&&
+           api->api_major==major&&api->api_minor>=minor?api:nullptr;
+}
+}
+Outcome apply(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
+              const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
+              std::string_view arguments) noexcept {
+    try {
+        const bool confirm=arguments.starts_with("confirm ");
+        const bool recover=arguments.starts_with("recover ");
+        const auto claim=(confirm||recover)?key(arguments.substr(8)):std::nullopt;
+        if (!claim) return Outcome::Invalid;
+        if (!host.onBoundThread()||!generation||!present(player)||!ingress.instance_epoch) return Outcome::Disabled;
+        const auto* core=service<EcNativeLifeCheckinLedgerApi>(host,EC_NATIVE_LIFE_CHECKIN_LEDGER_SERVICE_ID,
+            EC_NATIVE_LIFE_CHECKIN_LEDGER_VERSION,EC_NATIVE_LIFE_CHECKIN_LEDGER_MAJOR,EC_NATIVE_LIFE_CHECKIN_LEDGER_MINOR);
+        const auto* life=service<ElNativeCheckinLedgerApi>(host,EL_NATIVE_CHECKIN_LEDGER_SERVICE,
+            EL_NATIVE_CHECKIN_LEDGER_VERSION,EL_NATIVE_CHECKIN_LEDGER_MAJOR,EL_NATIVE_CHECKIN_LEDGER_MINOR);
+        if (!core||!core->checkin_ledger||!life||!life->lookup||!life->link_original) return Outcome::Disabled;
+        const auto isolated=isolatedWorld(mod,level);
+        if (!isolated) return Outcome::Disabled;
+        ElNativeCheckinLedgerQuery selector{sizeof(selector),EL_NATIVE_CHECKIN_LEDGER_VERSION,*isolated,player,*claim,
+            confirm?EL_NATIVE_CHECKIN_LEDGER_PREVIEW_TODAY:EL_NATIVE_CHECKIN_LEDGER_FIND_BOUND,0};
+        ElNativeCheckinLedgerPlan plan{sizeof(plan),EL_NATIVE_CHECKIN_LEDGER_VERSION};
+        const auto found=life->lookup(&selector,&plan);
+        if (found==EC_NOT_FOUND||found==EC_CONFLICT) return Outcome::NoMatch;
+        if (found!=EC_OK||plan.struct_size!=sizeof(plan)||plan.struct_version!=EL_NATIVE_CHECKIN_LEDGER_VERSION||
+            plan.reserved||plan.plan_version!=1||plan.service_day<0||!same(plan.world_instance,*isolated)||
+            !same(plan.player_id,player)||!same(plan.claim_id,*claim)) return Outcome::Unconfirmed;
+
+        EcNativeLifeCheckinLedgerRequest request{};
+        request.struct_size=sizeof(request);
+        request.struct_version=EC_NATIVE_LIFE_CHECKIN_LEDGER_VERSION;
+        request.player=identity;
+        request.player_id=plan.player_id;
+        request.world_instance=plan.world_instance;
+        request.claim_id=plan.claim_id;
+        request.session_generation=generation;
+        request.service_day=plan.service_day;
+        request.base_coin_minor=plan.base_coin_minor;
+        request.extra_coin_minor=plan.extra_coin_minor;
+        request.reputation=plan.reputation;
+        request.plan_version=plan.plan_version;
+        request.action=EC_NATIVE_LIFE_CHECKIN_LEDGER_READ;
+        EcNativeLifeCheckinLedgerResult result{sizeof(result),EC_NATIVE_LIFE_CHECKIN_LEDGER_VERSION};
+        auto status=core->checkin_ledger(ingress.bridge_nonce,&request,&result);
+        if (status==EC_NOT_FOUND&&confirm) {
+            // A refusal, expiry, I/O error or mismatched read is never interpreted as absence.
+            const auto exact=isolatedWorld(mod,level);
+            if (!exact||!same(*exact,*isolated)||cycle(wall())!=plan.service_day) return Outcome::NoMatch;
+            // Only an authenticated Core absence in the same isolation allows
+            // a new local binding. Never bind in a misconfigured or refused save.
+            selector.action=EL_NATIVE_CHECKIN_LEDGER_BIND_TODAY;
+            ElNativeCheckinLedgerPlan pinned{sizeof(pinned),EL_NATIVE_CHECKIN_LEDGER_VERSION};
+            if (life->lookup(&selector,&pinned)!=EC_OK||pinned.struct_size!=sizeof(pinned)||
+                pinned.struct_version!=EL_NATIVE_CHECKIN_LEDGER_VERSION||pinned.reserved||
+                !same(pinned.world_instance,*isolated)||!same(pinned.player_id,player)||!same(pinned.claim_id,*claim)||
+                pinned.service_day!=plan.service_day||pinned.plan_version!=plan.plan_version||
+                pinned.base_coin_minor!=plan.base_coin_minor||pinned.extra_coin_minor!=plan.extra_coin_minor||
+                pinned.reputation!=plan.reputation) return Outcome::Unconfirmed;
+            request.action=EC_NATIVE_LIFE_CHECKIN_LEDGER_SETTLE;
+            result={sizeof(result),EC_NATIVE_LIFE_CHECKIN_LEDGER_VERSION};
+            status=core->checkin_ledger(ingress.bridge_nonce,&request,&result);
+        }
+        if (status==EC_NOT_FOUND) return Outcome::NoMatch;
+        if (status!=EC_OK||result.struct_size!=sizeof(result)||
+            result.struct_version!=EC_NATIVE_LIFE_CHECKIN_LEDGER_VERSION||
+            result.reserved||(result.flags&~EC_P2_SUBMISSION_REPLAYED)||!present(result.receipt_id)||
+            result.plan_version!=plan.plan_version||result.service_day!=plan.service_day||
+            result.base_coin_minor!=plan.base_coin_minor||result.extra_coin_minor!=plan.extra_coin_minor||
+            result.reputation!=plan.reputation||!same(result.world_instance,*isolated)||
+            !same(result.player_id,player)||!same(result.claim_id,*claim)||
+            cycle(result.completed_at_unix_ms)!=plan.service_day) return Outcome::Unconfirmed;
+        const ElNativeCheckinLedgerProof proof{sizeof(proof),EL_NATIVE_CHECKIN_LEDGER_VERSION,plan,
+            result.receipt_id,result.completed_at_unix_ms};
+        return life->link_original(&proof)==EC_OK?Outcome::Linked:Outcome::OriginalNeedsLink;
+    } catch (...) {return Outcome::Disabled;}
+}
+}

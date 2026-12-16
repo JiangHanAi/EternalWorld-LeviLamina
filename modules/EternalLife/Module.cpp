@@ -1,5 +1,6 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Life/native_life_abi.h"
+#include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_friend_presence_abi.h"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
@@ -81,6 +82,46 @@ EcStatus EC_CALL onAuthenticatedJoin(const ElNativeJoin* input) noexcept {
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
 const ElNativeApi native{sizeof(ElNativeApi),EL_NATIVE_VERSION,EL_NATIVE_MAJOR,EL_NATIVE_MINOR,onAuthenticatedJoin};
+EcStatus checkinLedgerThread() {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    return !owner?EC_NOT_READY:owner!=&thisThread?EC_WRONG_THREAD:EC_OK;
+}
+EcStatus EC_CALL lookupCheckinLedger(const ElNativeCheckinLedgerQuery* request,
+                                      ElNativeCheckinLedgerPlan* out) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    if (!request||!out||request->struct_size!=sizeof(*request)||request->struct_version!=EL_NATIVE_CHECKIN_LEDGER_VERSION||
+        out->struct_size!=sizeof(*out)||out->struct_version!=EL_NATIVE_CHECKIN_LEDGER_VERSION||request->reserved||
+        request->action<EL_NATIVE_CHECKIN_LEDGER_FIND_BOUND||request->action>EL_NATIVE_CHECKIN_LEDGER_PREVIEW_TODAY)
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto access=request->action==EL_NATIVE_CHECKIN_LEDGER_BIND_TODAY?CheckinLedgerAccess::BindToday:
+                          request->action==EL_NATIVE_CHECKIN_LEDGER_PREVIEW_TODAY?CheckinLedgerAccess::PreviewToday:
+                          CheckinLedgerAccess::FindBound;
+        const auto plan=life->prepareCheckinLedger(playerKey(request->player_id),playerKey(request->claim_id),
+            playerKey(request->world_instance),wall(),access);
+        if (plan.status!=Status::Ok) return ec(plan.status);
+        if (!plan.found) return EC_NOT_FOUND;
+        *out={sizeof(*out),EL_NATIVE_CHECKIN_LEDGER_VERSION,request->world_instance,request->player_id,
+              request->claim_id,plan.day,plan.baseCoinMinor,plan.extraCoinMinor,plan.reputation,1,0};
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL linkCheckinLedger(const ElNativeCheckinLedgerProof* proof) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    if (!proof||proof->struct_size!=sizeof(*proof)||proof->struct_version!=EL_NATIVE_CHECKIN_LEDGER_VERSION||
+        proof->plan.struct_size!=sizeof(proof->plan)||proof->plan.struct_version!=EL_NATIVE_CHECKIN_LEDGER_VERSION||
+        proof->plan.plan_version!=1||proof->plan.reserved||
+        proof->completed_at_unix_ms>static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto& p=proof->plan;
+        const CheckinLedgerPlan plan{Status::Ok,true,p.service_day,p.base_coin_minor,p.extra_coin_minor,p.reputation};
+        return ec(life->recordCheckinLedger(playerKey(p.player_id),playerKey(p.claim_id),playerKey(p.world_instance),
+            plan,playerKey(proof->core_receipt),static_cast<int64_t>(proof->completed_at_unix_ms)));
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+const ElNativeCheckinLedgerApi checkinLedgerApi{sizeof(checkinLedgerApi),EL_NATIVE_CHECKIN_LEDGER_VERSION,
+    EL_NATIVE_CHECKIN_LEDGER_MAJOR,EL_NATIVE_CHECKIN_LEDGER_MINOR,lookupCheckinLedger,linkCheckinLedger};
 EcStatus EC_CALL allowWorldInvitation(const ElWorldInvitePair* pair) noexcept {
     const auto* owner=nativeOwner.load(std::memory_order_acquire);
     if (!owner) return EC_NOT_READY;
@@ -670,6 +711,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer presencePolicy{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_FRIEND_PRESENCE_NATIVE_SERVICE),
             EL_FRIEND_PRESENCE_NATIVE_MAJOR,EL_FRIEND_PRESENCE_NATIVE_MINOR,0,&friendPresenceApi,sizeof(friendPresenceApi),0};
         if (const auto status=host.publish_service(host.instance,&presencePolicy);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer checkinLedgerOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_NATIVE_CHECKIN_LEDGER_SERVICE),
+            EL_NATIVE_CHECKIN_LEDGER_MAJOR,EL_NATIVE_CHECKIN_LEDGER_MINOR,0,&checkinLedgerApi,sizeof(checkinLedgerApi),0};
+        if (const auto status=host.publish_service(host.instance,&checkinLedgerOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
         enabled=true;

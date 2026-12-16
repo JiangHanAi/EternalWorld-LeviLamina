@@ -82,6 +82,8 @@ struct Runtime::Impl {
     bool loaded{},enabled{},devValidation{},validatedAssets{};
     EmHostContext host{};std::thread::id thread;std::uint64_t epoch{};HANDLE ownerThread{};
     EternalCorePhase2Api shared{};EcNativeIngressApi ingress{};
+    EcNativeLifeCheckinLedgerApi lifeCheckinLedger{};
+    EcId128 lifeCheckinWorld{};
     std::map<std::string,std::uint64_t> policies,generations;
     std::map<std::string,Session> sessions;
     std::map<std::string,std::unique_ptr<Binding>> bindings;
@@ -107,6 +109,13 @@ struct Runtime::Impl {
         return false;
 #endif
     }
+    bool lifeCheckinLedgerAvailable()const noexcept {
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        return core&&devValidation&&validatedAssets&&!zero(lifeCheckinWorld);
+#else
+        return false;
+#endif
+    }
     EcStatus gate()const {if(!enabled)return EC_NOT_READY;if(std::this_thread::get_id()!=thread)return EC_WRONG_THREAD;return EC_OK;}
     std::uint64_t productionFeatures()const{
 #ifdef ETERNAL_CORE_RUNTIME_TESTING
@@ -127,11 +136,22 @@ struct Runtime::Impl {
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets)throw std::runtime_error("Validation settings are prohibited in a production build");
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld"))
+                    throw std::runtime_error("Validation settings are prohibited in a production build");
+#else
+                if(config.contains("validationLifeCheckinWorld")) {
+                    const auto& node=config.at("validationLifeCheckinWorld");
+                    if(!devValidation||!validatedAssets||!node.is_string())
+                        throw std::runtime_error("Life check-in ledger needs isolated validation settings");
+                    const auto world=node.get<std::string>();
+                    lifeCheckinWorld=parseId(world);
+                    if(zero(lifeCheckinWorld)||id(lifeCheckinWorld)!=world)
+                        throw std::runtime_error("Invalid isolated Life check-in world identifier");
+                }
 #endif
                 if(config.contains("moduleCapabilities")){
                     auto& list=config["moduleCapabilities"];if(!list.is_object()||list.size()>64)throw std::runtime_error("Invalid module policies");
@@ -161,16 +181,23 @@ struct Runtime::Impl {
         shared.read_market_debit_receipt=readMarketDebitReceipt;
         shared.read_acquisition_credit=readAcquisitionCredit;
         ingress={sizeof(ingress),1,EC_NATIVE_INGRESS_MAJOR,EC_NATIVE_INGRESS_MINOR,randomId(),epoch,bindModule,revokeModule,authenticate,disconnect,command,complete,tick,{}};
+        lifeCheckinLedger={};
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if(lifeCheckinLedgerAvailable()) {
+            lifeCheckinLedger={sizeof(lifeCheckinLedger),EC_NATIVE_LIFE_CHECKIN_LEDGER_VERSION,
+                EC_NATIVE_LIFE_CHECKIN_LEDGER_MAJOR,EC_NATIVE_LIFE_CHECKIN_LEDGER_MINOR,checkinLedger};
+        }
+#endif
     }
     EmStatus enable(const EmHostContext& value){
         if(!loaded)return EM_NOT_READY;if(enabled||current)return EM_CONFLICT;
         if(!valid(&value)||value.abi_major!=EM_ABI_MAJOR||value.abi_minor<EM_ABI_MINOR||!value.instance||!value.publish_service)return EM_ABI_MISMATCH;
         host=value;thread=std::this_thread::get_id();ownerThread=OpenThread(SYNCHRONIZE,FALSE,GetCurrentThreadId());if(!ownerThread)return EM_INTERNAL_ERROR;epoch=randomId().low;if(!epoch)epoch=1;tables();enabled=true;current=this;
         if(core){auto policy=policies.find("core");if(policy!=policies.end()&&policy->second)nativeBinding=createBinding("core",1,policy->second,EC_P2_PERMISSION_ALL,1000000,10000,6000000,60000,60000);}
-        // Module adapter owns publication/rollback of all three services.
+        // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};lifeCheckinLedger={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -772,6 +799,55 @@ struct Runtime::Impl {
         DomainRequestMetadata metadata;metadata.moduleId=binding->module;return self.receiptValue(self.core->receiptById(actor->actor,"tx_"+id(request->receipt_id),metadata),*out);
     });}
     static EcStatus EC_CALL readOutbox(const EcPhase2OutboxRequest* request,EcPhase2OutboxBuffer* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out)||request->reserved0||request->reserved1||out->reserved0||out->reserved1||(!out->data&&out->capacity)||request->limit<1||request->limit>100||request->after_event_id>static_cast<std::uint64_t>(INT64_MAX))return EC_INVALID_ARGUMENT;auto code=self.production(request->meta,EC_P2_FEATURE_OUTBOX);if(code!=EC_OK)return code;auto cap=self.capabilities.find(id(request->meta.capability));if(cap==self.capabilities.end())return EC_DENIED;Capability* grant=nullptr;Binding* b=nullptr;Session* s=nullptr;code=self.authorize(request->meta,sizeof(*request),EC_P2_OP_OUTBOX_READ,0,cap->second.actorUuid,"",0,0,grant,b,s);if(code!=EC_OK)return code;std::vector<EcPhase2OutboxEvent> rows;auto entries=self.core->eventsAfter(static_cast<int64_t>(request->after_event_id),request->limit);out->next_event_id=request->after_event_id;for(const auto& event:entries){out->next_event_id=static_cast<uint64_t>(event.id);if(event.targetUuid!=s->actor.uuid()&&!self.core->hasRole(s->actor,Role::Owner)&&!self.core->hasRole(s->actor,Role::Admin))continue;auto target=self.core->player(event.targetUuid);if(!target.player)continue;auto payload=Json::parse(event.payload);auto row=dto<EcPhase2OutboxEvent>();row.event_id=static_cast<uint64_t>(event.id);row.receipt_id=parseId(std::string_view(event.txId).substr(3));row.target=playerId(target.player->playerId);row.type=event.type=="role_changed"?EC_P2_OUTBOX_ROLE_CHANGED:EC_P2_OUTBOX_ASSET_CHANGED;row.request_id=parseId(event.requestId);row.occurred_at_unix_ms=static_cast<uint64_t>(event.createdAt);if(row.type==EC_P2_OUTBOX_ROLE_CHANGED){row.asset=EC_P2_ASSET_NONE;row.account_revision=target.player->permissionRevision;}else{auto label=payload.value("asset","");if(label!="coin"&&label!="reputation")return EC_STORAGE_FAILURE;row.asset=label=="reputation"?EC_P2_ASSET_REPUTATION:EC_P2_ASSET_MONEY;auto currentBalance=self.core->balance(event.targetUuid,asset(row.asset));if(currentBalance.status!=Status::Ok)return status(currentBalance.status);row.authoritative_balance=currentBalance.amount;row.account_revision=currentBalance.revision;}rows.push_back(row);}out->required=static_cast<uint32_t>(rows.size());out->count=0;if(out->capacity<rows.size())return EC_BUFFER_TOO_SMALL;std::copy(rows.begin(),rows.end(),out->data);out->count=out->required;return EC_OK;});}
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+    static EcStatus EC_CALL checkinLedger(EcNativeBridgeToken nonce,
+        const EcNativeLifeCheckinLedgerRequest* request,EcNativeLifeCheckinLedgerResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto access=self.bridge(nonce);
+            if(access!=EC_OK)return access;
+            if(!self.lifeCheckinLedgerAvailable())return EC_UNSUPPORTED;
+            if(!valid(request)||!valid(out)||request->reserved||
+               (request->action!=EC_NATIVE_LIFE_CHECKIN_LEDGER_READ&&
+                request->action!=EC_NATIVE_LIFE_CHECKIN_LEDGER_SETTLE)||
+               zero(request->player_id)||zero(request->world_instance)||zero(request->claim_id)||
+               !request->session_generation)return EC_INVALID_ARGUMENT;
+            if(!equal(request->world_instance,self.lifeCheckinWorld))return EC_DENIED;
+            Session* session=nullptr;
+            const auto checked=self.extract(request->player,session);
+            if(checked!=EC_OK)return checked;
+            if(session->generation!=request->session_generation||
+               !equal(playerId(session->actor.playerId()),request->player_id))return EC_REVOKED;
+            const LifeCheckinLedgerIntent frozen{id(request->world_instance),id(request->claim_id),
+                request->service_day,request->base_coin_minor,request->extra_coin_minor,
+                request->reputation,request->plan_version};
+            if(request->action==EC_NATIVE_LIFE_CHECKIN_LEDGER_SETTLE) {
+                constexpr uint64_t shift=14400000,day=86400000;
+                const auto at=wall();
+                if(at>static_cast<uint64_t>(INT64_MAX)-shift||request->service_day<0)
+                    return EC_INVALID_ARGUMENT;
+                if((at+shift)/day!=static_cast<uint64_t>(request->service_day))return EC_EXPIRED;
+            }
+            const auto proof=request->action==EC_NATIVE_LIFE_CHECKIN_LEDGER_READ
+                ?self.core->readLifeCheckinLedger(session->actor,frozen)
+                :self.core->settleLifeCheckinLedger(session->actor,frozen);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(proof.transactionId.size()!=35||!proof.transactionId.starts_with("tx_")||proof.committedAt<=0)
+                return EC_STORAGE_FAILURE;
+            auto result=dto<EcNativeLifeCheckinLedgerResult>();
+            result.receipt_id=parseId(std::string_view(proof.transactionId).substr(3));
+            if(zero(result.receipt_id)||proof.transactionId!="tx_"+id(result.receipt_id))return EC_STORAGE_FAILURE;
+            result.player_id=playerId(session->actor.playerId());
+            result.world_instance=request->world_instance;result.claim_id=request->claim_id;
+            result.completed_at_unix_ms=static_cast<uint64_t>(proof.committedAt);
+            result.service_day=frozen.serviceDay;result.plan_version=frozen.planVersion;
+            result.base_coin_minor=frozen.baseCoinMinor;result.extra_coin_minor=frozen.extraCoinMinor;
+            result.reputation=frozen.reputation;
+            if(proof.replayed)result.flags=EC_P2_SUBMISSION_REPLAYED;
+            *out=result;
+            return EC_OK;
+        });
+    }
+#endif
     static EcStatus EC_CALL bindModule(EcNativeBridgeToken nonce,const EcNativeModuleBindingRequest* request,EcNativeModuleBindingResult* out)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(!valid(request)||!valid(out)||request->flags||request->reserved0||request->reserved1||(request->approved_module_capabilities&~EC_MODULE_CAP_ALL)||(request->approved_permissions&~EC_P2_PERMISSION_ALL)||!request->module_generation||!request->budget_period_ms||request->money_limit_per_request<0||request->reputation_limit_per_request<0||request->money_budget_per_period<0||request->reputation_budget_per_period<0)return EC_INVALID_ARGUMENT;auto module=text(request->module_id,64);if(!module||!moduleName(*module))return EC_INVALID_ARGUMENT;auto policy=self.policies.find(*module);if(policy==self.policies.end())return EC_DENIED;auto caps=policy->second&request->approved_module_capabilities;if(!caps)return EC_DENIED;if(self.bindings.size()>=128)return EC_LIMIT_EXCEEDED;if(self.generations[*module]>=request->module_generation)return EC_CONFLICT;auto key=self.createBinding(*module,request->module_generation,caps,request->approved_permissions,std::min<INT64>(request->money_limit_per_request,1000000),std::min<INT64>(request->reputation_limit_per_request,10000),std::min<INT64>(request->money_budget_per_period,6000000),std::min<INT64>(request->reputation_budget_per_period,60000),std::max<std::uint64_t>(request->budget_period_ms,60000));self.generations[*module]=request->module_generation;auto& b=*self.bindings.at(key);*out=dto<EcNativeModuleBindingResult>();out->scoped_api=&b.table;out->table_size=sizeof(b.table);out->caller_context=b.table.caller_context;out->caller_generation=b.generation;out->instance_epoch=self.epoch;return EC_OK;});}
     static EcStatus EC_CALL revokeModule(EcNativeBridgeToken nonce,const EcNativeModuleRevokeRequest* request)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce,true);if(code!=EC_OK)return code;if(!valid(request)||request->reserved||!text(request->reason,256))return EC_INVALID_ARGUMENT;auto binding=self.bindings.find(id(request->caller_context));if(binding==self.bindings.end())return EC_NOT_FOUND;if(binding->second->generation!=request->caller_generation)return EC_CONFLICT;if(self.activeCallbacks)return EC_CONFLICT;binding->second->active=false;auto key=binding->first;std::erase_if(self.routes,[&](const auto& row){return row.second.binding==key;});std::erase_if(self.invocations,[&](const auto& row){return row.second.binding==key;});std::erase_if(self.deliveries,[&](const auto& row){auto consumer=self.consumers.find(row.second.consumer);return consumer==self.consumers.end()||consumer->second.binding==key;});std::erase_if(self.consumers,[&](const auto& row){return row.second.binding==key;});std::erase_if(self.capabilities,[&](const auto& row){return row.second.binding==key;});return EC_OK;});}
     static EcStatus EC_CALL authenticate(EcNativeBridgeToken nonce,const EcNativePlayerIdentity* request,EcNativeJoinResult* out)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(!valid(request)||!valid(out)||request->is_fully_authenticated!=1||request->is_simulated||!request->trusted_xuid||zero(request->trusted_uuid)||!equal(request->trusted_uuid,request->client_uuid))return EC_DENIED;auto display=text(request->display_name,128);if(!display)return EC_INVALID_UTF8;auto result=self.core->ensurePlayer({uuid(request->trusted_uuid),std::to_string(request->trusted_xuid),*display});if(result.status!=Status::Ok||!result.actor)return status(result.status);auto found=self.sessions.find(result.actor->uuid());if(found==self.sessions.end()){if(self.sessions.size()>=4096)return EC_LIMIT_EXCEEDED;found=self.sessions.emplace(result.actor->uuid(),Session{*result.actor,1,true}).first;}else{if(found->second.generation==UINT64_MAX)return EC_LIMIT_EXCEEDED;++found->second.generation;found->second.actor=*result.actor;found->second.online=true;}*out=dto<EcNativeJoinResult>();out->player_id=playerId(result.actor->playerId());out->session_token=randomId();out->identity_revision=result.actor->identityVersion();out->role_revision=self.core->permissionRevision(result.actor->uuid()).value_or(0);out->session_generation=found->second.generation;out->created=result.created;return EC_OK;});}
@@ -921,6 +997,9 @@ EmStatus Runtime::enable(const EmHostContext& host){try{return impl_->enable(hos
 EmStatus Runtime::disable()noexcept{return impl_->disable();}
 const EternalCorePhase2Api* Runtime::phase2Api()const noexcept{return &impl_->shared;}
 const EcNativeIngressApi* Runtime::nativeApi()const noexcept{return &impl_->ingress;}
+const EcNativeLifeCheckinLedgerApi* Runtime::lifeCheckinLedgerApi()const noexcept {
+    return impl_->lifeCheckinLedger.checkin_ledger?&impl_->lifeCheckinLedger:nullptr;
+}
 std::string Runtime::diagnostics()const{return impl_->diagnostics();}
 const std::string& Runtime::error()const noexcept{return impl_->failure;}
 #ifdef ETERNAL_CORE_RUNTIME_TESTING

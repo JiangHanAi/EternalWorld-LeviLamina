@@ -3,6 +3,7 @@
 #include "ContentHandbook.hpp"
 #include "WorldContainerFootprint.hpp"
 #include "WorldFixtureFootprint.hpp"
+#include "WorldServiceNpc.hpp"
 #include "WorldHomeSafety.hpp"
 #include "EternalSDK/World/native_home_inspection_abi.h"
 #include "WorldDuelValidation.hpp"
@@ -339,6 +340,7 @@ struct WorldValidation::State {
     TravelValidation travel;
     WorldDuelValidation duel;
     WorldExplosionValidation explosions;
+    WorldServiceNpc serviceNpc;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
     // the final LL stop callback can run before the server thread exits.
@@ -363,9 +365,11 @@ struct WorldValidation::State {
     bool particlePreviewCommandRegistered{};
     ll::event::ListenerPtr use;
 
-    State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_)
+    State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_,
+          ReadNpcBank readNpcBank)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
-          travel(host,log,actor,issue),duel(host,actor),explosions(host) {}
+          travel(host,log,actor,issue),duel(host,actor),explosions(host),
+          serviceNpc(host,actor,std::move(readNpcBank)) {}
 
     bool isBoundSave(Player& player) const {
         auto& resolved=player.getLevel();
@@ -717,10 +721,13 @@ struct WorldValidation::State {
     }
 };
 
-WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor,IssueRequest issue)
-    : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue))) {}
+WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor,
+                                 IssueRequest issue,ReadNpcBank readNpcBank)
+    : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue),
+                                     std::move(readNpcBank))) {}
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
+    state_->serviceNpc.disable();
     state_->travel.disable();
     state_->duel.disable();
     state_->explosions.disable();
@@ -921,6 +928,14 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.log(EM_LOG_WARNING,"Isolated World validation: block edits denied until identity and policy are ready");
         state.active.store(true,std::memory_order_release);
         if (identified) state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
+        if (identified) {
+            try {
+                state.serviceNpc.enable(*live,state.rawStorage,state.instance,configured->instanceText,modDirectory);
+            } catch (...) {
+                state.serviceNpc.disable();
+                state.log(EM_LOG_WARNING,"Isolated service NPCs inactive: binding or interaction hook unavailable");
+            }
+        }
         return true;
     } catch (...) {
         state.duel.disable();

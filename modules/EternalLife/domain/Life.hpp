@@ -65,6 +65,12 @@ struct CheckinProofPlan {
     std::int64_t day{}, coinMinor{}, reputation{}, xp{}, itemCount{};
     std::string item;
 };
+enum class CheckinLedgerAccess { FindBound, BindToday, PreviewToday };
+struct CheckinLedgerPlan {
+    Status status{Status::StorageError};
+    bool found{};
+    std::int64_t day{}, baseCoinMinor{}, extraCoinMinor{}, reputation{};
+};
 struct PlayerSummary {
     Status status{Status::StorageError};
     bool welcomeAcknowledged{};
@@ -122,6 +128,10 @@ public:
     CheckinReceiptPage recentCheckinReceipts(std::string_view player,std::int64_t now) const;
     // An exact self-owned plan read; no authority, execution keys or payment evidence leave the domain.
     CheckinProofPlan checkinProofPlan(std::string_view player,std::string_view receipt) const;
+    CheckinLedgerPlan prepareCheckinLedger(std::string_view player,std::string_view receipt,std::string_view world,
+                                           std::int64_t now,CheckinLedgerAccess);
+    Status recordCheckinLedger(std::string_view player,std::string_view receipt,std::string_view world,
+                               const CheckinLedgerPlan&,std::string_view coreReceipt,std::int64_t completedAt);
     // Uses days in the server's current UTC+8/04:00 cycle; no deduction or reward.
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently

@@ -1,5 +1,6 @@
 #pragma once
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Module/module_abi.h"
 #include <filesystem>
 #include <functional>
@@ -21,6 +22,7 @@ public:
     EmStatus disable() noexcept;
     const EternalCorePhase2Api* phase2Api()const noexcept;
     const EcNativeIngressApi* nativeApi()const noexcept;
+    const EcNativeLifeCheckinLedgerApi* lifeCheckinLedgerApi()const noexcept;
     std::string diagnostics()const;
     const std::string& error()const noexcept;
 #ifdef ETERNAL_CORE_RUNTIME_TESTING
