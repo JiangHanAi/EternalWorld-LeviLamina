@@ -13,4 +13,6 @@ std::optional<BlockPos> inspectPrivateHome(const Player& player);
 bool inspectPrivateHomeLanding(const Player& player,int dimension,const BlockPos& candidate);
 // Also used for the separately operator-approved, same-Overworld free Hub.
 bool inspectLoadedOverworldLanding(const Player& player,const BlockPos& candidate);
+// Existing server chunks and one naturally supported, dry surface only.
+std::optional<BlockPos> inspectNaturalRoamingColumn(const Player&,int x,int z);
 } // namespace eternal::adapter

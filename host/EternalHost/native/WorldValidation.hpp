@@ -2,6 +2,7 @@
 #include "EternalSDK/World/native_world_abi.h"
 #include "EternalSDK/Core/native_world_home_hold_abi.h"
 #include "EternalSDK/Core/native_world_death_fare_abi.h"
+#include "EternalSDK/Core/native_world_roam_fare_abi.h"
 #include "TravelValidation.hpp"
 #include "runtime/Host.hpp"
 #include <filesystem>
@@ -51,6 +52,10 @@ public:
     std::optional<DeathFareOffer> deathFareOffer(Player&) noexcept;
     void returnToDeath(Player&,const DeathFareOffer&,const EcNativePlayerIdentity&,const EcNativeIngressApi&) noexcept;
     std::string deathFareOrder(Player&,const EcNativePlayerIdentity&,const EcNativeIngressApi&,
+                               EcId128 order,bool release) noexcept;
+    std::optional<EcId128> roamFareOffer(Player&) noexcept;
+    void roam(Player&,EcId128,const EcNativePlayerIdentity&,const EcNativeIngressApi&) noexcept;
+    std::string roamFareOrder(Player&,const EcNativePlayerIdentity&,const EcNativeIngressApi&,
                                EcId128 order,bool release) noexcept;
     void onTravelTick(Level&) noexcept;
     void onTravelDisconnect(WorldTravelSession) noexcept;

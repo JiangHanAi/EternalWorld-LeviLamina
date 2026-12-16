@@ -1228,6 +1228,83 @@ struct LLAdapter::Impl {
         } catch (...) {output.error("原单暂不可核验。");}
     }
 
+    void openRoam(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !active || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("仅本人认证会话可请求游历江湖。");return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("需要本人直接连接。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {output.error("需要本人直接连接。");return;}
+            const auto who=liveSession(player);
+            const auto* api=ingress();
+            const auto offer=worldValidation.roamFareOffer(player);
+            if (!who || !api || !offer) {
+                output.error("当前无法开始游历江湖。请在隔离主世界站稳，并确认路线已启用。没有扣费。");return;
+            }
+            const auto expiry=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+            ll::form::SimpleForm form("游历江湖",
+                "以此主世界的公共出生点为中心，在 500～6000 格范围内随机寻找已载入的安全落脚点。"
+                "未找到合适位置不会扣费。确认抵达后结算 60 银两，开始 300 秒冷却。"
+                "出现断线或结果不明时会留下原单，不会自动重传或退款。可用 /ecore roam-order 核验。");
+            form.appendButton("确认游历（60 银两）");
+            form.appendButton("取消");
+            const auto used=std::make_shared<std::atomic_bool>(false);
+            form.sendTo(player,[weak=std::weak_ptr<PanelAccess>(panelAccess),expiry,used,who=*who,offer=*offer,
+                                epoch=api->instance_epoch](Player& sender,int choice,ll::form::FormCancelReason reason) {
+                try {
+                    if (reason || choice!=0 || used->exchange(true)) return;
+                    const auto lease=weak.lock();
+                    if (!lease) return;
+                    const std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    if (!self || std::chrono::steady_clock::now()>=expiry) return;
+                    auto guard=self->host.guardTrustedDispatch();
+                    if (!guard || !self->active) return;
+                    const auto online=self->liveSession(sender);
+                    auto auth=authenticated(sender);
+                    const auto* ingress=self->ingress();
+                    if (!online || online->generation!=who.generation || online->id.low!=who.id.low ||
+                        online->id.high!=who.id.high || !auth || !ingress || ingress->instance_epoch!=epoch) return;
+                    auth->bindName();
+                    self->worldValidation.roam(sender,offer,auth->value,*ingress);
+                    // Movement may replace the form's Player&. No use after the call.
+                } catch (...) {}
+            });
+            output.success("已请求打开游历江湖确认；没有扣费。");
+        } catch (...) {output.error("游历江湖确认暂不可用。");}
+    }
+
+    void roamOrderCommand(CommandOrigin const& origin,CommandOutput& output,std::string_view raw) {
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !active || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("游历江湖原单仅供本人认证会话查询。");return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("原单需要本人直接连接。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {output.error("原单需要本人直接连接。");return;}
+            const bool release=raw.starts_with("release ");
+            if (release) raw.remove_prefix(8);
+            const auto order=home_panel::decodeRevision(raw);
+            if ((!raw.empty() || release) && !order) {
+                output.error("用法：/ecore roam-order [原单号] 或 /ecore roam-order release <原单号>。");return;
+            }
+            auto auth=authenticated(player);
+            const auto* api=ingress();
+            if (!auth || !api || !liveSession(player)) {output.error("原单暂不可查询。");return;}
+            auth->bindName();
+            const auto message=worldValidation.roamFareOrder(player,auth->value,*api,order.value_or(EcId128{}),release);
+            if (message.empty()) output.error("原单暂不可核验，未确认退款或结算。");
+            else output.success(message);
+        } catch (...) {output.error("原单暂不可核验。");}
+    }
+
     void starterItemsCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             const std::string_view text=params.request.mText;
@@ -2615,6 +2692,30 @@ struct LLAdapter::Impl {
                     const std::lock_guard lock(lease->mutex);
                     if (lease->owner) lease->owner->deathOrderCommand(origin,output,params.request.mText);
                     else output.error("重返故地原单暂不可查询。");
+                });
+            homeOrder.overload().text("roam")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("游历江湖暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->openRoam(origin,output);
+                    else output.error("游历江湖暂不可用。");
+                });
+            homeOrder.overload().text("roam-order")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("游历江湖原单暂不可查询。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->roamOrderCommand(origin,output,{});
+                    else output.error("游历江湖原单暂不可查询。");
+                });
+            homeOrder.overload<NativeParams>().text("roam-order").required("request")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("游历江湖原单暂不可查询。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->roamOrderCommand(origin,output,params.request.mText);
+                    else output.error("游历江湖原单暂不可查询。");
                 });
             const std::weak_ptr<PanelAccess> weakEditor=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

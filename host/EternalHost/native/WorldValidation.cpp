@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -65,6 +66,9 @@ constexpr char fireName[] = "world-fire-validation.id";
 constexpr char deathLogName[] = "world-death-validation.id";
 constexpr char deathReturnName[] = "world-death-return-validation.id";
 constexpr char deathFareRouteName[] = "world-death-fare-route-validation.id";
+constexpr char roamName[] = "world-roam-validation.json";
+constexpr int roamLimit=1048573;
+constexpr int roamChecks=96;
 constexpr char publicTerrainName[] = "world-public-terrain-validation.json";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
@@ -457,6 +461,71 @@ std::optional<PublicLanding> landmarkSettings(const fs::path& modDirectory,const
         throw std::runtime_error("Landmark landing outside supported geometry");
     return PublicLanding{BlockPos{x,y,z},storage,std::string(instance)};
 }
+struct RoamBox {
+    int x0,z0,x1,z1; // inclusive block columns
+    bool containsPlatform(int x,int z) const noexcept {
+        return x>x0 && x<x1 && z>z0 && z<z1;
+    }
+    bool intersects(const RoamBox& b) const noexcept {
+        return x0<=b.x1 && x1>=b.x0 && z0<=b.z1 && z1>=b.z0;
+    }
+    int eligibleColumns() const noexcept {return (x1-x0-1)*(z1-z0-1);}
+};
+struct RoamSettings {
+    fs::path file;
+    std::string original;
+    std::vector<RoamBox> bounds;
+};
+std::optional<RoamSettings> roamSettings(const fs::path& modDirectory,std::string_view id) {
+    const auto file=modDirectory/"config"/roamName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return {};
+    if (error || status.type()!=fs::file_type::regular)
+        throw std::runtime_error("Cannot inspect isolated roam configuration");
+    auto raw=readBounded(file);
+    constexpr std::array<std::string_view,3> keys{"schema_version","world_instance_id","regions"};
+    std::array<bool,keys.size()> seen{};
+    const auto json=nlohmann::json::parse(raw,[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& token) {
+        if (depth>4) throw std::runtime_error("Roam configuration is too deeply nested");
+        if (event==nlohmann::json::parse_event_t::key) {
+            const auto& key=token.get_ref<const std::string&>();
+            const auto pos=std::find(keys.begin(),keys.end(),key);
+            if (depth!=1 || pos==keys.end() || seen[static_cast<std::size_t>(pos-keys.begin())])
+                throw std::runtime_error("Unknown or repeated roam configuration key");
+            seen[static_cast<std::size_t>(pos-keys.begin())]=true;
+        }
+        return true;
+    });
+    if (!json.is_object() || json.size()!=keys.size() ||
+        !std::all_of(seen.begin(),seen.end(),[](bool present) {return present;}) ||
+        !json.at("schema_version").is_number_integer() || json.at("schema_version")!=1 ||
+        !json.at("world_instance_id").is_string() || json.at("world_instance_id").get_ref<const std::string&>()!=id)
+        throw std::runtime_error("Roam regions require the isolated save marker");
+    const auto& regions=json.at("regions");
+    if (!regions.is_array() || regions.empty() || regions.size()>24)
+        throw std::runtime_error("Invalid roam region count");
+    RoamSettings out{file,std::move(raw),{}};
+    for (const auto& entry:regions) {
+        if (!entry.is_array() || entry.size()!=4) throw std::runtime_error("Invalid roam region tuple");
+        const RoamBox r{boundedInteger(entry[0]),boundedInteger(entry[1]),
+                        boundedInteger(entry[2]),boundedInteger(entry[3])};
+        if (r.x0 < -roamLimit || r.z0 < -roamLimit || r.x1>roamLimit || r.z1>roamLimit ||
+            r.x1-r.x0<3 || r.x1-r.x0>1023 || r.z1-r.z0<3 || r.z1-r.z0>1023 ||
+            std::any_of(out.bounds.begin(),out.bounds.end(),[&](const RoamBox& b){return b.intersects(r);}))
+            throw std::runtime_error("Invalid or overlapping roam bounds");
+        out.bounds.push_back(r);
+    }
+    return out;
+}
+bool inRoamAnnulus(int x,int z,int anchorX,int anchorZ) noexcept {
+    if (anchorX < -roamLimit || anchorX>roamLimit || anchorZ < -roamLimit || anchorZ>roamLimit ||
+        x < -roamLimit || x>roamLimit || z < -roamLimit || z>roamLimit) return false;
+    const auto dx=static_cast<int64_t>(x)-anchorX,dz=static_cast<int64_t>(z)-anchorZ;
+    const auto d=dx*dx+dz*dz;
+    return d>=250000 && d<=36000000;
+}
 bool sameTravelSession(const WorldTravelSession& left,const WorldTravelSession& right) noexcept {
     return left.generation && left.generation==right.generation &&
         left.id.low==right.id.low && left.id.high==right.id.high;
@@ -529,6 +598,9 @@ struct WorldValidation::State {
     std::optional<VerifiedSave> ordinaryHomeSave,deathReturnSave;
     fs::path deathLogOptIn,deathReturnOptIn,deathFareOptIn;
     bool deathReturnCommandRegistered{};
+    std::optional<RoamSettings> roam;
+    std::optional<VerifiedSave> roamJournalSave;
+    std::chrono::steady_clock::time_point nextRoamDraw{};
     bool publicHomeRegistered{};
     bool containerProtection{}, fixtureProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
@@ -540,7 +612,7 @@ struct WorldValidation::State {
         WorldTravelSession session{};
         std::chrono::steady_clock::time_point until{};
     };
-    std::array<RecentSessionAction,64> recentNotices{}, recentFreeTravel{}, recentPublicHomes{}, recentDeathChecks{};
+    std::array<RecentSessionAction,64> recentNotices{}, recentFreeTravel{}, recentPublicHomes{}, recentDeathChecks{}, recentRoamDraws{};
     personal_particle::Preview particlePreview;
     presentation::RuntimeMotd runtimeMotd;
     fs::path motdOptIn, motdMarker;
@@ -1330,6 +1402,251 @@ struct WorldValidation::State {
         }
     }
 
+    bool roamJournalScope(Player& player) {
+        return active.load(std::memory_order_acquire) && host.onBoundThread() && roamJournalSave &&
+            !player.isSimulated() && player.isPlayerInitialized() && player.isInWorld() &&
+            hasVerifiedTravelSave(player,roamJournalSave->storage,roamJournalSave->marker);
+    }
+    bool roamScope(Player& player) {
+        return roam && roamJournalScope(player) && readBounded(roam->file)==roam->original;
+    }
+
+    struct RoamLanding { BlockPos at; int anchorX,anchorZ; std::uint64_t policyGeneration; };
+    bool roamPermission(const EwNativeApi& policy,const WorldTravelSession& who,const BlockPos& at) const {
+        if (publicTerrain && publicTerrain->intersects({0,at.x-1,at.z-1,at.x+2,at.z+2})) return false;
+        if (claims && std::any_of(claims->reserved.begin(),claims->reserved.end(),[&](const Reserved& r) {
+            return r.dimension==0 && r.x0<at.x+2 && r.x1>at.x-1 && r.z0<at.z+2 && r.z1>at.z-1;
+        })) return false;
+        // Reuse only the World no-private-claim footprint rule, not the
+        // free Hub authorization or any other route's payment capability.
+        return allowed(policy,who.id,0,EW_HUB_LANDING,at);
+    }
+    std::optional<RoamLanding> drawRoamLanding(Player& player,const WorldTravelSession& who) {
+        if (!roamScope(player) || !readyForFreeTravel(player)) return {};
+        const auto current=actor(player);
+        if (!current || !sameTravelSession(who,*current)) return {};
+        const auto now=std::chrono::steady_clock::now();
+        if (now<nextRoamDraw ||
+            std::any_of(recentRoamDraws.begin(),recentRoamDraws.end(),[&](const RecentSessionAction& r) {
+                return r.until>now && sameTravelSession(r.session,who);
+            })) return {};
+        const auto oldest=std::min_element(recentRoamDraws.begin(),recentRoamDraws.end(),
+            [](const RecentSessionAction& a,const RecentSessionAction& b){return a.until<b.until;});
+        if (oldest->until>now) return {};
+        *oldest={who,now+std::chrono::seconds(3)};
+        nextRoamDraw=now+std::chrono::milliseconds(350);
+        std::uint64_t generation{};
+        const auto* policy=findPolicy(host,&generation);
+        if (!policy || !generation) return {};
+        const auto anchor=player.getLevel().getSharedSpawnPos();
+        const auto& regions=roam->bounds;
+        int total=0;
+        for (const auto& q:regions) total+=q.eligibleColumns();
+        // Area-proportional draws from disjoint configured rectangles. No
+        // coordinates/users supplied by the client or read from player lists.
+        std::mt19937_64 rng(std::random_device{}());
+        std::uniform_int_distribution<int> draw(0,total-1);
+        for (int attempt=0;attempt<roamChecks;++attempt) {
+            int column=draw(rng);
+            for (const auto& q:regions) {
+                const int size=q.eligibleColumns(),width=q.x1-q.x0-1;
+                if (column>=size) {column-=size;continue;}
+                const int x=q.x0+1+column%width,z=q.z0+1+column/width;
+                if (inRoamAnnulus(x,z,anchor.x,anchor.z)) {
+                    const auto point=inspectNaturalRoamingColumn(player,x,z);
+                    if (point && roamPermission(*policy,who,*point) && !atFreeTravelLanding(player,centered(*point)))
+                        return RoamLanding{*point,anchor.x,anchor.z,generation};
+                }
+                break;
+            }
+        }
+        return {};
+    }
+
+    bool verifyRoamLanding(Player& player,const WorldTravelSession& who,const RoamLanding& original) {
+        if (!roamScope(player) || !readyForFreeTravel(player)) return false;
+        const auto actual=actor(player);
+        if (!actual || !sameTravelSession(*actual,who)) return false;
+        const auto anchor=player.getLevel().getSharedSpawnPos();
+        if (anchor.x!=original.anchorX || anchor.z!=original.anchorZ ||
+            !inRoamAnnulus(original.at.x,original.at.z,anchor.x,anchor.z) ||
+            !std::any_of(roam->bounds.begin(),roam->bounds.end(),[&](const RoamBox& b) {
+                return b.containsPlatform(original.at.x,original.at.z);
+            })) return false;
+        std::uint64_t gen{};
+        const auto* policy=findPolicy(host,&gen);
+        if (!policy || gen!=original.policyGeneration || !roamPermission(*policy,who,original.at)) return false;
+        const auto again=inspectNaturalRoamingColumn(player,original.at.x,original.at.z);
+        return again && again->x==original.at.x && again->y==original.at.y && again->z==original.at.z &&
+            !atFreeTravelLanding(player,centered(original.at));
+    }
+
+    const EcWorldRoamFareApi* roamWallet() noexcept {
+        const EmServiceRequest req{sizeof(req),EM_STRUCT_VERSION,
+            {EC_WORLD_ROAM_HOLD_SERVICE,sizeof(EC_WORLD_ROAM_HOLD_SERVICE)-1,0},
+            EC_WORLD_ROAM_HOLD_MAJOR,EC_WORLD_ROAM_HOLD_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(req,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.table_size<sizeof(EcWorldRoamFareApi)) return nullptr;
+        const auto* api=static_cast<const EcWorldRoamFareApi*>(ref.table);
+        if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
+            api->struct_version!=EC_WORLD_ROAM_HOLD_VERSION ||
+            api->api_major!=EC_WORLD_ROAM_HOLD_MAJOR || api->api_minor<EC_WORLD_ROAM_HOLD_MINOR ||
+            !api->apply || !api->lookup) return nullptr;
+        return api;
+    }
+
+    static bool sameRoamFareReceipt(const EcWorldRoamFareRequest& q,const EcWorldRoamFareResult& r) noexcept {
+        constexpr int64_t fare=6000;
+        if (r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_ROAM_HOLD_VERSION ||
+            !equalId(r.player_id,q.player_id) || !equalId(r.world_instance,q.world_instance) ||
+            !equalId(r.order_id,q.order_id) || !equalId(r.draw_id,q.draw_id) ||
+            r.anchor_x!=q.anchor_x || r.anchor_z!=q.anchor_z ||
+            !presentId(r.hold_receipt) || !r.opened_at_unix_ms ||
+            r.changed_at_unix_ms<r.opened_at_unix_ms || (r.flags&~EC_WORLD_ROAM_FRESH_ATTEMPT)) return false;
+        switch (r.state) {
+        case EC_WORLD_ROAM_HELD:return !r.flags && r.held_minor==fare && !r.captured_minor &&
+            !presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_ROAM_BEGUN:return r.held_minor==fare && !r.captured_minor &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_ROAM_CAPTURED:return !r.flags && !r.held_minor && r.captured_minor==fare &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && presentId(r.arrival_observation);
+        case EC_WORLD_ROAM_RELEASED:return !r.flags && !r.held_minor && !r.captured_minor &&
+            presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        default:return false;
+        }
+    }
+    EcWorldRoamFareRequest roamOrder(const EcNativePlayerIdentity& identity,const WorldTravelSession& who,
+            EcId128 order,EcRequestId draw,int anchorX,int anchorZ,const EwBlock& at) const noexcept {
+        EcWorldRoamFareRequest q{};
+        q.struct_size=sizeof(q);q.struct_version=EC_WORLD_ROAM_HOLD_VERSION;
+        q.player=identity;q.session_generation=who.generation;q.player_id=who.id;q.world_instance=instance;
+        q.order_id=order;q.draw_id=draw;q.anchor_x=anchorX;q.anchor_z=anchorZ;
+        q.dimension=at.dimension;q.x=at.x;q.y=at.y;q.z=at.z;
+        return q;
+    }
+
+    void goRoaming(Player& player,EcId128 expected,const EcNativePlayerIdentity& identity,
+                   const EcNativeIngressApi& ingress) noexcept {
+        std::optional<WorldTravelSession> who;
+        EcId128 order{};
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !roamScope(player) || !equalId(expected,instance)) {
+                player.sendMessage("游历江湖未通过当前存档核验，没有扣费。");return;
+            }
+            who=actor(player);
+            if (!who || !who->generation) return;
+            const auto* wallet=roamWallet();
+            auto* lane=freeTravelSlot(*who);
+            if (!wallet || !lane || !readyForFreeTravel(player)) {
+                notifyTravelSession(*who,"请站稳后尝试；游历江湖服务暂不可用或正在限流。没有扣费。");return;
+            }
+            const auto original=drawRoamLanding(player,*who);
+            if (!original || !verifyRoamLanding(player,*who,*original)) {
+                notifyTravelSession(*who,"本次未找到可验证的已载入安全落脚点。没有传送或扣费。");return;
+            }
+            const auto draw=issue();
+            order=issue();
+            if (!presentId(order) || !presentId(draw) || equalId(order,draw)) {
+                notifyTravelSession(*who,"未能创建游历原单，没有扣费。");return;
+            }
+            const auto code=orderText(order);
+            const auto& p=original->at;
+            const auto point=centered(p);
+            auto q=roamOrder(identity,*who,order,draw,original->anchorX,original->anchorZ,{instance,0,p.x,p.y,p.z});
+            const auto submit=[&](uint32_t action,uint32_t proof,EcWorldRoamFareResult& out) {
+                out={};out.struct_size=sizeof(out);out.struct_version=EC_WORLD_ROAM_HOLD_VERSION;
+                q.action=action;q.proof_flags=proof;
+                return wallet->apply(ingress.bridge_nonce,&q,&out);
+            };
+            const auto pending=[&]{notifyTravelSession(*who,"游历江湖原单待核对："+code+
+                "。用 /ecore roam-order "+code+" 查询；不会自动重试或退款。");};
+            EcWorldRoamFareResult held{};
+            const auto hold=submit(EC_WORLD_ROAM_HOLD,EC_WORLD_ROAM_EXACT_DRAW,held);
+            if (hold==EC_INSUFFICIENT_COIN) {notifyTravelSession(*who,"银两不足 60 两，没有传送。");return;}
+            if (hold==EC_LIMIT_EXCEEDED) {
+                notifyTravelSession(*who,"游历江湖的 300 秒冷却尚未通过。没有传送或扣费。");return;
+            }
+            if (hold==EC_CONFLICT) {
+                notifyTravelSession(*who,"可能存在待核对的游历原单。用 /ecore roam-order 查询；未传送。");return;
+            }
+            if (hold!=EC_OK || !sameRoamFareReceipt(q,held) || held.state!=EC_WORLD_ROAM_HELD) {pending();return;}
+            // Before a durable BEGIN the same hold can be released. Any
+            // failure after it keeps the original unresolved; never re-roll.
+            if (!verifyRoamLanding(player,*who,*original)) {
+                EcWorldRoamFareResult released{};
+                if (submit(EC_WORLD_ROAM_RELEASE,0,released)==EC_OK && sameRoamFareReceipt(q,released) &&
+                    released.state==EC_WORLD_ROAM_RELEASED && equalId(released.hold_receipt,held.hold_receipt))
+                    notifyTravelSession(*who,"落点不再可靠，没有发出传送；原单 60 两已退回："+code);
+                else pending();
+                return;
+            }
+            EcWorldRoamFareResult started{};
+            if (submit(EC_WORLD_ROAM_BEGIN,EC_WORLD_ROAM_EXACT_DRAW,started)!=EC_OK ||
+                !sameRoamFareReceipt(q,started) || started.state!=EC_WORLD_ROAM_BEGUN ||
+                started.flags!=EC_WORLD_ROAM_FRESH_ATTEMPT || !equalId(started.hold_receipt,held.hold_receipt) ||
+                !verifyRoamLanding(player,*who,*original)) {pending();return;}
+            bool attempted=false;
+            if (!performFreeMove(player,point,*who,*lane,attempted)) {pending();return;}
+            // Only observed native live position reaches this point. Do not
+            // dereference the old Player& after the pinned void movement call.
+            q.attempt_id=started.attempt_id;
+            q.arrival_observation=issue();
+            EcWorldRoamFareResult charged{};
+            if (!presentId(q.arrival_observation) ||
+                submit(EC_WORLD_ROAM_CAPTURE,EC_WORLD_ROAM_EXACT_DRAW|EC_WORLD_ROAM_OBSERVED_ARRIVAL,charged)!=EC_OK ||
+                !sameRoamFareReceipt(q,charged) || charged.state!=EC_WORLD_ROAM_CAPTURED ||
+                !equalId(charged.hold_receipt,held.hold_receipt) || !equalId(charged.attempt_id,q.attempt_id) ||
+                !equalId(charged.arrival_observation,q.arrival_observation)) {pending();return;}
+            notifyTravelSession(*who,"山高路远，自此又是一程。前路未明，且行且看。");
+            notifyTravelSession(*who,"已结算 60 两，300 秒冷却已开始。游历原单："+code);
+        } catch (...) {
+            if (who && presentId(order)) notifyTravelSession(*who,"游历江湖原单未确认，请用 /ecore roam-order 核验。");
+            else if (who) notifyTravelSession(*who,"游历江湖核验暂不可用，没有创建费用原单。");
+        }
+    }
+
+    std::string checkRoamOrder(Player& player,const EcNativePlayerIdentity& identity,const EcNativeIngressApi& ingress,
+                                EcId128 order,bool release) {
+        auto dispatch=host.guardTrustedDispatch();
+        if (!dispatch || !roamJournalScope(player) || (release && !presentId(order))) return {};
+        const auto who=actor(player);
+        const auto* wallet=roamWallet();
+        if (!who || !wallet) return {};
+        const EcWorldRoamFareJournalQuery q{sizeof(q),EC_WORLD_ROAM_HOLD_VERSION,identity,who->generation,who->id,instance,order};
+        EcWorldRoamFareJournalResult r{};
+        r.struct_size=sizeof(r);r.struct_version=EC_WORLD_ROAM_HOLD_VERSION;
+        const auto status=wallet->lookup(ingress.bridge_nonce,&q,&r);
+        if (status==EC_NOT_FOUND)
+            return presentId(order)?"未查到本人的该笔游历江湖原单。":"当前没有待核对的游历江湖原单；可用原单号查询已办记录。";
+        if (status!=EC_OK || r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_ROAM_HOLD_VERSION ||
+            r.reserved || r.reserved2 || r.dimension!=0 ||
+            !presentId(r.receipt.order_id) || !presentId(r.receipt.draw_id) ||
+            !inRoamAnnulus(r.x,r.z,r.receipt.anchor_x,r.receipt.anchor_z) ||
+            (presentId(order) && !equalId(order,r.receipt.order_id))) return {};
+        auto exact=roamOrder(identity,*who,r.receipt.order_id,r.receipt.draw_id,r.receipt.anchor_x,r.receipt.anchor_z,
+                              {instance,0,r.x,r.y,r.z});
+        if (!sameRoamFareReceipt(exact,r.receipt) || r.receipt.flags) return {};
+        const auto code=orderText(r.receipt.order_id);
+        if (release && r.receipt.state==EC_WORLD_ROAM_HELD) {
+            exact.action=EC_WORLD_ROAM_RELEASE;
+            EcWorldRoamFareResult out{};
+            out.struct_size=sizeof(out);out.struct_version=EC_WORLD_ROAM_HOLD_VERSION;
+            if(wallet->apply(ingress.bridge_nonce,&exact,&out)!=EC_OK||!sameRoamFareReceipt(exact,out)||
+               out.state!=EC_WORLD_ROAM_RELEASED||!equalId(out.hold_receipt,r.receipt.hold_receipt))
+                return "退回结果待核验，请按同一原单号查询："+code;
+            r.receipt=out;
+        }
+        switch(r.receipt.state) {
+        case EC_WORLD_ROAM_HELD:return "原单 "+code+"：托管 60 两，未开始尝试；可用 /ecore roam-order release "+code+" 退回。";
+        case EC_WORLD_ROAM_BEGUN:return "原单 "+code+"：一次尝试已锁定，抵达未获账本确认。保持托管，不重发、不自动退款。";
+        case EC_WORLD_ROAM_CAPTURED:return "原单 "+code+"：已确认抵达并结算 60 两。";
+        case EC_WORLD_ROAM_RELEASED:return "原单 "+code+"：未开始传送，60 两已退回。";
+        default:return {};
+        }
+    }
+
     void checkDeathReturn(CommandOrigin const& origin,CommandOutput& output) {
         constexpr std::string_view unavailable="重返故地落点暂不能核实。未传送或扣费。";
         try {
@@ -1898,6 +2215,25 @@ std::string WorldValidation::ordinaryHomeOrder(Player& player,const EcNativePlay
     try {return state_->checkHomeOrder(player,identity,ingress,order,release);}
     catch (...) {return {};}
 }
+std::optional<EcId128> WorldValidation::roamFareOffer(Player& player) noexcept {
+    try {
+        auto& s=*state_;
+        auto dispatch=s.host.guardTrustedDispatch();
+        if (!dispatch || !s.roamScope(player) || !s.roamWallet() ||
+            !s.actor(player) || !readyForFreeTravel(player)) return {};
+        return s.instance;
+    } catch (...) {return {};}
+}
+void WorldValidation::roam(Player& player,EcId128 world,const EcNativePlayerIdentity& identity,
+                           const EcNativeIngressApi& ingress) noexcept {
+    state_->goRoaming(player,world,identity,ingress);
+}
+std::string WorldValidation::roamFareOrder(Player& player,const EcNativePlayerIdentity& identity,
+        const EcNativeIngressApi& ingress,EcId128 order,bool release) noexcept {
+    try {return state_->checkRoamOrder(player,identity,ingress,order,release);}
+    catch (...) {return {};}
+}
+
 std::optional<DeathFareOffer> WorldValidation::deathFareOffer(Player& player) noexcept {
     try {
         auto& state=*state_;
@@ -2062,6 +2398,10 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.publicHomeSave.reset();
         state.ordinaryHomeSave.reset();
         state.deathReturnSave.reset();
+        state.roam.reset();
+        state.roamJournalSave.reset();
+        state.nextRoamDraw={};
+        state.recentRoamDraws={};
         state.deathFareOptIn.clear();
         state.recentDeathChecks={};
         state.recentPublicHomes={};
@@ -2198,6 +2538,9 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.log(EM_LOG_WARNING,"Isolated World validation: block edits denied until identity and policy are ready");
         state.active.store(true,std::memory_order_release);
         if (identified) {
+            state.roamJournalSave=State::VerifiedSave{storage,configured->instanceText};
+            try {state.roam=roamSettings(modDirectory,configured->instanceText);}
+            catch (...) {state.log(EM_LOG_WARNING,"Isolated roam inactive: invalid region configuration");}
             state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
             try {
                 const auto file=modDirectory/"config"/deathLogName;

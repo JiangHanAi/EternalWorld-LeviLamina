@@ -2,18 +2,23 @@
 #include "mc/common/FacingID.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/BlockSource.h"
+#include "mc/world/level/ChunkPos.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/chunk/ChunkState.h"
+#include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/dimension/DimensionType.h"
+#include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/phys/AABB.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <iterator>
+#include <memory>
 #include <string_view>
+#include <utility>
 
 namespace eternal::adapter {
 namespace {
@@ -107,5 +112,51 @@ bool inspectLoadedOverworldLanding(const Player& player,const BlockPos& candidat
 }
 bool inspectPrivateHomeLanding(const Player& player,int dimension,const BlockPos& candidate) {
     return dimension==0 && inspectLoadedOverworldLanding(player,candidate);
+}
+std::optional<BlockPos> inspectNaturalRoamingColumn(const Player& player,int x,int z) {
+    if (static_cast<int>(player.getDimensionId())!=0 ||
+        std::abs(static_cast<double>(x))>=preciseLimit-2 || std::abs(static_cast<double>(z))>=preciseLimit-2)
+        return {};
+    const auto& source=player.getDimensionBlockSourceConst();
+    auto& chunks=source.getDimensionConst().getChunkSource();
+    // The pinned getAvailableChunk delegates to getExistingChunk, never to
+    // createNewChunk or getOrLoadChunk. Hold strong references for this read.
+    std::array<std::shared_ptr<LevelChunk>,4> pins{};
+    std::array<std::optional<ChunkPos>,4> keys{};
+    std::size_t count=0;
+    for (int dx:{-1,1}) for (int dz:{-1,1}) {
+        const BlockPos column{x+dx,0,z+dz};
+        const ChunkPos key(column);
+        bool already=false;
+        for (std::size_t i=0;i<count;++i) already=already||(keys[i] && *keys[i]==key);
+        if (already) continue;
+        auto chunk=chunks.getAvailableChunk(key);
+        if (!chunk || chunk->mIsCurrentLoadStateIndeterminate.get().load(std::memory_order_acquire) ||
+            chunk->mLoadState.get().load(std::memory_order_acquire)!=ChunkState::Loaded ||
+            source.getChunkAt(column)!=chunk.get()) return {};
+        keys[count]=key;
+        pins[count++]=std::move(chunk);
+    }
+    // The engine reports the top candidate including water and leaves; a
+    // height hint alone never establishes safety. Do not scan below a hazard.
+    const int y=source.getAboveTopSolidBlock(x,z,true,true);
+    if (y<source.getMinHeight()+8 || y>source.getMaxHeight()-8) return {};
+    const BlockPos at{x,y,z};
+    if (!platform(source,at)) return {};
+    constexpr std::array<std::string_view,8> natural{
+        "minecraft:stone","minecraft:deepslate","minecraft:grass_block","minecraft:grass",
+        "minecraft:dirt","minecraft:coarse_dirt","minecraft:rooted_dirt","minecraft:bedrock"};
+    // Exclude a single floating platform, man-made wood floors, editable
+    // border blocks and cavities. Even an approved cell can fail the live read.
+    for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
+        if (source.hasBorderBlock(BlockPos{x+dx,y,z+dz})) return {};
+        for (int depth=1;depth<=3;++depth) {
+            const BlockPos p{x+dx,y-depth,z+dz};
+            const auto& block=source.getBlock(p);
+            const std::string_view name(block.getTypeName());
+            if (std::find(natural.begin(),natural.end(),name)==natural.end() || !fullSupport(source,p)) return {};
+        }
+    }
+    return at;
 }
 } // namespace eternal::adapter
