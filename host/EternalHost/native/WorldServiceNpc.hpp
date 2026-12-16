@@ -15,12 +15,11 @@ namespace eternal::adapter {
 
 class WorldServiceNpc final {
 public:
-    using BankText = std::function<std::optional<std::string>(Player&)>;
     // The lease is required on every follow-up: it checks the exact same NPC,
     // save, and player session again before applying an offered action.
     using NpcLease = std::function<bool(Player&)>;
     using OpenPanel = std::function<bool(Player&,NpcLease)>;
-    WorldServiceNpc(eternal::host::Host&,TravelValidation::Resolve,BankText,OpenPanel inn,OpenPanel commissions);
+    WorldServiceNpc(eternal::host::Host&,TravelValidation::Resolve,OpenPanel bank,OpenPanel inn,OpenPanel commissions);
     ~WorldServiceNpc();
     WorldServiceNpc(const WorldServiceNpc&) = delete;
     WorldServiceNpc& operator=(const WorldServiceNpc&) = delete;
@@ -34,8 +33,7 @@ public:
 private:
     eternal::host::Host& host_;
     TravelValidation::Resolve resolve_;
-    BankText bank_;
-    OpenPanel inn_,commissions_;
+    OpenPanel bank_,inn_,commissions_;
     std::shared_ptr<Scope> scope_;
     bool hooked_{};
 };

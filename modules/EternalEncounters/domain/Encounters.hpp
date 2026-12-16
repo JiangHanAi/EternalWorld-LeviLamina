@@ -56,6 +56,15 @@ struct SpawnHealthAudit {
     SpawnHealthPlan requested;
     std::int64_t verifiedAt{};
 };
+struct SpawnShapePlan {
+    std::int64_t widthSixteenths{},heightSixteenths{};
+    bool operator==(const SpawnShapePlan&) const = default;
+};
+struct SpawnShapeAudit {
+    Result status{Result::StorageError};
+    SpawnShapePlan requested;
+    std::int64_t verifiedAt{};
+};
 struct Hit {
     std::string_view eventKey, player;
     std::int64_t observedAt{}, damage{};
@@ -149,10 +158,12 @@ public:
     // batches and only then applies the corresponding terminal observation.
     // A fresh reservation returns OK exactly once. On unknown result NEVER
     // repeat the engine effect. Only a verified live entity can bind a lease.
-    Result reserveIsolatedSpawn(const Spawn&,const SaveBinding* verifiedSave=nullptr,const SpawnHealthPlan* health=nullptr);
+    Result reserveIsolatedSpawn(const Spawn&,const SaveBinding* verifiedSave=nullptr,const SpawnHealthPlan* health=nullptr,
+                                const SpawnShapePlan* shape=nullptr);
     Result spawn(const Spawn&,bool reservedIsolatedSpawn=false,const SaveBinding* verifiedSave=nullptr,
-                 const SpawnHealthProof* health=nullptr);
+                 const SpawnHealthProof* health=nullptr,const SpawnShapePlan* observedShape=nullptr);
     SpawnHealthAudit auditSpawnHealth(std::string_view roundKey) const;
+    SpawnShapeAudit auditSpawnShape(std::string_view roundKey) const;
     Result hits(std::string_view roundKey, std::span<const Hit>);
     // expectedOperatorSpawn is reserved for the verified Host console flow.
     // It cannot close an unbound reservation or act as an ordinary abort.

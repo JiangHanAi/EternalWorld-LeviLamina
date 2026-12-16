@@ -364,7 +364,9 @@ struct LLAdapter::Impl {
         : host(h), log(std::move(sink)), modDirectory(std::move(directory)),
           worldValidation(host,log,[this](Player& player) { return liveSession(player); },
                           [this] { return requestId(); },
-                          [this](Player& player) { return readServiceNpcBank(player); },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openCommerceBankFor(player,std::move(lease));
+                          },
                           [this](Player& player,std::function<bool(Player&)> lease) {
                               return openServiceNpcInn(player,std::move(lease));
                           },
@@ -1586,31 +1588,6 @@ struct LLAdapter::Impl {
         if(!result||result->status!=EC_OK)return {};
         return std::move(result->body);
     }
-    std::optional<std::string> readServiceNpcBank(Player& player) {
-        auto dispatch=host.guardTrustedDispatch();
-        const auto* api=dispatch?ingress():nullptr;
-        if (!api || !api->instance_epoch || !liveSession(player)) return {};
-        const auto opened=sessions.at(&player);
-        const auto epoch=api->instance_epoch;
-        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-        // Fixed existing self-only routes. No parameters from an actor, player,
-        // NPC dialogue, or private configuration feed a native invocation.
-        const auto balance=readCommerceInbox(player,opened,epoch,deadline,"invoke commerce balance");
-        if (!balance || balance->empty() || balance->size()>256 || balance->find(char{})!=balance->npos)
-            return {};
-        auto ledger=readCommerceInbox(player,opened,epoch,deadline,"invoke commerce ledger");
-        if (!ledger || ledger->empty() || ledger->size()>2048 || ledger->find(char{})!=ledger->npos)
-            ledger="近期账簿暂不可用。";
-        else {
-            constexpr std::string_view separator=" ｜ ";
-            auto pos=ledger->find(separator);
-            while (pos!=ledger->npos) {
-                ledger->replace(pos,separator.size(),"\n");
-                pos=ledger->find(separator,pos+1);
-            }
-        }
-        return *balance+"\n\n"+*ledger+"\n\n此处仅查询本人银两，不办理转账。";
-    }
     EcStatus confirmCommercePickup(Player& player,const Session& opened,std::uint64_t coreEpoch,
         std::chrono::steady_clock::time_point deadline,const commerce_inbox::PickupTarget& expected) {
         auto dispatch=host.guardTrustedDispatch();
@@ -1675,23 +1652,17 @@ struct LLAdapter::Impl {
             else output.error("个人商贸记录暂不可用。");
         } catch(...) { output.error("个人商贸记录暂不可用。"); }
     }
-    void openCommerceBank(CommandOrigin const& origin,CommandOutput& output) {
+    bool openCommerceBankFor(Player& player,std::function<bool(Player&)> npcValid={}) {
         try {
-            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
-                output.error("钱庄需要本人在游戏内认证。");return;
-            }
-            auto* entity=origin.getEntity();
-            if(!entity||!entity->isPlayer()){output.error("钱庄需要本人在游戏内认证。");return;}
-            auto& player=*static_cast<Player*>(entity);
-            const auto* api=ingress();
-            if(!api||!api->instance_epoch||!liveActor(player)||!player.isPlayerInitialized()||player.isLoading()){
-                output.error("钱庄暂不可用。");return;
-            }
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            if(!api||!api->instance_epoch||!liveActor(player)||!player.isPlayerInitialized()||
+               player.isLoading()||(npcValid&&!npcValid(player)))return false;
             const auto opened=sessions.at(&player);
             const auto epoch=api->instance_epoch;
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
             const std::weak_ptr<PanelAccess> weak=panelAccess;
-            auto invoke=[weak,opened,epoch,deadline](Player& sender,std::string_view cmd)
+            auto invoke=[weak,opened,epoch,deadline,npcValid](Player& sender,std::string_view cmd)
                 ->std::optional<commerce_bank::Reply> {
                 if(cmd!="invoke commerce balance"&&cmd!="invoke commerce rich-list"&&cmd!="invoke commerce ledger"&&
                    !cmd.starts_with("invoke commerce transfer-quote ui ")&&
@@ -1701,17 +1672,17 @@ struct LLAdapter::Impl {
                 const auto lease=weak.lock();if(!lease)return {};
                 const std::lock_guard lock(lease->mutex);auto* self=lease->owner;
                 if(!self||!self->active||!self->host.onBoundThread()||
-                   !sender.isPlayerInitialized()||sender.isLoading())return {};
+                   !sender.isPlayerInitialized()||sender.isLoading()||(npcValid&&!npcValid(sender)))return {};
                 return self->dispatchCommerceCommand(sender,opened,epoch,deadline,cmd);
             };
-            auto find=[weak,opened,epoch,deadline](Player& sender,std::string_view name)
+            auto find=[weak,opened,epoch,deadline,npcValid](Player& sender,std::string_view name)
                ->std::optional<commerce_bank::Payee> {
                 if(name.empty()||name.size()>128||std::any_of(name.begin(),name.end(),
                    [](unsigned char c){return c<32||c==127;}))return {};
                 const auto lease=weak.lock();if(!lease)return {};
                 const std::lock_guard lock(lease->mutex);auto* self=lease->owner;
                 if(!self||!self->active||!self->host.onBoundThread()||
-                   std::chrono::steady_clock::now()>=deadline)return {};
+                   std::chrono::steady_clock::now()>=deadline||(npcValid&&!npcValid(sender)))return {};
                 const auto* core=self->ingress();const auto current=self->liveSession(sender);
                 if(!core||core->instance_epoch!=epoch||!current||
                    current->generation!=opened.generation||
@@ -1732,9 +1703,19 @@ struct LLAdapter::Impl {
                 });
                 return ambiguous?std::nullopt:target;
             };
-            if(commerce_bank::open(player,std::move(invoke),std::move(find)))output.success("江湖钱庄已打开。");
-            else output.error("钱庄暂不可用。");
-        } catch(...) {output.error("钱庄暂不可用。");}
+            return commerce_bank::open(player,std::move(invoke),std::move(find));
+        } catch(...) {return false;}
+    }
+    void openCommerceBank(CommandOrigin const& origin,CommandOutput& output) {
+        auto* entity=origin.getOriginType()==CommandOriginType::Player?origin.getEntity():nullptr;
+        if(!entity||!entity->isPlayer()){output.error("钱庄需要本人在游戏内认证。");return;}
+        auto& player=*static_cast<Player*>(entity);
+        if(!(origin.getSourceId()==player.getNetworkIdentifier())||
+           origin.getSourceSubId()!=player.getClientSubId()){
+            output.error("无法确认本人连接，未打开钱庄。");return;
+        }
+        if(openCommerceBankFor(player))output.success("江湖钱庄已打开。");
+        else output.error("钱庄暂不可用。");
     }
     void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output,bool stalls=false) {
         try {

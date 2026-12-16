@@ -143,7 +143,7 @@ struct WorldServiceNpc::Scope {
     Level& level;
     std::string storage;
     TravelValidation::Resolve resolve;
-    BankText bank;
+    OpenPanel bank;
     OpenPanel inn,station,commissions;
     std::vector<Binding> bindings;
     struct Gesture {
@@ -205,15 +205,8 @@ struct WorldServiceNpc::Scope {
         *oldest={*session,binding->actor,now+repeatWindow,false};
         bool opened=false;
         if (binding->service==Service::Handbook) opened=handbook::home(host,player);
-        else if (binding->service==Service::Bank && bank) {
-            const auto text=bank(player);
-            if (text&&!text->empty()) {
-                ll::form::SimpleForm form("江湖钱庄",*text);
-                form.appendButton("关闭");
-                form.sendTo(player,[](Player&,int,ll::form::FormCancelReason){});
-                opened=true;
-            }
-        } else if ((binding->service==Service::Inn && inn) ||
+        else if ((binding->service==Service::Bank && bank) ||
+                 (binding->service==Service::Inn && inn) ||
                    (binding->service==Service::Station && station) ||
                    (binding->service==Service::Commissions && commissions)) {
             const auto service=binding->service;
@@ -228,7 +221,8 @@ struct WorldServiceNpc::Scope {
                 return attached && attached->actor==id && attached->service==service &&
                     current->near(sender,*actor,*attached);
             };
-            const auto& open=service==Service::Inn?inn:service==Service::Station?station:commissions;
+            const auto& open=service==Service::Bank?bank:service==Service::Inn?inn:
+                service==Service::Station?station:commissions;
             opened=open(player,std::move(lease));
         }
         oldest->handled=opened;
@@ -255,7 +249,7 @@ LL_TYPE_INSTANCE_HOOK(
 } // namespace
 
 WorldServiceNpc::WorldServiceNpc(eternal::host::Host& host,TravelValidation::Resolve resolve,
-                                 BankText bank,OpenPanel inn,OpenPanel commissions)
+                                 OpenPanel bank,OpenPanel inn,OpenPanel commissions)
     :host_(host),resolve_(std::move(resolve)),bank_(std::move(bank)),inn_(std::move(inn)),
      commissions_(std::move(commissions)) {}
 WorldServiceNpc::~WorldServiceNpc(){disable();}

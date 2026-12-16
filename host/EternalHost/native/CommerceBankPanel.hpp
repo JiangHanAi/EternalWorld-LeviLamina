@@ -54,12 +54,12 @@ inline std::string display(std::int64_t minor) {
 }
 inline std::optional<std::int64_t> fee(const Reply& reply,std::int64_t amount) {
     const std::string prefix="bank-v1 "+std::to_string(amount)+" ";
-    if(reply.status!=EC_OK||!reply.payload.starts_with(prefix))return {};
-    const auto value=natural(std::string_view(reply.payload).substr(prefix.size()));
+    if(reply.status!=EC_OK||!reply.body.starts_with(prefix))return {};
+    const auto value=natural(std::string_view(reply.body).substr(prefix.size()));
     return value&&*value<amount?value:std::nullopt;
 }
 inline void notify(Player& player,const std::optional<Reply>& reply,std::string_view fallback) {
-    if(reply&&!reply->payload.empty())player.sendMessage(reply->payload);
+    if(reply&&!reply->body.empty())player.sendMessage(reply->body);
     else player.sendMessage(fallback);
 }
 inline void transfer(Player& player,Invoke invoke,Find find) {
@@ -139,9 +139,9 @@ inline void giftFund(Player& player,Invoke invoke) {
             if(reason||selected!=0||used->exchange(true))return;
             const auto sent=invoke(payer,"invoke commerce gift "+std::to_string(share)+" "+std::to_string(slots));
             constexpr std::string_view ok="Commerce gift accepted ";
-            if(sent&&sent->status==EC_OK&&sent->payload.starts_with(ok)&&
-               giftId(std::string_view(sent->payload).substr(ok.size()))){
-                payer.sendMessage("伴礼已发放。可私下分享伴礼号："+sent->payload.substr(ok.size()));return;
+            if(sent&&sent->status==EC_OK&&sent->body.starts_with(ok)&&
+               giftId(std::string_view(sent->body).substr(ok.size()))){
+                payer.sendMessage("伴礼已发放。可私下分享伴礼号："+sent->body.substr(ok.size()));return;
             }
             if(sent&&(sent->status==EC_INVALID_ARGUMENT||sent->status==EC_DENIED||
                sent->status==EC_UNSUPPORTED||sent->status==EC_BUDGET_EXCEEDED)){
@@ -167,7 +167,7 @@ inline bool open(Player& player,Invoke invoke,Find find) {
     if(!invoke||!find)return false;
     const auto balance=invoke(player,"invoke commerce balance");
     if(!balance||balance->status!=EC_OK)return false;
-    ll::form::SimpleForm form("江湖钱庄","银钱往来，童叟无欺。\n"+balance->payload);
+    ll::form::SimpleForm form("江湖钱庄","银钱往来，童叟无欺。\n"+balance->body);
     form.appendButton("我的银两");form.appendButton("玩家转账");form.appendButton("江湖伴礼");
     form.appendButton("富甲榜");form.appendButton("钱庄账簿");
     auto entry=std::make_shared<std::atomic_bool>(false);
@@ -180,7 +180,7 @@ inline bool open(Player& player,Invoke invoke,Find find) {
             selected==3?"invoke commerce rich-list":"invoke commerce ledger";
         const auto reply=invoke(sender,cmd);
         if(!reply||reply->status!=EC_OK){notify(sender,reply,"钱庄暂不可用。");return;}
-        ll::form::SimpleForm page(selected==0?"我的银两":selected==3?"富甲榜":"钱庄账簿",reply->payload);
+        ll::form::SimpleForm page(selected==0?"我的银两":selected==3?"富甲榜":"钱庄账簿",reply->body);
         page.appendButton("关闭");
         page.sendTo(sender,[](Player&,int,ll::form::FormCancelReason){});
     });

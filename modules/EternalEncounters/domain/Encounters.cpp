@@ -137,7 +137,7 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if ((version<1||version>11) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version<1||version>12) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
             if(version<2)exec(db,detail::isolatedSpawnSchema.data());
             if(version<3)exec(db,detail::operatorAbortSchema.data());
             if(version<4)exec(db,detail::rewardConsentSchema.data());
@@ -148,6 +148,7 @@ struct Encounters::Impl {
             if(version<9)exec(db,detail::rewardPayoutSchema.data());
             if(version<10)exec(db,detail::rewardItemSchema.data());
             if(version<11)exec(db,detail::spawnHealthSchema.data());
+            if(version<12)exec(db,detail::spawnShapeSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -178,6 +179,9 @@ bool validSave(const SaveBinding& save) {
 bool validHealth(const SpawnHealthPlan& plan) {
     return plan.initial>=1&&plan.maximum>=plan.initial&&plan.maximum<=16777216;
 }
+bool validShape(const SpawnShapePlan& plan) {
+    return plan.widthSixteenths>=1&&plan.widthSixteenths<=256&&plan.heightSixteenths>=1&&plan.heightSixteenths<=256;
+}
 bool validRuntime(std::string_view id) {
     return id.size()==16&&id!="0000000000000000"&&id.find_first_not_of("0123456789abcdef")==id.npos;
 }
@@ -200,9 +204,11 @@ bool namespacedClose(const Spawn& selection,std::string_view terminal) {
            selection.roundKey.substr(0,28)==terminal.substr(0,28);
 }
 }
-Result Encounters::reserveIsolatedSpawn(const Spawn& s,const SaveBinding* save,const SpawnHealthPlan* health) {
+Result Encounters::reserveIsolatedSpawn(const Spawn& s,const SaveBinding* save,const SpawnHealthPlan* health,
+                                        const SpawnShapePlan* shape) {
     if(!validSpawn(s)||(save!=nullptr)!=(health!=nullptr)||
-       (health&&(!validHealth(*health)||!validSave(*save)||save->worldKey==s.roundKey)))return Result::Invalid;
+       (health&&(!validHealth(*health)||!validSave(*save)||save->worldKey==s.roundKey))||
+       (shape&&(!health||!validShape(*shape))))return Result::Invalid;
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;Tx tx(db);
@@ -224,13 +230,19 @@ Result Encounters::reserveIsolatedSpawn(const Spawn& s,const SaveBinding* save,c
             pin.bind(1,s.roundKey);pin.bind(2,save->worldKey);pin.bind(3,save->storagePath);
             pin.bind(4,health->initial);pin.bind(5,health->maximum);pin.done();
         }
+        if(shape) {
+            Query pin(db,"INSERT INTO isolatedSpawnShapePlans VALUES(?,?,?)");
+            pin.bind(1,s.roundKey);pin.bind(2,shape->widthSixteenths);pin.bind(3,shape->heightSixteenths);pin.done();
+        }
         tx.commit();return Result::Ok;
     } catch(const std::runtime_error&) {return Result::StorageError;}
 }
-Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBinding* save,const SpawnHealthProof* health) {
+Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBinding* save,const SpawnHealthProof* health,
+                          const SpawnShapePlan* observedShape) {
     if(!validSpawn(s)||(save&&(!validSave(*save)||save->worldKey==s.roundKey))||
        (health&&(!save||!reservedIsolatedSpawn||!validHealth(health->actual)||!health->entity||
-                 !validRuntime(health->runtime))))return Result::Invalid;
+                 !validRuntime(health->runtime)))||
+       (observedShape&&(!health||!validShape(*observedShape))))return Result::Invalid;
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;Tx tx(db);Round stored;
@@ -249,6 +261,13 @@ Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBin
             if(pinned!=(health!=nullptr))return Result::Denied;
             if(pinned&&(SpawnHealthPlan{configured.integer(0),configured.integer(1)}!=health->actual||
                configured.text(2)!=save->worldKey||configured.text(3)!=save->storagePath))return Result::Conflict;
+        }
+        {
+            Query configured(db,"SELECT widthSixteenths,heightSixteenths FROM isolatedSpawnShapePlans WHERE roundKey=?");
+            configured.bind(1,s.roundKey);
+            const auto pinned=configured.row();
+            if(pinned!=(observedShape!=nullptr))return Result::Denied;
+            if(pinned&&SpawnShapePlan{configured.integer(0),configured.integer(1)}!=*observedShape)return Result::Conflict;
         }
         if (find(db,s.roundKey,stored)) {
             if (stored.spawn!=s.spawnKey||stored.key!=s.templateKey||stored.rev!=s.templateRevision||
@@ -283,8 +302,33 @@ Result Encounters::spawn(const Spawn& s,bool reservedIsolatedSpawn,const SaveBin
             proof.bind(7,health->actual.maximum);proof.done();
             if(sqlite3_changes(db)!=1)return Result::Conflict;
         }
+        if(observedShape) {
+            Query proof(db,"INSERT INTO isolatedSpawnShapeProofs VALUES(?,?,?)");
+            proof.bind(1,s.roundKey);proof.bind(2,observedShape->widthSixteenths);
+            proof.bind(3,observedShape->heightSixteenths);proof.done();
+        }
         tx.commit();return Result::Ok;
     } catch (const std::runtime_error&) {return Result::StorageError;}
+}
+SpawnShapeAudit Encounters::auditSpawnShape(std::string_view roundKey) const {
+    if(!id(roundKey))return {Result::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Query q(impl_->db,"SELECT p.widthSixteenths,p.heightSixteenths,pf.widthSixteenths,pf.heightSixteenths,"
+                   "h.verifiedAt,r.startedAt FROM isolatedSpawnShapePlans p "
+                   "LEFT JOIN isolatedSpawnShapeProofs pf USING(roundKey) "
+                   "LEFT JOIN isolatedSpawnHealthProofs h USING(roundKey) LEFT JOIN rounds r USING(roundKey) "
+                   "WHERE p.roundKey=?");
+        q.bind(1,roundKey);
+        if(!q.row())return {Result::NotFound};
+        const SpawnShapePlan requested{q.integer(0),q.integer(1)};
+        if(!validShape(requested))return {};
+        const auto verified=q.integer(4);
+        if(!verified)return q.integer(2)||q.integer(5)?SpawnShapeAudit{}:SpawnShapeAudit{Result::Ok,requested,0};
+        if(!timeValid(verified)||verified!=q.integer(5)||
+           SpawnShapePlan{q.integer(2),q.integer(3)}!=requested)return {};
+        return {Result::Ok,requested,verified};
+    } catch(const std::runtime_error&) {return {};}
 }
 SpawnHealthAudit Encounters::auditSpawnHealth(std::string_view roundKey) const {
     if(!id(roundKey))return {Result::Invalid};

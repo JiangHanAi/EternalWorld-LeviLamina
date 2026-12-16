@@ -13,7 +13,7 @@
 - `cooldownMs`、`claimWindowMs`、`maxClaims` 控制同一玩家对同模板键的滚动周期次数及冷却，跨模板版本和重启保留；待授权申请也占额度，避免在结算前反复刷资格。
 - `reward` 包含 `coinMinor`、`reputation`、`itemKey` 和 `itemCount`；不用的项精确填 0 或空字符串，不允许空奖励。物品腿只允许独立批准的普通原版物品及准确的单栈数量，不接收 NBT、附魔、装备或自定义载荷。
 
-常规模板不包含坐标或缩放。仅下文明确一次性的隔离召唤可以另设生命，不能用配置名假设实体已经出现或属性生效。
+常规模板不包含坐标或视觉缩放。仅下文明确一次性的隔离召唤可以另设生命和物理碰撞尺寸，不能用配置名假设实体已经出现或属性生效。
 
 ## Host 验证契约
 
@@ -61,7 +61,15 @@
 - 对刚由原生 Spawner 注册、同一 Level 的准确新敌对实体才调用固定 LeviLamina [BaseAttributeMap 实现](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/attribute/BaseAttributeMap.cpp) 的 `setMaxValue` 和 `setCurrentValue`。已有临时增益或属性修正的实体不适用。调低上限需要时先把当前值调到有效范围；逐步重新解析同一实体及运行 ID，读回当前值、有效上限和默认上限，最后用 [Actor 原生封装](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.cpp) 交叉核验，不以填入配置或单个调用返回 true 当成功。
 - 实测读回与原计划完全相等并与原实体绑定同事务提交后，控制台审计才显示登记时的生命证据，绝不作为实时血量。属性、实体、世界或服务代次不明就停止；可能已有局部引擎变化，不猜测回滚、不删实体、不再召唤、不记击杀或发奖。监测期间无法再确认原上限也中止，不以不同的战斗条件计奖。
 
-未提供实际生命数值、首领实体或坐标配置；未在 Windows/BDS 实测。没有声明尺寸、技能、移动或攻击伤害已经可配或验收。
+未提供实际生命数值、首领实体或坐标配置；未在 Windows/BDS 实测。没有声明技能、移动或攻击伤害已经可配或验收。
+
+### 单次隔离召唤：物理碰撞宽高
+
+可在同一私有健康计划中成对明确提供 `spawn_width_sixteenths` 和 `spawn_height_sixteenths`。每项是十进制正整数字符串，单位为 1/16 格，隔离上限 256 单位（技术范围，不是默认数值）；宽同时用于横向两轴。必须已显式批准上文初始及最大生命，不能改写普通已有实体、旧回合或正在战斗的实体。两项均省略则沿用引擎尺寸。没有视觉模型比例、AI、攻击或技能脚本修改。
+
+- 迁移 012 将宽高与原一次性生命计划一起预留；只有宽高和健康实际读回同事务绑定，才登记带尺寸的原回合。旧健康或通用入口不能替代带尺寸的原绑定。
+- Host 仅对同一真实新敌对实体调用固定 LL [`Actor::synchronousSetSize`](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.h)。先核验同一锚点和已加载空间；预测与实际碰撞盒都必须无阻挡、无液体，不能绕过其他实体（仅排除已核验的盔甲架锚点和当前新实体）。写后核验原运行 ID、世界、位置未变、[`mBBDim`](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/deps/vanilla_components/AABBShapeComponent.h) 精确等于原批准值并验证真实 AABB 三轴宽高，只容许坐标浮点表示的舍入，不接受精度不足的位置。
+- `encounter-audit` 区分只预留和已登记引擎读回。监测期间生命上限或碰撞读回偏离即中止，不再计击杀或 P9 奖励；未知/部分效果不重新设置、不删除、不重召。程序不声称客户端模型变大，也不把 `ATTACK_DAMAGE` 字段存在当作实际攻击命中或伤害已经受控。未运行 Windows 构建、BDS 或客户端验收。
 
 ## 控制台：查证演练和明确停止
 

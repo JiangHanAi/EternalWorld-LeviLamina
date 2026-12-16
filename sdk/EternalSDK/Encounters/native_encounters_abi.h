@@ -17,6 +17,7 @@ extern "C" {
 #define EE_NATIVE_PAYOUT_SERVICE_ID "encounters.native.reward-payout.v1"
 #define EE_NATIVE_ITEM_PAYOUT_SERVICE_ID "encounters.native.reward-item-payout.v1"
 #define EE_NATIVE_SPAWN_HEALTH_SERVICE_ID "encounters.native.spawn-health.v1"
+#define EE_NATIVE_SPAWN_SHAPE_SERVICE_ID "encounters.native.spawn-shape.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -138,6 +139,23 @@ typedef struct EeNativeSpawnHealthApi {
     EeHealthSpawnFn reserve,bind;
     EeReadHealthAuditFn audit;
 } EeNativeSpawnHealthApi;
+/* Native collision size only (not appearance). A shaped round must also
+ * carry its approved Health plan. Both readbacks bind the same actual mob. */
+typedef struct EeNativeShapeSpawn {
+    EeNativeHealthSpawn health;
+    int64_t width_sixteenths,height_sixteenths;
+} EeNativeShapeSpawn;
+typedef struct EeNativeShapeAudit {
+    uint32_t struct_size,struct_version;
+    int64_t requested_width,requested_height,verified_at_unix_ms;
+} EeNativeShapeAudit;
+typedef EcStatus (EC_CALL *EeShapeSpawnFn)(const EeNativeShapeSpawn*,uint64_t*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EeReadShapeAuditFn)(const EeNativeAuditRequest*,EeNativeShapeAudit*) EC_NOEXCEPT;
+typedef struct EeNativeSpawnShapeApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeShapeSpawnFn reserve,bind;
+    EeReadShapeAuditFn audit;
+} EeNativeSpawnShapeApi;
 /* Private kill/commission handoff: proof and terminal are one durable write.
  * Reads disclose a strictly scoped transfer only to the Host, never a player. */
 typedef struct EeNativeCommissionTerminal {
@@ -215,6 +233,9 @@ EC_STATIC_ASSERT(sizeof(EeNativeScopedRoundApi)==40, "Boss scoped round service 
 EC_STATIC_ASSERT(sizeof(EeNativeHealthSpawn)==160, "Boss health spawn layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHealthAudit)==32, "Boss health audit layout");
 EC_STATIC_ASSERT(sizeof(EeNativeSpawnHealthApi)==40, "Boss health spawn service layout");
+EC_STATIC_ASSERT(sizeof(EeNativeShapeSpawn)==176, "Boss native shape request layout");
+EC_STATIC_ASSERT(sizeof(EeNativeShapeAudit)==32, "Boss shape audit layout");
+EC_STATIC_ASSERT(sizeof(EeNativeSpawnShapeApi)==40, "Boss shape service layout");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionTerminal)==2840, "Boss typed commission terminal");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionLookup)==56, "Boss commission read scope");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionApi)==32, "Boss commission service layout");

@@ -17,6 +17,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -258,7 +259,8 @@ EcStatus EC_CALL queueUnmonitoredClosure(const EeNativeCloseUnmonitored* input,u
 const EeNativeScopedRoundApi scopedRound{sizeof(EeNativeScopedRoundApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
     queueScopedSpawn<ScopedWork::Existing>,queueScopedSpawn<ScopedWork::Bind>,queueUnmonitoredClosure};
 template<bool binding>
-EcStatus EC_CALL queueHealthSpawn(const EeNativeHealthSpawn* input,uint64_t* ticket) noexcept {
+EcStatus enqueueHealthSpawn(const EeNativeHealthSpawn* input,std::optional<SpawnShapePlan> shape,
+                            uint64_t* ticket) noexcept {
     if(const auto access=owner();access!=EC_OK)return access;
     if(!input||!ticket||!valid(&input->scoped.instance)||input->scoped.instance.reserved||
        !validText(input->scoped.instance.template_key)||!validText(input->scoped.instance.entity_type)||
@@ -266,6 +268,8 @@ EcStatus EC_CALL queueHealthSpawn(const EeNativeHealthSpawn* input,uint64_t* tic
        !input->scoped.canonical_storage.length||input->scoped.canonical_storage.length>4096||
        input->scoped.canonical_storage.reserved||input->current_hp<=0||input->maximum_hp<input->current_hp||
        input->maximum_hp>16777216||
+       (shape&&(shape->widthSixteenths<1||shape->widthSixteenths>256||
+                shape->heightSixteenths<1||shape->heightSixteenths>256))||
        (binding?(!input->actor_unique_id||!input->actor_runtime_id):(input->actor_unique_id||input->actor_runtime_id)))
         return EC_INVALID_ARGUMENT;
     *ticket=0;
@@ -277,16 +281,25 @@ EcStatus EC_CALL queueHealthSpawn(const EeNativeHealthSpawn* input,uint64_t* tic
             type=std::string(round.entity_type.data,round.entity_type.length),
             revision=round.template_revision,stamp=round.observed_at_unix_ms,world=hex128(s.world_instance),
             path=std::string(s.canonical_storage.data,s.canonical_storage.length),
-            hp=SpawnHealthPlan{input->current_hp,input->maximum_hp},entity=input->actor_unique_id,
+            hp=SpawnHealthPlan{input->current_hp,input->maximum_hp},entity=input->actor_unique_id,shape,
             runtime=hex128({input->actor_runtime_id,0}).substr(16)] {
             const SaveBinding scope{world,path};
             const Spawn original{rk,sk,key,type,revision,stamp};
             if constexpr(binding) {
                 const SpawnHealthProof proof{hp,entity,runtime};
-                return ec(db->spawn(original,true,&scope,&proof));
-            } else return ec(db->reserveIsolatedSpawn(original,&scope,&hp));
+                return ec(db->spawn(original,true,&scope,&proof,shape?&*shape:nullptr));
+            } else return ec(db->reserveIsolatedSpawn(original,&scope,&hp,shape?&*shape:nullptr));
         },ticket);
     } catch(...) {return EC_INTERNAL_ERROR;}
+}
+template<bool binding>
+EcStatus EC_CALL queueHealthSpawn(const EeNativeHealthSpawn* input,uint64_t* ticket) noexcept {
+    return enqueueHealthSpawn<binding>(input,std::nullopt,ticket);
+}
+template<bool binding>
+EcStatus EC_CALL queueShapeSpawn(const EeNativeShapeSpawn* input,uint64_t* ticket) noexcept {
+    if(!input)return EC_INVALID_ARGUMENT;
+    return enqueueHealthSpawn<binding>(&input->health,SpawnShapePlan{input->width_sixteenths,input->height_sixteenths},ticket);
 }
 EcStatus EC_CALL readHealthAudit(const EeNativeAuditRequest* request,EeNativeHealthAudit* out) noexcept {
     if(const auto access=owner();access!=EC_OK)return access;
@@ -300,6 +313,19 @@ EcStatus EC_CALL readHealthAudit(const EeNativeAuditRequest* request,EeNativeHea
 }
 const EeNativeSpawnHealthApi spawnHealthApi{sizeof(EeNativeSpawnHealthApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,
     EE_NATIVE_MINOR,queueHealthSpawn<false>,queueHealthSpawn<true>,readHealthAudit};
+EcStatus EC_CALL readShapeAudit(const EeNativeAuditRequest* request,EeNativeShapeAudit* out) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!valid(request)||!valid(out)||zero(request->round_key))return EC_INVALID_ARGUMENT;
+    try {
+        const auto result=repository->auditSpawnShape(hex128(request->round_key));
+        if(result.status!=Result::Ok)return ec(result.status);
+        *out={sizeof(*out),EE_NATIVE_VERSION,result.requested.widthSixteenths,result.requested.heightSixteenths,
+            result.verifiedAt};
+        return EC_OK;
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+const EeNativeSpawnShapeApi spawnShapeApi{sizeof(EeNativeSpawnShapeApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,
+    EE_NATIVE_MINOR,queueShapeSpawn<false>,queueShapeSpawn<true>,readShapeAudit};
 EcId128 parseId(std::string_view text) {
     if(text.size()!=32)throw std::invalid_argument("Invalid stored commission ID");
     EcId128 value{};
@@ -786,6 +812,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer healthOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SPAWN_HEALTH_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&spawnHealthApi,sizeof(spawnHealthApi),0};
         if(const auto status=host.publish_service(host.instance,&healthOffer);status!=EM_OK) {
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
+        }
+        const EmServiceOffer shapeOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SPAWN_SHAPE_SERVICE_ID),
+            EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&spawnShapeApi,sizeof(spawnShapeApi),0};
+        if(const auto status=host.publish_service(host.instance,&shapeOffer);status!=EM_OK) {
             removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         const EmServiceOffer commissionOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_COMMISSION_SERVICE_ID),
