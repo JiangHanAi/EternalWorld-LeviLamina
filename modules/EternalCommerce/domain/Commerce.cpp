@@ -270,6 +270,69 @@ std::string materialSavedDigest(const CheckinMaterialKey& k,const CustodyAuditDe
     add(audit.attemptHash);add(std::to_string(reviewedAt));add(reviewer);add(requestId);add(evidenceRef);
     return detail::sha256(seal);
 }
+constexpr auto makeupPrefix=eternal::sdk::makeupMaterialPrefix;
+bool validMakeupMaterial(const eternal::sdk::MakeupMaterialOriginal& o) {
+    using namespace eternal::sdk;
+    if(!acquisitionProofId(o.world)||!acquisitionProofId(o.player)||!acquisitionProofId(o.reservation)||
+       !acquisitionProofId(o.feeOrder)||!acquisitionProofId(o.feeReceipt)||o.feeOrder==o.feeReceipt||
+       o.missed<0||o.charged<=o.missed||o.charged-o.missed>7||makeupCycle(o.feeAt)!=o.charged||
+       !makeupValidTime(o.frozenAt)||o.frozenAt<o.feeAt)return false;
+    const auto expected=decodeOriginalMakeupV1(o.feeReceipt);
+    const auto* spec=checkinMaterial(o.code,o.count);
+    return expected&&expected->item==(spec?spec->item:std::string_view{})&&expected->itemCount==o.count&&
+        expected->baseCoinMinor==o.baseCoin&&expected->xp==o.xp&&expected->reputation==o.reputation&&
+        expected->extraCoinMinor==o.extraCoin&&(spec||(!o.code&&!o.count));
+}
+std::string makeupMaterialSource(const eternal::sdk::MakeupMaterialOriginal& o) {
+    // Only the natural player/day determines the physical source. Neither a
+    // regenerated Life request nor a different World/receipt can duplicate it.
+    return std::string(makeupPrefix)+detail::sha256(o.player+":"+std::to_string(o.missed)).substr(0,48);
+}
+std::optional<MakeupMaterialKey> makeupMaterialOrigin(sqlite3* db,const Delivery& row) {
+    using namespace eternal::sdk;
+    Statement q(db,R"SQL(
+SELECT p.player,p.world,p.reservation,p.feeOrder,p.feeReceipt,p.missed,p.charged,p.feeAt,p.frozenAt,
+       p.code,p.quantity,p.seal,coalesce(a.admission,''),coalesce(a.admittedAt,0)
+ FROM native_makeup_materials p LEFT JOIN native_makeup_material_attempts a ON a.deliveryId=p.deliveryId
+ WHERE p.deliveryId=?
+)SQL");
+    q.number(1,row.id);
+    if(!q.row())return {};
+    const auto frozen=decodeOriginalMakeupV1(q.string(4));
+    if(!frozen||q.integer(9)<1||q.integer(9)>9||q.integer(10)<1||q.integer(10)>16)return {};
+    MakeupMaterialOriginal o{q.string(0),q.string(1),q.string(2),q.string(3),q.string(4),
+        q.integer(5),q.integer(6),q.integer(7),q.integer(8),frozen->baseCoinMinor,frozen->xp,
+        frozen->reputation,frozen->extraCoinMinor,static_cast<std::uint32_t>(q.integer(9)),
+        static_cast<std::uint32_t>(q.integer(10))};
+    if(!validMakeupMaterial(o)||o.player!=row.playerUuid||row.source!=makeupMaterialSource(o)||
+       checkinMaterial(o.code,o.count)->stackItem()!=row.item||makeupMaterialInstruction(o.code,o.count)!=row.nbt||
+       q.string(11)!=detail::sha256(makeupMaterialSealInput(o))||!makeupValidTime(row.createdAtMs)||
+       row.createdAtMs<o.frozenAt)return {};
+    const auto permit=q.string(12);const auto at=q.integer(13);
+    if(row.attemptCount>1||(permit.empty()?(at||row.attemptCount!=0):
+       (!acquisitionProofId(permit)||row.attemptCount!=1||at<row.createdAtMs||!makeupValidTime(at))))return {};
+    return MakeupMaterialKey{std::move(o),row.id,at,permit};
+}
+bool makeupMaterialMatches(const MakeupMaterialKey& a,const MakeupMaterialKey& b) {
+    return a.id==b.id&&eternal::sdk::makeupMaterialSealInput(a.origin)==
+                       eternal::sdk::makeupMaterialSealInput(b.origin);
+}
+bool makeupMaterialAuditFits(const MakeupMaterialKey& k,const Delivery& row,const CustodyAuditDetail& audit) {
+    return acquisitionProofId(k.admission)&&audit.sourceWorld==k.origin.world&&k.id==row.id&&k.admittedAt>=row.createdAtMs&&
+        audit.reference==std::to_string(row.id)&&audit.item==row.item&&audit.attempt==1&&row.attemptCount==1&&
+        audit.quantity==k.origin.count&&audit.slot>=0&&audit.slot<=35&&audit.loggedAtMs>=k.admittedAt&&
+        (audit.observation=="memory"||audit.observation=="uncertain")&&
+        audit.payloadHash==detail::sha256(row.nbt)&&audit.beforeHash==detail::sha256(parcelEmptySlotCanonical)&&
+        attemptHashValid(audit.afterHash)&&audit.afterHash!=audit.beforeHash&&
+        audit.attemptHash==auditAttemptHash(CustodyAuditKind::Parcel,audit,row.playerUuid,row.source,row.createdAtMs);
+}
+std::string makeupSavedDigest(const MakeupMaterialKey& k,const CustodyAuditDetail& audit,std::int64_t at,
+        std::string_view reviewer,std::string_view request,std::string_view evidence) {
+    return detail::sha256(eternal::sdk::makeupMaterialSealInput(k.origin)+":"+std::to_string(k.id)+":"+
+        k.admission+":"+std::to_string(k.admittedAt)+":"+audit.attemptHash+":"+std::to_string(at)+":"+
+        std::string(reviewer)+":"+std::string(request)+":"+std::string(evidence));
+}
+
 constexpr auto encounterPrefix=eternal::sdk::encounterItemPrefix;
 bool encounterTemplateKey(std::string_view value) {
     return !value.empty()&&value.size()<=64&&value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:-./")==value.npos;
@@ -357,7 +420,7 @@ bool starterProof(sqlite3* db,const Delivery& row,const StarterItemKey& k) {
     return q.row();
 }
 bool isNativeParcel(std::string_view source,std::string_view stack) {
-    if(source.starts_with(starterPrefix)||source.starts_with(checkinPrefix)||source.starts_with(encounterPrefix))return true; // Never use generic completion/retry.
+    if(source.starts_with(starterPrefix)||source.starts_with(checkinPrefix)||source.starts_with(encounterPrefix)||source.starts_with(makeupPrefix))return true; // Never use generic completion/retry.
     return ((source.starts_with("consignment:") || source.starts_with("custody-return:native:")) &&
             stack.starts_with("bds-le1:")) ||
            (source.starts_with("market:") && stack.starts_with("market-v1:"));
@@ -368,7 +431,9 @@ bool inventoryReviewPending(sqlite3 *db,std::string_view player) {
                    "AND status IN ('delivering','reconciling') AND ("
                    "((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*') "
                    "OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*') "
-                   "OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*' OR source GLOB 'encounter-v1:*') LIMIT 1");
+                   "OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*' OR source GLOB 'encounter-v1:*' OR (source GLOB 'makeup-material-v1:*' AND NOT EXISTS(SELECT 1 "
+                   "FROM native_parcel_save_reviews v WHERE v.deliveryId=delivery_requests.id "
+                   "AND v.attempt=delivery_requests.attemptCount AND v.decision='not-delivered'))) LIMIT 1");
     q.text(1,player);
     return q.row();
 }
@@ -513,7 +578,7 @@ struct Commerce::Impl {
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
                                             detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23, detail::schemaV24, detail::schemaV25,
-                                            detail::schemaV26, detail::schemaV27, detail::schemaV28, detail::schemaV29, detail::schemaV30};
+                                            detail::schemaV26, detail::schemaV27, detail::schemaV28, detail::schemaV29, detail::schemaV30, detail::schemaV31};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1151,6 +1216,83 @@ DeliveryResult Commerce::returnUnlistedNativeCustody(std::string_view reference,
     } catch (const SqlError &e) { return {sqlStatus(e), {}, "Return unavailable"}; }
 }
 
+DeliveryResult Commerce::reserveMakeupMaterial(const MakeupMaterialKey& k,std::int64_t at) {
+    using namespace eternal::sdk;
+    const auto& o=k.origin;
+    if(!validMakeupMaterial(o)||!o.code||k.id<0||!makeupValidTime(at)||at<o.frozenAt)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return {Status::Conflict};
+        Transaction tx(db);
+        Statement prior(db,"SELECT deliveryId FROM native_makeup_materials WHERE player=? AND missed=?");
+        prior.text(1,o.player);prior.number(2,o.missed);
+        auto id=prior.row()?prior.integer(0):0;
+        if(k.id&&k.id!=id)return {Status::Conflict}; // Persisted Life original was lost, never create another.
+        if(!id) {
+            if(!k.admission.empty()||k.admittedAt)return {Status::Conflict};
+            const auto source=makeupMaterialSource(o);
+            Statement occupied(db,"SELECT 1 FROM delivery_requests WHERE source=?");
+            occupied.text(1,source);if(occupied.row())return {Status::Conflict};
+            Statement add(db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) VALUES(?,?,?,?,?,?)");
+            add.text(1,o.player);add.text(2,checkinMaterial(o.code,o.count)->stackItem());
+            add.text(3,makeupMaterialInstruction(o.code,o.count));add.text(4,source);
+            add.number(5,at);add.number(6,at);add.done();id=sqlite3_last_insert_rowid(db);
+            Statement pin(db,"INSERT INTO native_makeup_materials VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            pin.text(1,o.player);pin.number(2,o.missed);pin.text(3,o.world);pin.text(4,o.reservation);
+            pin.text(5,o.feeOrder);pin.text(6,o.feeReceipt);pin.number(7,o.charged);pin.number(8,o.feeAt);
+            pin.number(9,o.frozenAt);pin.number(10,o.code);pin.number(11,o.count);
+            pin.text(12,detail::sha256(makeupMaterialSealInput(o)));pin.number(13,id);pin.done();
+        }
+        auto result=delivery(id);
+        if(!result.delivery)return result;
+        const auto actual=makeupMaterialOrigin(db,*result.delivery);
+        auto key=k;key.id=id;
+        if(!actual||!makeupMaterialMatches(*actual,key)||
+           (!actual->admission.empty()&&(actual->admission!=key.admission||actual->admittedAt!=key.admittedAt)))
+            return {Status::Conflict}; // Never re-bind a tried parcel after a one-sided Life restore.
+        tx.commit();
+        return result;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+CheckinMaterialSavedProof Commerce::readMakeupMaterialProof(const MakeupMaterialKey& k,std::int64_t attempt) const {
+    if(!validMakeupMaterial(k.origin)||!k.origin.code||k.id<=0||!acquisitionProofId(k.admission)||
+       k.admittedAt<k.origin.frozenAt||(attempt!=0&&attempt!=1))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;auto result=delivery(k.id);
+        if(!result.delivery)return {result.status};
+        const auto& row=*result.delivery;
+        const auto origin=makeupMaterialOrigin(db,row);
+        if(!origin||!makeupMaterialMatches(k,*origin))return {Status::Conflict};
+        if(row.status!="delivered")return {Status::Busy};
+        if(origin->admission!=k.admission||origin->admittedAt!=k.admittedAt)return {Status::Conflict};
+        Statement q(db,R"SQL(
+SELECT p.slot,p.beforeHash,p.afterHash,s.observedAt,s.observation,s.reviewedAt,s.seal,b.attemptHash,
+       v.reviewer,v.requestId,v.evidenceRef
+ FROM native_makeup_material_saved s
+ JOIN native_parcel_slot_plans p ON p.deliveryId=s.deliveryId AND p.attempt=s.attempt
+ JOIN native_save_proof_bindings b ON b.deliveryId=s.deliveryId AND b.attempt=s.attempt
+ JOIN native_parcel_save_reviews v ON v.deliveryId=s.deliveryId AND v.attempt=s.attempt
+ WHERE s.deliveryId=? AND s.attempt=1 AND v.decision='delivered' AND b.intakeReference IS NULL
+   AND s.reviewedAt=v.reviewedAtMs AND b.evidenceRef=v.evidenceRef COLLATE BINARY
+)SQL");
+        q.number(1,row.id);
+        if(!q.row())return {Status::Conflict};
+        CustodyAuditDetail audit{Status::Ok,std::to_string(row.id),row.item,q.string(4),detail::sha256(row.nbt),
+            1,q.integer(0),k.origin.count,q.integer(3)};
+        audit.beforeHash=q.string(1);audit.afterHash=q.string(2);audit.attemptHash=q.string(7);audit.sourceWorld=k.origin.world;
+        const auto reviewed=q.integer(5);const auto digest=q.string(6);
+        const auto reviewer=q.string(8),request=q.string(9),evidence=q.string(10);
+        if(!makeupMaterialAuditFits(k,row,audit)||reviewed!=row.updatedAtMs||reviewed<audit.loggedAtMs||
+           !acquisitionProofId(reviewer)||!acquisitionProofId(request)||!saveEvidenceValid(evidence)||
+           digest!=makeupSavedDigest(k,audit,reviewed,reviewer,request,evidence))return {Status::Conflict};
+        return {Status::Ok,1,audit.slot,reviewed,audit.beforeHash,audit.afterHash,digest};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
 DeliveryResult Commerce::reserveCheckinMaterial(const CheckinMaterialKey& k,std::int64_t at) {
     if(!materialKeyValid(k)||at<0)return {Status::Invalid,{},"Invalid check-in material route"};
     std::lock_guard lock(impl_->mutex);
@@ -1368,7 +1510,7 @@ DeliveryResult Commerce::pendingNativeParcel(std::string_view player,std::int64_
         auto row=delivery(id);
         if(!row.delivery)return row;
         const auto& item=*row.delivery;
-        if(item.playerUuid!=player||item.source.starts_with(starterPrefix)||item.source.starts_with(checkinPrefix)||item.source.starts_with(encounterPrefix)||!isNativeParcel(item.source,item.nbt))
+        if(item.playerUuid!=player||item.source.starts_with(starterPrefix)||item.source.starts_with(checkinPrefix)||item.source.starts_with(encounterPrefix)||item.source.starts_with(makeupPrefix)||!isNativeParcel(item.source,item.nbt))
             return {Status::NotFound,{},"Parcel not found"};
         if(item.status!="pending"||!parcelHasVerifiedSource(impl_->db,item)||
            inventoryReviewPending(impl_->db,player))
@@ -1512,7 +1654,7 @@ SELECT id,attemptCount,item FROM delivery_requests
  WHERE (?1=0 OR id<?1) AND status='reconciling' AND attemptCount>0
  AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
       OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*')
-      OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*' OR source GLOB 'encounter-v1:*')
+      OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*' OR source GLOB 'encounter-v1:*' OR source GLOB 'makeup-material-v1:*')
  AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews v
                 WHERE v.deliveryId=delivery_requests.id AND v.attempt=delivery_requests.attemptCount)
  ORDER BY id DESC LIMIT ?2
@@ -1574,13 +1716,14 @@ SELECT item,updatedAtMs,
             WHEN lastError='Legacy inventory attempt lacks save evidence' THEN 'legacy'
             ELSE 'uncertain' END,
        CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END,playerUuid,source,createdAtMs,
-       coalesce(p.slot,-1),coalesce(p.beforeHash,''),coalesce(p.afterHash,'')
+       coalesce(p.slot,-1),coalesce(p.beforeHash,''),coalesce(p.afterHash,''),coalesce(m.world,'')
  FROM delivery_requests d LEFT JOIN native_parcel_slot_plans p
       ON p.deliveryId=d.id AND p.attempt=d.attemptCount
+ LEFT JOIN native_makeup_materials m ON m.deliveryId=d.id
  WHERE d.id=? AND d.attemptCount=? AND d.status='reconciling'
  AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
       OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*')
-      OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*' OR source GLOB 'encounter-v1:*')
+      OR source GLOB 'starter-v1:*' OR source GLOB 'checkin-v1:*' OR source GLOB 'encounter-v1:*' OR source GLOB 'makeup-material-v1:*')
  AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews v WHERE v.deliveryId=d.id AND v.attempt=d.attemptCount)
 )SQL");
         q.number(1,id);q.number(2,attempt);
@@ -1592,6 +1735,8 @@ SELECT item,updatedAtMs,
             if (const auto count=eternal::sdk::encounterNativeStack(q.string(0),payload)) quantity=*count;
         } else if (payload.starts_with(checkinPrefix)) {
             if (const auto stack=eternal::sdk::checkinNativeStack(q.string(0),payload)) quantity=stack->count;
+        } else if(payload.starts_with(makeupPrefix)){
+            if(const auto stack=eternal::sdk::makeupNativeStack(q.string(0),payload))quantity=stack->count;
         } else if(payload.starts_with(market)||payload.starts_with(starterPrefix)){
             const auto prefix=payload.starts_with(market)?market:starterPrefix;
             const auto value=std::string_view(payload).substr(prefix.size());
@@ -1603,6 +1748,9 @@ SELECT item,updatedAtMs,
         CustodyAuditDetail record{Status::Ok,std::to_string(id),q.string(0),q.string(2),
                                   detail::sha256(payload),attempt,q.integer(7),quantity,q.integer(1)};
         record.beforeHash=q.string(8);record.afterHash=q.string(9);
+        record.sourceWorld=q.string(10);
+        if(payload.starts_with(makeupPrefix)&&(!acquisitionProofId(record.sourceWorld)||quantity<=0))
+            return {Status::Conflict};
         record.attemptHash=auditAttemptHash(CustodyAuditKind::Parcel,record,q.string(4),q.string(5),q.integer(6));
         return record;
     } catch(const SqlError& e){return {sqlStatus(e)};}
@@ -3235,7 +3383,7 @@ DeliveryResult Commerce::createDelivery(std::string_view playerUuid, std::string
     try {
         if (!textValid(playerUuid, 64) || !textValid(item, 256) || !textValid(nbt, 1048576) ||
             !textValid(source, 64) || source == "consignment" || source.starts_with("consignment:") ||
-            source.starts_with("custody-return:") || source.starts_with("market:") || source.starts_with(starterPrefix) || source.starts_with(checkinPrefix) || source.starts_with(encounterPrefix) ||
+            source.starts_with("custody-return:") || source.starts_with("market:") || source.starts_with(starterPrefix) || source.starts_with(checkinPrefix) || source.starts_with(encounterPrefix) || source.starts_with(makeupPrefix) ||
             source == "outbox" || source.starts_with("outbox:") || nowMs < 0)
             return {Status::Invalid, std::nullopt, "Invalid or reserved delivery source"};
         Transaction tx(impl_->db);
@@ -3302,7 +3450,7 @@ DeliveryResult Commerce::deliveryBySource(std::string_view source) const {
 
 Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
                                std::optional<std::int64_t> expectedAttempt,const ParcelSlotPlan* plan,
-                               const StarterItemKey* starter,const CheckinMaterialKey* material,const EncounterItemKey* encounter) {
+                               const StarterItemKey* starter,const CheckinMaterialKey* material,const EncounterItemKey* encounter,const MakeupMaterialKey* makeup) {
     std::lock_guard lock(impl_->mutex);
     try {
         if (id<=0||nowMs<0||(expectedAttempt&&*expectedAttempt<0)||
@@ -3334,8 +3482,17 @@ Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
                 pin.number(1,id);pin.text(2,encounter->coreReceipt);pin.done();
             }
         }
+        if(row.delivery->source.starts_with(makeupPrefix)!=(makeup!=nullptr))return Status::Conflict;
+        if(makeup) {
+            const auto pinned=makeupMaterialOrigin(impl_->db,*row.delivery);
+            if(starter||material||encounter||!plan||!expectedAttempt||*expectedAttempt!=0||
+               row.delivery->attemptCount!=0||!pinned||!makeupMaterialMatches(*pinned,*makeup)||
+               !pinned->admission.empty()||!acquisitionProofId(makeup->admission)||
+               makeup->admittedAt<row.delivery->createdAtMs||nowMs<makeup->admittedAt||
+               nowMs-makeup->admittedAt>15000)return Status::Conflict;
+        }
         if (native) {
-            if (!starter&&!material&&!encounter&&!parcelHasVerifiedSource(impl_->db,*row.delivery))return Status::Conflict;
+            if (!starter&&!material&&!encounter&&!makeup&&!parcelHasVerifiedSource(impl_->db,*row.delivery))return Status::Conflict;
             if (inventoryReviewPending(impl_->db,row.delivery->playerUuid))return Status::Busy;
         }
         Statement update(impl_->db,
@@ -3355,6 +3512,10 @@ Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
             add.number(1,plan->slot);add.text(2,plan->beforeHash);add.text(3,plan->afterHash);add.number(4,id);
             add.done();
             if(sqlite3_changes(impl_->db)!=1)return Status::Conflict;
+        }
+        if(makeup) {
+            Statement enter(impl_->db,"INSERT INTO native_makeup_material_attempts VALUES(?,1,?,?)");
+            enter.number(1,id);enter.text(2,makeup->admission);enter.number(3,makeup->admittedAt);enter.done();
         }
         tx.commit();
         return Status::Ok;
@@ -3483,8 +3644,8 @@ Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryR
         if (prior.row())
             return prior.integer(0)==id && prior.integer(1)==attempt && prior.string(2)==label &&
                    (!native||(prior.string(3)==evidenceRef&&prior.string(4)==attemptHash))?Status::Ok:Status::Conflict;
-        std::optional<CustodyAuditDetail> materialSeal,encounterSeal;
-        std::string materialSealDigest,encounterSealDigest;
+        std::optional<CustodyAuditDetail> materialSeal,encounterSeal,makeupSeal;
+        std::string materialSealDigest,encounterSealDigest,makeupSealDigest;
         if(native){
             if(!attemptHashValid(attemptHash))return Status::Invalid;
             const auto current=parcelAuditDetail(id,attempt);
@@ -3504,6 +3665,15 @@ Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryR
                 encounterSealDigest=encounterSavedDigest(*origin,current,nowMs,reviewer,requestId,evidenceRef);
                 encounterSeal=current;
             }
+            if(row.delivery->source.starts_with(makeupPrefix)){
+                const auto origin=makeupMaterialOrigin(impl_->db,*row.delivery);
+                if(!origin||!makeupMaterialAuditFits(*origin,*row.delivery,current)||
+                   !acquisitionProofId(reviewer)||!acquisitionProofId(requestId))return Status::Conflict;
+                if(received){
+                    makeupSealDigest=makeupSavedDigest(*origin,current,nowMs,reviewer,requestId,evidenceRef);
+                    makeupSeal=current;
+                }
+            }
             const auto binding=bindNativeSaveProof(impl_->db,evidenceRef,attemptHash,{},id,attempt);
             if(binding!=Status::Ok)return binding;
         }
@@ -3512,7 +3682,7 @@ Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryR
                                     "WHERE id=? AND attemptCount=? AND status='reconciling' "
                                     "AND source NOT IN ('consignment','outbox') "
                                     "AND source NOT GLOB 'outbox:*'");
-        update.text(1, received ? "delivered" : "pending");
+        update.text(1,received?"delivered":row.delivery->source.starts_with(makeupPrefix)?"reconciling":"pending");
         update.number(2, nowMs);
         update.number(3, id);
         update.number(4, attempt);
@@ -3538,6 +3708,11 @@ Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryR
                 "(deliveryId,attempt,observedAtMs,observation,reviewedAtMs,proofDigest) VALUES(?,?,?,?,?,?)");
             seal.number(1,id);seal.number(2,attempt);seal.number(3,encounterSeal->loggedAtMs);
             seal.text(4,encounterSeal->observation);seal.number(5,nowMs);seal.text(6,encounterSealDigest);seal.done();
+        }
+        if(makeupSeal){
+            Statement seal(impl_->db,"INSERT INTO native_makeup_material_saved VALUES(?,1,?,?,?,?)");
+            seal.number(1,id);seal.number(2,makeupSeal->loggedAtMs);seal.text(3,makeupSeal->observation);
+            seal.number(4,nowMs);seal.text(5,makeupSealDigest);seal.done();
         }
         tx.commit();
         return Status::Ok;

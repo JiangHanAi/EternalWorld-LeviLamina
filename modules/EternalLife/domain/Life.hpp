@@ -1,4 +1,5 @@
 #pragma once
+#include "EternalSDK/Life/makeup_material.hpp"
 #include "EternalSDK/Life/honorary_titles.hpp"
 #include <cstdint>
 #include <memory>
@@ -114,6 +115,25 @@ struct HistoricalMakeupDraw {
     bool found{},created{};
     std::int64_t frozenAt{},baseCoinMinor{},xp{},reputation{},itemCount{},extraCoinMinor{};
     std::string item;
+};
+struct HistoricalMakeupXpScope {
+    std::string_view player,world,reservation,feeOrder,feeReceipt;
+    std::int64_t missedDay{},frozenAt{},xp{};
+};
+struct HistoricalMakeupXpAttempt {
+    Status status{Status::StorageError};
+    std::string attempt,world;
+    std::int64_t day{},xp{},before{},stagedAt{},liveAt{},reviewedAt{};
+    bool created{};
+};
+struct HistoricalMakeupCloseInput {
+    std::string_view world,reservation,feeReceipt,walletReceipt,xpAttempt,materialAdmission,materialDigest;
+    std::int64_t missedDay{},walletAt{},coinMinor{},reputation{},xpAt{},xp{},materialId{},materialAt{};
+};
+struct HistoricalMakeupClose {
+    Status status{Status::StorageError};
+    bool found{},created{};
+    std::int64_t closedAt{};
 };
 struct CheckinProofPlan {
     Status status{Status::StorageError};
@@ -260,6 +280,12 @@ struct VerifiedCommissionKill {
     // authenticated Host fact; never provided by an engine command.
     std::vector<CommissionPin> definitions;
 };
+struct HistoricalMakeupMaterialLink {
+    Status status{Status::Invalid};
+    std::int64_t parcel{},time{};
+    std::string admission;
+    bool fresh{},missing{};
+};
 class Life final {
 public:
     explicit Life(const std::string& dbPath);
@@ -333,8 +359,20 @@ public:
         std::int64_t missedDay) const;
     // Trusted Host presents a fresh exact Core original READ for either
     // operation. A lookup never creates even when the fee already exists.
+    HistoricalMakeupMaterialLink historicalMakeupMaterial(const eternal::sdk::MakeupMaterialOriginal&,
+        std::int64_t parcel,std::string_view admission,std::int64_t now,std::uint32_t action);
     HistoricalMakeupDraw historicalMakeupDraw(std::string_view player,const HistoricalMakeupFeeProof&,
         std::int64_t now,bool freeze);
+    HistoricalMakeupXpAttempt historicalMakeupXp(const HistoricalMakeupXpScope&,
+        std::int64_t before,std::int64_t now,bool stage);
+    Status pinHistoricalMakeupXp(const HistoricalMakeupXpScope&,std::string_view attempt,std::string_view permit,
+        std::int64_t before,std::int64_t staged,std::int64_t issued,std::int64_t expires,std::int64_t now);
+    Status observeHistoricalMakeupXp(std::string_view attempt,std::int64_t after,std::int64_t now);
+    HistoricalMakeupXpAttempt historicalMakeupXpReviewTarget(std::string_view attempt) const;
+    Status reviewHistoricalMakeupXp(std::string_view attempt,std::string_view reviewer,
+        std::string_view traceHash,std::string_view reloadHash,std::int64_t savedXp,std::int64_t now);
+    HistoricalMakeupClose historicalMakeupClose(std::string_view player,const HistoricalMakeupCloseInput&,
+                                                 std::int64_t now,bool apply);
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently
     // derived capacity. Operand never supplies actor identity or reputation.

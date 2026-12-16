@@ -1,3 +1,4 @@
+#include "EternalSDK/Life/makeup_material.hpp"
 #include "EternalSDK/Commerce/native_consignment_expiry_abi.h"
 #include "EternalSDK/Commerce/acquisition_wire.hpp"
 #include "LLAdapter.hpp"
@@ -154,6 +155,7 @@ struct InventoryWork {
     int sourceCount{};
     Level* checkinLevel{};
     std::int64_t checkinDay{-1};
+    Level* makeupLevel{};
 };
 uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUtf8View nbt) noexcept {
     bool touched = false;
@@ -197,6 +199,14 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                    at>253402271999999LL||(at+14400000)/86400000!=work.checkinDay||
                    !registeredCheckinPotion(*checkinPlan)) return EC_COMMERCE_INVENTORY_UNCHANGED;
             }
+            if(work.makeupLevel) {
+                const auto mode=player.getPlayerGameType();
+                checkinPlan=eternal::sdk::makeupNativeStack(itemId,encoded);
+                if(work.starterLine||work.checkinLevel||!checkinPlan||player.isSimulated()||
+                   !player.isPlayerInitialized()||player.isLoading()||!player.isAlive()||
+                   &player.getLevel()!=work.makeupLevel||(mode!=GameType::Survival&&mode!=GameType::Adventure)||
+                   !registeredCheckinPotion(*checkinPlan))return EC_COMMERCE_INVENTORY_UNCHANGED;
+            }
             if (work.starterLine) {
                 // This callback accepts no generic stack, market instruction or client-supplied quantity.
                 struct Entry {std::string_view item,nbt;};
@@ -207,7 +217,7 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                 if(work.starterLine>exact.size()||exact[work.starterLine-1].item!=itemId||
                    exact[work.starterLine-1].nbt!=encoded)return EC_COMMERCE_INVENTORY_UNCHANGED;
             }
-            if (work.checkinLevel||work.starterLine||encoded.starts_with(marketPrefix)) {
+            if (work.checkinLevel||work.makeupLevel||work.starterLine||encoded.starts_with(marketPrefix)) {
                 int count{},aux{};
                 if (checkinPlan) {
                     count=static_cast<int>(checkinPlan->count);
@@ -807,6 +817,18 @@ struct LLAdapter::Impl {
         // Do not capture the provider or the callbacks across form events.
         const auto attempt=expectedAttempt?static_cast<std::uint64_t>(*expectedAttempt):UINT64_MAX;
         return api->claim_with_plan(actor,id,attempt,prepareClaimStack,applyStack,&work);
+    }
+    EcStatus historicalMakeupItems(Player& player,std::int64_t missed,bool advance,
+                                  EcMakeupMaterialProof& proof) noexcept {
+        const auto* api=ingress();auto who=authenticated(player);const auto session=liveSession(player);
+        if(!api||!who||!session||!inventoryMode(player)||!player.isPlayerInitialized()||player.isLoading())
+            return EC_DENIED;
+        who->bindName();
+        InventoryWork work{&player,-1,false};
+        work.makeupLevel=&player.getLevel();
+        return life_ledger::historicalMakeupMaterial(host,modDirectory,player.getLevel(),*api,who->value,
+            session->id,session->generation,missed,advance,advance?requestId():EcRequestId{},
+            prepareClaimStack,applyStack,&work,proof);
     }
     void inventoryCommand(CommandOrigin const& origin, CommandOutput& output, const NativeParams& params) {
         try {

@@ -1,4 +1,6 @@
+#include "EternalSDK/Life/makeup_material.hpp"
 #include "LifeLedgerBridge.hpp"
+#include "NativePlayerXp.hpp"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
@@ -15,6 +17,7 @@
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/entity/components/UserEntityIdentifierComponent.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
@@ -26,6 +29,7 @@
 #include <vector>
 #include <charconv>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -65,7 +69,8 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward, CommissionXp, MakeupReservation, PaidTitle };
+enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward,
+                         CommissionXp, MakeupReservation, MakeupXp, PaidTitle, MakeupMaterial };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
@@ -73,7 +78,9 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     std::array<bool,3> seen{};
     bool malformed{};
     const auto configName=scope==LedgerScope::PaidTitle?"paid-titles.json":
+                          scope==LedgerScope::MakeupMaterial?"makeup-material.json":
                           scope==LedgerScope::MakeupReservation?"makeup-reservation.json":
+                          scope==LedgerScope::MakeupXp?"makeup-xp.json":
                           scope==LedgerScope::CommissionReward?"commission-rewards.json":
                           scope==LedgerScope::CommissionXp?"commission-xp.json":
                           scope==LedgerScope::CheckinMaterial?"checkin-items.json":
@@ -102,7 +109,9 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
     const auto markerName=scope==LedgerScope::PaidTitle?".eternalworld-paid-titles-id":
+                          scope==LedgerScope::MakeupMaterial?".eternalworld-makeup-material-id":
                           scope==LedgerScope::MakeupReservation?".eternalworld-makeup-reservation-id":
+                          scope==LedgerScope::MakeupXp?".eternalworld-makeup-xp-id":
                           scope==LedgerScope::CommissionReward?".eternalworld-commission-rewards-id":
                           scope==LedgerScope::CommissionXp?".eternalworld-commission-xp-id":
                           scope==LedgerScope::CheckinMaterial?".eternalworld-checkin-items-id":
@@ -556,6 +565,145 @@ EcStatus reserveHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,L
         return EC_OK;
     }catch(...){return EC_DENIED;}
 }
+namespace {
+struct MakeupPreparedStack {
+    EcCommerceApplyStack move{};
+    void* engine{};
+    EcCommerceClaimPlan plan{};
+    std::string item,instruction,after;
+};
+uint32_t EC_CALL returnMakeupSlotPlan(void* context,EcUtf8View item,EcUtf8View stack,
+                                      EcCommerceClaimPlan* plan) noexcept {
+    if(!context||!plan||plan->struct_size!=sizeof(*plan)||!item.data||!stack.data||item.reserved||stack.reserved)
+        return EC_COMMERCE_INVENTORY_UNCHANGED;
+    const auto& held=*static_cast<MakeupPreparedStack*>(context);
+    if(held.item!=std::string_view(item.data,item.length)||held.instruction!=std::string_view(stack.data,stack.length))
+        return EC_COMMERCE_INVENTORY_UNCHANGED;
+    *plan=held.plan;
+    plan->expected_after={held.after.data(),static_cast<std::uint32_t>(held.after.size()),0};
+    return EC_COMMERCE_INVENTORY_APPLIED;
+}
+uint32_t EC_CALL applyMakeupSlot(void* context,uint32_t apply,EcUtf8View item,EcUtf8View stack) noexcept {
+    EcCommerceClaimPlan plan{sizeof(plan)};
+    if(returnMakeupSlotPlan(context,item,stack,&plan)!=EC_COMMERCE_INVENTORY_APPLIED)
+        return EC_COMMERCE_INVENTORY_UNCHANGED;
+    auto& held=*static_cast<MakeupPreparedStack*>(context);
+    return held.move(held.engine,apply,item,stack);
+}
+}
+EcStatus historicalMakeupMaterial(eternal::host::Host& host,const fs::path& mod,Level& level,
+    const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+    std::uint64_t generation,std::int64_t missed,bool advance,EcRequestId admission,
+    EcCommercePrepareClaim prepare,EcCommerceApplyStack apply,void* engine,EcMakeupMaterialProof& output) noexcept {
+    output={};
+    try {
+        using namespace eternal::sdk;
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!generation||!present(player)||missed<0)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::MakeupMaterial);
+        const auto originalWorld=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!world||!originalWorld||!same(*world,*originalWorld))return EC_DENIED;
+        const auto stillBound=[&] {
+            const auto original=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+            const auto items=isolatedWorld(mod,level,LedgerScope::MakeupMaterial);
+            return original&&items&&same(*original,*world)&&same(*items,*world);
+        };
+        const auto* commerce=service<EcMakeupMaterialApi>(host,EC_MAKEUP_MATERIAL_SERVICE,
+            EC_MAKEUP_MATERIAL_VERSION,EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR);
+        const auto* life=service<ElMakeupMaterialLinkApi>(host,EL_MAKEUP_MATERIAL_LINK_SERVICE,
+            EC_MAKEUP_MATERIAL_VERSION,EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR);
+        if(!commerce||!life||!commerce->reserve||!commerce->pickup||!commerce->read_saved||!life->apply)
+            return EC_UNSUPPORTED;
+        EcMakeupMaterialRoute q{};
+        q.struct_size=sizeof(q);q.struct_version=EC_MAKEUP_MATERIAL_VERSION;
+        const auto fee=fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,false,q.original_fee);
+        if(fee!=EC_OK)return fee;
+        const auto draw=historicalMakeupDraw(host,mod,level,ingress,identity,player,generation,missed,false,q.original_draw);
+        if(draw!=EC_OK)return draw;
+        const auto origin=makeupMaterialOriginal(q);
+        if(!origin||origin->missed!=missed||!same(q.original_fee.world_instance,*world)||
+           !same(q.original_fee.player_id,player)||!stillBound())return EC_CONFLICT;
+        ElMakeupMaterialLink route{sizeof(route),EC_MAKEUP_MATERIAL_VERSION};
+        const auto validLink=[&](bool fresh) {
+            return route.struct_size==sizeof(route)&&route.struct_version==EC_MAKEUP_MATERIAL_VERSION&&
+                !route.reserved&&(!route.flags||(fresh&&route.flags==EL_MAKEUP_MATERIAL_FRESH_ADMISSION))&&
+                (origin->code?route.original_id>0:route.original_id==0)&&
+                (present(route.admission_id)?(origin->code&&route.admitted_at_ms>=origin->frozenAt):
+                                            route.admitted_at_ms==0);
+        };
+        auto linked=life->apply(&q,&route); // LOOKUP: no store writes.
+        if(linked==EC_NOT_FOUND&&advance) {
+            std::int64_t id=0;
+            if(!stillBound())return EC_DENIED;
+            const auto reserved=commerce->reserve(&q,&id);
+            if(reserved!=EC_OK)return reserved;
+            if(origin->code?id<=0:id!=0)return EC_CONFLICT;
+            q.original_id=id;q.mode=EL_MAKEUP_MATERIAL_BIND;
+            linked=life->apply(&q,&route);
+            if(linked==EC_OK&&route.original_id!=id)return EC_CONFLICT;
+        }
+        if(linked!=EC_OK)return linked;
+        if(!validLink(false)||!stillBound())return EC_CONFLICT;
+        q.original_id=route.original_id;q.mode=EL_MAKEUP_MATERIAL_LOOKUP;
+        q.admission_id=route.admission_id;q.admitted_at_ms=route.admitted_at_ms;
+        if(!origin->code||present(route.admission_id)) {
+            EcMakeupMaterialProof proof{sizeof(proof),EC_MAKEUP_MATERIAL_VERSION};
+            const auto saved=commerce->read_saved(&q,&proof);
+            if(saved!=EC_OK)return saved;
+            const auto hex=[](const char (&bytes)[64]) {
+                const std::string_view value(bytes,64);
+                return value.find_first_not_of('0')!=value.npos&&
+                       value.find_first_not_of("0123456789abcdef")==value.npos;
+            };
+            if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_MAKEUP_MATERIAL_VERSION||
+               !hex(proof.proof_digest)||!stillBound())return EC_STORAGE_FAILURE;
+            if(origin->code){
+                if(proof.flags!=EC_MAKEUP_MATERIAL_SAVED||proof.original_id!=q.original_id||proof.attempt!=1||
+                   !same(proof.admission_id,q.admission_id)||proof.reviewed_at_ms<q.admitted_at_ms||
+                   static_cast<uint64_t>(proof.reviewed_at_ms)>wall()||proof.slot>35||!hex(proof.before_hash)||
+                   !hex(proof.after_hash)||std::memcmp(proof.before_hash,proof.after_hash,64)==0)return EC_STORAGE_FAILURE;
+            } else if(proof.flags!=EC_MAKEUP_MATERIAL_EMPTY||proof.original_id||proof.attempt||
+                      proof.reviewed_at_ms||present(proof.admission_id)||proof.slot||
+                      std::any_of(std::begin(proof.before_hash),std::end(proof.before_hash),[](char c){return c;})||
+                      std::any_of(std::begin(proof.after_hash),std::end(proof.after_hash),[](char c){return c;}))
+                return EC_STORAGE_FAILURE;
+            output=proof;
+            return EC_OK;
+        }
+        if(!advance)return EC_PENDING;
+        if(!prepare||!apply||!engine||!present(admission))return EC_INVALID_ARGUMENT;
+        // Validate the original Commerce ID before staging any engine attempt.
+        std::int64_t exact=0;
+        const auto originalParcel=commerce->reserve(&q,&exact);
+        if(originalParcel!=EC_OK)return originalParcel;
+        if(exact!=q.original_id)return EC_CONFLICT;
+        const auto* spec=checkinMaterial(origin->code,origin->count);
+        if(!spec||!stillBound())return EC_DENIED;
+        MakeupPreparedStack stack{apply,engine,{sizeof(EcCommerceClaimPlan)},
+            std::string(spec->stackItem()),makeupMaterialInstruction(origin->code,origin->count),{}};
+        const auto nativeView=[](std::string_view v) {
+            return EcUtf8View{v.data(),static_cast<std::uint32_t>(v.size()),0};
+        };
+        if(prepare(engine,nativeView(stack.item),nativeView(stack.instruction),&stack.plan)!=EC_COMMERCE_INVENTORY_APPLIED)
+            return EC_NOT_READY;
+        if(stack.plan.struct_size!=sizeof(stack.plan)||stack.plan.slot>35||stack.plan.reserved||
+           !stack.plan.expected_after.data||!stack.plan.expected_after.length||stack.plan.expected_after.reserved||
+           stack.plan.expected_after.length>EC_COMMERCE_INVENTORY_MAX_NBT||!stillBound())return EC_CONFLICT;
+        stack.after.assign(stack.plan.expected_after.data,stack.plan.expected_after.length);
+        q.mode=EL_MAKEUP_MATERIAL_ADMIT;q.admission_id=admission;
+        route={sizeof(route),EC_MAKEUP_MATERIAL_VERSION};
+        const auto status=life->apply(&q,&route);
+        if(status!=EC_OK)return status;
+        if(!validLink(true)||route.flags!=EL_MAKEUP_MATERIAL_FRESH_ADMISSION||
+           !same(route.admission_id,admission)||route.original_id!=q.original_id||!stillBound())return EC_PENDING;
+        q.admitted_at_ms=route.admitted_at_ms;
+        // This is deliberately not reachable from a player command before the
+        // complete historical wallet/XP/material close is integrated.
+        const auto handed=commerce->pickup(&q,returnMakeupSlotPlan,applyMakeupSlot,&stack);
+        return handed==EC_OK?EC_PENDING:handed;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+
 EcStatus fundHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Level& level,
         const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
         std::uint64_t generation,std::int64_t missed,bool debit,EcMakeupFeeResult& result) noexcept {
@@ -733,6 +881,119 @@ EcStatus historicalMakeupWallet(eternal::host::Host& host,const fs::path& mod,Le
             return EC_STORAGE_FAILURE;
         output=result;
         return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+namespace {
+bool historicalXpPlayer(Player& player,const EcNativePlayerIdentity& identity,Level& level) {
+    if(player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||!player.isAlive()||
+       &player.getLevel()!=&level||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid)
+        return false;
+    const auto mode=player.getPlayerGameType();
+    if(mode!=GameType::Survival&&mode!=GameType::Adventure)return false;
+    const auto* c=UserEntityIdentifierComponent::tryGetFromEntity(player.getEntityContext());
+    if(!c||c->mAuthenticationType!=PlayerAuthenticationType::Full)return false;
+    const auto& trusted=c->mTrustedPlayerInfo.get();
+    const auto uuid=[](const EcUuid& id){
+        constexpr char hex[]="0123456789abcdef";
+        std::string out;
+        out.reserve(36);
+        for(unsigned i=0;i<16;++i) {
+            if(i==4||i==6||i==8||i==10)out+='-';
+            out+=hex[id.bytes[i]>>4];out+=hex[id.bytes[i]&15];
+        }
+        return out;
+    };
+    return trusted.Xuid.get()==std::to_string(identity.trusted_xuid)&&
+        trusted.AuthenticatedUuid->asString()==uuid(identity.trusted_uuid)&&
+        c->mClientUUID->asString()==uuid(identity.client_uuid);
+}
+struct HistoricalXpWork {
+    const fs::path& mod;
+    Player& actor;
+    Level& level;
+    const EcNativePlayerIdentity& identity;
+    EcId128 world;
+    int64_t expires;
+};
+int64_t EC_CALL applyHistoricalXp(void* context,int64_t before,int64_t xp) noexcept {
+    try {
+        if(!context||xp<60||xp>120)return -1;
+        auto& work=*static_cast<HistoricalXpWork*>(context);
+        const auto admission=isolatedWorld(work.mod,work.level,LedgerScope::MakeupReservation);
+        const auto xpWorld=isolatedWorld(work.mod,work.level,LedgerScope::MakeupXp);
+        if(!admission||!xpWorld||!same(*admission,work.world)||!same(*xpWorld,work.world)||
+           !historicalXpPlayer(work.actor,work.identity,work.level)||wall()>=static_cast<uint64_t>(work.expires))
+            return -1;
+        const auto after=native_player_xp::applyExact(work.actor,work.level,before,xp);
+        return historicalXpPlayer(work.actor,work.identity,work.level)?after:-1;
+    }catch(...){return -1;}
+}
+}
+EcStatus historicalMakeupXp(eternal::host::Host& host,const fs::path& mod,Player& actor,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,std::int64_t missed,bool issue,ElHistoricalMakeupXpResult& out) noexcept {
+    out={};
+    try {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!generation||!present(player)||!ingress.instance_epoch)return EC_DENIED;
+        auto& level=actor.getLevel();
+        if(!historicalXpPlayer(actor,identity,level))return EC_REVOKED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::MakeupXp);
+        if(!world)return EC_DENIED;
+        const auto* life=service<ElMakeupXpApi>(host,EL_MAKEUP_XP_SERVICE,
+            EL_MAKEUP_XP_VERSION,EL_MAKEUP_XP_MAJOR,EL_MAKEUP_XP_MINOR);
+        const auto* original=service<ElMakeupOriginalApi>(host,EL_MAKEUP_ORIGINAL_SERVICE,
+            EL_MAKEUP_ORIGINAL_VERSION,EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR);
+        const auto* core=service<EcMakeupXpPermitApi>(host,EC_MAKEUP_XP_PERMIT_SERVICE,
+            EC_MAKEUP_XP_PERMIT_VERSION,EC_MAKEUP_XP_PERMIT_MAJOR,EC_MAKEUP_XP_PERMIT_MINOR);
+        if(!life||!life->lookup||!life->issue||!original||!original->read||!core||!core->apply)return EC_UNSUPPORTED;
+        ElHistoricalMakeupXpRequest q{};
+        q.struct_size=sizeof(q);q.struct_version=EL_MAKEUP_XP_VERSION;
+        if(const auto draw=historicalMakeupDraw(host,mod,level,ingress,identity,player,generation,missed,false,q.draw);
+           draw!=EC_OK)return draw;
+        if(!same(q.draw.world_instance,*world))return EC_DENIED;
+        EcMakeupXpPermitRequest request{};
+        request.struct_size=sizeof(request);request.struct_version=EC_MAKEUP_XP_PERMIT_VERSION;
+        request.player=identity;request.session_generation=generation;request.draw=q.draw;
+        request.original={sizeof(request.original),EL_MAKEUP_ORIGINAL_VERSION};
+        if(const auto status=original->read(player,*world,missed,&request.original);status!=EC_OK)return status;
+        const auto latest=isolatedWorld(mod,level,LedgerScope::MakeupXp);
+        if(!latest||!same(*latest,*world)||!historicalXpPlayer(actor,identity,level))return EC_DENIED;
+        const auto before=issue?native_player_xp::total(actor):std::optional<std::int64_t>{0};
+        if(!before)return EC_NOT_READY;
+        q.action=issue?EL_MAKEUP_XP_STAGE:EL_MAKEUP_XP_READ;q.before_xp=*before;
+        ElHistoricalMakeupXpResult staged{sizeof(staged),EL_MAKEUP_XP_VERSION};
+        if(const auto status=life->lookup(&q,&staged);status!=EC_OK)return status;
+        if(staged.struct_size!=sizeof(staged)||staged.struct_version!=EL_MAKEUP_XP_VERSION||
+           staged.created>1||staged.verified>1||(!issue&&staged.created)||(staged.created&&staged.verified)||
+           !present(staged.attempt_id)||staged.staged_at_unix_ms<q.draw.frozen_at_unix_ms||staged.xp!=q.draw.xp||
+           (staged.created&&staged.before_xp!=*before)||(staged.verified&&(!staged.exact_live_at_unix_ms||
+              staged.reviewed_at_unix_ms<=staged.exact_live_at_unix_ms)))
+            return EC_STORAGE_FAILURE;
+        out=staged;
+        // No created stage means a read only; never re-admit after a failed/unknown call.
+        request.action=staged.created?EC_MAKEUP_XP_PERMIT_ADMIT:EC_MAKEUP_XP_PERMIT_READ;
+        request.attempt_id=staged.attempt_id;request.before_xp=staged.before_xp;
+        request.staged_at_unix_ms=staged.staged_at_unix_ms;
+        EcMakeupXpPermitResult permit{sizeof(permit),EC_MAKEUP_XP_PERMIT_VERSION};
+        const auto status=core->apply(ingress.bridge_nonce,&request,&permit);
+        const auto at=static_cast<int64_t>(wall());
+        if(status!=EC_OK||permit.struct_size!=sizeof(permit)||permit.struct_version!=EC_MAKEUP_XP_PERMIT_VERSION||
+           permit.flags!=(staged.created?EC_MAKEUP_XP_PERMIT_FRESH:EC_MAKEUP_XP_PERMIT_ORIGINAL)||permit.reserved||
+           !present(permit.permit_id)||!same(permit.player_id,player)||!same(permit.world_instance,*world)||
+           !same(permit.reservation_id,q.draw.reservation_id)||!same(permit.fee_receipt_id,q.draw.fee_receipt_id)||
+           !same(permit.attempt_id,staged.attempt_id)||permit.missed_day!=missed||permit.xp!=q.draw.xp||
+           permit.before_xp!=staged.before_xp||permit.staged_at_unix_ms!=staged.staged_at_unix_ms||
+           permit.issued_at_unix_ms<staged.staged_at_unix_ms||permit.issued_at_unix_ms>at||
+           permit.expires_at_unix_ms<=permit.issued_at_unix_ms||
+           permit.expires_at_unix_ms-permit.issued_at_unix_ms!=15000) {
+            out.verified=0;
+            return EC_PENDING;
+        }
+        if(!staged.created)return staged.verified?EC_OK:EC_PENDING;
+        if(at>=permit.expires_at_unix_ms)return EC_PENDING;
+        HistoricalXpWork work{mod,actor,level,identity,*world,permit.expires_at_unix_ms};
+        return life->issue(&q.draw,&permit,applyHistoricalXp,&work);
     }catch(...){return EC_STORAGE_FAILURE;}
 }
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,

@@ -1,4 +1,5 @@
 #include "EternalSDK/Commerce/acquisition_wire.hpp"
+#include "EternalSDK/Life/makeup_draw_v1.hpp"
 #include "Runtime.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "../domain/Core.hpp"
@@ -106,6 +107,7 @@ struct Runtime::Impl {
     EcMakeupWalletApi makeupWalletApi{};
     EcPaidTitleApi paidTitleApi{};
     EcId128 paidTitleWorld{};
+    EcMakeupXpPermitApi makeupXpPermitApi{};
     EcId128 makeupFeeWorld{};
     std::string makeupFeeScope,makeupFeeSystem;
     std::vector<EcId128> commissionXpWorlds;
@@ -560,6 +562,10 @@ struct Runtime::Impl {
             makeupWalletApi={sizeof(makeupWalletApi),EC_MAKEUP_WALLET_VERSION,EC_MAKEUP_WALLET_MAJOR,
                 EC_MAKEUP_WALLET_MINOR,applyMakeupWallet};
         }
+        makeupXpPermitApi={};
+        if(makeupFeeAvailable())
+            makeupXpPermitApi={sizeof(makeupXpPermitApi),EC_MAKEUP_XP_PERMIT_VERSION,
+                EC_MAKEUP_XP_PERMIT_MAJOR,EC_MAKEUP_XP_PERMIT_MINOR,applyMakeupXpPermit};
         if(commissionXpAvailable()){
             commissionXpPermitApi={sizeof(commissionXpPermitApi),EC_COMMISSION_XP_PERMIT_VERSION,
                 EC_COMMISSION_XP_PERMIT_MAJOR,EC_COMMISSION_XP_PERMIT_MINOR,applyCommissionXpPermit};
@@ -586,7 +592,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};makeupFeeApi={};makeupWalletApi={};paidTitleApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};makeupFeeApi={};makeupWalletApi={};makeupXpPermitApi={};paidTitleApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -1474,6 +1480,62 @@ struct Runtime::Impl {
             return EC_OK;
         });
     }
+    static EcStatus EC_CALL applyMakeupXpPermit(EcNativeBridgeToken nonce,const EcMakeupXpPermitRequest* request,
+                                               EcMakeupXpPermitResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bound=self.bridge(nonce);
+            if(bound!=EC_OK)return bound;
+            if(!self.makeupFeeAvailable())return EC_UNSUPPORTED;
+            if(!valid(request)||!valid(out)||!valid(&request->player)||!request->session_generation||request->reserved||
+               request->action>EC_MAKEUP_XP_PERMIT_ADMIT||!valid(&request->original)||!valid(&request->draw)||
+               zero(request->attempt_id))return EC_INVALID_ARGUMENT;
+            const auto& original=request->original;
+            const auto& stored=original.original_approval;
+            const auto& draw=request->draw;
+            if(!valid(&stored)||stored.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS||
+               !equal(stored.world_instance,self.makeupFeeWorld)||!equal(original.world_instance,self.makeupFeeWorld)||
+               !equal(draw.world_instance,original.world_instance)||!equal(draw.player_id,original.player_id)||
+               !equal(draw.reservation_id,original.reservation_id)||draw.missed_day!=original.missed_day||
+               zero(draw.player_id)||zero(draw.reservation_id)||zero(draw.fee_receipt_id)||zero(draw.fee_order_id)||
+               draw.flags||draw.reserved||draw.plan_version!=1||original.plan_version!=1||original.ordinary_conflict)
+                return EC_CONFLICT;
+            Session* session{};
+            const auto verified=self.extract(request->player,session);
+            if(verified!=EC_OK)return verified;
+            if(session->generation!=request->session_generation||
+               !equal(playerId(session->actor.playerId()),original.player_id))return EC_REVOKED;
+            const auto feeReceipt=id(draw.fee_receipt_id);
+            const auto expected=eternal::sdk::decodeOriginalMakeupV1(feeReceipt);
+            const auto end=std::end(draw.item_key);
+            const auto nul=std::find(std::begin(draw.item_key),end,'\0');
+            if(!expected||nul==end||!std::all_of(nul,end,[](char c){return c=='\0';})||
+               std::string_view(draw.item_key,static_cast<std::size_t>(nul-std::begin(draw.item_key)))!=expected->item||
+               draw.xp!=expected->xp||draw.base_coin_minor!=expected->baseCoinMinor||draw.reputation!=expected->reputation||
+               draw.extra_coin_minor!=expected->extraCoinMinor||draw.item_count!=static_cast<uint32_t>(expected->itemCount))
+                return EC_CONFLICT;
+            const MakeupFeeIntent fee{id(original.world_instance),id(original.reservation_id),
+                std::string(stored.scope_digest,64),std::string(stored.system_snapshot,64),std::string(stored.assessment_hash,64),
+                original.missed_day,original.reserved_at_unix_ms,stored.execution_day,stored.review_id,
+                stored.approved_at,stored.first_day,stored.end_day,stored.expected_upper_numerator,original.plan_version};
+            const MakeupXpPermitIntent terms{fee,id(draw.fee_order_id),feeReceipt,id(request->attempt_id),
+                draw.charged_day,draw.fee_committed_at_unix_ms,draw.frozen_at_unix_ms,
+                request->staged_at_unix_ms,request->before_xp,draw.xp};
+            const bool admit=request->action==EC_MAKEUP_XP_PERMIT_ADMIT;
+            const auto proof=self.core->makeupXpPermit(session->actor,terms,admit);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            auto dtoResult=dto<EcMakeupXpPermitResult>();
+            dtoResult.permit_id=parseId(proof.permit);
+            if(zero(dtoResult.permit_id)||id(dtoResult.permit_id)!=proof.permit||proof.fresh!=admit)
+                return EC_STORAGE_FAILURE;
+            dtoResult.flags=proof.fresh?EC_MAKEUP_XP_PERMIT_FRESH:EC_MAKEUP_XP_PERMIT_ORIGINAL;
+            dtoResult.player_id=draw.player_id;dtoResult.world_instance=draw.world_instance;
+            dtoResult.reservation_id=draw.reservation_id;dtoResult.fee_receipt_id=draw.fee_receipt_id;
+            dtoResult.attempt_id=request->attempt_id;dtoResult.missed_day=draw.missed_day;dtoResult.before_xp=terms.before;
+            dtoResult.xp=terms.xp;dtoResult.staged_at_unix_ms=terms.stagedAt;dtoResult.issued_at_unix_ms=proof.issuedAt;
+            dtoResult.expires_at_unix_ms=proof.expiresAt;*out=dtoResult;
+            return EC_OK;
+        });
+    }
     static EcStatus EC_CALL applyAuthorizedReward(EcNativeBridgeToken nonce,const EcAuthorizedRewardRequest* request,
                                                   EcAuthorizedRewardResult* out) noexcept {
         return call([&](Impl& self)->EcStatus {
@@ -2172,6 +2234,9 @@ const EcMakeupWalletApi* Runtime::makeupWalletApi()const noexcept {
 }
 const EcMakeupFeeApi* Runtime::makeupFeeApi()const noexcept {
     return impl_->makeupFeeApi.apply?&impl_->makeupFeeApi:nullptr;
+}
+const EcMakeupXpPermitApi* Runtime::makeupXpPermitApi()const noexcept {
+    return impl_->makeupXpPermitApi.apply&&impl_->makeupFeeApi.apply?&impl_->makeupXpPermitApi:nullptr;
 }
 const EcStarterSilverApi* Runtime::starterSilverApi()const noexcept {
     return impl_->lifeStarterSilver.apply?&impl_->lifeStarterSilver:nullptr;

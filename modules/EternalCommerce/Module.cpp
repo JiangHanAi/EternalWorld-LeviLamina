@@ -948,7 +948,8 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
     void* context,std::optional<std::int64_t> expectedAttempt,EcCommercePrepareClaim prepare=nullptr,
     const eternal::commerce::StarterItemKey* starter=nullptr,
     const eternal::commerce::CheckinMaterialKey* material=nullptr,
-    const eternal::commerce::EncounterItemKey* encounter=nullptr) noexcept {
+    const eternal::commerce::EncounterItemKey* encounter=nullptr,
+    const eternal::commerce::MakeupMaterialKey* makeup=nullptr) noexcept {
     try {
         if (!enabled || !commerce) return EC_NOT_READY;
         if (!id || id > INT64_MAX || zero(player) || !apply) return EC_INVALID_ARGUMENT;
@@ -959,6 +960,8 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         if (row.source.starts_with("starter-v1:")!=(starter!=nullptr)) return EC_NOT_FOUND;
         if(row.source.starts_with("checkin-v1:")!=(material!=nullptr))return EC_NOT_FOUND;
         if(row.source.starts_with(encounterItemPrefix)!=(encounter!=nullptr))return EC_NOT_FOUND;
+        if(row.source.starts_with(makeupMaterialPrefix)!=(makeup!=nullptr))return EC_NOT_FOUND;
+        if(makeup&&(!prepare||!expectedAttempt||*expectedAttempt!=0||makeup->id!=row.id))return EC_CONFLICT;
         if(encounter&&(!prepare||!expectedAttempt||encounter->originalId!=row.id))return EC_CONFLICT;
         if (starter&&(!prepare||!expectedAttempt||starter->originalId!=row.id))return EC_CONFLICT;
         if (material&&(!prepare||!expectedAttempt||material->originalId!=row.id))return EC_CONFLICT;
@@ -970,7 +973,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const bool market=row.source.starts_with("market:") && row.nbt.starts_with("market-v1:") &&
             std::any_of(eternal::commerce::marketItems.begin(),eternal::commerce::marketItems.end(),
                 [&](const auto& item){ return item.id==row.item; });
-        if (row.status != "pending" || (!custody && !market && !starter && !material && !encounter) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
+        if (row.status != "pending" || (!custody && !market && !starter && !material && !encounter && !makeup) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
             return EC_CONFLICT;
         std::optional<eternal::commerce::ParcelSlotPlan> slot;
         if(prepare){
@@ -994,7 +997,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const auto started = wall();
         // Pin the observed attempt even when the direct command had no prior form.
         const auto began = commerce->beginDelivery(row.id,started,
-            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr,starter,material,encounter);
+            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr,starter,material,encounter,makeup);
         if (began != Status::Ok) return domainStatus(began);
         const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
         const auto note=outcome==EC_COMMERCE_INVENTORY_APPLIED
@@ -1120,6 +1123,73 @@ EcStatus EC_CALL readCheckinMaterialProof(const ElCheckinMaterial* request,
 const EcCheckinMaterialProofApi checkinMaterialProofApi{sizeof(checkinMaterialProofApi),
     EC_CHECKIN_MATERIAL_PROOF_VERSION,EC_CHECKIN_MATERIAL_PROOF_MAJOR,EC_CHECKIN_MATERIAL_PROOF_MINOR,
     readCheckinMaterialProof};
+
+std::optional<eternal::commerce::MakeupMaterialKey> makeupMaterialKey(const EcMakeupMaterialRoute* r) {
+    if(!r)return {};
+    const auto o=makeupMaterialOriginal(*r);
+    if(!o||wall()<o->frozenAt)return {};
+    return eternal::commerce::MakeupMaterialKey{*o,r->original_id,r->admitted_at_ms,
+        makeupId(r->admission_id)?makeupHexId(r->admission_id):std::string{}};
+}
+EcStatus EC_CALL reserveMakeupMaterial(const EcMakeupMaterialRoute* r,int64_t* id) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        const auto k=makeupMaterialKey(r);
+        if(!k||!id||r->mode||r->expected_attempt||k->admittedAt||!k->admission.empty())return EC_INVALID_ARGUMENT;
+        *id=0;
+        if(!k->origin.code)return EC_OK; // Independently decoded original cash-only branch, not a missing plan.
+        const auto parcel=commerce->reserveMakeupMaterial(*k,wall());
+        if(!parcel.delivery)return domainStatus(parcel.status);
+        *id=parcel.delivery->id;
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL pickupMakeupMaterial(const EcMakeupMaterialRoute* r,EcCommercePrepareClaim prepare,
+                                      EcCommerceApplyStack apply,void* context) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        const auto k=makeupMaterialKey(r);const auto now=wall();
+        if(!k||r->mode!=EL_MAKEUP_MATERIAL_ADMIT||!k->origin.code||k->id<=0||
+           k->admittedAt<k->origin.frozenAt||now<k->admittedAt||now-k->admittedAt>15000||
+           k->admission.empty()||r->expected_attempt||!prepare||!apply||!context)return EC_INVALID_ARGUMENT;
+        const auto parcel=commerce->reserveMakeupMaterial(*k,now);
+        if(!parcel.delivery)return domainStatus(parcel.status);
+        if(parcel.delivery->status=="delivered")return EC_CONFLICT; // Only READ is allowed to prove completion.
+        return nativeClaimImpl(r->original_draw.player_id,static_cast<std::uint64_t>(k->id),apply,context,
+                               0,prepare,nullptr,nullptr,nullptr,&*k);
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL readMakeupMaterialSaved(const EcMakeupMaterialRoute* r,EcMakeupMaterialProof* out) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        const auto k=makeupMaterialKey(r);
+        if(!k||r->mode||!out||out->struct_size!=sizeof(*out)||out->struct_version!=EC_MAKEUP_MATERIAL_VERSION)
+            return EC_INVALID_ARGUMENT;
+        EcMakeupMaterialProof proof{sizeof(proof),EC_MAKEUP_MATERIAL_VERSION};
+        if(!k->origin.code) {
+            const auto digest=eternal::commerce::detail::sha256(
+                eternal::sdk::makeupMaterialSealInput(k->origin)+":signed-empty");
+            proof.flags=EC_MAKEUP_MATERIAL_EMPTY;
+            std::memcpy(proof.proof_digest,digest.data(),64);
+        } else {
+            const auto evidence=commerce->readMakeupMaterialProof(*k,r->expected_attempt);
+            if(evidence.status!=Status::Ok)return domainStatus(evidence.status);
+            if(evidence.attempt!=1||evidence.slot<0||evidence.slot>35||
+               evidence.beforeHash.size()!=64||evidence.afterHash.size()!=64||evidence.proofDigest.size()!=64)
+                return EC_STORAGE_FAILURE;
+            proof.flags=EC_MAKEUP_MATERIAL_SAVED;proof.slot=static_cast<std::uint32_t>(evidence.slot);
+            proof.original_id=k->id;proof.attempt=evidence.attempt;proof.reviewed_at_ms=evidence.reviewedAtMs;
+            proof.admission_id=r->admission_id;
+            std::memcpy(proof.before_hash,evidence.beforeHash.data(),64);
+            std::memcpy(proof.after_hash,evidence.afterHash.data(),64);
+            std::memcpy(proof.proof_digest,evidence.proofDigest.data(),64);
+        }
+        *out=proof;
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const EcMakeupMaterialApi makeupMaterialApi{sizeof(makeupMaterialApi),EC_MAKEUP_MATERIAL_VERSION,
+    EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR,reserveMakeupMaterial,pickupMakeupMaterial,readMakeupMaterialSaved};
 
 std::optional<std::string_view> encounterText(const char (&input)[65]) {
     const auto* end=std::find(input,input+65,'\0');
@@ -2253,6 +2323,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EC_CHECKIN_MATERIAL_SERVICE),EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,0,
             &checkinMaterialApi,sizeof(checkinMaterialApi),0};
         if(host.publish_service(host.instance,&checkinMaterialOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer makeupMaterialOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_MAKEUP_MATERIAL_SERVICE),EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR,0,
+            &makeupMaterialApi,sizeof(makeupMaterialApi),0};
+        if(host.publish_service(host.instance,&makeupMaterialOffer)!=EM_OK) {
             removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
         const EmServiceOffer checkinMaterialProofOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,

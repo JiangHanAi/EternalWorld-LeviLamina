@@ -7,6 +7,8 @@
 #include "EternalSDK/Life/native_makeup_reservation_abi.h"
 #include "EternalSDK/Life/native_makeup_original_abi.h"
 #include "EternalSDK/Life/native_makeup_draw_abi.h"
+#include "EternalSDK/Life/native_makeup_xp_abi.h"
+#include "EternalSDK/Life/native_makeup_close_abi.h"
 #include "EternalSDK/Life/makeup_date.hpp"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
@@ -520,6 +522,146 @@ EcStatus EC_CALL applyHistoricalMakeupDraw(const ElHistoricalMakeupDrawRequest* 
 }
 const ElMakeupDrawApi historicalMakeupDrawApi{sizeof(historicalMakeupDrawApi),EL_MAKEUP_DRAW_VERSION,
     EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR,applyHistoricalMakeupDraw};
+struct MakeupXpKeys {
+    std::string player,world,reservation,order,receipt;
+    explicit MakeupXpKeys(const ElHistoricalMakeupDrawResult& draw):
+        player(playerKey(draw.player_id)),world(playerKey(draw.world_instance)),
+        reservation(playerKey(draw.reservation_id)),order(playerKey(draw.fee_order_id)),receipt(playerKey(draw.fee_receipt_id)){}
+    HistoricalMakeupXpScope scope(const ElHistoricalMakeupDrawResult& draw) const {
+        return {player,world,reservation,order,receipt,draw.missed_day,draw.frozen_at_unix_ms,draw.xp};
+    }
+};
+bool validHistoricalXpDraw(const ElHistoricalMakeupDrawResult& d) {
+    return d.struct_size==sizeof(d)&&d.struct_version==EL_MAKEUP_DRAW_VERSION&&!d.flags&&!d.reserved&&d.plan_version==1;
+}
+EcStatus EC_CALL lookupHistoricalMakeupXp(const ElHistoricalMakeupXpRequest* input,
+                                          ElHistoricalMakeupXpResult* out) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!input||!out||input->struct_size!=sizeof(*input)||input->struct_version!=EL_MAKEUP_XP_VERSION||
+       input->reserved||input->action>EL_MAKEUP_XP_STAGE||!validHistoricalXpDraw(input->draw)||
+       out->struct_size!=sizeof(*out)||out->struct_version!=EL_MAKEUP_XP_VERSION)
+        return EC_INVALID_ARGUMENT;
+    try {
+        const MakeupXpKeys keys(input->draw);
+        const auto row=life->historicalMakeupXp(keys.scope(input->draw),input->before_xp,wall(),
+                                                input->action==EL_MAKEUP_XP_STAGE);
+        if(row.status!=Status::Ok)return ec(row.status);
+        if(row.attempt.empty())return EC_NOT_FOUND;
+        const auto id=commissionXpId(row.attempt);
+        if(!id||(!id->high&&!id->low))return EC_STORAGE_FAILURE;
+        *out={sizeof(*out),EL_MAKEUP_XP_VERSION,row.created?1u:0u,row.reviewedAt?1u:0u,*id,
+            row.before,row.xp,row.stagedAt,row.liveAt,row.reviewedAt};
+        return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+EcStatus EC_CALL issueHistoricalMakeupXp(const ElHistoricalMakeupDrawResult* draw,
+        const EcMakeupXpPermitResult* permit,ElHistoricalMakeupXpApply apply,void* context) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!draw||!permit||!apply||!context||!validHistoricalXpDraw(*draw)||
+       permit->struct_size!=sizeof(*permit)||permit->struct_version!=EC_MAKEUP_XP_PERMIT_VERSION||
+       permit->flags!=EC_MAKEUP_XP_PERMIT_FRESH||permit->reserved||permit->xp!=draw->xp||
+       permit->missed_day!=draw->missed_day||!sameClosureId(permit->player_id,draw->player_id)||
+       !sameClosureId(permit->world_instance,draw->world_instance)||
+       !sameClosureId(permit->reservation_id,draw->reservation_id)||
+       !sameClosureId(permit->fee_receipt_id,draw->fee_receipt_id))return EC_INVALID_ARGUMENT;
+    try {
+        const MakeupXpKeys keys(*draw);
+        const auto attempt=playerKey(permit->attempt_id);
+        const auto pinned=life->pinHistoricalMakeupXp(keys.scope(*draw),attempt,playerKey(permit->permit_id),
+            permit->before_xp,permit->staged_at_unix_ms,permit->issued_at_unix_ms,permit->expires_at_unix_ms,wall());
+        if(pinned!=Status::Ok)return ec(pinned);
+        const auto at=wall();
+        if(at<permit->issued_at_unix_ms||at>=permit->expires_at_unix_ms)return EC_PENDING;
+        // A durable pin already blocks any second call, even on unknown outcome.
+        const auto after=apply(context,permit->before_xp,permit->xp);
+        if(after==permit->before_xp+permit->xp)(void)life->observeHistoricalMakeupXp(attempt,after,wall());
+        return EC_PENDING;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+const ElMakeupXpApi historicalMakeupXpApi{sizeof(historicalMakeupXpApi),EL_MAKEUP_XP_VERSION,EL_MAKEUP_XP_MAJOR,
+    EL_MAKEUP_XP_MINOR,lookupHistoricalMakeupXp,issueHistoricalMakeupXp};
+EcStatus EC_CALL applyHistoricalMakeupClose(const ElHistoricalMakeupCloseRequest* input,
+                                             ElHistoricalMakeupCloseResult* out) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if (!input||!out||input->struct_size!=sizeof(*input)||input->struct_version!=EL_MAKEUP_CLOSE_VERSION||
+        input->reserved||input->action>EL_MAKEUP_CLOSE_APPLY||out->struct_size!=sizeof(*out)||
+        out->struct_version!=EL_MAKEUP_CLOSE_VERSION)return EC_INVALID_ARGUMENT;
+    try {
+        const auto& d=input->draw;
+        const auto& w=input->wallet;
+        const auto& x=input->xp;
+        const auto& m=input->material;
+        if(!validHistoricalXpDraw(d)||w.struct_size!=sizeof(w)||w.struct_version!=EC_MAKEUP_WALLET_VERSION||
+           w.flags!=EC_MAKEUP_WALLET_ORIGINAL||w.reserved||
+           !sameClosureId(d.player_id,w.player_id)||!sameClosureId(d.world_instance,w.world_instance)||
+           !sameClosureId(d.reservation_id,w.reservation_id)||!sameClosureId(d.fee_order_id,w.fee_order_id)||
+           !sameClosureId(d.fee_receipt_id,w.fee_receipt_id)||d.missed_day!=w.missed_day||
+           d.charged_day!=w.charged_day||d.fee_committed_at_unix_ms!=w.fee_committed_at_unix_ms||
+           d.base_coin_minor<8000||d.base_coin_minor>16000||d.extra_coin_minor<0||d.extra_coin_minor>10000||
+           d.frozen_at_unix_ms!=w.source_frozen_at_unix_ms||
+           d.base_coin_minor+d.extra_coin_minor!=w.coin_minor||d.reputation!=w.reputation||
+           x.struct_size!=sizeof(x)||x.struct_version!=EL_MAKEUP_XP_VERSION||x.created||x.verified!=1||
+           x.xp!=d.xp||x.reviewed_at_unix_ms<=x.exact_live_at_unix_ms||x.exact_live_at_unix_ms<x.staged_at_unix_ms||
+           m.struct_size!=sizeof(m)||m.struct_version!=EC_MAKEUP_MATERIAL_VERSION)return EC_CONFLICT;
+        const auto none=[](const auto& bytes){return std::all_of(std::begin(bytes),std::end(bytes),
+            [](char c){return c=='\0';});};
+        const auto hex64=[](const auto& bytes){return std::all_of(std::begin(bytes),std::end(bytes),
+            [](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');})&&
+            std::any_of(std::begin(bytes),std::end(bytes),[](char c){return c!='0';});};
+        if(!hex64(m.proof_digest))return EC_CONFLICT;
+        if(d.item_count==0) {
+            if(d.item_key[0]||!none(d.item_key)||m.flags!=EC_MAKEUP_MATERIAL_EMPTY||m.original_id||
+               m.attempt||m.slot||m.reviewed_at_ms||m.admission_id.low||m.admission_id.high||
+               !none(m.before_hash)||!none(m.after_hash))return EC_CONFLICT;
+        } else if(!d.item_key[0]||m.flags!=EC_MAKEUP_MATERIAL_SAVED||m.original_id<=0||m.attempt!=1||
+                  m.slot>35||m.reviewed_at_ms<=0||(!m.admission_id.low&&!m.admission_id.high)||
+                  !hex64(m.before_hash)||!hex64(m.after_hash)||
+                  std::equal(std::begin(m.before_hash),std::end(m.before_hash),std::begin(m.after_hash)))
+            return EC_CONFLICT;
+        const auto player=playerKey(d.player_id),world=playerKey(d.world_instance),
+            reservation=playerKey(d.reservation_id),fee=playerKey(d.fee_receipt_id),
+            wallet=playerKey(w.receipt_id),attempt=playerKey(x.attempt_id),
+            admission=m.original_id?playerKey(m.admission_id):std::string{};
+        const auto row=life->historicalMakeupClose(player,
+            {world,reservation,fee,wallet,attempt,admission,{m.proof_digest,sizeof(m.proof_digest)},
+             d.missed_day,w.committed_at_unix_ms,w.coin_minor,w.reputation,x.reviewed_at_unix_ms,x.xp,
+             m.original_id,m.reviewed_at_ms},wall(),input->action==EL_MAKEUP_CLOSE_APPLY);
+        if(row.status!=Status::Ok)return ec(row.status);
+        *out={sizeof(*out),EL_MAKEUP_CLOSE_VERSION,row.found?1u:0u,row.created?1u:0u,
+            d.reservation_id,d.missed_day,row.closedAt};
+        return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+const ElMakeupCloseApi historicalMakeupCloseApi{sizeof(historicalMakeupCloseApi),EL_MAKEUP_CLOSE_VERSION,
+    EL_MAKEUP_CLOSE_MAJOR,EL_MAKEUP_CLOSE_MINOR,applyHistoricalMakeupClose};
+EcStatus EC_CALL linkHistoricalMakeupMaterial(const EcMakeupMaterialRoute* q,
+                                                ElMakeupMaterialLink* out) noexcept {
+    if(const auto s=checkinLedgerThread();s!=EC_OK)return s;
+    if(!q||!out||out->struct_size!=sizeof(*out)||out->struct_version!=EC_MAKEUP_MATERIAL_VERSION||
+       out->reserved||q->mode>EL_MAKEUP_MATERIAL_ADMIT||q->expected_attempt||q->admitted_at_ms)
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto original=eternal::sdk::makeupMaterialOriginal(*q);
+        if(!original||((q->mode==EL_MAKEUP_MATERIAL_ADMIT)!=eternal::sdk::makeupId(q->admission_id)))
+            return EC_INVALID_ARGUMENT;
+        const auto link=life->historicalMakeupMaterial(*original,q->original_id,
+            eternal::sdk::makeupId(q->admission_id)?playerKey(q->admission_id):std::string{},wall(),q->mode);
+        if(link.status!=Status::Ok)return ec(link.status);
+        if(link.missing)return EC_NOT_FOUND;
+        EcId128 admission{};
+        if(!link.admission.empty()) {
+            const auto parsed=commissionXpId(link.admission);
+            if(!parsed)return EC_STORAGE_FAILURE;
+            admission=*parsed;
+        }
+        *out={sizeof(*out),EC_MAKEUP_MATERIAL_VERSION,link.fresh?EL_MAKEUP_MATERIAL_FRESH_ADMISSION:0u,
+              0,link.parcel,link.time,admission};
+        return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+const ElMakeupMaterialLinkApi historicalMakeupMaterialLinkApi{sizeof(historicalMakeupMaterialLinkApi),
+    EC_MAKEUP_MATERIAL_VERSION,EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR,linkHistoricalMakeupMaterial};
+
 EcStatus EC_CALL issueCheckinXp(const ElCheckinXpRequest* request,ElCheckinXpLiveApply apply,void* context) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_XP_VERSION||
@@ -1557,12 +1699,13 @@ EcStatus EM_CALL checkinXpStatusRoute(void*,const EcPhase2Invocation* input,EcUt
         return replyText(output,checkinXpSummary(result),ec(result.status));
     }catch(...){return EC_INTERNAL_ERROR;}
 }
-template<bool Commission=false>
+template<bool Commission=false,bool Historical=false>
 EcStatus EM_CALL checkinXpOwnerRoute(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
         if(!enabled||!life||!input||!output)return EC_NOT_READY;
         if(input->struct_size!=sizeof(*input)||input->struct_version!=EC_PHASE2_STRUCT_VERSION||
-           input->arguments.reserved||!input->arguments.data||!input->arguments.length||input->arguments.length>180)
+           input->arguments.reserved||!input->arguments.data||!input->arguments.length||
+           input->arguments.length>(Historical?190u:180u))
             return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant grant{};
         auto status=authorizeSelf(*input,EC_P2_OP_ROLE_READ,grant);
@@ -1577,6 +1720,30 @@ EcStatus EM_CALL checkinXpOwnerRoute(void*,const EcPhase2Invocation* input,EcUtf
            roles.player_id.low!=grant.subject.low||roles.player_id.high!=grant.subject.high||
            !(roles.role_mask&EC_P2_ROLE_OWNER))return EC_DENIED;
         const std::string_view args(input->arguments.data,input->arguments.length);
+        if constexpr(Historical) {
+            if(args.size()==32) {
+                const auto row=life->historicalMakeupXpReviewTarget(args);
+                if(row.status!=Status::Ok)return ec(row.status);
+                if(row.attempt.empty())return EC_NOT_FOUND;
+                return replyText(output,"补签经验原单 "+row.attempt+" ｜ 原日 "+checkinDate(row.day)+
+                    " ｜ 隔离存档 "+row.world+" ｜ 写前经验 "+std::to_string(row.before)+
+                    " ｜ 预期写后 "+std::to_string(row.before+row.xp)+" ｜ 在线观察毫秒 "+std::to_string(row.liveAt)+
+                    (row.reviewedAt?" ｜ 已记录独立存盘复核。":" ｜ 需核对操作轨迹、退出后独立重载及总经验。"));
+            }
+            constexpr std::string_view prefix="saved-reload ";
+            if(!args.starts_with(prefix)||args.size()<=prefix.size()+163)return EC_INVALID_ARGUMENT;
+            const auto fields=args.substr(prefix.size());
+            if(fields[32]!=' '||fields[97]!=' '||fields[162]!=' '||fields[163]<'1'||fields[163]>'9')
+                return EC_INVALID_ARGUMENT;
+            const auto amount=fields.substr(163);
+            std::int64_t saved{};
+            const auto parsed=std::from_chars(amount.data(),amount.data()+amount.size(),saved);
+            if(parsed.ec!=std::errc{}||parsed.ptr!=amount.data()+amount.size())return EC_INVALID_ARGUMENT;
+            status=ec(life->reviewHistoricalMakeupXp(fields.substr(0,32),playerKey(grant.subject),
+                fields.substr(33,64),fields.substr(98,64),saved,wall()));
+            return replyText(output,status==EC_OK?"已记录补签经验的独立存盘复核。未结算整笔补签。":
+                "拒绝复核；原单、重载经验或证据不符。",status);
+        }
         if(args.size()==32&&Commission) {
             const auto row=life->commissionXpReviewTarget(args);
             if(row.status!=Status::Ok)return ec(row.status);
@@ -1642,6 +1809,7 @@ constexpr Route routes[]{
     {"bounty-xp-audit",op(EC_P2_OP_ROLE_READ),checkinXpOwnerRoute<true>},
     {"makeup-window",identity,run<Action::Makeup>},
     {"makeup-original",identity,historicalMakeupRoute},
+    {"makeup-xp-audit",op(EC_P2_OP_ROLE_READ),checkinXpOwnerRoute<false,true>},
     {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
     {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},
 };
@@ -1796,10 +1964,28 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if(const auto status=host.publish_service(host.instance,&makeupOriginalOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
+        const EmServiceOffer makeupMaterialsOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_MAKEUP_MATERIAL_LINK_SERVICE),EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR,0,
+            &historicalMakeupMaterialLinkApi,sizeof(historicalMakeupMaterialLinkApi),0};
+        if(const auto status=host.publish_service(host.instance,&makeupMaterialsOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
         const EmServiceOffer makeupDrawOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
             view(EL_MAKEUP_DRAW_SERVICE),EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR,0,
             &historicalMakeupDrawApi,sizeof(historicalMakeupDrawApi),0};
         if(const auto status=host.publish_service(host.instance,&makeupDrawOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
+        const EmServiceOffer makeupXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_MAKEUP_XP_SERVICE),EL_MAKEUP_XP_MAJOR,EL_MAKEUP_XP_MINOR,0,
+            &historicalMakeupXpApi,sizeof(historicalMakeupXpApi),0};
+        if(const auto status=host.publish_service(host.instance,&makeupXpOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
+        const EmServiceOffer makeupCloseOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_MAKEUP_CLOSE_SERVICE),EL_MAKEUP_CLOSE_MAJOR,EL_MAKEUP_CLOSE_MINOR,0,
+            &historicalMakeupCloseApi,sizeof(historicalMakeupCloseApi),0};
+        if(const auto status=host.publish_service(host.instance,&makeupCloseOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer orbXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_ORB_XP_SERVICE),

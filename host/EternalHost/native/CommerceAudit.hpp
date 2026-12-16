@@ -106,7 +106,7 @@ inline bool detail(Player& player,Read read,Page page,Request request) noexcept 
         if(!validHash(*hash)||!attemptHash||!validHash(*attemptHash)||!beforeHash||!afterHash)return false;
         const bool intake=request.section==Section::Intake;
         const auto sourceWorld=text(*dto,"sourceWorld");
-        if(dto->size()==15&&(!intake||!sourceWorld||sourceWorld->size()!=32||
+        if(dto->size()==15&&(!sourceWorld||sourceWorld->size()!=32||
            sourceWorld->find_first_not_of('0')==sourceWorld->npos||
            sourceWorld->find_first_not_of("0123456789abcdef")!=sourceWorld->npos))return false;
         const bool plan=intake?(!beforeHash->empty()||!afterHash->empty()):*slot>=0;

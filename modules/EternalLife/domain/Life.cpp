@@ -4,7 +4,10 @@
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "MakeupDrawV1.hpp"
+#include "MakeupXpSchema.hpp"
+#include "MakeupCloseSchema.hpp"
 #include "Schema.hpp"
+#include "HistoricalMakeupMaterialSchema.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -210,7 +213,9 @@ std::uint32_t provenCheckinTitleMask(sqlite3* db,std::string_view player,I now,s
     if(!wanted)return 0;
     Statement rows(db,"SELECT f.day FROM checkinOrdinaryFinalizations f "
         "JOIN checkins c ON c.player=f.player AND c.day=f.day AND c.settledAt=f.finalizedAt "
-        "WHERE f.player=? AND f.day<=? AND f.finalizedAt<=? ORDER BY f.day DESC");
+        "WHERE f.player=?1 AND f.day<=?2 AND f.finalizedAt<=?3 UNION "
+        "SELECT m.missedDay FROM historicalMakeupFinalizations m "
+        "WHERE m.player=?1 AND m.missedDay<=?2 AND m.completedAt<=?3 ORDER BY 1 DESC");
     rows.bind(1,player);rows.bind(2,shanghaiCycle(now).day);rows.bind(3,now);
     std::uint32_t found{};
     const auto streak=honorary::bit(honorary::Title::Streak);
@@ -281,7 +286,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 27) || owner != appId) {
+            } else if ((version < 1 || version > 30) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -333,6 +338,21 @@ struct Life::Impl {
                 execute(db,detail::paidTitleEquipmentSchema.data());
                 if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
                     throw std::runtime_error("Invalid paid title appearance relationships");
+            }
+            if (version < 28) {
+                execute(db,detail::historicalMakeupXpSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid historical makeup XP proof relationships");
+            }
+            if (version < 29) {
+                execute(db,detail::historicalMakeupMaterialSchema.data());
+                if(scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid historical makeup material links");
+            }
+            if (version < 30) {
+                execute(db,detail::historicalMakeupCloseSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid historical makeup finalization relationships");
             }
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
@@ -549,13 +569,17 @@ PlayerSummary Life::summary(std::string_view player, I now,bool includePendingRe
         out.checkin = state(impl_->db,player,cycle.day);
         if (includePendingReceipt && out.checkin==CheckinState::AwaitingSettlement)
             out.pendingTodayReceipt=checkinReceipt(impl_->db,player,cycle.day);
-        Statement count(impl_->db,"SELECT count(*) FROM checkins WHERE player=? AND day<=? AND settledAt IS NOT NULL");
-        count.bind(1,player); count.bind(2,cycle.day);
+        constexpr auto completedDates=
+            "SELECT day FROM checkins WHERE player=?1 AND day<=?2 AND settledAt IS NOT NULL "
+            "UNION SELECT missedDay FROM historicalMakeupFinalizations "
+            "WHERE player=?1 AND missedDay<=?2 AND completedAt<=?3";
+        Statement count(impl_->db,(std::string("SELECT count(*) FROM (")+completedDates+")").c_str());
+        count.bind(1,player);count.bind(2,cycle.day);count.bind(3,now);
         if (count.row()) out.lifetimeCheckins=count.integer(0);
         // A player may still sign in today without breaking yesterday's streak.
         auto expected=cycle.day-(out.checkin==CheckinState::Settled?0:1);
-        Statement rows(impl_->db,"SELECT day FROM checkins WHERE player=? AND day<=? AND settledAt IS NOT NULL ORDER BY day DESC");
-        rows.bind(1,player); rows.bind(2,expected);
+        Statement rows(impl_->db,(std::string(completedDates)+" ORDER BY 1 DESC").c_str());
+        rows.bind(1,player);rows.bind(2,expected);rows.bind(3,now);
         while (rows.row() && rows.integer(0)==expected) { ++out.streak; --expected; }
         return out;
     } catch (const std::runtime_error&) { return {Status::StorageError}; }
@@ -848,6 +872,8 @@ bool consumedXpEvidence(sqlite3* db,std::string_view trace,std::string_view relo
 SELECT 1 FROM nativeCheckinXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
  UNION ALL
 SELECT 1 FROM nativeCommissionXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
+ UNION ALL
+SELECT 1 FROM historicalMakeupXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
  LIMIT 1
 )SQL");
     seen.bind(1,trace);seen.bind(2,reload);
@@ -1351,6 +1377,259 @@ INSERT INTO historicalMakeupDraws(player,missedDay,world,reservationId,feeOrder,
         transaction->commit();
         return {Status::Ok,true,true,now,pool->baseCoinMinor,pool->xp,pool->reputation,
             pool->itemCount,pool->extraCoinMinor,std::string(pool->item)};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+namespace {
+constexpr I makeupXpLimit=1'000'000'000;
+constexpr I makeupXpLease=15'000;
+bool makeupXpScope(const HistoricalMakeupXpScope& s,I now) {
+    return hexKey(s.player)&&hexKey(s.world)&&hexKey(s.reservation)&&hexKey(s.feeOrder)&&hexKey(s.feeReceipt)&&
+        s.feeOrder!=s.feeReceipt&&s.missedDay>=0&&s.missedDay<=2932896&&validTime(now)&&
+        validTime(s.frozenAt)&&s.frozenAt<=now&&s.xp>=60&&s.xp<=120;
+}
+bool matchesHistoricalMakeupXp(sqlite3* db,const HistoricalMakeupXpScope& s) {
+    Statement q(db,R"SQL(
+SELECT 1 FROM historicalMakeupDraws d WHERE player=? AND missedDay=? AND world=? AND reservationId=?
+  AND feeOrder=? AND feeReceipt=? AND planVersion=1 AND frozenAt=? AND xp=?
+  AND NOT EXISTS (SELECT 1 FROM checkins c WHERE c.player=d.player AND c.day=d.missedDay)
+)SQL");
+    q.bind(1,s.player);q.bind(2,s.missedDay);q.bind(3,s.world);q.bind(4,s.reservation);
+    q.bind(5,s.feeOrder);q.bind(6,s.feeReceipt);q.bind(7,s.frozenAt);q.bind(8,s.xp);
+    return q.row();
+}
+HistoricalMakeupXpAttempt originalMakeupXp(sqlite3* db,std::string_view attempt,
+                                          std::string_view player={},I missed=-1) {
+    Statement q(db,R"SQL(
+SELECT a.attemptId,a.world,a.missedDay,a.amount,a.beforeXp,a.stagedAt,l.observedAt,r.reviewedAt
+ FROM historicalMakeupXpAttempts a JOIN historicalMakeupDraws d ON d.player=a.player AND d.missedDay=a.missedDay
+   AND d.world=a.world AND d.reservationId=a.reservation AND d.feeOrder=a.feeOrder AND d.feeReceipt=a.feeReceipt
+   AND d.planVersion=1 AND d.xp=a.amount AND d.frozenAt<=a.stagedAt
+ LEFT JOIN historicalMakeupXpLive l USING(attemptId)
+ LEFT JOIN historicalMakeupXpReviews r USING(attemptId)
+ WHERE ((?1<>'' AND a.attemptId=?1) OR (?2<>'' AND a.player=?2 AND a.missedDay=?3))
+ AND NOT EXISTS(SELECT 1 FROM checkins c WHERE c.player=a.player AND c.day=a.missedDay)
+)SQL");
+    q.bind(1,attempt);q.bind(2,player);q.bind(3,missed);
+    if(!q.row())return {Status::Ok};
+    return {Status::Ok,q.string(0),q.string(1),q.integer(2),q.integer(3),q.integer(4),
+        q.integer(5),q.integer(6),q.integer(7)};
+}
+}
+HistoricalMakeupXpAttempt Life::historicalMakeupXp(const HistoricalMakeupXpScope& scope,I before,I now,bool stage) {
+    if(!makeupXpScope(scope,now)||(stage&&(before<0||before>makeupXpLimit-scope.xp))||(!stage&&before))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        std::optional<Transaction> tx;
+        if(stage)tx.emplace(db);
+        if(!matchesHistoricalMakeupXp(db,scope))return {Status::Conflict};
+        const auto old=originalMakeupXp(db,{},scope.player,scope.missedDay);
+        if(!old.attempt.empty()||!stage)return old;
+        std::random_device rng;
+        const auto attempt=randomHex(rng);
+        if(!hexKey(attempt))return {Status::StorageError};
+        Statement add(db,"INSERT INTO historicalMakeupXpAttempts(player,missedDay,world,reservation,feeOrder,feeReceipt,"
+                         "attemptId,amount,beforeXp,stagedAt) VALUES(?,?,?,?,?,?,?,?,?,?)");
+        add.bind(1,scope.player);add.bind(2,scope.missedDay);add.bind(3,scope.world);add.bind(4,scope.reservation);
+        add.bind(5,scope.feeOrder);add.bind(6,scope.feeReceipt);add.bind(7,attempt);add.bind(8,scope.xp);
+        add.bind(9,before);add.bind(10,now);add.done();
+        tx->commit();
+        return {Status::Ok,attempt,std::string(scope.world),scope.missedDay,scope.xp,before,now,0,0,true};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::pinHistoricalMakeupXp(const HistoricalMakeupXpScope& scope,std::string_view attempt,std::string_view permit,
+    I before,I staged,I issued,I expires,I now) {
+    if(!makeupXpScope(scope,now)||!hexKey(attempt)||!hexKey(permit)||before<0||before>makeupXpLimit-scope.xp||
+       !validTime(staged)||!validTime(issued)||!validTime(expires)||issued<staged||issued-staged>makeupXpLease||
+       issued>now||now>=expires||expires-issued!=makeupXpLease)return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        if(!matchesHistoricalMakeupXp(db,scope))return Status::Conflict;
+        const auto row=originalMakeupXp(db,{},scope.player,scope.missedDay);
+        if(row.attempt!=attempt||row.world!=scope.world||row.stagedAt!=staged||row.before!=before||row.xp!=scope.xp)
+            return Status::Conflict;
+        Statement pin(db,"INSERT INTO historicalMakeupXpHandoffs(attemptId,permitId,issuedAt,pinnedAt,expiresAt)"
+                         " VALUES(?,?,?,?,?) ON CONFLICT(attemptId) DO NOTHING");
+        pin.bind(1,attempt);pin.bind(2,permit);pin.bind(3,issued);pin.bind(4,now);pin.bind(5,expires);pin.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+Status Life::observeHistoricalMakeupXp(std::string_view attempt,I after,I now) {
+    if(!hexKey(attempt)||!validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto row=originalMakeupXp(db,attempt);
+        if(row.attempt.empty()||row.liveAt||after!=row.before+row.xp)return Status::Conflict;
+        Statement insert(db,"INSERT INTO historicalMakeupXpLive VALUES(?,?,?)");
+        insert.bind(1,attempt);insert.bind(2,after);insert.bind(3,now);insert.done();
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+HistoricalMakeupXpAttempt Life::historicalMakeupXpReviewTarget(std::string_view attempt) const {
+    if(!hexKey(attempt))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try{return originalMakeupXp(impl_->db,attempt);}
+    catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::reviewHistoricalMakeupXp(std::string_view attempt,std::string_view reviewer,
+    std::string_view trace,std::string_view reload,I saved,I now) {
+    if(!hexKey(attempt)||!hexKey(reviewer)||!xpEvidenceHash(trace)||!xpEvidenceHash(reload)||trace==reload||
+       !validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto row=originalMakeupXp(db,attempt);
+        if(row.attempt.empty()||!row.liveAt||now<=row.liveAt||saved!=row.before+row.xp)return Status::Conflict;
+        Statement prior(db,"SELECT reviewer,traceHash,reloadHash,savedXp FROM historicalMakeupXpReviews WHERE attemptId=?");
+        prior.bind(1,attempt);
+        if(prior.row())return prior.string(0)==reviewer&&prior.string(1)==trace&&prior.string(2)==reload&&
+            prior.integer(3)==saved?Status::Ok:Status::Conflict;
+        if(consumedXpEvidence(db,trace,reload))return Status::Conflict;
+        Statement mark(db,"INSERT INTO historicalMakeupXpReviews VALUES(?,?,?,?,?,?)");
+        mark.bind(1,attempt);mark.bind(2,reviewer);mark.bind(3,trace);mark.bind(4,reload);
+        mark.bind(5,saved);mark.bind(6,now);mark.done();
+        Statement progress(db,"UPDATE profiles SET xpEarned=xpEarned+? WHERE player="
+                              "(SELECT player FROM historicalMakeupXpAttempts WHERE attemptId=?) AND xpEarned<=?");
+        progress.bind(1,row.xp);progress.bind(2,attempt);progress.bind(3,maxCounter-row.xp);progress.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+HistoricalMakeupClose Life::historicalMakeupClose(std::string_view player,const HistoricalMakeupCloseInput& f,
+                                                 I now,bool apply) {
+    if(!hexKey(player)||!hexKey(f.world)||!hexKey(f.reservation)||!hexKey(f.feeReceipt)||
+       !hexKey(f.walletReceipt)||f.walletReceipt==f.feeReceipt||!hexKey(f.xpAttempt)||
+       !xpEvidenceHash(f.materialDigest)||!validTime(now)||!validTime(f.walletAt)||!validTime(f.xpAt)||
+       f.walletAt>now||f.xpAt>now||f.missedDay<0||f.missedDay>=shanghaiCycle(now).day||
+       f.coinMinor<8000||f.coinMinor>26000||f.reputation!=10||f.xp<60||f.xp>120||f.materialId<0||
+       (!f.materialId&&(!f.materialAdmission.empty()||f.materialAt))||
+       (f.materialId&&(!hexKey(f.materialAdmission)||!validTime(f.materialAt)||f.materialAt>now)))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        std::optional<Transaction> tx;
+        if(apply)tx.emplace(db);
+        if(state(db,player,f.missedDay)!=CheckinState::Unrequested)return {Status::Conflict};
+        Statement original(db,R"SQL(
+SELECT d.world,d.reservationId,d.feeReceipt,d.frozenAt,d.baseCoinMinor+d.extraCoinMinor,d.reputation,d.xp,d.item,
+       x.attemptId,x.amount,r.reviewedAt,m.originalId,a.admission,a.admittedAt
+ FROM historicalMakeupDraws d JOIN historicalMakeupXpAttempts x USING(player,missedDay)
+ JOIN historicalMakeupXpReviews r ON r.attemptId=x.attemptId
+ JOIN historicalMakeupMaterialLinks m USING(player,missedDay)
+ LEFT JOIN historicalMakeupMaterialAdmissions a USING(player,missedDay)
+ WHERE d.player=? AND d.missedDay=? AND d.planVersion=1
+)SQL");
+        original.bind(1,player);original.bind(2,f.missedDay);
+        if(!original.row()||original.string(0)!=f.world||original.string(1)!=f.reservation||
+           original.string(2)!=f.feeReceipt||original.integer(3)>f.walletAt||
+           original.integer(4)!=f.coinMinor||original.integer(5)!=f.reputation||original.integer(6)!=f.xp||
+           (original.string(7).empty()!=(f.materialId==0))||original.string(8)!=f.xpAttempt||
+           original.integer(9)!=f.xp||original.integer(10)!=f.xpAt||original.integer(11)!=f.materialId||
+           original.string(12)!=f.materialAdmission||(f.materialId&&
+           (original.integer(13)<=0||original.integer(13)>=f.materialAt)))return {Status::Conflict};
+        Statement found(db,R"SQL(
+SELECT world,reservation,feeReceipt,walletReceipt,walletAt,coinMinor,reputation,xpAttempt,
+       xpAt,xp,materialId,materialAdmission,materialAt,materialDigest,completedAt
+ FROM historicalMakeupFinalizations WHERE player=? AND missedDay=?
+)SQL");
+        found.bind(1,player);found.bind(2,f.missedDay);
+        if(found.row()) {
+            if(found.string(0)!=f.world||found.string(1)!=f.reservation||found.string(2)!=f.feeReceipt||
+               found.string(3)!=f.walletReceipt||found.integer(4)!=f.walletAt||found.integer(5)!=f.coinMinor||
+               found.integer(6)!=f.reputation||found.string(7)!=f.xpAttempt||found.integer(8)!=f.xpAt||
+               found.integer(9)!=f.xp||found.integer(10)!=f.materialId||found.string(11)!=f.materialAdmission||
+               found.integer(12)!=f.materialAt||found.string(13)!=f.materialDigest||
+               found.integer(14)>now)return {Status::Conflict};
+            return {Status::Ok,true,false,found.integer(14)};
+        }
+        if(!apply)return {Status::Ok};
+        Statement insert(db,R"SQL(
+INSERT INTO historicalMakeupFinalizations(player,missedDay,world,reservation,feeReceipt,walletReceipt,walletAt,
+ coinMinor,reputation,xpAttempt,xpAt,xp,materialId,materialAdmission,materialAt,materialDigest,completedAt)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, ?,?)
+)SQL");
+        insert.bind(1,player);insert.bind(2,f.missedDay);insert.bind(3,f.world);
+        insert.bind(4,f.reservation);insert.bind(5,f.feeReceipt);insert.bind(6,f.walletReceipt);
+        insert.bind(7,f.walletAt);insert.bind(8,f.coinMinor);insert.bind(9,f.reputation);insert.bind(10,f.xpAttempt);
+        insert.bind(11,f.xpAt);insert.bind(12,f.xp);
+        if(f.materialId) {
+            insert.bind(13,f.materialId);insert.bind(14,f.materialAdmission);insert.bind(15,f.materialAt);
+        } else {
+            insert.bindNull(13);insert.bindNull(14);insert.bindNull(15);
+        }
+        insert.bind(16,f.materialDigest);insert.bind(17,now);insert.done();
+        tx->commit();
+        return {Status::Ok,true,true,now};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+HistoricalMakeupMaterialLink Life::historicalMakeupMaterial(const eternal::sdk::MakeupMaterialOriginal& o,
+    std::int64_t id,std::string_view admission,std::int64_t now,std::uint32_t action) {
+    using namespace eternal::sdk;
+    if(!hexKey(o.player)||!hexKey(o.world)||!hexKey(o.reservation)||!hexKey(o.feeOrder)||!hexKey(o.feeReceipt)||
+       !makeupValidTime(now)||now<o.frozenAt||id<0||o.missed<0||
+       action>EL_MAKEUP_MATERIAL_ADMIT||(!o.code&&(id||o.count))||
+       (o.code&&!checkinMaterial(o.code,o.count))||
+       (action==EL_MAKEUP_MATERIAL_BIND&&o.code&&!id)||
+       (action==EL_MAKEUP_MATERIAL_ADMIT?(!o.code||!id||!hexKey(admission)):!admission.empty()))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        std::optional<Transaction> tx;
+        if(action!=EL_MAKEUP_MATERIAL_LOOKUP)tx.emplace(db);
+        Statement source(db,R"SQL(
+SELECT world,reservationId,feeOrder,feeReceipt,chargedDay,feeCommittedAt,frozenAt,planVersion,
+       baseCoinMinor,xp,reputation,itemCount,extraCoinMinor,item
+ FROM historicalMakeupDraws WHERE player=? AND missedDay=?
+)SQL");
+        source.bind(1,o.player);source.bind(2,o.missed);
+        const auto* spec=checkinMaterial(o.code,o.count);
+        if(!source.row()||source.string(0)!=o.world||source.string(1)!=o.reservation||
+           source.string(2)!=o.feeOrder||source.string(3)!=o.feeReceipt||source.integer(4)!=o.charged||
+           source.integer(5)!=o.feeAt||source.integer(6)!=o.frozenAt||source.integer(7)!=1||
+           source.integer(8)!=o.baseCoin||source.integer(9)!=o.xp||source.integer(10)!=o.reputation||
+           source.integer(11)!=o.count||source.integer(12)!=o.extraCoin||
+           source.string(13)!=(spec?spec->item:std::string_view{}))return {Status::Conflict};
+        const auto terms=makeupMaterialSealInput(o);
+        Statement current(db,R"SQL(
+SELECT coalesce(l.originalId,0),l.frozenTerms,l.boundAt,coalesce(a.admission,''),coalesce(a.admittedAt,0)
+ FROM historicalMakeupMaterialLinks l LEFT JOIN historicalMakeupMaterialAdmissions a
+   ON a.player=l.player AND a.missedDay=l.missedDay
+ WHERE l.player=? AND l.missedDay=?
+)SQL");
+        current.bind(1,o.player);current.bind(2,o.missed);
+        if(!current.row()) {
+            if(action!=EL_MAKEUP_MATERIAL_BIND)return {Status::Ok,0,0,{},false,true};
+            if(state(db,o.player,o.missed)!=CheckinState::Unrequested)return {Status::Conflict};
+            Statement pin(db,"INSERT INTO historicalMakeupMaterialLinks VALUES(?,?,NULLIF(?,0),?,?)");
+            pin.bind(1,o.player);pin.bind(2,o.missed);pin.bind(3,id);pin.bind(4,terms);pin.bind(5,now);pin.done();
+            tx->commit();return {Status::Ok,id};
+        }
+        const auto original=current.integer(0),bound=current.integer(2),entered=current.integer(4);
+        const auto prior=current.string(3);
+        if((id&&id!=original)||current.string(1)!=terms||bound<o.frozenAt||bound>now||
+           (prior.empty()?entered!=0:(!original||!hexKey(prior)||entered<bound||entered>now)))
+            return {Status::Conflict};
+        if(action!=EL_MAKEUP_MATERIAL_ADMIT)return {Status::Ok,original,entered,prior,false};
+        // Once an admission exists, even a positively observed failure cannot
+        // execute another native write through this path. Keep original evidence.
+        if(!prior.empty())return {Status::Ok,original,entered,prior,false};
+        if(state(db,o.player,o.missed)!=CheckinState::Unrequested)return {Status::Conflict};
+        Statement enter(db,"INSERT INTO historicalMakeupMaterialAdmissions VALUES(?,?,?,?)");
+        enter.bind(1,o.player);enter.bind(2,o.missed);enter.bind(3,admission);enter.bind(4,now);enter.done();
+        tx->commit();
+        return {Status::Ok,original,now,std::string(admission),true};
     }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {

@@ -1,4 +1,5 @@
 #pragma once
+#include "EternalSDK/Life/makeup_material.hpp"
 
 #include <array>
 #include <cstdint>
@@ -273,6 +274,11 @@ struct CheckinMaterialKey {
     std::int64_t day{},originalId{};
     std::uint32_t code{},count{};
 };
+struct MakeupMaterialKey {
+    eternal::sdk::MakeupMaterialOriginal origin;
+    std::int64_t id{},admittedAt{};
+    std::string admission;
+};
 struct CheckinMaterialSavedProof {
     Status status{Status::Invalid};
     std::int64_t attempt{},slot{-1},reviewedAtMs{};
@@ -359,6 +365,8 @@ class Commerce {
     // Viewer is the Core-derived subject. The read model never contains owner IDs,
     // counterparty data, NBT, evidence refs, staff notes or financial receipt payloads.
     // Host-only validation flow. A nonzero original ID is never replaced or re-created.
+    DeliveryResult reserveMakeupMaterial(const MakeupMaterialKey&,std::int64_t at);
+    CheckinMaterialSavedProof readMakeupMaterialProof(const MakeupMaterialKey&,std::int64_t attempt) const;
     DeliveryResult reserveCheckinMaterial(const CheckinMaterialKey&,std::int64_t nowMs);
     CheckinMaterialSavedProof readCheckinMaterialSavedProof(const CheckinMaterialKey&,
                                                            std::int64_t expectedAttempt) const;
@@ -472,7 +480,7 @@ class Commerce {
     Status beginDelivery(std::int64_t id,std::int64_t nowMs,
                          std::optional<std::int64_t> expectedAttempt={},const ParcelSlotPlan* plan=nullptr,
                          const StarterItemKey* starter=nullptr,const CheckinMaterialKey* material=nullptr,
-                         const EncounterItemKey* encounter=nullptr);
+                         const EncounterItemKey* encounter=nullptr,const MakeupMaterialKey* makeup=nullptr);
     Status completeDelivery(std::int64_t id, std::int64_t nowMs);
     Status failDelivery(std::int64_t id, std::string_view error, std::int64_t nowMs);
     Status recordCoreEvent(std::uint64_t eventId, std::string_view receiptId, std::int64_t nowMs);

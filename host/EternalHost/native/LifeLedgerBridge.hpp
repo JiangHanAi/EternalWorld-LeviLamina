@@ -1,4 +1,5 @@
 #pragma once
+#include "EternalSDK/Life/native_makeup_material_abi.h"
 #include "runtime/Host.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/native_makeup_fee_abi.h"
@@ -9,12 +10,14 @@
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_draw_abi.h"
+#include "EternalSDK/Life/native_makeup_xp_abi.h"
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
 
 class Level;
+class Player;
 namespace eternal::adapter::life_ledger {
 enum class PaidTitleAction { Read, Buy, Equip };
 bool paidTitleAvailable(eternal::host::Host&,const std::filesystem::path&,Level&) noexcept;
@@ -38,6 +41,15 @@ EcStatus historicalMakeupDraw(eternal::host::Host&,const std::filesystem::path&,
 // Internal only: reads the original fixed wallet legs or settles them exactly once.
 EcStatus historicalMakeupWallet(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool settle,EcMakeupWalletResult&) noexcept;
+// Isolated historical XP only. No fee or draw creation, no public command.
+EcStatus historicalMakeupXp(eternal::host::Host&,const std::filesystem::path&,Player&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,
+    bool issue,ElHistoricalMakeupXpResult&) noexcept;
+// Private delivery leg. Only final historical settlement may call advance=true.
+EcStatus historicalMakeupMaterial(eternal::host::Host&,const std::filesystem::path&,Level&,
+    const EcNativeIngressApi&,const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,
+    bool advance,EcRequestId admission,EcCommercePrepareClaim,EcCommerceApplyStack,void*,
+    EcMakeupMaterialProof&) noexcept;
 EcStatus finalizeCheckin(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                          const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t& day) noexcept;
 EcStatus claimCheckinMaterial(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,

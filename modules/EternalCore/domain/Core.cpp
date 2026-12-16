@@ -1,10 +1,10 @@
 #include "EternalSDK/Commerce/acquisition_rules.hpp"
+#include "EternalSDK/Life/makeup_draw_v1.hpp"
 #include <array>
 #include "Core.hpp"
 #include "Schema.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "Sha256.hpp"
-#include "EternalSDK/Life/makeup_draw_v1.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -492,6 +492,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV18))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=19){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=19");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV19))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -633,11 +638,18 @@ struct Core::Impl {
                     paidTitleMigration.number(2,now());
                     paidTitleMigration.done();
                 }
-                execute(db,detail::schemaV18.data());
-                Statement makeupWalletMigration(db,"INSERT INTO schema_migration VALUES(18,?,?)");
-                makeupWalletMigration.text(1,detail::sha256(detail::schemaV18));
-                makeupWalletMigration.number(2,now());
-                makeupWalletMigration.done();
+                if(version<18){
+                    execute(db,detail::schemaV18.data());
+                    Statement makeupWalletMigration(db,"INSERT INTO schema_migration VALUES(18,?,?)");
+                    makeupWalletMigration.text(1,detail::sha256(detail::schemaV18));
+                    makeupWalletMigration.number(2,now());
+                    makeupWalletMigration.done();
+                }
+                execute(db,detail::schemaV19.data());
+                Statement makeupXpMigration(db,"INSERT INTO schema_migration VALUES(19,?,?)");
+                makeupXpMigration.text(1,detail::sha256(detail::schemaV19));
+                makeupXpMigration.number(2,now());
+                makeupXpMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -2735,6 +2747,79 @@ SELECT h.playerUuid,h.missedDay,h.worldId,h.reservationId,h.orderId,h.transactio
     return {Status::Ok,std::string(order),tx,day,after,at,true};
 }
 } // namespace
+MakeupXpPermitProof Core::makeupXpPermit(const Actor& actor,const MakeupXpPermitIntent& x,bool admit) {
+    constexpr std::int64_t lease=15000,maxTime=253402271999999LL;
+    if(!validMakeupFeeIntent(x.fee)||!rewardId(x.feeOrder)||!rewardId(x.feeReceipt)||!rewardId(x.attempt)||
+       x.feeOrder==x.feeReceipt||x.feeCommittedAt<x.fee.reservedAt||x.frozenAt<x.feeCommittedAt||
+       x.stagedAt<x.frozenAt||x.stagedAt>maxTime||x.chargedDay!=makeupServiceDay(x.feeCommittedAt)||
+       x.xp<60||x.xp>120||x.before<0||x.before>1000000000-x.xp)return {Status::Invalid};
+    const auto order=detail::sha256(fields({makeupFeeOperation,actor.playerId(),std::to_string(x.fee.missedDay)})).substr(0,32);
+    if(order!=x.feeOrder)return {Status::Conflict};
+    const auto feeTerms=makeupFeeTerms(actor,x.fee),feeHash=detail::sha256(feeTerms);
+    const auto canonical=fields({"life.makeup.xp.v1",actor.uuid(),actor.playerId(),x.fee.world,x.fee.reservation,
+        std::to_string(x.fee.missedDay),x.feeOrder,x.feeReceipt,feeHash,std::to_string(x.frozenAt),x.attempt,
+        std::to_string(x.stagedAt),std::to_string(x.before),std::to_string(x.xp)});
+    const auto permit=detail::sha256(canonical).substr(0,32);
+    if(!rewardId(permit))return {Status::StorageError};
+    const auto seal=[&](std::int64_t issued,std::int64_t expiry){
+        return detail::sha256(fields({canonical,permit,std::to_string(issued),std::to_string(expiry)}));
+    };
+    const auto verifiedFee=[&](sqlite3* db)->Status {
+        const auto fee=priorMakeupFee(db,actor,x.fee,order,feeTerms,feeHash);
+        if(fee.status!=Status::Ok)return fee.status;
+        if(!fee.replayed||fee.order!=x.feeOrder||fee.transaction!="tx_"+x.feeReceipt||
+           fee.chargedDay!=x.chargedDay||fee.committedAt!=x.feeCommittedAt)return Status::Conflict;
+        const auto source=eternal::sdk::decodeOriginalMakeupV1(std::string_view(fee.transaction).substr(3));
+        return source&&source->xp==x.xp?Status::Ok:Status::Conflict;
+    };
+    const auto prior=[&](sqlite3* db)->MakeupXpPermitProof {
+        Statement q(db,R"SQL(
+SELECT playerUuid,missedDay,worldId,reservationId,feeOrder,feeTransaction,frozenAt,attemptId,permitId,amount,
+       beforeXp,stagedAt,issuedAt,expiresAt,termsHash
+ FROM life_makeup_xp_permits WHERE (playerUuid=? AND missedDay=?) OR reservationId=?
+ OR feeTransaction=? OR attemptId=? LIMIT 2
+)SQL");
+        q.text(1,actor.uuid());q.number(2,x.fee.missedDay);q.text(3,x.fee.reservation);
+        q.text(4,"tx_"+x.feeReceipt);q.text(5,x.attempt);
+        if(!q.row())return {Status::NotFound};
+        const auto issued=q.integer(12),expires=q.integer(13);
+        if(q.string(0)!=actor.uuid()||q.integer(1)!=x.fee.missedDay||q.string(2)!=x.fee.world||
+           q.string(3)!=x.fee.reservation||q.string(4)!=x.feeOrder||q.string(5)!="tx_"+x.feeReceipt||
+           q.integer(6)!=x.frozenAt||q.string(7)!=x.attempt||q.integer(9)!=x.xp||
+           q.integer(10)!=x.before||q.integer(11)!=x.stagedAt)return {Status::Conflict};
+        if(q.string(8)!=permit||issued<x.stagedAt||issued-x.stagedAt>lease||issued>maxTime-lease||
+           expires!=issued+lease||q.string(14)!=seal(issued,expires)||q.row())return {Status::StorageError};
+        return {Status::Ok,permit,issued,expires,false};
+    };
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        if(!authenticated(db,actor)||!impl_->permits(actor,Permission::MoneyRead))return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        if(const auto fee=verifiedFee(db);fee!=Status::Ok)return {fee};
+        const auto existing=prior(db);
+        if(existing.status!=Status::NotFound||!admit)
+            return admit&&existing.status==Status::Ok?MakeupXpPermitProof{Status::Conflict}:existing;
+        Transaction tx(db);
+        if(const auto fee=verifiedFee(db);fee!=Status::Ok)return {fee};
+        const auto locked=prior(db);
+        if(locked.status!=Status::NotFound)
+            return locked.status==Status::Ok?MakeupXpPermitProof{Status::Conflict}:locked;
+        const auto issued=now();
+        if(issued<x.stagedAt||issued-x.stagedAt>lease||issued>maxTime-lease)return {Status::PermissionDenied};
+        const auto expires=issued+lease;
+        Statement pin(db,R"SQL(
+INSERT INTO life_makeup_xp_permits(playerUuid,missedDay,worldId,reservationId,feeOrder,feeTransaction,frozenAt,
+ attemptId,permitId,amount,beforeXp,stagedAt,issuedAt,expiresAt,termsHash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+)SQL");
+        pin.text(1,actor.uuid());pin.number(2,x.fee.missedDay);pin.text(3,x.fee.world);pin.text(4,x.fee.reservation);
+        pin.text(5,x.feeOrder);pin.text(6,"tx_"+x.feeReceipt);pin.number(7,x.frozenAt);pin.text(8,x.attempt);
+        pin.text(9,permit);pin.number(10,x.xp);pin.number(11,x.before);pin.number(12,x.stagedAt);
+        pin.number(13,issued);pin.number(14,expires);pin.text(15,seal(issued,expires));pin.done();
+        tx.commit();
+        return {Status::Ok,permit,issued,expires,true};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
 MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::optional<MakeupFeeAdmission> admission) {
     if(!validMakeupFeeIntent(f))return {Status::Invalid};
     const auto order=detail::sha256(fields({makeupFeeOperation,actor.playerId(),std::to_string(f.missedDay)})).substr(0,32);

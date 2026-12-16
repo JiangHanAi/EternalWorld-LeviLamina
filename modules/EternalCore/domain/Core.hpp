@@ -296,6 +296,17 @@ struct MakeupWalletProof {
     std::int64_t sourceFrozenAt{},committedAt{},coinMinor{},reputation{},coinAfter{},reputationAfter{};
     bool replayed{};
 };
+struct MakeupXpPermitIntent {
+    MakeupFeeIntent fee;
+    std::string feeOrder,feeReceipt,attempt;
+    std::int64_t chargedDay{},feeCommittedAt{},frozenAt{},stagedAt{},before{},xp{};
+};
+struct MakeupXpPermitProof {
+    Status status{Status::Invalid};
+    std::string permit;
+    std::int64_t issuedAt{},expiresAt{};
+    bool fresh{};
+};
 struct StarterSilverIntent {
     std::string worldInstance,claimId;
 };
@@ -480,6 +491,8 @@ class Core {
     MakeupFeeProof makeupFee(const Actor&,const MakeupFeeIntent&,std::optional<MakeupFeeAdmission> admission);
     // Exact original fee + immutable v1 draw only; never generic wallet or XP.
     MakeupWalletProof makeupWallet(const Actor&,const MakeupWalletIntent&,bool settle);
+    // One exact historical native XP handoff. No asset changes, no retry after any permit.
+    MakeupXpPermitProof makeupXpPermit(const Actor&,const MakeupXpPermitIntent&,bool admit);
     StarterSilverProof settleStarterSilver(const Actor&,const StarterSilverIntent&);
     // Only Runtime's validated Commerce invocation may call the player operations.
     // No caller-supplied debit target, claim beneficiary, payout or expiry amount.
