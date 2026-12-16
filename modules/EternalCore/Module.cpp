@@ -138,6 +138,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
                 runtime->disable();return status;
             }
         }
+        if(const auto* cosmetics=runtime->fenghuaApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_FENGHUA_SERVICE,sizeof(EC_FENGHUA_SERVICE)-1),
+                EC_FENGHUA_MAJOR,EC_FENGHUA_MINOR,0,cosmetics,sizeof(*cosmetics),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if(const auto* titles=runtime->paidTitleApi()){
             const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_PAID_TITLE_SERVICE,sizeof(EC_PAID_TITLE_SERVICE)-1),

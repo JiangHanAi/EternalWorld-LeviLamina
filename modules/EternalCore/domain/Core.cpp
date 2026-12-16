@@ -3,6 +3,7 @@
 #include <array>
 #include "Core.hpp"
 #include "Schema.hpp"
+#include "EternalSDK/Presentation/fenghua.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "Sha256.hpp"
 #include <algorithm>
@@ -502,6 +503,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV20))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=21){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=21");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV21))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -513,7 +519,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -657,11 +663,18 @@ struct Core::Impl {
                     makeupXpMigration.number(2,now());
                     makeupXpMigration.done();
                 }
-                execute(db,detail::schemaV20.data());
-                Statement roamFareMigration(db,"INSERT INTO schema_migration VALUES(20,?,?)");
-                roamFareMigration.text(1,detail::sha256(detail::schemaV20));
-                roamFareMigration.number(2,now());
-                roamFareMigration.done();
+                if(version<20){
+                    execute(db,detail::schemaV20.data());
+                    Statement roamFareMigration(db,"INSERT INTO schema_migration VALUES(20,?,?)");
+                    roamFareMigration.text(1,detail::sha256(detail::schemaV20));
+                    roamFareMigration.number(2,now());
+                    roamFareMigration.done();
+                }
+                execute(db,detail::schemaV21.data());
+                Statement fenghuaMigration(db,"INSERT INTO schema_migration VALUES(21,?,?)");
+                fenghuaMigration.text(1,detail::sha256(detail::schemaV21));
+                fenghuaMigration.number(2,now());
+                fenghuaMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -3178,6 +3191,148 @@ MakeupWalletProof Core::makeupWallet(const Actor& actor,const MakeupWalletIntent
             afterCoin,afterRep),at,Status::Ok,meta);
         return final.status==Status::Ok?MakeupWalletProof{Status::Ok,order,payout,f.drawFrozenAt,at,coin,rep,
             afterCoin,afterRep,false}:MakeupWalletProof{final.status};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+namespace fenghuaRules=eternal::presentation::fenghua;
+constexpr std::string_view fenghuaOperation="presentation.fenghua.purchase.v1";
+constexpr std::string_view fenghuaModule="core.presentation-fenghua";
+
+struct FenghuaTerms {
+    std::string order,terms,hash;
+    std::int64_t fee{};
+};
+FenghuaTerms fenghuaTerms(const Actor& actor,std::string_view world,std::uint32_t style,std::uint32_t tier) {
+    const auto product=std::to_string(style),step=std::to_string(tier);
+    auto order=detail::sha256(fields({fenghuaOperation,actor.playerId(),product,step})).substr(0,32);
+    const auto fee=fenghuaRules::fee(tier);
+    auto terms=fields({fenghuaOperation,actor.uuid(),actor.playerId(),world,product,step,std::to_string(fee)});
+    return {std::move(order),terms,detail::sha256(terms),fee};
+}
+std::string fenghuaReceipt(const Actor& actor,std::string_view world,const FenghuaTerms& t,
+        std::uint32_t style,std::uint32_t tier,std::string_view txn,std::int64_t after,std::int64_t at) {
+    return "{\"transactionId\":"+quote(txn)+",\"idempotencyKey\":"+quote(t.order)+
+        ",\"operation\":"+quote(fenghuaOperation)+",\"status\":\"committed\",\"requestHash\":"+quote(t.hash)+
+        ",\"targetUuid\":"+quote(actor.uuid())+",\"worldInstance\":"+quote(world)+
+        ",\"style\":"+std::to_string(style)+",\"tier\":"+std::to_string(tier)+
+        ",\"priceMinor\":"+std::to_string(t.fee)+",\"coinAfter\":"+std::to_string(after)+
+        ",\"completedAt\":"+std::to_string(at)+"}";
+}
+FenghuaProof fenghuaOriginal(sqlite3* db,const Actor& actor,std::string_view world,
+        std::uint32_t style,std::uint32_t tier,const FenghuaTerms& terms,std::int64_t at) {
+    const DomainRequestMetadata meta{std::string(fenghuaModule)};
+    Statement q(db,R"SQL(
+SELECT p.world,p.orderId,p.transactionId,p.entryId,p.coinAfter,p.committedAt,
+       t.executorScope,t.actorUuid,t.moduleId,t.operation,t.requestId,t.idempotencyKey,t.status,t.resultCode,
+       t.createdAt,t.updatedAt,t.payload,t.requestHash,r.requestHash,r.payload,t.permissionRevision
+  FROM fenghuaPurchases p LEFT JOIN transactions t ON t.transactionId=p.transactionId
+  LEFT JOIN receipts r ON r.transactionId=p.transactionId WHERE p.playerUuid=? AND p.style=? AND p.tier=?
+)SQL");
+    q.text(1,actor.uuid());q.number(2,style);q.number(3,tier);
+    if(!q.row()){
+        Statement orphan(db,"SELECT 1 FROM transactions WHERE executorScope=? AND actorUuid=? AND idempotencyKey=?");
+        orphan.text(1,requestScope(meta));orphan.text(2,actor.uuid());orphan.text(3,terms.order);
+        return {orphan.row()?Status::StorageError:Status::NotFound};
+    }
+    if(q.string(0)!=world)return {Status::Conflict};
+    const auto tx=q.string(2);
+    const auto legId=q.integer(3),coin=q.integer(4),when=q.integer(5);
+    auto receipt=fenghuaReceipt(actor,world,terms,style,tier,tx,coin,when);
+    receipt.pop_back();
+    receipt+=",\"moduleId\":"+quote(fenghuaModule)+",\"requestId\":"+quote(terms.order)+"}";
+    if(q.string(1)!=terms.order||!std::string_view(tx).starts_with("tx_")||
+       !rewardId(std::string_view(tx).substr(3))||legId<=0||coin<0||coin>INT64_MAX-terms.fee||
+       when<259200000||when>at||q.string(6)!=requestScope(meta)||q.string(7)!=actor.uuid()||
+       q.string(8)!=fenghuaModule||q.string(9)!=fenghuaOperation||q.string(10)!=terms.order||
+       q.string(11)!=terms.order||q.string(12)!="committed"||q.integer(13)!=static_cast<std::int64_t>(Status::Ok)||
+       q.integer(14)!=when||q.integer(15)!=when||q.string(16)!=terms.terms||q.string(17)!=terms.hash||
+       q.string(18)!=terms.hash||q.string(19)!=receipt||q.integer(20)<=0||q.row())return {Status::StorageError};
+    Statement leg(db,"SELECT id,uuid,asset,delta,balanceAfter FROM entries WHERE transactionId=? LIMIT 2");
+    leg.text(1,tx);
+    if(!leg.row()||leg.integer(0)!=legId||leg.string(1)!=actor.uuid()||leg.string(2)!="coin"||
+       leg.integer(3)!=-terms.fee||leg.integer(4)!=coin||leg.row())return {Status::StorageError};
+    return {Status::Ok,style,tier,terms.order,tx,when,true};
+}
+} // namespace
+
+FenghuaProof Core::fenghua(const Actor& actor,std::string_view world,std::uint32_t style,std::uint32_t tier,
+                         FenghuaAction action) {
+    const bool noChoice=action==FenghuaAction::Off||action==FenghuaAction::Active;
+    if(!rewardId(world)||(noChoice?(style||tier):(!fenghuaRules::style(style)||!fenghuaRules::fee(tier))))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        const auto owner=[&]{return authenticated(db,actor)&&impl_->permits(actor,Permission::MoneyRead);};
+        if(!owner())return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        // Rendering never peeks at raw purchase/equipment flags alone.
+        if(action==FenghuaAction::Active){
+            Statement q(db,"SELECT style,tier FROM fenghuaActive WHERE playerUuid=?");
+            q.text(1,actor.uuid());
+            if(!q.row())return {Status::Ok};
+            style=static_cast<std::uint32_t>(q.integer(0));tier=static_cast<std::uint32_t>(q.integer(1));
+            if(!fenghuaRules::style(style)||!fenghuaRules::fee(tier))return {Status::StorageError};
+            return fenghuaOriginal(db,actor,world,style,tier,fenghuaTerms(actor,world,style,tier),now());
+        }
+        if(action==FenghuaAction::Read)
+            return fenghuaOriginal(db,actor,world,style,tier,fenghuaTerms(actor,world,style,tier),now());
+        if(action!=FenghuaAction::Buy&&action!=FenghuaAction::Equip&&action!=FenghuaAction::Off)
+            return {Status::Invalid};
+        Transaction tx(db);
+        if(!owner())return {Status::PermissionDenied};
+        if(action==FenghuaAction::Off){
+            // One private account appearance only; never remove purchases.
+            Statement clear(db,"DELETE FROM fenghuaActive WHERE playerUuid=?");
+            clear.text(1,actor.uuid());clear.done();tx.commit();
+            return {Status::Ok};
+        }
+        const auto at=now();
+        if(at<259200000||at>rewardDateLimit)return {Status::Invalid};
+        const auto terms=fenghuaTerms(actor,world,style,tier);
+        if(!rewardId(terms.order))return {Status::StorageError};
+        const auto original=fenghuaOriginal(db,actor,world,style,tier,terms,at);
+        if(action==FenghuaAction::Buy&&original.status!=Status::NotFound)return original;
+        if(action==FenghuaAction::Equip&&original.status!=Status::Ok)return original;
+        // Each tier requires all earlier same-style debit proofs retained.
+        // A missing historical predecessor is never implicitly bought.
+        for(std::uint32_t prior=1;prior<tier;++prior){
+            const auto verified=fenghuaOriginal(db,actor,world,style,prior,fenghuaTerms(actor,world,style,prior),at);
+            if(verified.status!=Status::Ok)
+                return {verified.status==Status::NotFound?Status::Conflict:verified.status};
+        }
+        if(action==FenghuaAction::Equip){
+            Statement set(db,"INSERT INTO fenghuaActive(playerUuid,style,tier) VALUES(?,?,?) "
+                             "ON CONFLICT(playerUuid) DO UPDATE SET style=excluded.style,tier=excluded.tier "
+                             "WHERE fenghuaActive.style<>excluded.style OR fenghuaActive.tier<>excluded.tier");
+            set.text(1,actor.uuid());set.number(2,style);set.number(3,tier);set.done();tx.commit();
+            return original;
+        }
+        const auto amountBefore=amount(db,actor.uuid(),Asset::Coin);
+        if(amountBefore<terms.fee)return {Status::InsufficientFunds};
+        if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+        const auto after=amountBefore-terms.fee;
+        std::uint64_t permissionRevision{};
+        {
+            Statement r(db,"SELECT permissionRevision FROM players WHERE uuid=?");r.text(1,actor.uuid());
+            if(!r.row()||r.integer(0)<=0)return {Status::StorageError};
+            permissionRevision=static_cast<std::uint64_t>(r.integer(0));
+        }
+        const DomainRequestMetadata meta{std::string(fenghuaModule),std::string(fenghuaOperation),terms.order,permissionRevision};
+        const auto id=randomId(db);
+        impl_->record(id,terms.order,terms.hash,terms.terms,fenghuaOperation,actor,"Fixed same-style cosmetic tier",at,meta,actor.uuid());
+        writeBalance(db,actor.uuid(),Asset::Coin,after);
+        const auto leg=impl_->entry(id,actor.uuid(),Asset::Coin,-terms.fee,after,at);
+        if(leg<=0)return {Status::StorageError};
+        impl_->inject(FaultPoint::AfterDebit);
+        Statement save(db,"INSERT INTO fenghuaPurchases(playerUuid,style,tier,world,orderId,transactionId,entryId,"
+                          "coinAfter,committedAt) VALUES(?,?,?,?,?,?,?,?,?)");
+        save.text(1,actor.uuid());save.number(2,style);save.number(3,tier);save.text(4,world);save.text(5,terms.order);
+        save.text(6,id);save.number(7,leg);save.number(8,after);save.number(9,at);save.done();
+        const auto done=impl_->complete(tx,id,terms.hash,
+            fenghuaReceipt(actor,world,terms,style,tier,id,after,at),at,Status::Ok,meta);
+        return done.status==Status::Ok?FenghuaProof{Status::Ok,style,tier,terms.order,id,at,false}:FenghuaProof{done.status};
     }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 

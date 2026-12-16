@@ -627,6 +627,18 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
         }
         return panel(args,staff,owner,actor,out);
     }
+    if (verb=="clock-access") {
+        // Current Core identity/role only. No item assertion, token or mutation.
+        // Host must independently verify the actual registered clock on every use.
+        if (!args.empty()) throw Fault::Invalid;
+        if (!staff || !inv.permission_revision || !inv.identity_revision ||
+            !inv.module_generation) throw Fault::Forbidden;
+        return reply(out,"{\"v\":1,\"view\":\"clock-access\",\"role\":\""+
+            std::string(owner?"owner":"administrator")+"\",\"roleRevision\":"+
+            std::to_string(inv.permission_revision)+",\"identityRevision\":"+
+            std::to_string(inv.identity_revision)+",\"moduleGeneration\":"+
+            std::to_string(inv.module_generation)+"}");
+    }
     if (verb=="clock") {
         if (!args.empty()) throw Fault::Invalid;
         std::string menu="我的戒律：mine / ack / appeal";

@@ -361,7 +361,7 @@ struct LLAdapter::Impl {
     uint64_t sequence{};
     struct Session {
         EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid;
-        std::chrono::steady_clock::time_point handbookAfter{};
+        std::chrono::steady_clock::time_point handbookAfter{},managementClockAfter{};
     };
     // Associate the accepted generation with this actual engine connection.
     // A late disconnect from an earlier connection must not revoke a new one.
@@ -985,21 +985,28 @@ struct LLAdapter::Impl {
             else output.error("编审台未启用、无内容管理权限或暂不可用。");
         } catch (...) {output.error("公告编审台暂不可用。");}
     }
-    void openManagement(CommandOrigin const& origin, CommandOutput& output) {
+    static bool clockPlayer(Player& p) {
+        return inventoryMode(p)&&p.isPlayerInitialized()&&!p.isLoading()&&p.isInWorld()&&p.isAlive();
+    }
+    bool openManagementFor(Player& player,bool clock=false,const ItemStack* gesture=nullptr) {
         try {
-            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
-                output.error("管理台需要已认证的玩家会话。"); return;
+            auto dispatch=host.guardTrustedDispatch();
+            if(!dispatch||!active||!liveActor(player))return false;
+            auto found=sessions.find(&player);
+            if(found==sessions.end())return false;
+            if(clock){
+                const auto now=std::chrono::steady_clock::now();
+                if(now<found->second.managementClockAfter||!clockPlayer(player)||
+                   !native_management_clock::hasSeal(player.getSelectedItem()))return false;
+                // Rate-limit successes and failures before private file work.
+                found->second.managementClockAfter=now+std::chrono::seconds(2);
             }
-            auto* entity=origin.getEntity();
-            if (!entity || !entity->isPlayer()) { output.error("管理台需要玩家身份。"); return; }
-            auto* player=static_cast<Player*>(entity);
-            if (!liveActor(*player)) { output.error("玩家会话不可用，请重新连接。"); return; }
-            const auto session=sessions.at(player);
+            const auto session=found->second;
             const auto* initial=ingress();
-            if (!initial || !initial->instance_epoch) { output.error("管理服务不可用。"); return; }
+            if (!initial || !initial->instance_epoch)return false;
             const auto epoch=initial->instance_epoch;
             const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
-            auto read=[weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires](Player& sender,management_panel::Page target)
+            auto raw=[weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires](Player& sender,std::string_view command)
                     ->std::optional<std::string> {
                 // Do not hold the original engine player or a DLL service
                 // pointer across form callbacks. Re-authenticate on every page.
@@ -1020,8 +1027,7 @@ struct LLAdapter::Impl {
                 if (!identity || !api || api->instance_epoch!=epoch ||
                     identity->value.trusted_xuid!=session.xuid ||
                     std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
-                const auto command=management_panel::nativeCommand(target);
-                if (command.empty()) return {};
+                if(command.empty())return {};
                 identity->bindName();
                 EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
                 request.origin=EC_NATIVE_ORIGIN_PLAYER;
@@ -1037,9 +1043,56 @@ struct LLAdapter::Impl {
                     return {};
                 return std::string(storage.data(),text.required-1);
             };
-            if (management_panel::open(*player,std::move(read))) output.success("管理台已打开。");
-            else output.error("管理台未启用或暂不可用。");
-        } catch (...) { output.error("管理台暂不可用。"); }
+            constexpr std::string_view clockAccess="invoke management cases clock-access";
+            std::function<bool(Player&)> clockCheck;
+            if(clock){
+                const auto role=management_panel::clockAccess(raw(player,clockAccess));
+                if(!role)return false;
+                const auto item=native_management_clock::read(modDirectory,player,session.player,gesture);
+                if(!item)return false;
+                clockCheck=[weak=std::weak_ptr<PanelAccess>{panelAccess},raw,saved=*item,role=*role,
+                            session,clockAccess](Player& player) noexcept {
+                    try {
+                        const auto access=weak.lock();
+                        if(!access)return false;
+                        const std::lock_guard lock(access->mutex);
+                        auto* self=access->owner;
+                        if(!self||!self->active||!self->host.onBoundThread()||!clockPlayer(player)||
+                           !native_management_clock::hasSeal(player.getSelectedItem()))return false;
+                        const auto currentRole=management_panel::clockAccess(raw(player,clockAccess));
+                        if(!currentRole||*currentRole!=role)return false;
+                        const auto item=native_management_clock::read(self->modDirectory,player,session.player);
+                        const auto same=[](EcId128 a,EcId128 b){return a.low==b.low&&a.high==b.high;};
+                        return item&&same(item->world,saved.world)&&same(item->approval,saved.approval)&&
+                            same(item->serial,saved.serial)&&item->evidenceHash==saved.evidenceHash;
+                    }catch(...){return false;}
+                };
+            }
+            management_panel::Invoke invoke{
+                [raw,clockCheck](Player& player,management_panel::Page page)->std::optional<std::string> {
+                    if(clockCheck&&!clockCheck(player))return {};
+                    return raw(player,management_panel::nativeCommand(page));
+                },
+                clockCheck
+            };
+            return management_panel::open(player,std::move(invoke));
+        }catch(...){return false;}
+    }
+    void openManagement(CommandOrigin const& origin, CommandOutput& output,bool clock=false) {
+        try {
+            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("管理台需要已认证的玩家会话。"); return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("管理台需要玩家身份。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||
+               origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请使用本人当前游戏客户端打开管理台。");return;
+            }
+            if(openManagementFor(player,clock))output.success("管理台已打开。");
+            else output.error(clock?"未核验本人手持管理时钟或当前管理职司。":"管理台未启用或暂不可用。");
+        }catch(...){output.error("管理台暂不可用。");}
     }
     void openWorldHomes(CommandOrigin const& origin,CommandOutput& output) {
         try {
@@ -2581,16 +2634,21 @@ struct LLAdapter::Impl {
                 return false;
             }
             const std::weak_ptr<PanelAccess> handbookAccess=panelAccess;
-            // Some client/gesture combinations do not send baseUseItem for a
-            // compass; the explicit command remains a read-only fallback.
+            // Some client/gesture combinations never reach baseUseItem for
+            // clocks/compasses. Each explicit fallback rechecks the same item.
             handbookGestures=bus.emplaceListener<ll::event::PlayerUseItemEvent>(
                 [handbookAccess](ll::event::PlayerUseItemEvent& e) {
                     try {
-                        if(e.isCancelled()||!native_handbook::hasSeal(e.item()))return;
+                        if(e.isCancelled())return;
+                        const auto clock=native_management_clock::hasSeal(e.item());
+                        if(!clock&&!native_handbook::hasSeal(e.item()))return;
                         const auto access=handbookAccess.lock();
                         if(!access)return;
                         const std::lock_guard lock(access->mutex);
-                        if(access->owner&&access->owner->openProtectedHandbook(e.self(),&e.item()))e.cancel();
+                        if(!access->owner)return;
+                        const bool opened=clock?access->owner->openManagementFor(e.self(),true,&e.item()):
+                                                access->owner->openProtectedHandbook(e.self(),&e.item());
+                        if(opened)e.cancel();
                     }catch(...){}
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
@@ -2627,6 +2685,16 @@ struct LLAdapter::Impl {
                 .overload().text("management")
                 .execute([this](CommandOrigin const& origin, CommandOutput& output) {
                     openManagement(origin,output);
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
+                .overload().text("management-clock")
+                .execute([handbookAccess](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto access=handbookAccess.lock();
+                    if(!access){output.error("暂不可查验管理时钟。");return;}
+                    const std::lock_guard lock(access->mutex);
+                    if(access->owner)access->owner->openManagement(origin,output,true);
+                    else output.error("暂不可查验管理时钟。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)

@@ -282,6 +282,15 @@ struct LifeCheckinLedgerProof {
     bool replayed{};
 };
 
+enum class FenghuaAction { Read, Buy, Equip, Off, Active };
+struct FenghuaProof {
+    Status status{Status::NotFound};
+    std::uint32_t style{},tier{};
+    std::string order,transaction;
+    std::int64_t committedAt{};
+    bool replayed{};
+};
+
 struct PaidTitleProof {
     Status status{Status::NotFound};
     std::string order,transaction;
@@ -508,6 +517,7 @@ class Core {
     StarterSilverProof readStarterSilver(const Actor&,const StarterSilverIntent&) const;
     // A day-specific self debit only; admission is present only after the
     // native Host independently revalidates this exact Commerce approval.
+    FenghuaProof fenghua(const Actor&,std::string_view world,std::uint32_t style,std::uint32_t tier,FenghuaAction);
     PaidTitleProof paidTitle(const Actor&,std::string_view world,std::uint32_t rank,bool buy);
     MakeupFeeProof makeupFee(const Actor&,const MakeupFeeIntent&,std::optional<MakeupFeeAdmission> admission,
         bool preflight=false);

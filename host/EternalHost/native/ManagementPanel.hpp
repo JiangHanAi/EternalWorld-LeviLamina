@@ -37,7 +37,14 @@ struct Page {
     size_t option{filingOptions.size()};
     std::int64_t delta{};
 };
-using Invoke = std::function<std::optional<std::string>(Player&,Page)>;
+struct Invoke {
+    std::function<std::optional<std::string>(Player&,Page)> request;
+    // Clock opens also recheck non-data screens (e.g. the empty filing form).
+    std::function<bool(Player&)> beforePresentation;
+    explicit operator bool() const noexcept {return bool(request);}
+    std::optional<std::string> operator()(Player& player,Page page) const {return request(player,page);}
+    bool mayPresent(Player& player) const {return !beforePresentation||beforePresentation(player);}
+};
 
 struct Entry { std::string_view id; const char* name; };
 inline constexpr std::array entries{
@@ -192,6 +199,24 @@ inline std::optional<std::int64_t> positiveOrZero(const Json& object,const char*
     const auto value=item->get<std::int64_t>();
     return value<0?std::nullopt:std::optional<std::int64_t>(value);
 }
+struct ClockAccess {
+    std::int64_t roleRevision{},identityRevision{},moduleGeneration{};
+    bool owner{};
+    bool operator==(const ClockAccess&) const = default;
+};
+inline std::optional<ClockAccess> clockAccess(const std::optional<std::string>& reply) {
+    if(!reply||reply->empty()||reply->size()>512)return {};
+    const auto json=Json::parse(*reply,nullptr,false);
+    if(!json.is_object()||json.size()!=6||positiveOrZero(json,"v")!=1||
+       !stringField(json,"view","clock-access"))return {};
+    const bool owner=stringField(json,"role","owner");
+    if(!owner&&!stringField(json,"role","administrator"))return {};
+    const auto role=positiveOrZero(json,"roleRevision"),identity=positiveOrZero(json,"identityRevision"),
+        module=positiveOrZero(json,"moduleGeneration");
+    if(!role||!*role||!identity||!*identity||!module||!*module)return {};
+    return ClockAccess{*role,*identity,*module,owner};
+}
+
 inline std::optional<Json> readPage(Player& player,Page request,const Invoke& read,std::string_view type) {
     if (player.isSimulated() || !read) return {};
     const auto response=read(player,request);
@@ -385,6 +410,7 @@ inline bool confirmFiling(Player& player,Invoke read,Page draft) {
 }
 
 inline void enterFiling(Player& player,Invoke read,size_t option) {
+    if(!read.mayPresent(player)){unavailable(player);return;}
     const auto& choice=filingOptions.at(option);
     ll::form::CustomForm form(choice.title);
     form.appendInput("player","目标 Core PlayerId（32 位十六进制，可带 player_ 前缀），不可使用玩家名。");
@@ -428,6 +454,7 @@ inline void enterFiling(Player& player,Invoke read,size_t option) {
 
 inline bool newCase(Player& player,Invoke read) noexcept {
     try {
+        if(!read.mayPresent(player))return false;
         ll::form::SimpleForm form("登记警示或新建申请","请事先核实目标编号。此处不执行处罚或调整数值。");
         for (const auto& option:filingOptions) form.appendButton(option.title);
         form.appendButton("返回管理台");
@@ -445,6 +472,7 @@ inline bool newCase(Player& player,Invoke read) noexcept {
 
 inline bool confirmAcknowledge(Player& player,Invoke read,std::int64_t id,std::int64_t cursor) noexcept {
     try {
+        if(!read.mayPresent(player))return false;
         ll::form::SimpleForm confirm("签收戒律 #"+std::to_string(id),"签收仅记录你已阅读，不表示认可，也不会影响申诉。");
         confirm.appendButton("确认签收");
         confirm.appendButton("返回");
@@ -461,6 +489,7 @@ inline bool confirmAcknowledge(Player& player,Invoke read,std::int64_t id,std::i
 
 inline bool openAppeal(Player& player,Invoke read,std::int64_t id) noexcept {
     try {
+        if(!read.mayPresent(player))return false;
         ll::form::CustomForm form("申诉戒律 #"+std::to_string(id));
         form.appendInput("reason","简述申诉理由（最多 256 字节）。请勿填写账号、联系方式等隐私信息。");
         form.setSubmitButton("提交申诉");
