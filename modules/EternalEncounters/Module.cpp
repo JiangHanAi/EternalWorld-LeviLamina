@@ -380,6 +380,7 @@ EcStatus EC_CALL payoutDispatch(const EeNativePayoutRequest* input,EeNativePayou
         *output={sizeof(*output),EE_NATIVE_VERSION,static_cast<uint32_t>(fact.state),
             static_cast<uint32_t>(fact.templateKey.size()),parseId(fact.planKey),parseId(fact.orderKey),{},{},
             fact.revision,fact.coinMinor,fact.reputation,fact.lockedAt,fact.receipt.postedAt,{}};
+        output->requires_item=fact.requiresItem?1u:0u;
         if(fact.state==PreparationState::Posted) {
             output->core_order=parseId(fact.receipt.orderKey);
             output->core_receipt=parseId(fact.receipt.receiptKey);
@@ -389,6 +390,39 @@ EcStatus EC_CALL payoutDispatch(const EeNativePayoutRequest* input,EeNativePayou
     } catch(...) {return EC_STORAGE_FAILURE;}
 }
 const EeNativePayoutApi payoutApi{sizeof(EeNativePayoutApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,payoutDispatch};
+EcStatus EC_CALL itemDispatch(const EeNativeItemRequest* input,EeNativeItemPayout* output) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!input||!valid(&input->scope)||!valid(output)||input->reserved)return EC_INVALID_ARGUMENT;
+    const auto& s=input->scope;
+    if(s.reserved||zero(s.claimant)||zero(s.round_key)||zero(s.world_instance)||zero(s.claim_ref)||
+       !s.canonical_storage.data||!s.canonical_storage.length||s.canonical_storage.length>4096||
+       s.canonical_storage.reserved||s.coin_minor||s.reputation||!zero(s.core_order)||!zero(s.core_receipt)||
+       s.action<EE_ITEM_INSPECT||s.action>EE_ITEM_LINK||
+       (s.action==EE_ITEM_INSPECT?input->delivery_id!=0||!zero(s.expected_order):input->delivery_id<=0||zero(s.expected_order))||
+       (s.action==EE_ITEM_LOCK||s.action==EE_ITEM_LINK?s.observed_at_unix_ms<=0:s.observed_at_unix_ms!=0)||
+       (s.action==EE_ITEM_LINK?(input->attempt!=1||input->slot>35):(input->attempt||input->slot)))return EC_INVALID_ARGUMENT;
+    try {
+        const auto player=hex128(s.claimant),ref=hex128(s.claim_ref),round=hex128(s.round_key),world=hex128(s.world_instance);
+        const RewardDispatchSelection selection{player,ref,round,{world,{s.canonical_storage.data,s.canonical_storage.length}}};
+        RewardItemProof proof;
+        if(s.action==EE_ITEM_LINK)proof={input->attempt,input->slot,s.observed_at_unix_ms,
+            {input->before_hash,sizeof(input->before_hash)},{input->after_hash,sizeof(input->after_hash)},
+            {input->proof_digest,sizeof(input->proof_digest)}};
+        const auto out=repository->itemDispatch(selection,hex128(s.expected_order),input->delivery_id,
+            s.action==EE_ITEM_LOCK?s.observed_at_unix_ms:0,s.action==EE_ITEM_LINK?&proof:nullptr);
+        if(out.status!=Result::Ok)return ec(out.status);
+        if(out.templateKey.empty()||out.templateKey.size()>=sizeof(output->template_key)||
+           out.itemKey.empty()||out.itemKey.size()>=sizeof(output->item_key))return EC_STORAGE_FAILURE;
+        *output={sizeof(*output),EE_NATIVE_VERSION,static_cast<uint32_t>(out.state),out.requiresWallet?1u:0u,
+            parseId(out.planKey),parseId(out.orderKey),parseId(out.approvalKey),{},
+            out.revision,out.quantity,out.deliveryId,out.lockedAt,{},{}};
+        if(!out.coreReceipt.empty())output->core_receipt=parseId(out.coreReceipt);
+        std::memcpy(output->template_key,out.templateKey.data(),out.templateKey.size());
+        std::memcpy(output->item_key,out.itemKey.data(),out.itemKey.size());
+        return EC_OK;
+    } catch(...) {return EC_STORAGE_FAILURE;}
+}
+const EeNativeItemPayoutApi itemPayoutApi{sizeof(EeNativeItemPayoutApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,itemDispatch};
 
 static_assert(static_cast<uint32_t>(AuditState::ReservedUnbound)==EE_AUDIT_RESERVED_UNBOUND &&
               static_cast<uint32_t>(AuditState::Active)==EE_AUDIT_ACTIVE &&
@@ -452,11 +486,19 @@ std::string pendingDescription(const PendingRewards& pending) {
         reply+=" ｜ "+registeredAt(row.queuedAt)+"："+(row.mode==Mode::FinalHit?"末击资格":"伤害贡献资格")+
             "（本人已核验伤害 "+std::to_string(row.damageMilli/1000)+"."+pad(row.damageMilli%1000,3)+
             "，模板版本 "+std::to_string(row.templateRevision)+"）；";
+        if(row.itemPreparation==PreparationState::Posted&&
+           ((!row.coinMinor&&!row.reputation)||row.preparation==PreparationState::Posted))
+            reply+="本单全部必要回执已核验；";
+        if(row.itemPreparation==PreparationState::Posted)reply+="原物品包裹已核验存盘；";
+        else if(row.itemPreparation==PreparationState::Locked)reply+="原物品派发待存盘核验；";
+        else if(row.itemPreparation==PreparationState::Unposted)reply+="原物品准备单待交付；";
+        else if(row.itemPreparation==PreparationState::Voided)reply+="原物品准备单已撤销；";
         if(row.preparation==PreparationState::Posted)reply+="Core 原账已核验；";
         else if(row.preparation==PreparationState::Locked)reply+="原单已锁定，Core 结果待核验；";
         else if(row.preparation==PreparationState::Voided)reply+="运营批准已撤销，准备单失效，未发放；";
         else if(row.preparation==PreparationState::Unposted)reply+="已保存结算准备单，未入账；";
-        else if(row.decision==RewardDecision::Approved)reply+="已记录运营批准，未发放；";
+        else if(row.decision==RewardDecision::Approved&&row.itemPreparation!=PreparationState::Posted)
+            reply+="已记录运营批准；";
         else if(row.decision==RewardDecision::Revoked)reply+="运营批准已撤销，未发放；";
         else if(row.confirmedAt)reply+="已确认申请，待运营审阅（"+registeredAt(row.confirmedAt)+"）；";
         else reply+="可确认申请；";
@@ -613,15 +655,15 @@ EcStatus EM_CALL onPrepareReward(void*,const EcPhase2Invocation* input,EcUtf8Buf
         if(result.status==Result::NotFound)
             return pendingReply(*reply,"未找到这笔本人的首领申请。",EC_NOT_FOUND);
         if(result.status==Result::Denied)
-            return pendingReply(*reply,"仅本人的已批准、绑定原隔离存档且不含物品的原单可以准备。未发放。",EC_DENIED);
+            return pendingReply(*reply,"仅本人的已批准、绑定原隔离存档且满足原物品单栈边界的原单可以准备。",EC_DENIED);
         if(result.status!=Result::Ok)
             return pendingReply(*reply,"未能保存或核验原准备单；没有资产变动。",ec(result.status));
         if(result.state==PreparationState::Voided)
             return pendingReply(*reply,"原准备单已随运营批准撤销而永久失效，未入账。",EC_OK);
         if(result.state==PreparationState::Posted)
-            return pendingReply(*reply,"已核验原准备单的 Core 入账回执，不会重复发放。",EC_OK);
+            return pendingReply(*reply,"原准备单已核验；各腿状态请查看 pending-rewards，不会重复发放。",EC_OK);
         if(result.state==PreparationState::Locked)
-            return pendingReply(*reply,"原准备单已进入结算核验。请用 encounter-payout recover <本人记录号> 查原单，勿重发。",EC_OK);
+            return pendingReply(*reply,"原准备单正在核验，勿重发。银两/声望用 encounter-payout recover；含物品用 encounter-item recover。",EC_OK);
         if(result.state!=PreparationState::Unposted)return EC_STORAGE_FAILURE;
         return pendingReply(*reply,"本人的结算准备单 "+result.orderKey+"（"+registeredAt(result.preparedAt)+
             " 北京时间）。未入账，不是支付回执或资产许可。",EC_OK);
@@ -706,6 +748,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer payoutOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_PAYOUT_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&payoutApi,sizeof(payoutApi),0};
         if(const auto status=host.publish_service(host.instance,&payoutOffer);status!=EM_OK) {
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
+        }
+        const EmServiceOffer itemPayoutOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_ITEM_PAYOUT_SERVICE_ID),
+            EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&itemPayoutApi,sizeof(itemPayoutApi),0};
+        if(const auto status=host.publish_service(host.instance,&itemPayoutOffer);status!=EM_OK) {
             removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         enabled=true;nativeOwner.store(&thisThread,std::memory_order_release);

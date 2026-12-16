@@ -1,5 +1,7 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
+#include "EternalSDK/Encounters/native_encounter_items_abi.h"
+#include "EternalSDK/Encounters/encounter_item.hpp"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_checkin_material_proof_abi.h"
@@ -871,7 +873,8 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
 EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack apply,
     void* context,std::optional<std::int64_t> expectedAttempt,EcCommercePrepareClaim prepare=nullptr,
     const eternal::commerce::StarterItemKey* starter=nullptr,
-    const eternal::commerce::CheckinMaterialKey* material=nullptr) noexcept {
+    const eternal::commerce::CheckinMaterialKey* material=nullptr,
+    const eternal::commerce::EncounterItemKey* encounter=nullptr) noexcept {
     try {
         if (!enabled || !commerce) return EC_NOT_READY;
         if (!id || id > INT64_MAX || zero(player) || !apply) return EC_INVALID_ARGUMENT;
@@ -881,6 +884,8 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         // Generic custody commands and older clients cannot claim a world-bound Life parcel.
         if (row.source.starts_with("starter-v1:")!=(starter!=nullptr)) return EC_NOT_FOUND;
         if(row.source.starts_with("checkin-v1:")!=(material!=nullptr))return EC_NOT_FOUND;
+        if(row.source.starts_with(encounterItemPrefix)!=(encounter!=nullptr))return EC_NOT_FOUND;
+        if(encounter&&(!prepare||!expectedAttempt||encounter->originalId!=row.id))return EC_CONFLICT;
         if (starter&&(!prepare||!expectedAttempt||starter->originalId!=row.id))return EC_CONFLICT;
         if (material&&(!prepare||!expectedAttempt||material->originalId!=row.id))return EC_CONFLICT;
         if (row.status == "delivered") return EC_OK;
@@ -891,7 +896,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const bool market=row.source.starts_with("market:") && row.nbt.starts_with("market-v1:") &&
             std::any_of(eternal::commerce::marketItems.begin(),eternal::commerce::marketItems.end(),
                 [&](const auto& item){ return item.id==row.item; });
-        if (row.status != "pending" || (!custody && !market && !starter && !material) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
+        if (row.status != "pending" || (!custody && !market && !starter && !material && !encounter) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
             return EC_CONFLICT;
         std::optional<eternal::commerce::ParcelSlotPlan> slot;
         if(prepare){
@@ -915,7 +920,7 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
         const auto started = wall();
         // Pin the observed attempt even when the direct command had no prior form.
         const auto began = commerce->beginDelivery(row.id,started,
-            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr,starter,material);
+            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr,starter,material,encounter);
         if (began != Status::Ok) return domainStatus(began);
         const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
         const auto note=outcome==EC_COMMERCE_INVENTORY_APPLIED
@@ -1041,6 +1046,129 @@ EcStatus EC_CALL readCheckinMaterialProof(const ElCheckinMaterial* request,
 const EcCheckinMaterialProofApi checkinMaterialProofApi{sizeof(checkinMaterialProofApi),
     EC_CHECKIN_MATERIAL_PROOF_VERSION,EC_CHECKIN_MATERIAL_PROOF_MAJOR,EC_CHECKIN_MATERIAL_PROOF_MINOR,
     readCheckinMaterialProof};
+
+std::optional<std::string_view> encounterText(const char (&input)[65]) {
+    const auto* end=std::find(input,input+65,'\0');
+    if(end==input||end==input+65||!std::all_of(end,input+65,[](char c){return !c;}))return {};
+    return std::string_view(input,static_cast<std::size_t>(end-input));
+}
+bool encounterTemplateKey(std::string_view key) {
+    return !key.empty()&&key.size()<=64&&key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:-./")==key.npos;
+}
+std::optional<eternal::commerce::EncounterItemKey> encounterKey(const EcEncounterItemsRoute* r,bool reserve) {
+    if(!r||r->struct_size!=sizeof(*r)||r->struct_version!=EC_ENCOUNTER_ITEMS_VERSION||
+       (r->flags&~EC_ENCOUNTER_ITEM_REQUIRES_WALLET)||zero(r->player_id)||zero(r->world_instance)||
+       zero(r->round_id)||zero(r->plan_id)||zero(r->preparation_id)||zero(r->approval_id)||
+       r->template_revision<=0||r->original_id<0||r->expected_attempt<0)return {};
+    const bool wallet=(r->flags&EC_ENCOUNTER_ITEM_REQUIRES_WALLET)!=0;
+    if(reserve?(!zero(r->core_receipt)||r->expected_attempt!=0):
+       (r->original_id<=0||wallet==zero(r->core_receipt)))return {};
+    const auto key=encounterText(r->template_key),item=encounterText(r->item_key);
+    if(!key||!encounterTemplateKey(*key)||!item||!encounterItemAllowed(*item,r->count))return {};
+    return eternal::commerce::EncounterItemKey{hex128(r->player_id),hex128(r->world_instance),hex128(r->round_id),
+        hex128(r->plan_id),hex128(r->preparation_id),hex128(r->approval_id),
+        zero(r->core_receipt)?std::string{}:hex128(r->core_receipt),std::string(*key),std::string(*item),
+        r->template_revision,r->original_id,r->count,wallet};
+}
+// Independent opt-in, no public defaults, no permission from a reward or
+// recipe alone. Read during reserve/pickup so a removed policy stops new writes;
+// saved-proof lookup never reissues or requires a present-day reward budget.
+bool encounterPolicyAllows(const eternal::commerce::EncounterItemKey& k) {
+    namespace fs=std::filesystem;
+    const auto dir=host.config_directory;
+    if(!dir.data||!dir.length||dir.reserved)return false;
+    const auto path=fs::u8path(dir.data,dir.data+dir.length)/"encounter-items-validation.tsv";
+    if(fs::symlink_status(path).type()!=fs::file_type::regular)return false;
+    std::ifstream input(path,std::ios::binary);
+    std::array<char,8193> bytes{};
+    if(!input)return false;
+    input.read(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+    if(input.bad()||!input.eof()||input.gcount()<1||input.gcount()>=static_cast<std::streamsize>(bytes.size()))return false;
+    std::string_view rest(bytes.data(),static_cast<std::size_t>(input.gcount()));
+    std::array<std::string,64> seen;
+    std::size_t used=0;
+    bool match=false;
+    while(!rest.empty()){
+        const auto newline=rest.find('\n');
+        auto line=rest.substr(0,newline);
+        rest=newline==rest.npos?std::string_view{}:rest.substr(newline+1);
+        if(line.ends_with('\r'))line.remove_suffix(1);
+        if(line.empty())continue;
+        std::array<std::string_view,5> columns;
+        for(std::size_t i=0;i<columns.size();++i){
+            const auto tab=line.find('\t');
+            if((i+1==columns.size())!=(tab==line.npos))return false;
+            columns[i]=line.substr(0,tab);
+            if(tab!=line.npos)line.remove_prefix(tab+1);
+        }
+        std::int64_t revision{};
+        std::uint32_t count{};
+        const auto number=[](auto text,auto& value) {
+            if(text.empty()||text.front()<'1'||text.front()>'9')return false;
+            const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value);
+            return parsed.ec==std::errc{}&&parsed.ptr==text.data()+text.size()&&value>0;
+        };
+        if(used==seen.size()||columns[0].size()!=32||columns[0].find_first_not_of("0123456789abcdef")!=columns[0].npos||
+           columns[0].find_first_not_of('0')==columns[0].npos||!encounterTemplateKey(columns[1])||
+           !number(columns[2],revision)||!number(columns[4],count)||!encounterItemAllowed(columns[3],count))return false;
+        auto identity=std::string(columns[0])+"\t"+std::string(columns[1])+"\t"+std::string(columns[2]);
+        if(std::find(seen.begin(),seen.begin()+used,identity)!=seen.begin()+used)return false;
+        seen[used++]=std::move(identity);
+        if(columns[0]==k.world&&columns[1]==k.templateKey&&revision==k.revision&&columns[3]==k.item&&count==k.count)
+            match=true;
+    }
+    return match;
+}
+EcStatus EC_CALL reserveEncounterItems(const EcEncounterItemsRoute* r,int64_t* original) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        const auto key=encounterKey(r,true);
+        if(!key||!original)return EC_INVALID_ARGUMENT;
+        if(!encounterPolicyAllows(*key))return EC_DENIED;
+        const auto row=commerce->reserveEncounterItem(*key,wall());
+        if(!row.delivery)return domainStatus(row.status);
+        *original=row.delivery->id;
+        return EC_OK;
+    } catch(...){return EC_DENIED;}
+}
+EcStatus EC_CALL pickupEncounterItems(const EcEncounterItemsRoute* r,EcCommercePrepareClaim prepare,
+    EcCommerceApplyStack apply,void* context) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        const auto key=encounterKey(r,false);
+        if(!key||!prepare||!apply||!context)return EC_INVALID_ARGUMENT;
+        if(!encounterPolicyAllows(*key))return EC_DENIED;
+        const auto row=commerce->encounterItemForPickup(*key);
+        if(!row.delivery)return domainStatus(row.status);
+        if(row.delivery->status=="delivered")
+            return domainStatus(commerce->readEncounterItemSavedProof(*key,r->expected_attempt).status);
+        return nativeClaimImpl(r->player_id,static_cast<uint64_t>(key->originalId),apply,context,r->expected_attempt,
+                               prepare,nullptr,nullptr,&*key);
+    } catch(...){return EC_DENIED;}
+}
+EcStatus EC_CALL readEncounterItemsSaved(const EcEncounterItemsRoute* r,EcEncounterItemProof* out) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        const auto key=encounterKey(r,false);
+        if(!key||!out||out->struct_size!=sizeof(*out)||out->struct_version!=EC_ENCOUNTER_ITEMS_VERSION)
+            return EC_INVALID_ARGUMENT;
+        const auto result=commerce->readEncounterItemSavedProof(*key,r->expected_attempt);
+        if(result.status!=Status::Ok)return domainStatus(result.status);
+        if(result.attempt<=0||result.slot<0||result.slot>=36||result.reviewedAtMs<=0||
+           result.beforeHash.size()!=64||result.afterHash.size()!=64||result.proofDigest.size()!=64)return EC_STORAGE_FAILURE;
+        EcEncounterItemProof proof{sizeof(proof),EC_ENCOUNTER_ITEMS_VERSION};
+        proof.route=*r;proof.route.expected_attempt=result.attempt;
+        proof.reviewed_at_unix_ms=static_cast<uint64_t>(result.reviewedAtMs);
+        proof.slot=static_cast<uint32_t>(result.slot);
+        std::memcpy(proof.before_hash,result.beforeHash.data(),sizeof(proof.before_hash));
+        std::memcpy(proof.after_hash,result.afterHash.data(),sizeof(proof.after_hash));
+        std::memcpy(proof.proof_digest,result.proofDigest.data(),sizeof(proof.proof_digest));
+        *out=proof;
+        return EC_OK;
+    } catch(...){return EC_INTERNAL_ERROR;}
+}
+const EcEncounterItemsApi encounterItemsApi{sizeof(encounterItemsApi),EC_ENCOUNTER_ITEMS_VERSION,
+    EC_ENCOUNTER_ITEMS_MAJOR,EC_ENCOUNTER_ITEMS_MINOR,reserveEncounterItems,pickupEncounterItems,readEncounterItemsSaved};
 
 const EcStarterItemsApi starterApi{sizeof(starterApi),EL_STARTER_ITEMS_VERSION,
     EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,reserveStarter,pickupStarter};
@@ -1888,6 +2016,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EC_CHECKIN_MATERIAL_PROOF_SERVICE),EC_CHECKIN_MATERIAL_PROOF_MAJOR,
             EC_CHECKIN_MATERIAL_PROOF_MINOR,0,&checkinMaterialProofApi,sizeof(checkinMaterialProofApi),0};
         if(host.publish_service(host.instance,&checkinMaterialProofOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer encounterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_ENCOUNTER_ITEMS_SERVICE),EC_ENCOUNTER_ITEMS_MAJOR,EC_ENCOUNTER_ITEMS_MINOR,0,
+            &encounterItemsApi,sizeof(encounterItemsApi),0};
+        if(host.publish_service(host.instance,&encounterOffer)!=EM_OK) {
             removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
         const EmServiceOffer starterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_STARTER_ITEMS_SERVICE),

@@ -119,6 +119,8 @@ struct NativeCommissionXp {
     std::string attempt,world;
     std::int64_t version{},amount{},before{},startedAt{},exactLiveAt{};
     bool verified{},created{};
+    std::string permitId;
+    std::int64_t protocol{},permitIssuedAt{},permitExpiresAt{};
 };
 struct NativeCheckinXp {
     Status status{Status::StorageError};
@@ -175,6 +177,13 @@ struct CommissionCoreOriginal {
     std::string claimId,scopeId,orderId,receiptId;
     std::int64_t version{},startsAt{},endsAt{},coinMinor{},reputation{},committedAt{};
 };
+struct CommissionClosure {
+    Status status{Status::StorageError};
+    bool found{},finalized{};
+    std::string closeId;
+    std::int64_t finalizedAt{};
+    CommissionAward award;
+};
 struct VerifiedCommissionKill {
     std::string factKey, player;
     std::int64_t observedAt{};
@@ -227,6 +236,9 @@ public:
     NativeCommissionXp beginCommissionXp(std::string_view player,std::string_view claim,std::string_view world,
         std::string_view orderId,std::string_view coreReceipt,std::int64_t version,std::int64_t amount,
         std::int64_t before,std::int64_t now);
+    Status pinCommissionXpPermit(std::string_view attempt,std::string_view claim,std::string_view player,
+        std::string_view world,std::string_view order,std::string_view coreReceipt,std::string_view permit,
+        std::int64_t version,std::int64_t before,std::int64_t amount,std::int64_t issued,std::int64_t expires,std::int64_t now);
     Status observeCommissionXp(std::string_view attempt,std::int64_t exactAfter,std::int64_t now);
     NativeCommissionXp commissionXpReviewTarget(std::string_view attempt) const;
     Status reviewCommissionXp(std::string_view attempt,std::string_view reviewer,std::string_view traceHash,
@@ -254,6 +266,8 @@ public:
         const CommissionPin&,const CommissionAward&,std::int64_t now);
     CommissionRewardClaim commissionRewardClaim(std::string_view world,std::string_view player,std::string_view claim) const;
     Status linkCommissionReward(std::string_view world,std::string_view player,const CommissionCoreOriginal&,std::int64_t now);
+    CommissionClosure finalizeCommissionReward(std::string_view world,std::string_view player,std::string_view claim,
+        const CommissionCoreOriginal* freshWalletProof,std::int64_t now);
     ProgressPage currentTasks(std::string_view world,std::string_view player,std::int64_t now) const;
     // Worker commits a bounded verified batch, not one write per game action.
     // The same key + bytes replays; a changed payload is a permanent conflict.

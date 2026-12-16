@@ -6,6 +6,7 @@
 #define EW_HOME_INSPECTION_MAJOR UINT32_C(1)
 #define EW_HOME_INSPECTION_MINOR UINT32_C(0)
 #define EW_HOME_INSPECTION_PRIMARY_MINOR UINT32_C(1)
+#define EW_HOME_INSPECTION_PUBLIC_MINOR UINT32_C(2)
 #define EW_HOME_INSPECTION_VERSION UINT32_C(1)
 
 #ifdef __cplusplus
@@ -57,7 +58,32 @@ typedef struct EwHomeInspectionApiV11 {
     EwHomeInspectionApi base;
     EwResolvePrimaryHomeFn resolve_primary;
 } EwHomeInspectionApiV11;
+/* v1.2: read only manually visitable, opted-in marker coordinates. Neither
+ * this result nor publication grants movement, access rights or payment. */
+typedef struct EwPublicHomeQuery {
+    uint32_t struct_size, struct_version;
+    EcPlayerId visitor, publisher;
+    EcId128 world_instance;
+    uint64_t reserved;
+} EwPublicHomeQuery;
+typedef struct EwPublicHomeRow {
+    EwBlock location;
+    uint32_t slot, reserved;
+} EwPublicHomeRow;
+typedef struct EwPublicHomeList {
+    uint32_t struct_size, struct_version, count, reserved;
+    EwPublicHomeRow rows[4];
+} EwPublicHomeList;
+typedef EcStatus (EC_CALL *EwListPublicHomesFn)(const EwPublicHomeQuery*,EwPublicHomeList*) EC_NOEXCEPT;
+typedef struct EwHomeInspectionApiV12 {
+    EwHomeInspectionApiV11 base;
+    EwListPublicHomesFn list_public;
+} EwHomeInspectionApiV12;
 #pragma pack(pop)
+EC_STATIC_ASSERT(sizeof(EwPublicHomeQuery)==64, "public home query layout");
+EC_STATIC_ASSERT(sizeof(EwPublicHomeRow)==40, "public home row layout");
+EC_STATIC_ASSERT(sizeof(EwPublicHomeList)==176, "public home list layout");
+EC_STATIC_ASSERT(sizeof(EwHomeInspectionApiV12)==40, "public home inspection API layout");
 EC_STATIC_ASSERT(sizeof(EwPrimaryHomeQuery)==48, "primary home query layout");
 EC_STATIC_ASSERT(sizeof(EwPrimaryHomeLocation)==64, "primary home location layout");
 EC_STATIC_ASSERT(sizeof(EwHomeInspectionApiV11)==32, "private home inspection extended API layout");

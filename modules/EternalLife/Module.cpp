@@ -14,6 +14,7 @@
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
 #include "EternalSDK/Life/native_commission_reward_abi.h"
+#include "EternalSDK/Life/native_commission_finalize_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "EternalSDK/Content/commissions_abi.h"
 #include "domain/Life.hpp"
@@ -306,7 +307,7 @@ EcStatus EC_CALL previewCommissionXp(const ElCommissionXpScope* scope,ElCommissi
                                               playerKey(scope->world_instance),wall());
         if(row.status!=Status::Ok)return ec(row.status);
         if(!row.found)return EC_NOT_FOUND;
-        if(row.xp<1||row.xp>1000000||(!row.coinMinor&&!row.reputation))return EC_UNSUPPORTED;
+        if(row.xp<1||row.xp>1000000)return EC_UNSUPPORTED;
         const auto order=commissionXpId(row.orderId),receipt=commissionXpId(row.coreReceipt);
         if(!order||!receipt)return EC_STORAGE_FAILURE;
         if(row.definitionKey.empty()||row.definitionKey.size()>=sizeof(out->definition_key))return EC_CONFLICT;
@@ -316,11 +317,11 @@ EcStatus EC_CALL previewCommissionXp(const ElCommissionXpScope* scope,ElCommissi
         return EC_OK;
     }catch(...){return EC_INTERNAL_ERROR;}
 }
-EcStatus EC_CALL issueCommissionXp(const ElCommissionXpPlan* plan,int64_t before,ElCommissionXpLiveApply apply,
-                                   void* context,EcId128* attemptOut) noexcept {
+EcStatus EC_CALL stageCommissionXp(const ElCommissionXpPlan* plan,int64_t before,ElCommissionXpStage* out) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!plan||plan->struct_size!=sizeof(*plan)||plan->struct_version!=EL_COMMISSION_XP_VERSION||
-       !validCommissionXpScope(&plan->scope)||plan->reserved||!apply||!context||!attemptOut)return EC_INVALID_ARGUMENT;
+       !validCommissionXpScope(&plan->scope)||plan->reserved||!out||out->struct_size!=sizeof(*out)||
+       out->struct_version!=EL_COMMISSION_XP_VERSION)return EC_INVALID_ARGUMENT;
     try {
         const auto identity=playerKey(plan->scope.player_id),claim=playerKey(plan->scope.claim_id),
                    save=playerKey(plan->scope.world_instance);
@@ -338,17 +339,41 @@ EcStatus EC_CALL issueCommissionXp(const ElCommissionXpPlan* plan,int64_t before
         if(attempt.status!=Status::Ok)return ec(attempt.status);
         const auto id=commissionXpId(attempt.attempt);
         if(!id||(!id->low&&!id->high))return EC_STORAGE_FAILURE;
-        *attemptOut=*id;
-        if(attempt.verified)return EC_OK;
-        if(!attempt.created)return EC_PENDING;
-        // Already journaled before this call: neither live success nor throw reopens the intent.
-        const auto observed=apply(context,plan->ends_at,attempt.before,attempt.amount);
-        if(observed==attempt.before+attempt.amount)(void)life->observeCommissionXp(attempt.attempt,observed,wall());
+        *out={sizeof(*out),EL_COMMISSION_XP_VERSION,*id,attempt.created?1u:0u,attempt.verified?1u:0u,0};
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL issueCommissionXp(const ElCommissionXpPlan* plan,EcId128 attempt,
+    const EcCommissionXpPermitResult* permit,ElCommissionXpLiveApply apply,void* context) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!plan||plan->struct_size!=sizeof(*plan)||plan->struct_version!=EL_COMMISSION_XP_VERSION||
+       !validCommissionXpScope(&plan->scope)||plan->reserved||!permit||permit->struct_size!=sizeof(*permit)||
+       permit->struct_version!=EC_COMMISSION_XP_PERMIT_VERSION||permit->flags!=EC_COMMISSION_XP_PERMIT_NEW||
+       permit->reserved||!apply||!context||(!attempt.low&&!attempt.high)||(!permit->permit_id.low&&!permit->permit_id.high)||
+       !sameClosureId(permit->player_id,plan->scope.player_id)||!sameClosureId(permit->world_instance,plan->scope.world_instance)||
+       !sameClosureId(permit->origin_id,plan->scope.claim_id)||!sameClosureId(permit->authorization_id,plan->scope.claim_id)||
+       !sameClosureId(permit->currency_receipt,plan->core_receipt)||permit->definition_revision!=plan->version||
+       permit->scope_start_ms!=plan->starts_at||permit->scope_end_ms!=plan->ends_at||permit->xp_amount!=plan->xp||
+       permit->coin_minor!=plan->coin_minor||permit->reputation!=plan->reputation||
+       permit->issued_at_unix_ms>static_cast<uint64_t>(std::numeric_limits<int64_t>::max())||
+       permit->expires_at_unix_ms>static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto key=[](EcId128 id){return id.high||id.low?playerKey(id):std::string{};};
+        const auto attemptKey=playerKey(attempt);
+        const auto status=life->pinCommissionXpPermit(attemptKey,playerKey(plan->scope.claim_id),playerKey(plan->scope.player_id),
+            playerKey(plan->scope.world_instance),key(plan->core_order),key(plan->core_receipt),playerKey(permit->permit_id),
+            plan->version,permit->before_xp,plan->xp,static_cast<int64_t>(permit->issued_at_unix_ms),
+            static_cast<int64_t>(permit->expires_at_unix_ms),wall());
+        if(status!=Status::Ok)return ec(status);
+        // Life intent AND the independent Core permit were both durable before this only engine call.
+        const auto observed=apply(context,plan->ends_at,permit->before_xp,plan->xp);
+        if(observed==permit->before_xp+plan->xp)(void)life->observeCommissionXp(attemptKey,observed,wall());
         return EC_PENDING;
     }catch(...){return EC_INTERNAL_ERROR;}
 }
 const ElCommissionXpApi commissionXpApi{sizeof(commissionXpApi),EL_COMMISSION_XP_VERSION,
-    EL_COMMISSION_XP_MAJOR,EL_COMMISSION_XP_MINOR,previewCommissionXp,issueCommissionXp};
+    EL_COMMISSION_XP_MAJOR,EL_COMMISSION_XP_MINOR,previewCommissionXp,stageCommissionXp,issueCommissionXp};
 EcStatus EC_CALL issueCheckinXp(const ElCheckinXpRequest* request,ElCheckinXpLiveApply apply,void* context) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_XP_VERSION||
@@ -569,6 +594,43 @@ EcStatus EC_CALL linkCommissionCore(const EcAuthorizedRewardResult* proof) noexc
 }
 constexpr ElCommissionRewardApi commissionRewardApi{sizeof(ElCommissionRewardApi),EL_COMMISSION_REWARD_VERSION,
     EL_COMMISSION_REWARD_MAJOR,EL_COMMISSION_REWARD_MINOR,resolveCommissionReward,linkCommissionCore};
+EcStatus EC_CALL closeCommissionReward(const ElCommissionFinalizeQuery* query,
+        const EcAuthorizedRewardResult* wallet,ElCommissionFinalization* out) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    if (!query||!out||query->struct_size!=sizeof(*query)||query->struct_version!=EL_COMMISSION_FINALIZE_VERSION||
+        out->struct_size!=sizeof(*out)||out->struct_version!=EL_COMMISSION_FINALIZE_VERSION||
+        (!commissionWorld.high&&!commissionWorld.low)||!sameClosureId(query->world_instance,commissionWorld)||
+        (!query->player_id.high&&!query->player_id.low)||(!query->claim_id.high&&!query->claim_id.low))
+        return EC_INVALID_ARGUMENT;
+    if (wallet&&(wallet->struct_size!=sizeof(*wallet)||wallet->struct_version!=EC_AUTHORIZED_REWARD_LEDGER_VERSION||
+        wallet->purpose!=EC_AUTHORIZED_REWARD_COMMISSION||wallet->flags!=EC_AUTHORIZED_REWARD_REPLAYED||
+        !sameClosureId(wallet->world_instance,commissionWorld)||!sameClosureId(wallet->player_id,query->player_id)||
+        !sameClosureId(wallet->origin_id,query->claim_id)||!sameClosureId(wallet->authorization_id,query->claim_id)||
+        wallet->completed_at_unix_ms>static_cast<uint64_t>(INT64_MAX))) return EC_INVALID_ARGUMENT;
+    try {
+        const auto claim=playerKey(query->claim_id);
+        std::optional<CommissionCoreOriginal> proof;
+        if (wallet) proof=CommissionCoreOriginal{claim,playerKey(wallet->scope_id),playerKey(wallet->order_id),
+            playerKey(wallet->receipt_id),wallet->definition_revision,wallet->scope_start_ms,wallet->scope_end_ms,
+            wallet->coin_minor,wallet->reputation,static_cast<int64_t>(wallet->completed_at_unix_ms)};
+        const auto result=life->finalizeCommissionReward(playerKey(commissionWorld),playerKey(query->player_id),
+            claim,proof?&*proof:nullptr,wall());
+        if (result.status!=Status::Ok) return ec(result.status);
+        if (!result.found) return EC_NOT_FOUND;
+        if (!result.finalized) return EC_PENDING;
+        if (result.closeId.size()!=32) return EC_STORAGE_FAILURE;
+        EcId128 id{};
+        const char* value=result.closeId.data();
+        const auto hi=std::from_chars(value,value+16,id.high,16),lo=std::from_chars(value+16,value+32,id.low,16);
+        if (hi.ec!=std::errc{}||lo.ec!=std::errc{}||hi.ptr!=value+16||lo.ptr!=value+32||
+            (!id.high&&!id.low)) return EC_STORAGE_FAILURE;
+        *out={sizeof(*out),EL_COMMISSION_FINALIZE_VERSION,query->player_id,commissionWorld,query->claim_id,id,
+              result.finalizedAt,result.award.coinMinor,result.award.reputation,result.award.xp};
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+constexpr ElCommissionFinalizeApi commissionFinalizeApi{sizeof(ElCommissionFinalizeApi),
+    EL_COMMISSION_FINALIZE_VERSION,EL_COMMISSION_FINALIZE_MAJOR,EL_COMMISSION_FINALIZE_MINOR,closeCommissionReward};
 
 EcStatus collectCommissionPins(VerifiedCommissionKill& fact,bool allowEqualPublication) {
     const auto* definitions=publishedCommissions();
@@ -1277,6 +1339,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EL_COMMISSION_REWARD_SERVICE),EL_COMMISSION_REWARD_MAJOR,EL_COMMISSION_REWARD_MINOR,
             0,&commissionRewardApi,sizeof(commissionRewardApi),0};
         if (const auto status=host.publish_service(host.instance,&commissionRewardOffer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer commissionFinalizeOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_COMMISSION_FINALIZE_SERVICE),EL_COMMISSION_FINALIZE_MAJOR,EL_COMMISSION_FINALIZE_MINOR,
+            0,&commissionFinalizeApi,sizeof(commissionFinalizeApi),0};
+        if (const auto status=host.publish_service(host.instance,&commissionFinalizeOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
         const EmServiceOffer encounterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,

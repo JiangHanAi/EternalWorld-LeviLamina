@@ -295,7 +295,7 @@ int64_t EC_CALL applyCommissionXp(void* context,int64_t closes,int64_t before,in
         return native_player_xp::applyExact(*work.player,*work.level,before,amount);
     }catch(...){return -1;}
 }
-std::string commissionXpAttemptText(EcId128 id) {
+std::string commissionIdText(EcId128 id) {
     if(!id.high&&!id.low)return {};
     constexpr char hex[]="0123456789abcdef";
     std::string text(32,'0');
@@ -303,7 +303,11 @@ std::string commissionXpAttemptText(EcId128 id) {
         text[i]=hex[(id.high>>((15-i)*4))&15];
         text[16+i]=hex[(id.low>>((15-i)*4))&15];
     }
-    return " 尝试号 "+text+"。";
+    return text;
+}
+std::string commissionXpAttemptText(EcId128 id) {
+    const auto text=commissionIdText(id);
+    return text.empty()?std::string{}:" 尝试号 "+text+"。";
 }
 struct Identity {
     EcNativePlayerIdentity value{sizeof(EcNativePlayerIdentity), EC_NATIVE_INGRESS_STRUCT_VERSION};
@@ -825,6 +829,10 @@ struct LLAdapter::Impl {
             auto* entity=origin.getEntity();
             if (!entity || !entity->isPlayer()) {output.error("居所表单需要玩家会话。");return;}
             auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("居所表单需要本人直接连接。"); return;
+            }
             const auto scope=worldValidation.privateHomeLease(player);
             const auto* coreApi=ingress();
             const auto current=sessions.find(&player);
@@ -857,11 +865,14 @@ struct LLAdapter::Impl {
                 if (!identity || !api || api->instance_epoch!=epoch ||
                     identity->value.trusted_xuid!=opened.xuid ||
                     std::memcmp(&identity->value.client_uuid,&opened.client,sizeof(EcUuid))) return {};
-                if (change && change->action==home_panel::Action::Inspect) {
+                if (change && (change->action==home_panel::Action::Inspect ||
+                               change->action==home_panel::Action::Share)) {
                     const auto revision=home_panel::decodeRevision(change->expected.revision);
                     if (!revision || (change->expected.flags&2)) return {};
-                    return home_panel::Reply{self->worldValidation.inspectPrivateHomeSlot(
-                        sender,change->expected.number,*revision),{}};
+                    const auto result=change->action==home_panel::Action::Share
+                        ?self->worldValidation.publishHomeSlot(sender,change->expected.number,*revision)
+                        :self->worldValidation.inspectPrivateHomeSlot(sender,change->expected.number,*revision);
+                    return home_panel::Reply{result,{}};
                 }
                 const auto command=home_panel::command(scope.world,change);
                 if (command.empty() || command.size()>EC_NATIVE_MAX_COMMAND_UTF8_BYTES) return {};
@@ -882,7 +893,8 @@ struct LLAdapter::Impl {
                     text.data!=storage.data() || text.capacity!=storage.size() || text.required<2 ||
                     text.required>storage.size() || storage[text.required-1]!=0 ||
                     std::memchr(storage.data(),0,text.required-1)) return {};
-                return home_panel::Reply{status,change ? std::string{} : std::string(storage.data(),text.required-1)};
+                return home_panel::Reply{status,change ? std::string{} : std::string(storage.data(),text.required-1),
+                    !change && self->worldValidation.publicHomesAvailable(sender)};
             };
             if (home_panel::open(player,std::move(invoke))) output.success("已请求打开我的居所。");
             else output.error("居所表单暂不可用。");
@@ -1176,6 +1188,18 @@ struct LLAdapter::Impl {
             const auto world=commissionHooks.rewardWorld(player.getLevel());
             if (!world) {output.error("此存档未核实悬赏奖励权限。");return;}
             identity->bindName();
+            const std::string_view action=params.request.mText;
+            if (action.starts_with("finalize ")) {
+                EcId128 completion{};
+                const auto status=life_ledger::finalizeCommission(host,modDirectory,player.getLevel(),*api,
+                    identity->value,session->id,session->generation,*world,action.substr(9),completion);
+                if (status==EC_OK)
+                    output.success("本人这笔悬赏原单列明的奖励均已核验，整单已登记。结算回执："+commissionIdText(completion)+"。");
+                else if (status==EC_PENDING) output.error("还有原账或实际存档证据待核验，整单未结算。");
+                else if (status==EC_NOT_FOUND) output.error("未找到符合条件的本人原单。");
+                else output.error("未确认结算。请核对同一原单，不要重领或补发。");
+                return;
+            }
             std::string claim;
             using Reward=life_ledger::CommissionOutcome;
             const auto result=life_ledger::commissionLedger(host,modDirectory,player.getLevel(),*api,
@@ -1189,7 +1213,7 @@ struct LLAdapter::Impl {
             case Reward::OriginalNeedsLink:
                 output.error("Core 原账已核验，但本地尚未关联。只用 recover 核对原单。"+ref);break;
             case Reward::Invalid:
-                output.error("用 /ecore commission-reward confirm <悬赏ID> <本人锁定版本> 或 recover <本人原单>。");break;
+                output.error("用 /ecore commission-reward confirm <悬赏ID> <本人锁定版本>，或 recover / finalize <本人原单>。");break;
             case Reward::NoMatch:
                 output.error("未找到符合条件的本人已完成记录或原账。未确认任何新入账。"+ref);break;
             case Reward::Disabled:
@@ -2165,11 +2189,52 @@ struct LLAdapter::Impl {
                             const auto fraction=std::to_string(result.coinMinor%100);
                             output.success("Core 原账已核验：银两 "+std::to_string(result.coinMinor/100)+"."+
                                 (fraction.size()==1?"0":"")+fraction+" 两；声望 "+std::to_string(result.reputation)+
-                                "。不会重复发放；未交付物品。");
+                                "。不会重复入账；本命令不交付物品。");
                         } else if(result.state==State::Pending)
                             output.error("原单结果仍待核验，不会重发；只用 recover 核对 Core 原账。");
                         else output.error("未发起新入账。请确认是当前隔离存档、本人获准的原准备单，且 Core 专用政策已启用。");
                     } catch(...) {output.error("未能确认原账；请只用 recover 核对。");}
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("encounter-item").required("request")
+                .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    if(origin.getOriginType()!=CommandOriginType::Player||!origin.getEntity()||!origin.getEntity()->isPlayer()) {
+                        output.error("首领物品只接受本人直接游戏请求。");return;
+                    }
+                    const std::string_view args=params.request.mText;
+                    if(args.size()!=40||(!args.starts_with("confirm ")&&!args.starts_with("recover "))) {
+                        output.error("使用 /ecore encounter-item confirm <本人记录号>，或 recover <本人记录号> 核对原包裹。");return;
+                    }
+                    const auto lease=weakEncounter.lock();
+                    if(!lease){output.error("物品原单暂不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    try {
+                        if(!self||!self->active||!self->host.onBoundThread()){
+                            output.error("物品原单暂不可用。");return;
+                        }
+                        auto& p=*static_cast<Player*>(origin.getEntity());
+                        if(!(origin.getSourceId()==p.getNetworkIdentifier())||origin.getSourceSubId()!=p.getClientSubId()){
+                            output.error("请在本人客户端操作。");return;
+                        }
+                        auto identity=authenticated(p);
+                        const auto session=self->liveSession(p);
+                        const auto* core=self->ingress();
+                        if(!identity||!session||!core||!core->instance_epoch||!p.isPlayerInitialized()||p.isLoading()){
+                            output.error("请以原申请人重新连接游戏。");return;
+                        }
+                        identity->bindName();
+                        using State=EncountersValidation::PayoutState;
+                        const auto r=self->encountersValidation.receiveRewardItem(p,identity->value,
+                            {session->id,session->generation},core->bridge_nonce,args.substr(8),args.starts_with("confirm "));
+                        if(r.state==State::Posted)
+                            output.success(r.walletVerified?"Core 原账与原包裹存盘回执均已核验。":"原物品包裹已核验存盘，不会重复发放。");
+                        else if(r.state==State::Pending)
+                            output.error(r.walletVerified?"Core 原账已核验；原物品仍待查证，不重发、不回滚钱包。":
+                                                          "原单仍待查证；只核对原始回执，不重发或退款。");
+                        else output.error("未确认新交付。请核对本人已批准原单、隔离政策及普通背包空位。");
+                    } catch(...) {output.error("未核验原包裹；请用 recover 核对。");}
                 });
             registered = true;
         }

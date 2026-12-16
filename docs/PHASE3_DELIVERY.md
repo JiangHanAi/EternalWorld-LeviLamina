@@ -35,3 +35,9 @@ Core 的资产、角色变化不是物品。验证构建按 `eventId` 记录不�
 固定 LeviLamina 26.51.6 的 [LevelStorage](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorage.h) 与 [PlayerDataSystem](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/PlayerDataSystem.h) 能映射及读回玩家记录，但未公开逐玩家、逐尝试、带结果的持久化回执。读取接口文档不保证绕过 [DBStorage 待写缓存](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/DBStorage.h)；[保存观察回调](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorageObserver.h) 与[批次刷新](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorageWriteBatch.h) 没有本项目所需的尝试号与持久化成功证明。不得把实时读回、全局刷新、客户端截图或进程内回调升级成证据。
 
 操作员应在隔离世界、专用测试账号及可识别测试物品上，保留同一版本、同一世界和同一认证账号的关联、精确交割单/尝试号与校验码、实际来源/目标槽及独立的前后对照。流程需使用重新打开的同一份世界数据，重启后在任何新背包修改前确认准确槽位、物品指纹和数量；另保留独立证据编号及停机边界。不分享真实玩家记录，只记录必要的去标识摘要。若回放时相同物品可能来自别处、历史记录无可靠前态、存在其他物品移动或重载证据缺失，保持待核验，不做否定判断后重发。
+
+### 独立 Boss 物资包裹（Commerce 027，隔离验证）
+
+仅 Commerce 验证构建发布 Host 专用服务；不开放通用收件箱领取。取得实际原归因、本人资格、当前服主批准、准确隔离存档及一份原奖励准备单仍由 Encounters/Host 核验。写操作还要求操作员独立放在 Commerce 私有配置目录内的 `encounter-items-validation.tsv`，每行以 Tab 分隔精确存档标识、模板键、模板版本、原版物品键和数量。每种世界/模板/版本最多一条，限 64 条及 8 KiB。缺文件、重复、未知值或不匹配一律拒绝，不提供默认数据。仅复用已有安全普通原版材料类型、不含药剂、自定义数据或附魔，数量须匹配模板与私有规则且通过真实引擎栈限制。
+
+核准请求先登记一个不能通过公用入口领取的原包裹。去重键是本人和原回合，不能靠重做准备单或重挑存档建第二包。混合资产奖励须先由 Host 核验实际原 Core 入账，Commerce 在同一耐久事务中固定原回执、槽位计划和本次尝试；纯物资不需要伪造 Core 回执。失败或结果不明时不自动重放。独立 Owner 保存审核继续沿用原有命令、尝试摘要及不得复用的外部保存证据；只读证明重新核对原包裹、当前尝试、前后槽位摘要与保存审核，不能凭在线成功认定已保存。未部署、未运行实服或客户端验证。

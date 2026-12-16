@@ -102,10 +102,23 @@ EcStatus EC_CALL inspectPrimaryHome(const EwPrimaryHomeQuery* request,EwPrimaryH
         return result;
     } catch (...) {return EC_STORAGE_FAILURE;}
 }
-const EwHomeInspectionApiV11 homeInspection{
-    {sizeof(homeInspection),EW_HOME_INSPECTION_VERSION,EW_HOME_INSPECTION_MAJOR,
-     EW_HOME_INSPECTION_PRIMARY_MINOR,inspectHome},
-    inspectPrimaryHome
+EcStatus EC_CALL listPublicHomes(const EwPublicHomeQuery* request,EwPublicHomeList* out) noexcept {
+    if (const auto active=gate();active!=EC_OK) return active;
+    if (!request || !out || request->struct_size!=sizeof(*request) ||
+        request->struct_version!=EW_HOME_INSPECTION_VERSION || request->reserved ||
+        out->struct_size!=sizeof(*out) || out->struct_version!=EW_HOME_INSPECTION_VERSION ||
+        out->count || out->reserved) return EC_ABI_MISMATCH;
+    try {
+        EwPublicHomeList safe{sizeof(safe),EW_HOME_INSPECTION_VERSION,0,0,{}};
+        const auto result=world->listPublicHomes(*request,safe);
+        if (result==EC_OK) *out=safe;
+        return result;
+    } catch (...) {return EC_STORAGE_FAILURE;}
+}
+const EwHomeInspectionApiV12 homeInspection{
+    {{sizeof(homeInspection),EW_HOME_INSPECTION_VERSION,EW_HOME_INSPECTION_MAJOR,
+      EW_HOME_INSPECTION_PUBLIC_MINOR,inspectHome},inspectPrimaryHome},
+    listPublicHomes
 };
 
 enum class Route { Land, Homes, Deaths, Duel };
@@ -199,7 +212,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             release(count); return status;
         }
         const EmServiceOffer inspectionOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
-            view(EW_HOME_INSPECTION_SERVICE),EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_PRIMARY_MINOR,
+            view(EW_HOME_INSPECTION_SERVICE),EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_PUBLIC_MINOR,
             0,&homeInspection,sizeof(homeInspection),0};
         if (const auto status=host.publish_service(host.instance,&inspectionOffer);status!=EM_OK) {
             release(count); return status;

@@ -67,6 +67,7 @@ struct PendingRewardView {
     std::int64_t confirmedAt{};
     RewardDecision decision{};
     PreparationState preparation{};
+    PreparationState itemPreparation{};
 };
 struct RewardConsent {
     Result status{Result::StorageError};
@@ -107,6 +108,20 @@ struct RewardDispatch {
     std::string orderKey,planKey,templateKey;
     std::int64_t revision{},coinMinor{},reputation{},lockedAt{};
     RewardLedgerReceipt receipt;
+    bool requiresItem{};
+};
+struct RewardItemProof {
+    std::int64_t attempt{},slot{},reviewedAt{};
+    std::string beforeHash,afterHash,digest;
+    bool operator==(const RewardItemProof&) const = default;
+};
+struct RewardItemDispatch {
+    Result status{Result::StorageError};
+    PreparationState state{};
+    std::string orderKey,planKey,approvalKey,templateKey,itemKey,coreReceipt;
+    std::int64_t revision{},quantity{},deliveryId{},lockedAt{},preparedAt{};
+    bool requiresWallet{};
+    RewardItemProof proof;
 };
 
 class Encounters final {
@@ -147,6 +162,8 @@ public:
     RewardDispatch lockDispatch(const RewardDispatchSelection&,std::string_view expectedOrder,std::int64_t now);
     RewardDispatch linkDispatch(const RewardDispatchSelection&,std::string_view expectedOrder,
                                 const RewardLedgerReceipt&);
+    RewardItemDispatch itemDispatch(const RewardDispatchSelection&,std::string_view expectedOrder={},
+                                    std::int64_t deliveryId=0,std::int64_t lockAt=0,const RewardItemProof* proof=nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

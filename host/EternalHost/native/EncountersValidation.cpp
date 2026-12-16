@@ -1,5 +1,7 @@
 #include "EncountersValidation.hpp"
 #include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
+#include "EternalSDK/Encounters/native_encounter_items_abi.h"
+#include "EternalSDK/Encounters/encounter_item.hpp"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/entity/MobDieEvent.h"
 #include "ll/api/event/world/ServerLevelTickEvent.h"
@@ -13,6 +15,11 @@
 #include "mc/world/actor/HurtParameters.h"
 #include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/Player.h"
+#include "mc/world/actor/player/Inventory.h"
+#include "mc/world/item/Item.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/item/SaveContext.h"
+#include "mc/deps/nbt/CompoundTag.h"
 #include "mc/world/attribute/AttributeInstance.h"
 #include "mc/world/attribute/AttributeInstanceConstRef.h"
 #include "mc/world/attribute/SharedAttributes.h"
@@ -29,6 +36,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <system_error>
@@ -270,6 +278,73 @@ EeNativeScopedRound selectedRound(const Settings& settings,std::string_view path
     return {{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,settings.round,
              {settings.round.low|1,settings.round.high},view(settings.definition),view(settings.entityType),
              settings.revision,now,0},id(settings.marker),view(path)};
+}
+std::string bossStackFingerprint(const ItemStack& stack) {
+    const auto tag=stack.save(SaveContext{SaveContext::SaveUseCase::SaveToDisk});
+    if(!tag)return {};
+    const auto binary=tag->toBinaryNbt();
+    if(binary.empty()||binary.size()>(EC_COMMERCE_INVENTORY_MAX_NBT-8)/2)return {};
+    constexpr char hex[]="0123456789abcdef";
+    std::string out="bds-le1:";
+    for(unsigned char b:binary) {out+=hex[b>>4];out+=hex[b&15];}
+    return out;
+}
+struct BossItemWork {
+    Player* player{};
+    std::function<bool()> active;
+    std::string item,wire;
+    uint32_t count{};
+    int slot{-1};
+    std::optional<ItemStack> stack;
+    std::string canonical;
+};
+bool prepareBossStack(BossItemWork& w) {
+    if(!w.active()||!eternal::sdk::encounterItemAllowed(w.item,w.count))return false;
+    ItemStack native;
+    native.reinit(w.item,static_cast<int>(w.count),0);
+    if(native.isNull()||native.getTypeName()!=w.item||native.getAuxValue()!=0||native.mCount!=w.count||
+       w.count>native.getMaxStackSize())return false;
+    const auto tag=native.save(SaveContext{SaveContext::SaveUseCase::SaveToDisk});
+    if(!tag)return false;
+    const auto roundtrip=ItemStack::fromTag(*tag);
+    if(roundtrip.isNull()||roundtrip.getTypeName()!=w.item||roundtrip.mCount!=w.count||roundtrip.getAuxValue()!=0)return false;
+    w.canonical=bossStackFingerprint(native);
+    if(w.canonical.empty()||bossStackFingerprint(roundtrip)!=w.canonical)return false;
+    auto& inv=w.player->getInventory();
+    const int inventorySize=inv.getContainerSize();
+    for(int i=0;i<std::min(36,inventorySize);++i) {
+        if(inv.getItem(i).isNull()) {w.slot=i;w.stack=native;return true;}
+    }
+    return false;
+}
+bool originalBossStack(BossItemWork& w,EcUtf8View item,EcUtf8View wire) {
+    return w.active()&&w.stack&&w.slot>=0&&w.slot<36&&w.slot<w.player->getInventory().getContainerSize()&&
+        w.player->getInventory().getItem(w.slot).isNull()&&item.data&&wire.data&&!item.reserved&&!wire.reserved&&
+        std::string_view(item.data,item.length)==w.item&&std::string_view(wire.data,wire.length)==w.wire&&
+        eternal::sdk::encounterNativeStack(w.item,w.wire)==w.count&&bossStackFingerprint(*w.stack)==w.canonical;
+}
+uint32_t EC_CALL prepareBossParcel(void* raw,EcUtf8View item,EcUtf8View wire,EcCommerceClaimPlan* out) noexcept {
+    try {
+        if(!raw||!out||out->struct_size!=sizeof(*out)||out->reserved)return EC_COMMERCE_INVENTORY_UNCHANGED;
+        auto& w=*static_cast<BossItemWork*>(raw);
+        if(!originalBossStack(w,item,wire))return EC_COMMERCE_INVENTORY_UNCHANGED;
+        out->slot=static_cast<uint32_t>(w.slot);out->expected_after=view(w.canonical);
+        return EC_COMMERCE_INVENTORY_APPLIED;
+    } catch(...) {return EC_COMMERCE_INVENTORY_UNCHANGED;}
+}
+uint32_t EC_CALL applyBossParcel(void* raw,uint32_t apply,EcUtf8View item,EcUtf8View wire) noexcept {
+    bool touched=false;
+    try {
+        if(!raw||apply!=1)return EC_COMMERCE_INVENTORY_UNCHANGED;
+        auto& w=*static_cast<BossItemWork*>(raw);
+        if(!originalBossStack(w,item,wire))return EC_COMMERCE_INVENTORY_UNCHANGED;
+        touched=true;
+        auto& inv=w.player->getInventory();
+        inv.setItem(w.slot,*w.stack);
+        if(bossStackFingerprint(inv.getItem(w.slot))!=w.canonical)return EC_COMMERCE_INVENTORY_UNKNOWN;
+        w.player->sendInventory(false);
+        return EC_COMMERCE_INVENTORY_APPLIED; // Memory only. Commerce still requires saved proof.
+    } catch(...) {return touched?EC_COMMERCE_INVENTORY_UNKNOWN:EC_COMMERCE_INVENTORY_UNCHANGED;}
 }
 
 // Keep values only: origin() may remove or replace either actor. None of
@@ -820,7 +895,7 @@ EcStatus EncountersValidation::syncConsoleCommission(std::string_view confirmedR
 }
 EncountersValidation::PayoutResult EncountersValidation::receiveReward(
     Player& player,const EcNativePlayerIdentity& identity,const Session& session,EcNativeBridgeToken nonce,
-    std::string_view ref,bool confirm) noexcept {
+    std::string_view ref,bool confirm,bool mixedItemPath) noexcept {
     bool locked=false;
     try {
         auto& self=*impl_;
@@ -869,13 +944,14 @@ EncountersValidation::PayoutResult EncountersValidation::receiveReward(
                 fact.template_key_length<=sizeof(fact.template_key)&&
                 std::string_view(fact.template_key,fact.template_key_length)==settings.definition&&
                 !zero(fact.plan_key)&&!zero(fact.order_key)&&fact.coin_minor>=0&&fact.reputation>=0&&
-                (fact.coin_minor||fact.reputation);
+                (fact.coin_minor||fact.reputation)&&fact.requires_item<=1&&!fact.reserved;
         };
         if(!header(original)||(original.state!=EE_PAYOUT_UNPOSTED&&original.state!=EE_PAYOUT_LOCKED&&
                               original.state!=EE_PAYOUT_POSTED))return pending();
+        if(original.requires_item&&confirm&&!mixedItemPath)return pending();
         const auto exact=[&](const EeNativePayout& fact) {
             return header(fact)&&same(fact.plan_key,original.plan_key)&&same(fact.order_key,original.order_key)&&
-                fact.coin_minor==original.coin_minor&&fact.reputation==original.reputation;
+                fact.coin_minor==original.coin_minor&&fact.reputation==original.reputation&&fact.requires_item==original.requires_item;
         };
         const auto* core=coreLedger(coreGeneration);
         if(!core||!core->apply)return pending();
@@ -931,8 +1007,150 @@ EncountersValidation::PayoutResult EncountersValidation::receiveReward(
         if(enc->dispatch(&own,&linked)!=EC_OK||!exact(linked)||linked.state!=EE_PAYOUT_POSTED||
            !same(linked.core_order,proof.order_id)||!same(linked.core_receipt,proof.receipt_id)||
            linked.posted_at_unix_ms!=own.observed_at_unix_ms)return pending();
-        return {PayoutState::Posted,linked.coin_minor,linked.reputation};
+        return {PayoutState::Posted,linked.coin_minor,linked.reputation,linked.core_receipt};
     } catch(...) {return {locked?PayoutState::Pending:PayoutState::Unavailable,0,0};}
+}
+EncountersValidation::ItemResult EncountersValidation::receiveRewardItem(
+    Player& player,const EcNativePlayerIdentity& identity,const Session& session,EcNativeBridgeToken nonce,
+    std::string_view ref,bool confirm) noexcept {
+    bool progress=false,walletVerified=false;
+    const auto pending=[&]{return ItemResult{progress?PayoutState::Pending:PayoutState::Unavailable,walletVerified};};
+    try {
+        auto& self=*impl_;
+        if(!self.host.onBoundThread()||!self.recoverySettings||!session.generation||zero(session.id)||zero(nonce))return {};
+        auto guard=self.host.guardTrustedDispatch();
+        auto level=ll::service::getLevel();
+        if(!guard||!level||&player.getLevel()!=&*level)return {};
+        const auto& settings=*self.recoverySettings;
+        const auto path=storageBinding(settings,level->getLevelStorage().getFullPath().value);
+        if(!path)return {};
+        const auto lookupEnc=[&](uint64_t& generation) {
+            return payoutService<EeNativeItemPayoutApi>(self.host,EE_NATIVE_ITEM_PAYOUT_SERVICE_ID,
+                EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,generation);
+        };
+        const auto lookupCommerce=[&](uint64_t& generation) {
+            return payoutService<EcEncounterItemsApi>(self.host,EC_ENCOUNTER_ITEMS_SERVICE,
+                EC_ENCOUNTER_ITEMS_VERSION,EC_ENCOUNTER_ITEMS_MAJOR,EC_ENCOUNTER_ITEMS_MINOR,generation);
+        };
+        uint64_t encGeneration{},commerceGeneration{};
+        const auto* enc=lookupEnc(encGeneration);
+        const auto* commerce=lookupCommerce(commerceGeneration);
+        if(!enc||!enc->dispatch||!commerce||!commerce->reserve||!commerce->pickup||!commerce->read_saved)return {};
+        const auto liveScope=[&] {
+            const auto current=ll::service::getLevel();
+            if(!current||&*current!=&*level||&player.getLevel()!=&*current||!player.isInWorld()||!player.isAlive()||
+               player.isSimulatedPlayer()||!player.isPlayerInitialized()||player.isLoading())return false;
+            const auto mode=player.getPlayerGameType();
+            if(mode!=GameType::Survival&&mode!=GameType::Adventure)return false;
+            const auto live=self.resolve(player);
+            uint64_t eg{},cg{};
+            return live&&same(live->id,session.id)&&live->generation==session.generation&&
+                storageBinding(settings,current->getLevelStorage().getFullPath().value)==path&&
+                lookupEnc(eg)==enc&&eg==encGeneration&&lookupCommerce(cg)==commerce&&cg==commerceGeneration;
+        };
+        if(!liveScope())return {};
+        EeNativeItemRequest own{};
+        auto& scope=own.scope;
+        scope.struct_size=sizeof(scope);scope.struct_version=EE_NATIVE_VERSION;scope.action=EE_ITEM_INSPECT;
+        scope.claimant=session.id;scope.round_key=settings.round;scope.world_instance=id(settings.marker);
+        scope.claim_ref=id(ref);scope.canonical_storage=view(*path);
+        EeNativeItemPayout origin{sizeof(origin),EE_NATIVE_VERSION};
+        const auto header=[](const EeNativeItemPayout& s) {
+            return s.struct_size==sizeof(s)&&s.struct_version==EE_NATIVE_VERSION&&s.requires_wallet<=1&&
+                s.template_key[64]==0&&s.item_key[64]==0&&s.quantity>0&&s.quantity<=64&&
+                !zero(s.plan_key)&&!zero(s.order_key)&&!zero(s.approval_key);
+        };
+        if(enc->dispatch(&own,&origin)!=EC_OK||!header(origin)||
+           std::string_view(origin.template_key)!=settings.definition||origin.template_revision!=settings.revision||
+           (origin.state!=EE_PAYOUT_UNPOSTED&&origin.state!=EE_PAYOUT_LOCKED&&origin.state!=EE_PAYOUT_POSTED)||
+           !eternal::sdk::encounterItemAllowed(origin.item_key,static_cast<uint32_t>(origin.quantity)))return {};
+        progress=origin.state!=EE_PAYOUT_UNPOSTED||!zero(origin.core_receipt);
+        const auto exact=[&](const EeNativeItemPayout& r) {
+            return header(r)&&same(r.plan_key,origin.plan_key)&&same(r.order_key,origin.order_key)&&
+                same(r.approval_key,origin.approval_key)&&r.requires_wallet==origin.requires_wallet&&
+                r.template_revision==origin.template_revision&&r.quantity==origin.quantity&&
+                !std::memcmp(r.item_key,origin.item_key,sizeof(r.item_key))&&
+                !std::memcmp(r.template_key,origin.template_key,sizeof(r.template_key));
+        };
+        EcEncounterItemsRoute route{};
+        route.struct_size=sizeof(route);route.struct_version=EC_ENCOUNTER_ITEMS_VERSION;
+        route.player_id=session.id;route.world_instance=scope.world_instance;route.round_id=settings.round;
+        route.plan_id=origin.plan_key;route.preparation_id=origin.order_key;route.approval_id=origin.approval_key;
+        route.template_revision=origin.template_revision;route.original_id=origin.delivery_id;
+        route.count=static_cast<uint32_t>(origin.quantity);
+        route.flags=origin.requires_wallet?EC_ENCOUNTER_ITEM_REQUIRES_WALLET:0u;
+        std::memcpy(route.template_key,origin.template_key,sizeof(route.template_key));
+        std::memcpy(route.item_key,origin.item_key,sizeof(route.item_key));
+        BossItemWork work{&player,liveScope,std::string(origin.item_key),
+            std::string(eternal::sdk::encounterItemPrefix)+std::to_string(route.count),route.count};
+        if(confirm&&origin.state==EE_PAYOUT_UNPOSTED) {
+            // A full inventory or unknown vanilla stack must not drive a fresh wallet payment.
+            if(!prepareBossStack(work)||!liveScope())return pending();
+            int64_t delivery{};
+            if(commerce->reserve(&route,&delivery)!=EC_OK||delivery<=0||
+               (route.original_id&&delivery!=route.original_id)||!liveScope())return pending();
+            route.original_id=delivery;
+            scope.action=EE_ITEM_BIND;scope.expected_order=origin.order_key;own.delivery_id=delivery;
+            EeNativeItemPayout bound{sizeof(bound),EE_NATIVE_VERSION};
+            if(enc->dispatch(&own,&bound)!=EC_OK||!exact(bound)||bound.state!=EE_PAYOUT_UNPOSTED||
+               bound.delivery_id!=delivery||!liveScope())return pending();
+            origin=bound;
+        }
+        if(route.original_id<=0||origin.delivery_id!=route.original_id)return pending();
+        if(origin.requires_wallet) {
+            const auto wallet=receiveReward(player,identity,session,nonce,ref,
+                confirm&&origin.state==EE_PAYOUT_UNPOSTED,true);
+            if(wallet.state!=PayoutState::Posted||zero(wallet.coreReceipt)||!liveScope()) {
+                if(wallet.state==PayoutState::Pending)progress=true;
+                return pending();
+            }
+            walletVerified=true;progress=true;route.core_receipt=wallet.coreReceipt;
+            auto check=own;
+            check.scope.action=EE_ITEM_INSPECT;check.scope.expected_order={};check.delivery_id=0;
+            EeNativeItemPayout originalWallet{sizeof(originalWallet),EE_NATIVE_VERSION};
+            if(enc->dispatch(&check,&originalWallet)!=EC_OK||!exact(originalWallet)||
+               originalWallet.state!=origin.state||originalWallet.delivery_id!=route.original_id||
+               !same(originalWallet.core_receipt,route.core_receipt))return pending();
+        }
+        if(confirm&&origin.state==EE_PAYOUT_UNPOSTED) {
+            if(!liveScope()||!originalBossStack(work,view(work.item),view(work.wire)))return pending();
+            scope.action=EE_ITEM_LOCK;scope.expected_order=origin.order_key;scope.observed_at_unix_ms=unixMs();
+            own.delivery_id=route.original_id;
+            EeNativeItemPayout locked{sizeof(locked),EE_NATIVE_VERSION};
+            progress=true;
+            if(enc->dispatch(&own,&locked)!=EC_OK||!exact(locked)||locked.state!=EE_PAYOUT_LOCKED||
+               locked.delivery_id!=route.original_id||locked.locked_at_unix_ms!=scope.observed_at_unix_ms||
+               !same(locked.core_receipt,route.core_receipt)||!liveScope())return pending();
+            origin=locked;
+            route.expected_attempt=0; // Commerce must prove untouched original; no second attempt.
+            (void)commerce->pickup(&route,prepareBossParcel,applyBossParcel,&work);
+        }
+        if(origin.state!=EE_PAYOUT_LOCKED&&origin.state!=EE_PAYOUT_POSTED)return pending();
+        if(!liveScope())return pending();
+        EcEncounterItemProof proof{sizeof(proof),EC_ENCOUNTER_ITEMS_VERSION};
+        if(commerce->read_saved(&route,&proof)!=EC_OK||!liveScope())return pending();
+        const auto& saved=proof.route;
+        if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_ENCOUNTER_ITEMS_VERSION||proof.reserved||
+           saved.struct_size!=sizeof(saved)||saved.struct_version!=EC_ENCOUNTER_ITEMS_VERSION||saved.flags!=route.flags||
+           !same(saved.player_id,route.player_id)||!same(saved.world_instance,route.world_instance)||
+           !same(saved.round_id,route.round_id)||!same(saved.plan_id,route.plan_id)||!same(saved.approval_id,route.approval_id)||
+           !same(saved.preparation_id,route.preparation_id)||!same(saved.core_receipt,route.core_receipt)||
+           saved.original_id!=route.original_id||saved.expected_attempt!=1||saved.template_revision!=route.template_revision||
+           saved.count!=route.count||std::memcmp(saved.template_key,route.template_key,sizeof(saved.template_key))||
+           std::memcmp(saved.item_key,route.item_key,sizeof(saved.item_key))||proof.slot>35||origin.locked_at_unix_ms<=0||
+           proof.reviewed_at_unix_ms<static_cast<uint64_t>(origin.locked_at_unix_ms)||proof.reviewed_at_unix_ms>INT64_MAX)
+            return pending();
+        scope.action=EE_ITEM_LINK;scope.expected_order=origin.order_key;
+        scope.observed_at_unix_ms=static_cast<int64_t>(proof.reviewed_at_unix_ms);
+        own.delivery_id=route.original_id;own.attempt=saved.expected_attempt;own.slot=proof.slot;
+        std::memcpy(own.before_hash,proof.before_hash,sizeof(own.before_hash));
+        std::memcpy(own.after_hash,proof.after_hash,sizeof(own.after_hash));
+        std::memcpy(own.proof_digest,proof.proof_digest,sizeof(own.proof_digest));
+        EeNativeItemPayout linked{sizeof(linked),EE_NATIVE_VERSION};
+        if(enc->dispatch(&own,&linked)!=EC_OK||!exact(linked)||linked.state!=EE_PAYOUT_POSTED||
+           linked.delivery_id!=route.original_id||!same(linked.core_receipt,route.core_receipt))return pending();
+        return {PayoutState::Posted,walletVerified};
+    } catch(...) {return pending();}
 }
 bool EncountersValidation::requestConsoleRecovery(std::string_view confirmedRound) {
     auto& self=*impl_;

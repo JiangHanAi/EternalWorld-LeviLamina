@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/Host.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
@@ -28,7 +29,10 @@ EcStatus claimCheckinXp(eternal::host::Host&,const std::filesystem::path&,Level&
 enum class CommissionOutcome { Invalid,Disabled,NoMatch,Unconfirmed,Linked,OriginalNeedsLink,XpOnly };
 CommissionOutcome commissionLedger(eternal::host::Host&,const std::filesystem::path&,Level&,
     const EcNativeIngressApi&,const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,EcId128 commissionWorld,
-    std::string_view,std::string* claimReceipt=nullptr) noexcept;
+    std::string_view,std::string* claimReceipt=nullptr,EcAuthorizedRewardResult* verifiedWallet=nullptr) noexcept;
+EcStatus finalizeCommission(eternal::host::Host&,const std::filesystem::path&,Level&,
+    const EcNativeIngressApi&,const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,EcId128 commissionWorld,
+    std::string_view claim,EcId128& completion) noexcept;
 enum class Outcome { Invalid, Disabled, NoMatch, Unconfirmed, Linked, OriginalNeedsLink };
 Outcome applyStarterSilver(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                            const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,bool) noexcept;

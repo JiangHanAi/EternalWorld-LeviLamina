@@ -19,6 +19,7 @@ struct PrivateHomeLease {
 class WorldValidation final {
     struct State;
     std::shared_ptr<State> state_;
+    EcStatus privateHomeSlot(Player&,uint32_t,EcRequestId,bool publish) noexcept;
 public:
     using ResolveActor = TravelValidation::Resolve;
     using IssueRequest = std::function<EcRequestId()>;
@@ -33,6 +34,8 @@ public:
     void disable() noexcept;
     std::optional<PrivateHomeLease> privateHomeLease(Player&) noexcept;
     EcStatus inspectPrivateHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
+    EcStatus publishHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
+    bool publicHomesAvailable(Player&) noexcept;
     void onTravelTick(Level&) noexcept;
     void onTravelDisconnect(WorldTravelSession) noexcept;
 };

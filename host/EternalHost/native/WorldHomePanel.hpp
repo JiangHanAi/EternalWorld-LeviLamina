@@ -18,14 +18,14 @@
 #include <vector>
 
 namespace eternal::adapter::home_panel {
-enum class Action { Main, Private, Remove, Inspect };
+enum class Action { Main, Private, Remove, Inspect, Share };
 struct Slot {
     unsigned number{}, flags{};
     std::string revision;
     bool operator==(const Slot&) const = default;
 };
 struct Mutation { Action action; Slot expected; };
-struct Reply { EcStatus status; std::string text; };
+struct Reply { EcStatus status; std::string text; bool canPublish{}; };
 using Invoke=std::function<std::optional<Reply>(Player&,std::optional<Mutation>)>;
 
 inline bool key(std::string_view value) {
@@ -61,7 +61,7 @@ inline std::string command(EcId128 savedWorld,const std::optional<Mutation>& edi
     case Action::Main:result+=" main ";break;
     case Action::Private:result+=" private ";break;
     case Action::Remove:result+=" remove ";break;
-    case Action::Inspect:return {};
+    case Action::Inspect: case Action::Share:return {};
     default:return {};
     }
     return result+std::to_string(slot.number)+' '+slot.revision+' '+std::to_string(slot.flags);
@@ -78,7 +78,7 @@ inline std::optional<unsigned> number(const nlohmann::json& value) {
     return n<0 || n>static_cast<std::int64_t>(max) ? std::nullopt :
         std::optional<unsigned>{static_cast<unsigned>(n)};
 }
-inline std::optional<std::vector<Slot>> read(Player& player,const Invoke& run) {
+inline std::optional<std::vector<Slot>> read(Player& player,const Invoke& run,bool* canPublish=nullptr) {
     const auto reply=run(player,{});
     if (!reply || reply->status!=EC_OK || reply->text.empty() || reply->text.size()>640) return {};
     const auto json=nlohmann::json::parse(reply->text,nullptr,false);
@@ -95,11 +95,12 @@ inline std::optional<std::vector<Slot>> read(Player& player,const Invoke& run) {
         rows.push_back(Slot{*slot,*flags,revision});
         last=*slot;
     }
+    if (canPublish) *canPublish=reply->canPublish;
     return rows;
 }
 inline std::string title(const Slot& row) {
     return "居所 "+std::to_string(row.number)+(row.flags&1?" · 主居所":"")+
-        (row.flags&2?" · 已公开的旧标记":" · 私有");
+        (row.flags&2?" · 已公开标记":" · 私有");
 }
 inline void expired(Player& player) noexcept {
     try {player.sendMessage("居所表单不可用或已失效，请执行 /ecore homes 重新打开。");} catch (...) {}
@@ -129,7 +130,8 @@ inline bool open(Player& player,Invoke run) noexcept {
 }
 inline bool detail(Player& player,Invoke run,Slot slot) noexcept {
     try {
-        const auto rows=read(player,run);
+        bool canPublish=false;
+        const auto rows=read(player,run,&canPublish);
         if (!rows || std::find(rows->begin(),rows->end(),slot)==rows->end()) return false;
         ll::form::SimpleForm form(title(slot),"选择操作后，还会再请你明确确认。");
         std::array<Action,4> actions{};
@@ -145,6 +147,10 @@ inline bool detail(Player& player,Invoke run,Slot slot) noexcept {
         if (!(slot.flags&2)) {
             form.appendButton("复查落点（不传送）");
             actions[count++]=Action::Inspect;
+            if (canPublish) {
+                form.appendButton("公开这个居所的精确坐标");
+                actions[count++]=Action::Share;
+            }
         }
         form.appendButton("移除居所标记");
         actions[count++]=Action::Remove;
@@ -184,8 +190,10 @@ inline bool inspect(Player& player,Invoke run,Slot slot) noexcept {
 
 inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
     try {
-        const auto rows=read(player,run);
-        if (!rows || std::find(rows->begin(),rows->end(),mutation.expected)==rows->end()) return false;
+        bool canPublish=false;
+        const auto rows=read(player,run,&canPublish);
+        if (!rows || std::find(rows->begin(),rows->end(),mutation.expected)==rows->end() ||
+            (mutation.action==Action::Share && (!canPublish || (mutation.expected.flags&2)))) return false;
         const char* action{};
         const char* explanation{};
         switch (mutation.action) {
@@ -195,11 +203,15 @@ inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
             break;
         case Action::Private:
             action="确认撤下公开状态";
-            explanation="保留这个标记，仅撤回公开状态，不会把位置发给任何玩家。";
+            explanation="保留这个标记，停止新的公开查询。别人已经看到或抄下的位置无法收回。";
             break;
         case Action::Remove:
             action="确认移除此标记";
             explanation="只移除选中的居所标记，不改动建筑、背包或银两。此标记不会自动恢复。";
+            break;
+        case Action::Share:
+            action="确认公开这个居所的精确坐标";
+            explanation="同一存档的认证玩家（包括陌生人）在你在线时可按角色名查到此标记的主世界与精确 X/Y/Z。请只公开你愿意让人到访的入口，先保护箱柜和建筑。撤下后停止新的查询，但不能收回他人已抄下的位置。不传送、不收费，也不授予建造或开箱权限。";
             break;
         case Action::Inspect:return false;
         }
@@ -215,9 +227,12 @@ inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
                 if (choice==1) {if (!open(sender,run)) expired(sender); return;}
                 const auto result=run(sender,mutation);
                 if (!result) {expired(sender); return;}
-                if (result->status==EC_OK) sender.sendMessage("居所标记已更新。");
+                if (result->status==EC_OK) sender.sendMessage(mutation.action==Action::Share
+                    ?"该居所的精确坐标已公开。可在此处随时撤下。":"居所标记已更新。");
                 else if (result->status==EC_CONFLICT)
                     sender.sendMessage("居所状态已变更，或主居所在另一存档。没有应用这次变更。");
+                else if (mutation.action==Action::Share)
+                    sender.sendMessage("未确认公开。标记须完整落在你自己的同一块宅地内，且平台当前已加载并安全。");
                 else {expired(sender); return;}
                 if (!open(sender,run)) expired(sender);
             } catch (...) {expired(sender);}

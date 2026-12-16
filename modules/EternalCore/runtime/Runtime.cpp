@@ -88,6 +88,9 @@ struct Runtime::Impl {
     EcStarterSilverApi lifeStarterSilver{};
     EcId128 lifeStarterWorld{};
     EcAuthorizedRewardLedgerApi authorizedRewardLedger{};
+    EcCommissionXpPermitApi commissionXpPermitApi{};
+    std::vector<EcId128> commissionXpWorlds;
+    std::vector<CommissionXpPermitPolicy> commissionXpPolicies;
     std::vector<EcId128> rewardWorlds;
     std::vector<AuthorizedRewardPolicy> rewardPolicies;
     std::map<std::string,std::uint64_t> policies,generations;
@@ -122,6 +125,57 @@ struct Runtime::Impl {
         return false;
 #endif
     }
+    bool commissionXpAvailable() const noexcept {
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        return core&&devValidation&&validatedAssets&&!commissionXpWorlds.empty();
+#else
+        return false;
+#endif
+    }
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+    void loadCommissionXpPolicies(const Json& config) {
+        if(!devValidation||!validatedAssets||!config.is_object()||config.size()!=2||
+           !config.contains("worlds")||!config.contains("rules"))
+            throw std::runtime_error("Commission XP requires an explicit isolated validation manifest");
+        const auto& worlds=config.at("worlds");
+        const auto& rules=config.at("rules");
+        if(!worlds.is_array()||worlds.empty()||worlds.size()>8||!rules.is_array()||rules.size()>32)
+            throw std::runtime_error("Commission XP manifest exceeds bounds");
+        const auto canonicalId=[](const Json& input) {
+            const auto value=input.get<std::string>();
+            const auto parsed=parseId(value);
+            if(zero(parsed)||id(parsed)!=value)throw std::runtime_error("Invalid commission XP world");
+            return parsed;
+        };
+        const auto integer=[](const Json& raw)->std::int64_t {
+            if(!raw.is_number_integer()||(raw.is_number_unsigned()&&raw.get<std::uint64_t>()>static_cast<std::uint64_t>(INT64_MAX)))
+                throw std::runtime_error("Commission XP fields require bounded integers");
+            return raw.get<std::int64_t>();
+        };
+        for(const auto& world:worlds){
+            const auto parsed=canonicalId(world);
+            if(std::any_of(commissionXpWorlds.begin(),commissionXpWorlds.end(),[&](auto w){return equal(w,parsed);}))
+                throw std::runtime_error("Duplicate commission XP world");
+            commissionXpWorlds.push_back(parsed);
+        }
+        for(const auto& row:rules){
+            if(!row.is_object()||row.size()!=11)throw std::runtime_error("Invalid commission XP rule shape");
+            const auto world=canonicalId(row.at("world"));
+            if(std::none_of(commissionXpWorlds.begin(),commissionXpWorlds.end(),[&](auto w){return equal(w,world);}))
+                throw std::runtime_error("Commission XP rule has no configured isolated world");
+            CommissionXpPermitPolicy rule{{id(world),row.at("definitionKey").get<std::string>(),
+                integer(row.at("revision")),integer(row.at("scopeStartMs")),integer(row.at("scopeEndMs")),
+                integer(row.at("xpAmount")),integer(row.at("coinMinor")),integer(row.at("reputation"))},
+                integer(row.at("validFromMs")),integer(row.at("validUntilMs")),integer(row.at("maxPermits"))};
+            if(!Core::validCommissionXpPermitPolicy(rule))throw std::runtime_error("Invalid commission XP rule");
+            for(const auto& prior:commissionXpPolicies)
+                if(prior.spec.world==rule.spec.world&&prior.spec.definition==rule.spec.definition&&
+                   prior.spec.revision==rule.spec.revision&&prior.spec.scopeStart==rule.spec.scopeStart)
+                    throw std::runtime_error("Duplicate commission XP rule scope");
+            commissionXpPolicies.push_back(std::move(rule));
+        }
+    }
+#endif
     bool authorizedRewardAvailable() const noexcept {
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
         return core&&devValidation&&validatedAssets&&!rewardWorlds.empty();
@@ -205,13 +259,15 @@ struct Runtime::Impl {
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationAuthorizedRewards"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationAuthorizedRewards"))
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp"))
                     throw std::runtime_error("Validation settings are prohibited in a production build");
 #else
+                if(config.contains("validationCommissionXp"))
+                    loadCommissionXpPolicies(config.at("validationCommissionXp"));
                 if(config.contains("validationAuthorizedRewards"))
                     loadAuthorizedRewardPolicies(config.at("validationAuthorizedRewards"));
                 if(config.contains("validationTransferIncidents")) {
@@ -271,7 +327,12 @@ struct Runtime::Impl {
         lifeCheckinLedger={};
         lifeStarterSilver={};
         authorizedRewardLedger={};
+        commissionXpPermitApi={};
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if(commissionXpAvailable()){
+            commissionXpPermitApi={sizeof(commissionXpPermitApi),EC_COMMISSION_XP_PERMIT_VERSION,
+                EC_COMMISSION_XP_PERMIT_MAJOR,EC_COMMISSION_XP_PERMIT_MINOR,applyCommissionXpPermit};
+        }
         if(authorizedRewardAvailable()){
             authorizedRewardLedger={sizeof(authorizedRewardLedger),EC_AUTHORIZED_REWARD_LEDGER_VERSION,
                 EC_AUTHORIZED_REWARD_LEDGER_MAJOR,EC_AUTHORIZED_REWARD_LEDGER_MINOR,applyAuthorizedReward};
@@ -294,7 +355,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -954,6 +1015,61 @@ struct Runtime::Impl {
     });}
     static EcStatus EC_CALL readOutbox(const EcPhase2OutboxRequest* request,EcPhase2OutboxBuffer* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out)||request->reserved0||request->reserved1||out->reserved0||out->reserved1||(!out->data&&out->capacity)||request->limit<1||request->limit>100||request->after_event_id>static_cast<std::uint64_t>(INT64_MAX))return EC_INVALID_ARGUMENT;auto code=self.production(request->meta,EC_P2_FEATURE_OUTBOX);if(code!=EC_OK)return code;auto cap=self.capabilities.find(id(request->meta.capability));if(cap==self.capabilities.end())return EC_DENIED;Capability* grant=nullptr;Binding* b=nullptr;Session* s=nullptr;code=self.authorize(request->meta,sizeof(*request),EC_P2_OP_OUTBOX_READ,0,cap->second.actorUuid,"",0,0,grant,b,s);if(code!=EC_OK)return code;std::vector<EcPhase2OutboxEvent> rows;auto entries=self.core->eventsAfter(static_cast<int64_t>(request->after_event_id),request->limit);out->next_event_id=request->after_event_id;for(const auto& event:entries){out->next_event_id=static_cast<uint64_t>(event.id);if(event.targetUuid!=s->actor.uuid()&&!self.core->hasRole(s->actor,Role::Owner)&&!self.core->hasRole(s->actor,Role::Admin))continue;auto target=self.core->player(event.targetUuid);if(!target.player)continue;auto payload=Json::parse(event.payload);auto row=dto<EcPhase2OutboxEvent>();row.event_id=static_cast<uint64_t>(event.id);row.receipt_id=parseId(std::string_view(event.txId).substr(3));row.target=playerId(target.player->playerId);row.type=event.type=="role_changed"?EC_P2_OUTBOX_ROLE_CHANGED:EC_P2_OUTBOX_ASSET_CHANGED;row.request_id=parseId(event.requestId);row.occurred_at_unix_ms=static_cast<uint64_t>(event.createdAt);if(row.type==EC_P2_OUTBOX_ROLE_CHANGED){row.asset=EC_P2_ASSET_NONE;row.account_revision=target.player->permissionRevision;}else{auto label=payload.value("asset","");if(label!="coin"&&label!="reputation")return EC_STORAGE_FAILURE;row.asset=label=="reputation"?EC_P2_ASSET_REPUTATION:EC_P2_ASSET_MONEY;auto currentBalance=self.core->balance(event.targetUuid,asset(row.asset));if(currentBalance.status!=Status::Ok)return status(currentBalance.status);row.authoritative_balance=currentBalance.amount;row.account_revision=currentBalance.revision;}rows.push_back(row);}out->required=static_cast<uint32_t>(rows.size());out->count=0;if(out->capacity<rows.size())return EC_BUFFER_TOO_SMALL;std::copy(rows.begin(),rows.end(),out->data);out->count=out->required;return EC_OK;});}
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
+    static EcStatus EC_CALL applyCommissionXpPermit(EcNativeBridgeToken nonce,const EcCommissionXpPermitRequest* request,
+                                                   EcCommissionXpPermitResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bridge=self.bridge(nonce);
+            if(bridge!=EC_OK)return bridge;
+            if(!self.commissionXpAvailable())return EC_UNSUPPORTED;
+            if(!valid(request)||!valid(out)||!valid(&request->player)||!request->session_generation||request->reserved||
+               zero(request->player_id)||zero(request->world_instance)||zero(request->origin_id)||
+               zero(request->authorization_id)||
+               (request->action!=EC_COMMISSION_XP_PERMIT_READ&&request->action!=EC_COMMISSION_XP_PERMIT_ADMIT))
+                return EC_INVALID_ARGUMENT;
+            const auto definition=text(request->definition_key,64);
+            if(!definition)return EC_INVALID_ARGUMENT;
+            if(std::none_of(self.commissionXpWorlds.begin(),self.commissionXpWorlds.end(),
+                            [&](auto w){return equal(w,request->world_instance);}))return EC_DENIED;
+            Session* session=nullptr;
+            const auto verified=self.extract(request->player,session);
+            if(verified!=EC_OK)return verified;
+            if(session->generation!=request->session_generation||
+               !equal(playerId(session->actor.playerId()),request->player_id))return EC_REVOKED;
+            const CommissionXpPermitIntent intent{{id(request->world_instance),*definition,
+                request->definition_revision,request->scope_start_ms,request->scope_end_ms,
+                request->xp_amount,request->coin_minor,request->reputation},
+                id(request->origin_id),id(request->authorization_id),
+                zero(request->currency_receipt)?std::string{}:id(request->currency_receipt),request->before_xp};
+            const auto rule=std::find_if(self.commissionXpPolicies.begin(),self.commissionXpPolicies.end(),
+                [&](const auto& policy){return policy.spec==intent.spec;});
+            const bool admit=request->action==EC_COMMISSION_XP_PERMIT_ADMIT;
+            const auto proof=self.core->commissionXpPermit(session->actor,intent,
+                rule==self.commissionXpPolicies.end()?nullptr:&*rule,admit);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(proof.issuedAt<=0||proof.expiresAt<=proof.issuedAt||proof.fresh!=admit)
+                return EC_STORAGE_FAILURE;
+            auto answer=dto<EcCommissionXpPermitResult>();
+            answer.player_id=request->player_id;
+            answer.world_instance=request->world_instance;
+            answer.origin_id=request->origin_id;
+            answer.authorization_id=request->authorization_id;
+            answer.currency_receipt=request->currency_receipt;
+            answer.permit_id=parseId(proof.permitId);
+            if(zero(answer.permit_id)||proof.permitId!=id(answer.permit_id))return EC_STORAGE_FAILURE;
+            answer.definition_revision=request->definition_revision;
+            answer.scope_start_ms=request->scope_start_ms;
+            answer.scope_end_ms=request->scope_end_ms;
+            answer.xp_amount=request->xp_amount;
+            answer.before_xp=request->before_xp;
+            answer.coin_minor=request->coin_minor;
+            answer.reputation=request->reputation;
+            answer.issued_at_unix_ms=static_cast<uint64_t>(proof.issuedAt);
+            answer.expires_at_unix_ms=static_cast<uint64_t>(proof.expiresAt);
+            answer.flags=admit?EC_COMMISSION_XP_PERMIT_NEW:EC_COMMISSION_XP_PERMIT_READ_ONLY;
+            *out=answer;
+            return EC_OK;
+        });
+    }
     static EcStatus EC_CALL applyAuthorizedReward(EcNativeBridgeToken nonce,const EcAuthorizedRewardRequest* request,
                                                   EcAuthorizedRewardResult* out) noexcept {
         return call([&](Impl& self)->EcStatus {
@@ -1331,6 +1447,9 @@ const EternalCorePhase2Api* Runtime::phase2Api()const noexcept{return &impl_->sh
 const EcNativeIngressApi* Runtime::nativeApi()const noexcept{return &impl_->ingress;}
 const EcFirstJoinApi* Runtime::firstJoinApi()const noexcept {
     return impl_->core&&impl_->firstJoin.read?&impl_->firstJoin:nullptr;
+}
+const EcCommissionXpPermitApi* Runtime::commissionXpPermitApi()const noexcept {
+    return impl_->commissionXpPermitApi.apply?&impl_->commissionXpPermitApi:nullptr;
 }
 const EcAuthorizedRewardLedgerApi* Runtime::authorizedRewardLedgerApi()const noexcept {
     return impl_->authorizedRewardLedger.apply?&impl_->authorizedRewardLedger:nullptr;

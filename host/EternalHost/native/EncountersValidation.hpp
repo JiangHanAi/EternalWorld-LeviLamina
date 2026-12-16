@@ -40,8 +40,11 @@ public:
     EcStatus syncConsoleCommission(std::string_view confirmedRound);
     std::string consoleAudit(std::string_view roundKey) const;
     enum class PayoutState { Unavailable, Pending, Posted };
-    struct PayoutResult { PayoutState state{}; std::int64_t coinMinor{},reputation{}; };
+    struct PayoutResult { PayoutState state{}; std::int64_t coinMinor{},reputation{}; EcId128 coreReceipt{}; };
     PayoutResult receiveReward(Player&,const EcNativePlayerIdentity&,const Session&,EcNativeBridgeToken,
-                               std::string_view, bool confirm) noexcept;
+                               std::string_view, bool confirm,bool mixedItemPath=false) noexcept;
+    struct ItemResult { PayoutState state{}; bool walletVerified{}; };
+    ItemResult receiveRewardItem(Player&,const EcNativePlayerIdentity&,const Session&,EcNativeBridgeToken,
+                                 std::string_view,bool confirm) noexcept;
 };
 } // namespace eternal::adapter

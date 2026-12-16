@@ -435,6 +435,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV8))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=9){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=9");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV9))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -446,7 +451,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -506,11 +511,18 @@ struct Core::Impl {
                     migration.number(2,now());
                     migration.done();
                 }
-                execute(db,detail::schemaV8.data());
-                Statement rewardMigration(db,"INSERT INTO schema_migration VALUES(8,?,?)");
-                rewardMigration.text(1,detail::sha256(detail::schemaV8));
-                rewardMigration.number(2,now());
-                rewardMigration.done();
+                if(version<8){
+                    execute(db,detail::schemaV8.data());
+                    Statement rewardMigration(db,"INSERT INTO schema_migration VALUES(8,?,?)");
+                    rewardMigration.text(1,detail::sha256(detail::schemaV8));
+                    rewardMigration.number(2,now());
+                    rewardMigration.done();
+                }
+                execute(db,detail::schemaV9.data());
+                Statement xpMigration(db,"INSERT INTO schema_migration VALUES(9,?,?)");
+                xpMigration.text(1,detail::sha256(detail::schemaV9));
+                xpMigration.number(2,now());
+                xpMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1663,6 +1675,135 @@ AuthorizedRewardProof Core::authorizedReward(const Actor& actor,const Authorized
         auto proof=priorAuthorizedReward(db,actor,f,scope,order,payload,hash);
         proof.replayed=false;
         return proof.status==Status::NotFound?AuthorizedRewardProof{Status::StorageError}:proof;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::int64_t commissionXpPermitLifetime=15000;
+bool commissionXpSpecValid(const CommissionXpPermitSpec& s) {
+    return rewardId(s.world)&&!s.definition.empty()&&s.definition.size()<=64&&
+        s.definition.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-")==s.definition.npos&&
+        s.revision>0&&s.scopeStart>0&&s.scopeEnd>s.scopeStart&&s.scopeEnd<=rewardDateLimit&&
+        s.xpAmount>=1&&s.xpAmount<=1000000&&s.coinMinor>=0&&s.coinMinor<=1000000&&s.reputation>=0&&s.reputation<=10000;
+}
+std::string commissionXpPermitSeal(const Actor& actor,const CommissionXpPermitIntent& f,std::string_view scope,
+                                   std::string_view permit,std::int64_t issued,std::int64_t expires) {
+    const auto& s=f.spec;
+    return detail::sha256(fields({"commission-xp-admission-v1",actor.uuid(),actor.playerId(),scope,permit,
+        f.origin,f.authorization,s.world,s.definition,std::to_string(s.revision),std::to_string(s.scopeStart),
+        std::to_string(s.scopeEnd),std::to_string(s.xpAmount),std::to_string(f.beforeXp),
+        std::to_string(s.coinMinor),std::to_string(s.reputation),f.currencyReceipt,
+        std::to_string(issued),std::to_string(expires)}));
+}
+CommissionXpPermitProof priorCommissionXpPermit(sqlite3* db,const Actor& actor,const CommissionXpPermitIntent& f,
+                                                const std::string& scope,const std::string& permit) {
+    Statement q(db,R"SQL(
+SELECT scopeId,originId,authorizationId,worldId,definitionKey,definitionRevision,scopeStart,scopeEnd,
+       xpAmount,beforeXp,coinMinor,reputation,coalesce(currencyTx,''),permitId,issuedAt,expiresAt,seal
+ FROM isolated_commission_xp_permits
+ WHERE playerUuid=? AND (scopeId=? OR originId=? OR authorizationId=?) LIMIT 2
+)SQL");
+    q.text(1,actor.uuid());q.text(2,scope);q.text(3,f.origin);q.text(4,f.authorization);
+    if(!q.row())return {Status::NotFound};
+    const auto& s=f.spec;
+    if(q.string(0)!=scope||q.string(1)!=f.origin||q.string(2)!=f.authorization||q.string(3)!=s.world||
+       q.string(4)!=s.definition||q.integer(5)!=s.revision||q.integer(6)!=s.scopeStart||q.integer(7)!=s.scopeEnd||
+       q.integer(8)!=s.xpAmount||q.integer(9)!=f.beforeXp||q.integer(10)!=s.coinMinor||q.integer(11)!=s.reputation||
+       q.string(12)!=(f.currencyReceipt.empty()?std::string{}:"tx_"+f.currencyReceipt))return {Status::Conflict};
+    const auto issued=q.integer(14),expires=q.integer(15);
+    if(q.string(13)!=permit||issued<s.scopeStart||expires<=issued||expires>s.scopeEnd||
+       expires-issued>commissionXpPermitLifetime||q.string(16)!=commissionXpPermitSeal(actor,f,scope,permit,issued,expires)||
+       q.row())return {Status::StorageError};
+    return {Status::Ok,permit,issued,expires,false};
+}
+Status commissionXpCurrencyProof(sqlite3* db,const Actor& actor,const CommissionXpPermitIntent& f,
+                                 const std::string& scope,std::int64_t knownAt) {
+    const auto& s=f.spec;
+    if(!s.coinMinor&&!s.reputation)return Status::Ok; // No zero coin/reputation receipt.
+    const AuthorizedRewardIntent wallet{{1,s.world,s.definition,s.revision,s.coinMinor,s.reputation,
+                                         s.scopeStart,s.scopeEnd},f.origin,f.authorization,{}};
+    const auto order=detail::sha256(fields({"core-reward-order-v1","1",actor.playerId(),scope})).substr(0,32);
+    const auto payload=rewardTerms(actor,wallet,scope);
+    const auto original=priorAuthorizedReward(db,actor,wallet,scope,order,payload,detail::sha256(payload));
+    if(original.status!=Status::Ok)return original.status==Status::NotFound?Status::Conflict:original.status;
+    if(original.transactionId!="tx_"+f.currencyReceipt||original.completedAt<s.scopeStart||
+       original.completedAt>=s.scopeEnd||original.completedAt>knownAt)return Status::Conflict;
+    return Status::Ok;
+}
+}
+
+bool Core::validCommissionXpPermitPolicy(const CommissionXpPermitPolicy& rule) {
+    return commissionXpSpecValid(rule.spec)&&rule.validFrom>0&&rule.validUntil>rule.validFrom&&
+        rule.validUntil<=rewardDateLimit&&rule.validUntil-rule.validFrom<=366LL*86400000&&
+        rule.maxPermits>0&&rule.maxPermits<=128;
+}
+CommissionXpPermitProof Core::commissionXpPermit(const Actor& actor,const CommissionXpPermitIntent& f,
+                                                 const CommissionXpPermitPolicy* policy,bool admit) {
+    const auto& s=f.spec;
+    const bool mixed=s.coinMinor||s.reputation;
+    if(!commissionXpSpecValid(s)||!rewardId(f.origin)||!rewardId(f.authorization)||
+       (mixed?!rewardId(f.currencyReceipt):!f.currencyReceipt.empty())||f.beforeXp<0||f.beforeXp>1000000000)
+        return {Status::Invalid};
+    const auto scope=detail::sha256(fields({"commission-cycle-v1",s.definition,std::to_string(s.scopeStart)})).substr(0,32);
+    const auto permit=detail::sha256(fields({"commission-xp-permit-v1",actor.playerId(),scope})).substr(0,32);
+    if(!rewardId(scope)||!rewardId(permit))return {Status::StorageError};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!impl_->permits(actor,Permission::IdentityRead))return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto prior=priorCommissionXpPermit(db,actor,f,scope,permit);
+        if(prior.status==Status::Ok){
+            if(admit)return {Status::Conflict}; // Even an exact retry is not another engine permission.
+            const auto wallet=commissionXpCurrencyProof(db,actor,f,scope,prior.issuedAt);
+            return wallet==Status::Ok?prior:CommissionXpPermitProof{wallet};
+        }
+        if(prior.status!=Status::NotFound)return prior;
+        if(!policy||policy->spec!=s||!validCommissionXpPermitPolicy(*policy))return {Status::PermissionDenied};
+        const auto eligible=[&](std::int64_t at){
+            return at>=s.scopeStart&&at<s.scopeEnd&&at>=policy->validFrom&&at<policy->validUntil;
+        };
+        const auto checkedAt=now();
+        if(!eligible(checkedAt))return {Status::PermissionDenied};
+        const auto room=[&](){
+            Statement budget(db,"SELECT count(*) FROM isolated_commission_xp_permits "
+                                "WHERE worldId=? AND definitionKey=? AND scopeStart=?");
+            budget.text(1,s.world);budget.text(2,s.definition);budget.number(3,s.scopeStart);
+            if(!budget.row())return Status::StorageError;
+            return budget.integer(0)<policy->maxPermits?Status::Ok:Status::Overflow;
+        };
+        if(!admit){
+            if(const auto wallet=commissionXpCurrencyProof(db,actor,f,scope,checkedAt);wallet!=Status::Ok)return {wallet};
+            const auto remaining=room();
+            return {remaining==Status::Ok?Status::NotFound:remaining};
+        }
+        Transaction tx(db);
+        const auto locked=priorCommissionXpPermit(db,actor,f,scope,permit);
+        if(locked.status!=Status::NotFound)return {locked.status==Status::Ok?Status::Conflict:locked.status};
+        const auto verifiedAt=now();
+        if(verifiedAt<checkedAt||!eligible(verifiedAt))return {Status::PermissionDenied};
+        if(const auto wallet=commissionXpCurrencyProof(db,actor,f,scope,verifiedAt);wallet!=Status::Ok)return {wallet};
+        if(const auto remaining=room();remaining!=Status::Ok)return {remaining};
+        const auto issued=now();
+        if(issued<verifiedAt||!eligible(issued))return {Status::PermissionDenied};
+        const auto expires=std::min({s.scopeEnd,policy->validUntil,issued+commissionXpPermitLifetime});
+        if(expires<=issued)return {Status::PermissionDenied};
+        Statement pin(db,"INSERT INTO isolated_commission_xp_permits VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),?,?,?,?)");
+        pin.text(1,actor.uuid());pin.text(2,scope);pin.text(3,f.origin);pin.text(4,f.authorization);
+        pin.text(5,s.world);pin.text(6,s.definition);pin.number(7,s.revision);
+        pin.number(8,s.scopeStart);pin.number(9,s.scopeEnd);pin.number(10,s.xpAmount);pin.number(11,f.beforeXp);
+        pin.number(12,s.coinMinor);pin.number(13,s.reputation);
+        pin.text(14,mixed?"tx_"+f.currencyReceipt:std::string{});
+        pin.text(15,permit);pin.number(16,issued);pin.number(17,expires);
+        pin.text(18,commissionXpPermitSeal(actor,f,scope,permit,issued,expires));pin.done();
+        impl_->inject(FaultPoint::BeforeCommit);
+        tx.commit();
+        impl_->inject(FaultPoint::AfterCommit);
+        // Only this successful creation can authorize the write. The stored
+        // record is always read-only, even if this response is lost or late.
+        const auto replied=now();
+        if(replied<issued||replied>=expires)return {Status::Conflict};
+        return {Status::Ok,permit,issued,expires,true};
     }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
+#include "EternalSDK/Core/native_commission_xp_permit_abi.h"
 #include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
@@ -29,6 +30,7 @@ public:
     const EcNativeLifeCheckinLedgerApi* lifeCheckinLedgerApi()const noexcept;
     const EcStarterSilverApi* starterSilverApi()const noexcept;
     const EcAuthorizedRewardLedgerApi* authorizedRewardLedgerApi()const noexcept;
+    const EcCommissionXpPermitApi* commissionXpPermitApi()const noexcept;
     std::string diagnostics()const;
     const std::string& error()const noexcept;
 #ifdef ETERNAL_CORE_RUNTIME_TESTING

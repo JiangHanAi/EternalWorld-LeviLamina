@@ -253,6 +253,12 @@ struct CheckinMaterialSavedProof {
     std::int64_t attempt{},slot{-1},reviewedAtMs{};
     std::string beforeHash,afterHash,proofDigest;
 };
+struct EncounterItemKey {
+    std::string player,world,round,plan,preparation,approval,coreReceipt,templateKey,item;
+    std::int64_t revision{},originalId{};
+    std::uint32_t count{};
+    bool requiresWallet{};
+};
 struct StarterItemKey {
     std::string player,claim,world;
     std::int64_t line{},originalId{};
@@ -332,6 +338,10 @@ class Commerce {
     CheckinMaterialSavedProof readCheckinMaterialSavedProof(const CheckinMaterialKey&,
                                                            std::int64_t expectedAttempt) const;
     DeliveryResult reserveStarterItem(const StarterItemKey&,std::int64_t nowMs);
+    // Trusted isolated Host only; reserve has no wallet or native mutation.
+    DeliveryResult reserveEncounterItem(const EncounterItemKey&,std::int64_t nowMs);
+    DeliveryResult encounterItemForPickup(const EncounterItemKey&) const;
+    CheckinMaterialSavedProof readEncounterItemSavedProof(const EncounterItemKey&,std::int64_t expectedAttempt) const;
     DeliveryResult pendingNativeParcel(std::string_view player,std::int64_t id) const;
     InboxPage personalInbox(std::string_view player,InboxKind kind,std::int64_t before,
                            std::int64_t nowMs,std::string_view candidateDigest) const;
@@ -424,7 +434,8 @@ class Commerce {
     DeliveryResult deliveryBySource(std::string_view source) const;
     Status beginDelivery(std::int64_t id,std::int64_t nowMs,
                          std::optional<std::int64_t> expectedAttempt={},const ParcelSlotPlan* plan=nullptr,
-                         const StarterItemKey* starter=nullptr,const CheckinMaterialKey* material=nullptr);
+                         const StarterItemKey* starter=nullptr,const CheckinMaterialKey* material=nullptr,
+                         const EncounterItemKey* encounter=nullptr);
     Status completeDelivery(std::int64_t id, std::int64_t nowMs);
     Status failDelivery(std::int64_t id, std::string_view error, std::int64_t nowMs);
     Status recordCoreEvent(std::uint64_t eventId, std::string_view receiptId, std::int64_t nowMs);

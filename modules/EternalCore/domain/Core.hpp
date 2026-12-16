@@ -166,6 +166,27 @@ struct AuthorizedRewardProof {
     bool replayed{};
 };
 
+struct CommissionXpPermitSpec {
+    std::string world,definition;
+    std::int64_t revision{},scopeStart{},scopeEnd{},xpAmount{},coinMinor{},reputation{};
+    bool operator==(const CommissionXpPermitSpec&) const = default;
+};
+struct CommissionXpPermitIntent {
+    CommissionXpPermitSpec spec;
+    std::string origin,authorization,currencyReceipt;
+    std::int64_t beforeXp{};
+};
+struct CommissionXpPermitPolicy {
+    CommissionXpPermitSpec spec;
+    std::int64_t validFrom{},validUntil{},maxPermits{};
+};
+struct CommissionXpPermitProof {
+    Status status{Status::Invalid};
+    std::string permitId;
+    std::int64_t issuedAt{},expiresAt{};
+    bool fresh{};
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -320,6 +341,9 @@ class Core {
     AuthorizedRewardProof authorizedReward(const Actor&,const AuthorizedRewardIntent&,
                                             const AuthorizedRewardPolicy*,bool settle);
     static bool validAuthorizedRewardPolicy(const AuthorizedRewardPolicy&);
+    CommissionXpPermitProof commissionXpPermit(const Actor&,const CommissionXpPermitIntent&,
+                                               const CommissionXpPermitPolicy*,bool admit);
+    static bool validCommissionXpPermitPolicy(const CommissionXpPermitPolicy&);
     Result acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
                                     std::string_view sellerUuid,std::int64_t amount,
                                     std::string_view canonicalRequest,bool rejected=false) const;

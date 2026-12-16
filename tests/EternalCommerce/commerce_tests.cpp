@@ -59,6 +59,10 @@ ConsignmentResult listFixture(Commerce &commerce, std::string_view seller, std::
 constexpr char downgradeBeforeCustody[] =
     "DROP TABLE consignment_purchase_recoveries;"
     "DROP TABLE acquisition_rejection_proofs;"
+    "DROP TRIGGER native_encounter_item_saved_retained;DROP TABLE native_encounter_item_saved_proofs;"
+    "DROP TRIGGER native_encounter_wallet_retained;DROP TABLE native_encounter_item_wallet;"
+    "DROP TRIGGER native_encounter_delivery_fixed;DROP TRIGGER native_encounter_origin_retained;"
+    "DROP TABLE native_encounter_items;"
     "DROP TABLE native_checkin_material_saved_proofs;"
     "DROP TRIGGER native_checkin_delivery_fixed;DROP TABLE native_checkin_materials;"
     "DROP TRIGGER native_starter_delivery_fixed;"
@@ -130,6 +134,8 @@ int main() {
                 "SQL and compiled schema v13 differ");
         require(read(sql5.parent_path() / "014_market_approvals.sql") == detail::schemaV14,
                 "SQL and compiled schema v14 differ");
+        require(read(sql5.parent_path() / "027_encounter_item_parcels.sql") == detail::schemaV27,
+                "SQL and compiled encounter parcel schema differ");
     });
 
     test("upgrade a populated v5 database without replaying prior migrations", [&] {

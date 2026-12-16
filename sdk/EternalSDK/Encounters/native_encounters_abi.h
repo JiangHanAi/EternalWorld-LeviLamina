@@ -15,6 +15,7 @@ extern "C" {
 #define EE_NATIVE_SCOPED_ROUND_SERVICE_ID "encounters.native.scoped-round.v1"
 #define EE_NATIVE_COMMISSION_SERVICE_ID "encounters.native.commission-handoff.v1"
 #define EE_NATIVE_PAYOUT_SERVICE_ID "encounters.native.reward-payout.v1"
+#define EE_NATIVE_ITEM_PAYOUT_SERVICE_ID "encounters.native.reward-item-payout.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -151,12 +152,31 @@ typedef struct EeNativePayout {
     EcId128 plan_key,order_key,core_order,core_receipt;
     int64_t template_revision,coin_minor,reputation,locked_at_unix_ms,posted_at_unix_ms;
     char template_key[64];
+    uint32_t requires_item,reserved;
 } EeNativePayout;
 typedef EcStatus (EC_CALL *EePayoutDispatchFn)(const EeNativePayoutRequest*,EeNativePayout*) EC_NOEXCEPT;
 typedef struct EeNativePayoutApi {
     uint32_t struct_size,struct_version,api_major,api_minor;
     EePayoutDispatchFn dispatch;
 } EeNativePayoutApi;
+enum { EE_ITEM_INSPECT=1, EE_ITEM_BIND=2, EE_ITEM_LOCK=3, EE_ITEM_LINK=4 };
+typedef struct EeNativeItemRequest {
+    EeNativePayoutRequest scope;
+    int64_t delivery_id,attempt;
+    uint32_t slot,reserved;
+    char before_hash[64],after_hash[64],proof_digest[64];
+} EeNativeItemRequest;
+typedef struct EeNativeItemPayout {
+    uint32_t struct_size,struct_version,state,requires_wallet;
+    EcId128 plan_key,order_key,approval_key,core_receipt;
+    int64_t template_revision,quantity,delivery_id,locked_at_unix_ms;
+    char template_key[65],item_key[65];
+} EeNativeItemPayout;
+typedef EcStatus (EC_CALL *EeItemPayoutFn)(const EeNativeItemRequest*,EeNativeItemPayout*) EC_NOEXCEPT;
+typedef struct EeNativeItemPayoutApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeItemPayoutFn dispatch;
+} EeNativeItemPayoutApi;
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(EeNativeSpawn)==96, "Boss spawn layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHit)==56, "Boss hit layout");
@@ -175,7 +195,9 @@ EC_STATIC_ASSERT(sizeof(EeNativeCommissionTerminal)==2840, "Boss typed commissio
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionLookup)==56, "Boss commission read scope");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionApi)==32, "Boss commission service layout");
 EC_STATIC_ASSERT(sizeof(EeNativePayoutRequest)==168, "Boss payout request layout");
-EC_STATIC_ASSERT(sizeof(EeNativePayout)==184, "Boss payout projection layout");
+EC_STATIC_ASSERT(sizeof(EeNativePayout)==192, "Boss payout projection layout");
+EC_STATIC_ASSERT(sizeof(EeNativeItemRequest)==384, "Boss item payout request layout");
+EC_STATIC_ASSERT(sizeof(EeNativeItemPayout)==248, "Boss item payout projection layout");
 EC_STATIC_ASSERT(sizeof(EeNativePayoutApi)==24, "Boss payout service layout");
 #ifdef __cplusplus
 }

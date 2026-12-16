@@ -146,6 +146,20 @@ bool permittedHomeFootprint(sqlite3* db,const EwBlock& center,Text owner) {
     }
     return true;
 }
+// A private builder's mark is not a licence to expose another estate.
+bool ownsPublicFootprint(sqlite3* db,const EwBlock& center,Text owner) {
+    if (!valid(center) || center.dimension!=0 ||
+        center.x<=-blockLimit || center.x>=blockLimit-1 ||
+        center.z<=-blockLimit || center.z>=blockLimit-1 ||
+        center.y < -2048 || center.y>=2048) return false;
+    const auto lot=findLand(db,center);
+    if (!lot.id || lot.owner!=owner) return false;
+    for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
+        const EwBlock foot{center.world_instance,0,center.x+dx,center.y,center.z+dz};
+        if (findLand(db,foot).id!=lot.id) return false;
+    }
+    return true;
+}
 // Caller already holds the write transaction. Closed-open rectangles never
 // reject merely touching edges. A 32-cell index allows non-grid-aligned plots.
 EcStatus firstLand(sqlite3* db,const EwBlock& p,Text owner,Text event) {
@@ -286,9 +300,11 @@ EcStatus World::observe(const EwObservation& e) {
             "x=excluded.x,y=excluded.y,z=excluded.z,revision=excluded.revision,shared=0");
         save.put(1,who); save.put(2,e.home_slot); save.block(3,p); save.put(8,token); save.done();
     } else if (e.operation==EW_OBS_SHARE_HOME) {
-        Query expose(db,"UPDATE homes SET shared=1 WHERE owner=? AND slot=? AND revision=? "
-            "AND world=? AND dimension=? AND x=? AND y=? AND z=?");
-        expose.put(1,who); expose.put(2,e.home_slot); expose.put(3,key(e.home_revision)); expose.block(4,p);
+        if (!ownsPublicFootprint(db,p,who)) return EC_DENIED;
+        Query expose(db,"UPDATE homes SET shared=1,revision=? WHERE owner=? AND slot=? AND revision=? "
+            "AND shared=0 AND world=? AND dimension=? AND x=? AND y=? AND z=?");
+        expose.put(1,token); expose.put(2,who); expose.put(3,e.home_slot);
+        expose.put(4,key(e.home_revision)); expose.block(5,p);
         expose.done();
         if (sqlite3_changes(db)!=1) return EC_CONFLICT;
     } else {
@@ -664,6 +680,39 @@ EcStatus World::resolvePrimaryHome(const EwPrimaryHomeQuery& input,EwPrimaryHome
     output.candidate=point;
     output.revision=mark;
     output.slot=slot;
+    return EC_OK;
+}
+
+EcStatus World::listPublicHomes(const EwPublicHomeQuery& input,EwPublicHomeList& output) {
+    if (output.count || output.reserved || input.reserved || !nonzero(input.visitor) || !nonzero(input.publisher) ||
+        !nonzero(input.world_instance)) return EC_INVALID_ARGUMENT;
+    const auto owner=key(input.publisher);
+    auto* db=state->db;
+    Tx read(db,false);
+    if (!hasPlayer(db,key(input.visitor)) || !hasPlayer(db,owner)) return EC_DENIED;
+    {
+        Query matches(db,"SELECT h.slot,h.dimension,h.x,h.y,h.z,e.fingerprint FROM homes h "
+                         "JOIN native_events e ON e.event=h.revision "
+                         "WHERE h.owner=? AND h.world=? AND h.shared=1 ORDER BY h.slot LIMIT 4");
+        matches.put(1,owner); matches.put(2,key(input.world_instance));
+        while (matches.row()) {
+            const auto slot=matches.num(0), dim=matches.num(1);
+            const auto x=matches.num(2), y=matches.num(3), z=matches.num(4);
+            if (slot<1 || slot>4 || dim || x<=-blockLimit || x>=blockLimit-1 ||
+                z<=-blockLimit || z>=blockLimit-1 || y < -2048 || y>=2048) continue;
+            const EwBlock point{input.world_instance,0,static_cast<int32_t>(x),
+                                static_cast<int32_t>(y),static_cast<int32_t>(z)};
+            // Legacy shared=1 rows still refer to a SET_HOME event, not
+            // newly confirmed publication of these exact coordinates.
+            const auto consent=matches.str(5);
+            const auto prefix=owner+":"+std::to_string(EW_OBS_SHARE_HOME)+":"+key(input.world_instance)+
+                ":0:"+std::to_string(x)+":"+std::to_string(y)+":"+std::to_string(z)+":"+std::to_string(slot)+":";
+            if (consent.starts_with(prefix) && playerKey(Text(consent).substr(prefix.size())) &&
+                ownsPublicFootprint(db,point,owner))
+                output.rows[output.count++]={point,static_cast<uint32_t>(slot),0};
+        }
+    }
+    read.commit();
     return EC_OK;
 }
 

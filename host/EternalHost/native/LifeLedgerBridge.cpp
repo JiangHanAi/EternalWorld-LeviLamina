@@ -6,6 +6,7 @@
 #include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_checkin_finalize_abi.h"
 #include "EternalSDK/Life/native_commission_reward_abi.h"
+#include "EternalSDK/Life/native_commission_finalize_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "ll/api/service/Bedrock.h"
@@ -168,6 +169,7 @@ struct ScopedCommissionXp {
     Level& level;
     EcId128 world;
     const ElCommissionXpPlan& plan;
+    std::uint64_t expires;
     ElCommissionXpLiveApply apply;
     void* context;
 };
@@ -177,7 +179,7 @@ int64_t EC_CALL scopedCommissionXpApply(void* context,int64_t closes,int64_t bef
         const auto& work=*static_cast<const ScopedCommissionXp*>(context);
         const auto world=isolatedWorld(work.mod,work.level,LedgerScope::CommissionXp);
         if(!world||!same(*world,work.world)||closes!=work.plan.ends_at||amount!=work.plan.xp||
-           !commissionXpPolicy(work.mod,*world,work.plan))return -1;
+           !commissionXpPolicy(work.mod,*world,work.plan)||!wall()||wall()>=work.expires)return -1;
         return work.apply(work.context,closes,before,amount);
     }catch(...){return -1;}
 }
@@ -196,7 +198,8 @@ const T* service(eternal::host::Host& host,std::string_view name,std::uint32_t v
 }
 CommissionOutcome commissionLedger(eternal::host::Host& host,const fs::path& mod,Level& level,
         const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
-        std::uint64_t generation,EcId128 commissionWorld,std::string_view command,std::string* claimReceipt) noexcept {
+        std::uint64_t generation,EcId128 commissionWorld,std::string_view command,std::string* claimReceipt,
+        EcAuthorizedRewardResult* verifiedWallet) noexcept {
     bool submitted=false;
     try {
         if (!host.onBoundThread() || !generation || !present(player) || !present(commissionWorld) ||
@@ -297,8 +300,58 @@ CommissionOutcome commissionLedger(eternal::host::Host& host,const fs::path& mod
             receipt.reputation!=plan.reputation || receipt.completed_at_unix_ms<static_cast<std::uint64_t>(plan.prepared_at_unix_ms) ||
             receipt.completed_at_unix_ms>=static_cast<std::uint64_t>(plan.scope_end_ms) ||
             receipt.completed_at_unix_ms>wall()) return CommissionOutcome::Unconfirmed;
-        return life->link_core_original(&receipt)==EC_OK?CommissionOutcome::Linked:CommissionOutcome::OriginalNeedsLink;
+        if (life->link_core_original(&receipt)!=EC_OK) return CommissionOutcome::OriginalNeedsLink;
+        if (verifiedWallet) *verifiedWallet=receipt;
+        return CommissionOutcome::Linked;
     } catch (...) {return submitted?CommissionOutcome::Unconfirmed:CommissionOutcome::Disabled;}
+}
+
+EcStatus finalizeCommission(eternal::host::Host& host,const fs::path& mod,Level& level,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,EcId128 commissionWorld,std::string_view claim,EcId128& completion) noexcept {
+    try {
+        completion={};
+        const auto id=key(claim);
+        if (!id || !host.onBoundThread() || !generation || !present(player) || !present(commissionWorld) ||
+            !ingress.instance_epoch) return EC_INVALID_ARGUMENT;
+        const auto world=isolatedWorld(mod,level,LedgerScope::CommissionReward);
+        if (!world || !same(*world,commissionWorld)) return EC_DENIED;
+        const auto* plans=service<ElCommissionRewardApi>(host,EL_COMMISSION_REWARD_SERVICE,EL_COMMISSION_REWARD_VERSION,
+            EL_COMMISSION_REWARD_MAJOR,EL_COMMISSION_REWARD_MINOR);
+        const auto* close=service<ElCommissionFinalizeApi>(host,EL_COMMISSION_FINALIZE_SERVICE,
+            EL_COMMISSION_FINALIZE_VERSION,EL_COMMISSION_FINALIZE_MAJOR,EL_COMMISSION_FINALIZE_MINOR);
+        if (!plans||!plans->resolve||!close||!close->finalize) return EC_NOT_READY;
+        const ElCommissionRewardQuery read{sizeof(read),EL_COMMISSION_REWARD_VERSION,EL_COMMISSION_REWARD_READ,0,
+                                          player,*world,*id};
+        ElCommissionRewardPlan plan{sizeof(plan),EL_COMMISSION_REWARD_VERSION};
+        if (const auto status=plans->resolve(&read,&plan);status!=EC_OK) return status;
+        if (plan.struct_size!=sizeof(plan)||plan.struct_version!=EL_COMMISSION_REWARD_VERSION||
+            !same(plan.player_id,player)||!same(plan.world_instance,*world)||!same(plan.claim_id,*id)||
+            plan.coin_minor<0||plan.reputation<0||plan.xp<0||
+            (!plan.coin_minor&&!plan.reputation&&!plan.xp)) return EC_CONFLICT;
+        const bool wallet=plan.coin_minor||plan.reputation;
+        EcAuthorizedRewardResult proof{};
+        if (wallet) {
+            // Only READ the actual existing Core original. Never use the
+            // confirmation/posting branch from whole-order closure.
+            const auto result=commissionLedger(host,mod,level,ingress,identity,player,generation,*world,
+                "recover "+std::string(claim),nullptr,&proof);
+            if (result==CommissionOutcome::NoMatch) return EC_PENDING;
+            if (result!=CommissionOutcome::Linked) return EC_CONFLICT;
+        }
+        const auto current=isolatedWorld(mod,level,LedgerScope::CommissionReward);
+        if (!current||!same(*current,*world)) return EC_DENIED;
+        const ElCommissionFinalizeQuery query{sizeof(query),EL_COMMISSION_FINALIZE_VERSION,player,*world,*id};
+        ElCommissionFinalization result{sizeof(result),EL_COMMISSION_FINALIZE_VERSION};
+        if (const auto status=close->finalize(&query,wallet?&proof:nullptr,&result);status!=EC_OK) return status;
+        if (result.struct_size!=sizeof(result)||result.struct_version!=EL_COMMISSION_FINALIZE_VERSION||
+            !same(result.player_id,player)||!same(result.world_instance,*world)||!same(result.claim_id,*id)||
+            !present(result.close_id)||result.completed_at_unix_ms<=0||
+            static_cast<uint64_t>(result.completed_at_unix_ms)>wall()||result.coin_minor!=plan.coin_minor||
+            result.reputation!=plan.reputation||result.xp!=plan.xp) return EC_CONFLICT;
+        completion=result.close_id;
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
 }
 
 EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& level,EcPlayerId player,
@@ -342,7 +395,9 @@ EcStatus claimCommissionXp(eternal::host::Host& host,const fs::path& mod,Level& 
             return EC_INVALID_ARGUMENT;
         const auto* life=service<ElCommissionXpApi>(host,EL_COMMISSION_XP_SERVICE,
             EL_COMMISSION_XP_VERSION,EL_COMMISSION_XP_MAJOR,EL_COMMISSION_XP_MINOR);
-        if(!life||!life->preview||!life->issue)return EC_DENIED;
+        const auto* core=service<EcCommissionXpPermitApi>(host,EC_COMMISSION_XP_PERMIT_SERVICE,
+            EC_COMMISSION_XP_PERMIT_VERSION,EC_COMMISSION_XP_PERMIT_MAJOR,EC_COMMISSION_XP_PERMIT_MINOR);
+        if(!life||!life->preview||!life->stage||!life->issue||!core||!core->apply)return EC_DENIED;
         const auto world=isolatedWorld(mod,level,LedgerScope::CommissionXp);
         if(!world||!same(*world,observerWorld))return EC_DENIED;
         const ElCommissionXpScope scope{sizeof(scope),EL_COMMISSION_XP_VERSION,player,*world,*claim,0};
@@ -352,27 +407,62 @@ EcStatus claimCommissionXp(eternal::host::Host& host,const fs::path& mod,Level& 
                 same(p.scope.player_id,player)&&same(p.scope.world_instance,*world)&&same(p.scope.claim_id,*claim)&&
                 p.version>0&&!p.reserved&&p.period>=1&&p.period<=3&&!commissionXpDefinition(p).empty()&&
                 p.starts_at>0&&p.ends_at>p.starts_at&&p.xp>0&&p.xp<=1000000&&
-                p.coin_minor>=0&&p.reputation>=0&&(p.coin_minor||p.reputation);
+                p.coin_minor>=0&&p.reputation>=0;
         };
         ElCommissionXpPlan plan{sizeof(plan),EL_COMMISSION_XP_VERSION};
         if(const auto found=life->preview(&scope,&plan);found!=EC_OK)return found;
         if(!valid(plan))return EC_CONFLICT;
         if(!commissionXpPolicy(mod,*world,plan))return EC_DENIED;
-        // This dedicated commission recovery reads Core's scoped original only; no mint/retry/settle.
-        const auto original=commissionLedger(host,mod,level,ingress,identity,player,generation,
-            *world,"recover "+std::string(receipt));
-        if(original!=CommissionOutcome::Linked)return EC_PENDING;
-        ElCommissionXpPlan pinned{sizeof(pinned),EL_COMMISSION_XP_VERSION};
-        if(life->preview(&scope,&pinned)!=EC_OK||!valid(pinned)||!present(pinned.core_order)||!present(pinned.core_receipt)||
-           pinned.version!=plan.version||pinned.coin_minor!=plan.coin_minor||pinned.reputation!=plan.reputation||
-           pinned.xp!=plan.xp||pinned.starts_at!=plan.starts_at||pinned.ends_at!=plan.ends_at||
-           pinned.period!=plan.period||commissionXpDefinition(pinned)!=commissionXpDefinition(plan)||
-           (present(plan.core_order)&&!same(plan.core_order,pinned.core_order))||
-           (present(plan.core_receipt)&&!same(plan.core_receipt,pinned.core_receipt)))return EC_CONFLICT;
+        auto pinned=plan;
+        const bool mixed=plan.coin_minor>0||plan.reputation>0;
+        if(mixed) {
+            // Dedicated commission recovery reads the real wallet receipt; it never settles.
+            const auto original=commissionLedger(host,mod,level,ingress,identity,player,generation,
+                *world,"recover "+std::string(receipt));
+            if(original!=CommissionOutcome::Linked)return EC_PENDING;
+            pinned={sizeof(pinned),EL_COMMISSION_XP_VERSION};
+            if(life->preview(&scope,&pinned)!=EC_OK||!valid(pinned)||!present(pinned.core_order)||!present(pinned.core_receipt)||
+               pinned.version!=plan.version||pinned.coin_minor!=plan.coin_minor||pinned.reputation!=plan.reputation||
+               pinned.xp!=plan.xp||pinned.starts_at!=plan.starts_at||pinned.ends_at!=plan.ends_at||
+               pinned.period!=plan.period||commissionXpDefinition(pinned)!=commissionXpDefinition(plan)||
+               (present(plan.core_order)&&!same(plan.core_order,pinned.core_order))||
+               (present(plan.core_receipt)&&!same(plan.core_receipt,pinned.core_receipt)))return EC_CONFLICT;
+        }else if(present(plan.core_order)||present(plan.core_receipt))return EC_CONFLICT;
         const auto current=isolatedWorld(mod,level,LedgerScope::CommissionXp);
         if(!current||!same(*current,*world)||!commissionXpPolicy(mod,*current,pinned))return EC_DENIED;
-        ScopedCommissionXp work{mod,level,*current,pinned,applyXp,context};
-        return life->issue(&pinned,before,scopedCommissionXpApply,&work,&attempt);
+        ElCommissionXpStage staged{sizeof(staged),EL_COMMISSION_XP_VERSION};
+        const auto status=life->stage(&pinned,before,&staged);
+        if(status!=EC_OK)return status;
+        if(staged.struct_size!=sizeof(staged)||staged.struct_version!=EL_COMMISSION_XP_VERSION||staged.reserved||
+           staged.created>1||staged.verified>1||(staged.created&&staged.verified)||!present(staged.attempt_id))
+            return EC_CONFLICT;
+        attempt=staged.attempt_id;
+        // A known attempt is never allowed to start/admit, including an unknown pre-permit attempt.
+        if(!staged.created)return staged.verified?EC_OK:EC_PENDING;
+        const auto definition=commissionXpDefinition(pinned);
+        EcCommissionXpPermitRequest admission{};
+        admission.struct_size=sizeof(admission);admission.struct_version=EC_COMMISSION_XP_PERMIT_VERSION;
+        admission.action=EC_COMMISSION_XP_PERMIT_ADMIT;admission.player=identity;
+        admission.session_generation=generation;admission.player_id=player;admission.world_instance=*world;
+        admission.origin_id=*claim;admission.authorization_id=*claim;admission.currency_receipt=pinned.core_receipt;
+        admission.definition_key={definition.data(),static_cast<std::uint32_t>(definition.size()),0};
+        admission.definition_revision=pinned.version;admission.scope_start_ms=pinned.starts_at;admission.scope_end_ms=pinned.ends_at;
+        admission.xp_amount=pinned.xp;admission.before_xp=before;admission.coin_minor=pinned.coin_minor;admission.reputation=pinned.reputation;
+        EcCommissionXpPermitResult permit{sizeof(permit),EC_COMMISSION_XP_PERMIT_VERSION};
+        const auto admitted=core->apply(ingress.bridge_nonce,&admission,&permit);
+        // Read/replay, expiry, failed or otherwise uncertain release has no live mutation path.
+        const auto at=wall();
+        if(admitted!=EC_OK||permit.struct_size!=sizeof(permit)||permit.struct_version!=EC_COMMISSION_XP_PERMIT_VERSION||
+           permit.flags!=EC_COMMISSION_XP_PERMIT_NEW||permit.reserved||!present(permit.permit_id)||
+           !same(permit.player_id,player)||!same(permit.world_instance,*world)||!same(permit.origin_id,*claim)||
+           !same(permit.authorization_id,*claim)||!same(permit.currency_receipt,pinned.core_receipt)||
+           permit.definition_revision!=pinned.version||permit.scope_start_ms!=pinned.starts_at||
+           permit.scope_end_ms!=pinned.ends_at||permit.xp_amount!=pinned.xp||permit.before_xp!=before||
+           permit.coin_minor!=pinned.coin_minor||permit.reputation!=pinned.reputation||!permit.issued_at_unix_ms||
+           permit.issued_at_unix_ms>at||at>=permit.expires_at_unix_ms||
+           permit.expires_at_unix_ms>static_cast<std::uint64_t>(pinned.ends_at))return EC_PENDING;
+        ScopedCommissionXp work{mod,level,*current,pinned,permit.expires_at_unix_ms,applyXp,context};
+        return life->issue(&pinned,attempt,&permit,scopedCommissionXpApply,&work);
     }catch(...){return EC_DENIED;}
 }
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,

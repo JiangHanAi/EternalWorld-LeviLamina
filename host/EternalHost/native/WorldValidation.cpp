@@ -63,6 +63,7 @@ constexpr char fireName[] = "world-fire-validation.id";
 constexpr char deathLogName[] = "world-death-validation.id";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
+constexpr char publicHomeName[] = "world-public-home-validation.id";
 // Only the five free, operator-provisioned landmarks. No raw coordinates,
 // target players, arbitrary file names or priced destinations on this route.
 struct FreeLandmark {
@@ -210,6 +211,7 @@ bool homeOptIn(const fs::path& modDirectory,std::string_view id,const char* name
 }
 
 struct HomeMarkArgs {CommandRawText slot;};
+struct HomeVisitArgs {CommandRawText name;};
 
 bool particlePreviewOptIn(const fs::path& modDirectory,std::string_view instance) {
     const auto file=modDirectory/"config"/particlePreviewName;
@@ -465,7 +467,9 @@ struct WorldValidation::State {
     std::array<bool,freeLandmarks.size()> landmarkRegistered{};
     bool homeMarkEnabled{}, homeMarkRegistered{}, primaryHomeRegistered{};
     struct VerifiedSave { fs::path storage; std::string marker; };
-    std::optional<VerifiedSave> primaryHomeSave;
+    std::optional<VerifiedSave> primaryHomeSave, publicHomeSave;
+    fs::path publicHomeOptIn;
+    bool publicHomeRegistered{};
     bool containerProtection{}, fixtureProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
     ll::event::ListenerPtr destroy;
@@ -476,7 +480,7 @@ struct WorldValidation::State {
         WorldTravelSession session{};
         std::chrono::steady_clock::time_point until{};
     };
-    std::array<RecentSessionAction,64> recentNotices{}, recentFreeTravel{};
+    std::array<RecentSessionAction,64> recentNotices{}, recentFreeTravel{}, recentPublicHomes{};
     personal_particle::Preview particlePreview;
     presentation::RuntimeMotd runtimeMotd;
     fs::path motdOptIn, motdMarker;
@@ -706,6 +710,118 @@ struct WorldValidation::State {
         } catch (...) {
             output.error(attempted ? "已请求返回主居所，但无法确认抵达；不会重试或扣费。" :
                                      "主居所核验暂不可用，没有发出传送。");
+        }
+    }
+
+    const EwHomeInspectionApiV12* publicHomeApi() noexcept {
+        const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+            {EW_HOME_INSPECTION_SERVICE,sizeof(EW_HOME_INSPECTION_SERVICE)-1,0},
+            EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_PUBLIC_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(request,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.api_minor<EW_HOME_INSPECTION_PUBLIC_MINOR || ref.table_size<sizeof(EwHomeInspectionApiV12)) return nullptr;
+        const auto* api=static_cast<const EwHomeInspectionApiV12*>(ref.table);
+        const auto& base=api->base.base;
+        if (base.struct_size<sizeof(*api) || base.struct_size>ref.table_size ||
+            base.struct_version!=EW_HOME_INSPECTION_VERSION || base.api_major!=EW_HOME_INSPECTION_MAJOR ||
+            base.api_minor<EW_HOME_INSPECTION_PUBLIC_MINOR || !api->list_public) return nullptr;
+        return api;
+    }
+
+    bool publicHomesAllowed(Player& player) {
+        return active.load(std::memory_order_acquire) && host.onBoundThread() &&
+            publicHomeSave && homeMarkEnabled && !player.isSimulated() && player.isPlayerInitialized() &&
+            player.isInWorld() && player.isAlive() &&
+            hasVerifiedTravelSave(player,publicHomeSave->storage,publicHomeSave->marker) &&
+            fs::symlink_status(publicHomeOptIn).type()==fs::file_type::regular &&
+            matchesMarkerFile(publicHomeOptIn,publicHomeSave->marker);
+    }
+
+    void viewPublicHomes(CommandOrigin const& origin,CommandOutput& output,const HomeVisitArgs& args) {
+        constexpr std::string_view unavailable="未找到可查询的公开居所。";
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || origin.getOriginType()!=CommandOriginType::Player || !publicHomeSave) {
+                output.error(unavailable); return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error(unavailable); return;}
+            auto& viewer=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==viewer.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=viewer.getClientSubId() || !publicHomesAllowed(viewer)) {
+                output.error(unavailable); return;
+            }
+            const auto subject=actor(viewer);
+            const std::string_view name(args.name.mText);
+            if (!subject || !subject->generation || name.empty() || name.size()>96 ||
+                name.front()==' ' || name.back()==' ' ||
+                std::any_of(name.begin(),name.end(),[](unsigned char c){return c<32 || c==127;})) {
+                output.error(unavailable); return;
+            }
+            const auto now=std::chrono::steady_clock::now();
+            auto free=std::min_element(recentPublicHomes.begin(),recentPublicHomes.end(),
+                [](const RecentSessionAction& a,const RecentSessionAction& b){return a.until<b.until;});
+            if (free->until>now ||
+                std::any_of(recentPublicHomes.begin(),recentPublicHomes.end(),[&](const auto& seen) {
+                    return seen.until>now && sameTravelSession(seen.session,*subject);
+                })) {output.error("查询过于频繁，请稍后再试。"); return;}
+            *free={*subject,now+std::chrono::seconds(2)};
+            std::optional<WorldTravelSession> publisher;
+            bool ambiguous=false;
+            viewer.getLevel().forEachPlayer([&](Player& candidate) {
+                if (candidate.isSimulated() || !candidate.isPlayerInitialized() || !candidate.isInWorld() ||
+                    !candidate.isAlive() || !isBoundSave(candidate) || candidate.getRealName()!=name) return true;
+                const auto session=actor(candidate);
+                if (!session || !session->generation) return true;
+                if (publisher) {ambiguous=true; return false;}
+                publisher=session;
+                return true;
+            });
+            const auto* api=publicHomeApi();
+            const auto still=actor(viewer);
+            if (!api || !publisher || ambiguous || !still || !sameTravelSession(*still,*subject) ||
+                !publicHomesAllowed(viewer)) {output.error(unavailable); return;}
+            const EwPublicHomeQuery query{sizeof(query),EW_HOME_INSPECTION_VERSION,subject->id,publisher->id,instance,0};
+            EwPublicHomeList result{sizeof(result),EW_HOME_INSPECTION_VERSION,0,0,{}};
+            if (api->list_public(&query,&result)!=EC_OK || result.struct_size!=sizeof(result) ||
+                result.struct_version!=EW_HOME_INSPECTION_VERSION || result.reserved ||
+                !result.count || result.count>4) {output.error(unavailable); return;}
+            std::string message="公开居所（仅路线坐标，无传送或权限变更）";
+            unsigned last{};
+            for (unsigned i=0;i<result.count;++i) {
+                const auto& row=result.rows[i];
+                const auto& p=row.location;
+                if (row.reserved || row.slot<=last || row.slot>4 || p.dimension!=0 ||
+                    p.world_instance.low!=instance.low || p.world_instance.high!=instance.high ||
+                    p.x<=-EW_COORDINATE_LIMIT || p.x>=EW_COORDINATE_LIMIT-1 ||
+                    p.z<=-EW_COORDINATE_LIMIT || p.z>=EW_COORDINATE_LIMIT-1 ||
+                    p.y < -2048 || p.y>=2048) {output.error(unavailable); return;}
+                last=row.slot;
+                message+=" ｜ "+std::to_string(row.slot)+" 号：主世界 ("+std::to_string(p.x)+", "+
+                    std::to_string(p.y)+", "+std::to_string(p.z)+")";
+            }
+            output.success(message);
+        } catch (...) {output.error(unavailable);}
+    }
+
+    void configurePublicHome(const fs::path& modDirectory,const fs::path& storage,std::string_view id,
+                             const std::weak_ptr<State>& access) {
+        try {
+            if (!homeMarkEnabled || !homeOptIn(modDirectory,id,publicHomeName)) return;
+            if (!publicHomeRegistered) {
+                ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                    "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                    .overload<HomeVisitArgs>().text("visit-home").required("name")
+                    .execute([access](CommandOrigin const& origin,CommandOutput& output,const HomeVisitArgs& args) {
+                        if (auto owner=access.lock()) owner->viewPublicHomes(origin,output,args);
+                        else output.error("未找到可查询的公开居所。");
+                    });
+                publicHomeRegistered=true;
+            }
+            publicHomeOptIn=modDirectory/"config"/publicHomeName;
+            publicHomeSave=VerifiedSave{storage,std::string(id)};
+        } catch (...) {
+            log(EM_LOG_WARNING,"Isolated public home inactive: identifier or command unavailable");
         }
     }
 
@@ -1161,13 +1277,25 @@ std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player
         return PrivateHomeLease{state.instance,provider};
     } catch (...) { return {}; }
 }
+bool WorldValidation::publicHomesAvailable(Player& player) noexcept {
+    try {
+        auto& state=*state_;
+        return state.publicHomesAllowed(player) && state.publicHomeApi();
+    } catch (...) {return false;}
+}
 EcStatus WorldValidation::inspectPrivateHomeSlot(Player& player,uint32_t slot,EcRequestId revision) noexcept {
+    return privateHomeSlot(player,slot,revision,false);
+}
+EcStatus WorldValidation::publishHomeSlot(Player& player,uint32_t slot,EcRequestId revision) noexcept {
+    return privateHomeSlot(player,slot,revision,true);
+}
+EcStatus WorldValidation::privateHomeSlot(Player& player,uint32_t slot,EcRequestId revision,bool publish) noexcept {
     try {
         const auto scope=privateHomeLease(player);
         if (!scope || slot<1 || slot>4 || (!revision.low && !revision.high)) return EC_DENIED;
         auto& state=*state_;
         auto dispatch=state.host.guardTrustedDispatch();
-        if (!dispatch) return EC_NOT_READY;
+        if (!dispatch || (publish && !publicHomesAvailable(player))) return EC_NOT_READY;
         const auto session=state.actor(player);
         if (!session || (player.getPlayerGameType()!=GameType::Survival &&
                          player.getPlayerGameType()!=GameType::Adventure)) return EC_DENIED;
@@ -1205,7 +1333,28 @@ EcStatus WorldValidation::inspectPrivateHomeSlot(Player& player,uint32_t slot,Ec
             after.x!=pos.x || after.y!=pos.y || after.z!=pos.z) return EC_CONFLICT;
         if (!state.isBoundSave(player) || static_cast<int>(player.getDimensionId())!=pos.dimension)
             return EC_NOT_READY;
-        return EC_OK; // No candidate position leaves this local check.
+        if (!publish) return EC_OK; // Inspection never reveals a coordinate.
+        const auto auth=state.actor(player);
+        std::uint64_t currentProvider{};
+        const auto* policy=findPolicy(state.host,&currentProvider);
+        if (!auth || !sameTravelSession(*session,*auth) || !policy || !policy->observe ||
+            currentProvider!=scope->providerGeneration || !publicHomesAvailable(player) ||
+            !inspectPrivateHomeLanding(player,pos.dimension,BlockPos{pos.x,pos.y,pos.z})) return EC_NOT_READY;
+        const auto key=state.issue();
+        if (!key.low && !key.high) return EC_NOT_READY;
+        EwObservation change{};
+        change.struct_size=sizeof(change);
+        change.struct_version=EW_NATIVE_STRUCT_VERSION;
+        change.operation=EW_OBS_SHARE_HOME;
+        change.flags=EW_SHARE_CONFIRMED;
+        change.actor=auth->id;
+        change.event_id=key;
+        change.position=pos;
+        change.unix_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        change.home_slot=slot;
+        change.home_revision=revision;
+        return policy->observe(&change);
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
 
@@ -1262,6 +1411,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.recentFreeTravel={};
         state.homeMarkEnabled=false;
         state.primaryHomeSave.reset();
+        state.publicHomeSave.reset();
+        state.recentPublicHomes={};
         state.noticeBoard.reset();
         state.recentNotices={};
         state.particlePreview.reset();
@@ -1373,6 +1524,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         if (identified) {
             state.configureHome(modDirectory,configured->instanceText,access);
             state.configurePrimaryHome(modDirectory,storage,configured->instanceText,access);
+            state.configurePublicHome(modDirectory,storage,configured->instanceText,access);
         }
         if (blastOptIn(modDirectory,configured->instanceText))
             state.explosions.enable(*live,state.rawStorage,state.instance);
