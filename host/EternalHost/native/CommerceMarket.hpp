@@ -88,13 +88,10 @@ inline void confirm(Player& player,Invoke invoke,const Offer& offer,std::int64_t
         const auto expiry=before+std::chrono::milliseconds(frozen->remainingMs);
         if(Clock::now()>=expiry){unavailable(player);return;}
         ll::form::SimpleForm form("确认江湖集市购买",
-            offer.label+" × "+std::to_string(frozen->quantity)+"
-总计 "+silver(frozen->total)+
-            "
-报价单 #"+std::to_string(frozen->id)+"，剩余约 "+
+            offer.label+" × "+std::to_string(frozen->quantity)+"\n总计 "+silver(frozen->total)+
+            "\n报价单 #"+std::to_string(frozen->id)+"，剩余约 "+
             std::to_string((frozen->remainingMs+999)/1000)+" 秒。"
-            "
-仅确认后才从本人账户扣款，交割另走取件箱。");
+            "\n仅确认后才从本人账户扣款，交割另走取件箱。");
         form.appendButton("确认支付 "+silver(frozen->total));
         form.appendButton("取消，不扣款");
         auto used=std::make_shared<std::atomic_bool>(false);

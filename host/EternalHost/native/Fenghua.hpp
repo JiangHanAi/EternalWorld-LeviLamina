@@ -4,17 +4,19 @@
 #include "EternalSDK/Core/native_fenghua_abi.h"
 #include "EternalSDK/Presentation/fenghua.hpp"
 #include "ll/api/service/Bedrock.h"
-#include "mc/deps/core/resource/ResourceLocation.h"
+#include "mc/deps/core/file/Path.h"
 #include "mc/network/packet/SpawnParticleEffectPacket.h"
+#include "mc/resources/Pack.h"
+#include "mc/resources/PackInstance.h"
+#include "mc/resources/ResourcePack.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/resources/ResourcePackStack.h"
-#include "mc/world/Minecraft.h"
+#include "mc/scripting/modules/PackManifest.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/storage/LevelData.h"
-#include "mc/world/level/PackInstanceId.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -35,43 +37,69 @@ inline bool nonzero(EcId128 a) noexcept {return a.low||a.high;}
 
 inline ResourcePackManager* resourceManager(Level& level) {
     const auto live=ll::service::getLevel();
-    const auto minecraft=ll::service::getMinecraft();
-    if(!live||&*live!=&level||!minecraft||!minecraft->mResourceLoader||
-       !level.getLevelData().mTexturePacksRequired)return nullptr;
-    return minecraft->mResourceLoader.get();
+    if(!live||&*live!=&level||!level.getLevelData().mTexturePacksRequired)return nullptr;
+    return level.getClientResourcePackManager();
 }
 inline bool exactKit(const PackIdVersion& id) {
     return id.mPackType==PackType::Resources && id.mId->asString()==kitUuid && id.mVersion->asString()==kitVersion;
+}
+inline bool exactPack(const PackInstance& instance) {
+    const auto& resource=instance.mPack.get();
+    if(!resource)return false;
+    const auto& manifest=resource->mImpl->mPack->mManifest;
+    return manifest&&exactKit(*manifest->mIdentity);
+}
+inline const PackInstance* soleKit(const ResourcePackStack& stack) {
+    if(stack.mStack->empty()||stack.mStack->size()>256)return nullptr;
+    const PackInstance* selected{};
+    for(const auto& instance:*stack.mStack) {
+        if(!exactPack(instance))continue;
+        if(selected)return nullptr;
+        selected=&instance;
+    }
+    return selected;
 }
 inline bool mandatoryKit(Level& level) noexcept {
     try {
         auto* loader=resourceManager(level);
         if(!loader)return false;
         std::shared_lock lock(*loader->mFullStackAccess,std::try_to_lock);
-        if(!lock.owns_lock()||!loader->mFullStack)return false;
-        const auto ids=loader->mFullStack->getStackAsIdentities();
-        return ids.size()<=256&&std::count_if(ids.begin(),ids.end(),[](const PackInstanceId& id){
-            return exactKit(*id.mPackId);
-        })==1;
+        return lock.owns_lock()&&loader->mFullStack&&soleKit(*loader->mFullStack);
     }catch(...){return false;}
 }
-// Verify runtime resources on the explicit shop interaction, not per tick.
-// Failed pack lookup, two providers for the path, or a substituted emitter
-// never authorize a debit.
+// Resolve the server's outbound client resource stack rather than the
+// client-only lookup helpers. Refuse shadowed or substituted assets.
 inline bool loadedStyle(Level& level,const catalog::Style& style) noexcept {
     try {
-        if(!mandatoryKit(level))return false;
         auto* loader=resourceManager(level);
         if(!loader)return false;
         const auto path="particles/eternal_fenghua_"+std::string(style.key)+".json";
         const auto texture="textures/eternal_fenghua/"+std::string(style.key);
-        const auto png=texture+".png";
-        const ResourceLocation definition{Core::PathView(path),ResourceFileSystem::UserPackage};
-        const ResourceLocation image{Core::PathView(png),ResourceFileSystem::UserPackage};
-        const auto source=loader->findInPacks(definition), art=loader->findInPacks(image);
-        if(source.size()!=1||art.size()!=1||!exactKit(source.front())||!exactKit(art.front()))return false;
+        const Core::Path definition{path}, image{texture+".png"};
         std::string bytes;
-        if(!loader->loadText(definition,bytes)||bytes.empty()||bytes.size()>4096)return false;
+        {
+            std::shared_lock lock(*loader->mFullStackAccess,std::try_to_lock);
+            if(!lock.owns_lock()||!loader->mFullStack)return false;
+            const auto& stack=*loader->mFullStack;
+            const auto* kit=soleKit(stack);
+            if(!kit)return false;
+            bool definitionFound=false,imageFound=false;
+            for(const auto& instance:*stack.mStack) {
+                const auto& resource=instance.mPack.get();
+                if(!resource)return false;
+                if(resource->hasResource(definition,instance.mSubpackIndex)) {
+                    if(&instance!=kit||definitionFound)return false;
+                    definitionFound=true;
+                }
+                if(resource->hasResource(image,instance.mSubpackIndex)) {
+                    if(&instance!=kit||imageFound)return false;
+                    imageFound=true;
+                }
+            }
+            if(!definitionFound||!imageFound||
+               !kit->mPack->getResource(definition,bytes,kit->mSubpackIndex)||
+               bytes.empty()||bytes.size()>4096)return false;
+        }
         const auto json=presentation::Json::parse(bytes,nullptr,false);
         const auto& p=json.at("particle_effect");
         const auto& desc=p.at("description");
