@@ -24,7 +24,7 @@
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
-#include "EternalSDK/Life/native_streak15_abi.h"
+#include "EternalSDK/Life/native_streak15_xp_abi.h"
 #include "EternalSDK/Life/native_commission_reward_abi.h"
 #include "EternalSDK/Life/native_commission_finalize_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
@@ -1174,6 +1174,94 @@ EcStatus EC_CALL readStreak15(const ElStreak15Query* input,ElStreak15Original* o
 }
 constexpr ElStreak15OriginalApi streak15OriginalApi{sizeof(ElStreak15OriginalApi),EC_STREAK15_VERSION,
     EC_STREAK15_MAJOR,EC_STREAK15_MINOR,readStreak15};
+std::optional<Streak15XpSource> streak15XpSource(const EcStreak15WalletResult* wallet) {
+    if(!wallet||wallet->struct_size!=sizeof(*wallet)||wallet->struct_version!=EC_STREAK15_VERSION||
+       wallet->flags!=EC_STREAK15_ORIGINAL||wallet->reserved)return {};
+    const auto& o=wallet->original;
+    const bool makeup=o.origin_kind==EL_STREAK15_MAKEUP;
+    const auto zero=[](EcId128 id){return !id.high&&!id.low;};
+    if(o.struct_size!=sizeof(o)||o.struct_version!=EC_STREAK15_VERSION||o.tier!=EC_STREAK15_TIER||
+       (!makeup&&o.origin_kind!=EL_STREAK15_ORDINARY)||zero(o.player_id)||zero(o.world_instance)||zero(o.origin_id)||
+       zero(wallet->order_id)||zero(wallet->receipt_id)||sameClosureId(wallet->order_id,wallet->receipt_id)||
+       o.coin_minor!=(makeup?0:EC_STREAK15_STANDARD_COIN)||o.xp!=EC_STREAK15_XP||o.reputation!=EC_STREAK15_REPUTATION||
+       wallet->coin_after<o.coin_minor||wallet->reputation_after<o.reputation)return {};
+    return Streak15XpSource{playerKey(o.player_id),playerKey(o.world_instance),playerKey(o.origin_id),
+        playerKey(wallet->order_id),playerKey(wallet->receipt_id),o.calendar_month,o.trigger_day,o.earned_at_unix_ms,
+        wallet->committed_at_unix_ms,makeup};
+}
+bool streak15XpReadId(std::string_view raw,EcId128& out) {
+    if(raw.size()!=32)return false;
+    const auto* head=raw.data();
+    const auto hi=std::from_chars(head,head+16,out.high,16),lo=std::from_chars(head+16,head+32,out.low,16);
+    return hi.ec==std::errc{}&&lo.ec==std::errc{}&&hi.ptr==head+16&&lo.ptr==head+32&&(out.high||out.low);
+}
+std::string streak15XpEpochKey(std::uint64_t value) {return playerKey({value,0}).substr(16);}
+std::optional<Streak15XpLease> streak15XpLease(const EcStreak15WalletResult& wallet,const EcStreak15XpPermit* p) {
+    if(!p||p->struct_size!=sizeof(*p)||p->struct_version!=EC_STREAK15_VERSION||
+       p->flags!=EC_STREAK15_XP_FRESH||p->reserved||p->xp!=EC_STREAK15_XP||
+       p->calendar_month!=wallet.original.calendar_month||!sameClosureId(p->player_id,wallet.original.player_id)||
+       !sameClosureId(p->world_instance,wallet.original.world_instance)||!sameClosureId(p->origin_id,wallet.original.origin_id)||
+       !sameClosureId(p->wallet_order,wallet.order_id)||!sameClosureId(p->wallet_receipt,wallet.receipt_id)||
+       p->stage.struct_size!=sizeof(p->stage)||p->stage.struct_version!=EC_STREAK15_VERSION||
+       p->stage.reserved0||p->stage.reserved1||!p->stage.core_epoch||!p->stage.session_generation||
+       p->stage.session_generation>static_cast<std::uint64_t>(INT64_MAX))return {};
+    return Streak15XpLease{playerKey(p->permit_id),playerKey(p->stage.attempt_id),streak15XpEpochKey(p->stage.core_epoch),
+        static_cast<std::int64_t>(p->stage.session_generation),p->stage.before_xp,p->stage.staged_at_unix_ms,
+        p->issued_at_unix_ms,p->expires_at_unix_ms};
+}
+EcStatus EC_CALL stageStreak15Xp(const ElStreak15XpRequest* input,ElStreak15XpProgress* out) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!input||!out||input->struct_size!=sizeof(*input)||out->struct_size!=sizeof(*out)||
+       input->struct_version!=EC_STREAK15_VERSION||out->struct_version!=EC_STREAK15_VERSION||input->reserved||
+       (input->action!=EL_STREAK15_XP_READ&&input->action!=EL_STREAK15_XP_STAGE)||!input->core_epoch||
+       !input->session_generation||input->session_generation>static_cast<std::uint64_t>(INT64_MAX))
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto original=streak15XpSource(&input->wallet);
+        if(!original)return EC_CONFLICT;
+        const auto row=life->streak15Xp(*original,streak15XpEpochKey(input->core_epoch),
+            static_cast<std::int64_t>(input->session_generation),input->before_xp,wall(),
+            input->action==EL_STREAK15_XP_STAGE);
+        if(row.status!=Status::Ok)return ec(row.status);
+        if(row.lease.attempt.empty())return EC_NOT_FOUND;
+        ElStreak15XpProgress proof{sizeof(proof),EC_STREAK15_VERSION};
+        if(row.created)proof.flags|=EL_STREAK15_XP_CREATED;
+        if(row.reviewedAt)proof.flags|=EL_STREAK15_XP_VERIFIED;
+        proof.stage.struct_size=sizeof(proof.stage);proof.stage.struct_version=EC_STREAK15_VERSION;
+        if(!streak15XpReadId(row.lease.attempt,proof.stage.attempt_id))return EC_STORAGE_FAILURE;
+        const auto* raw=row.lease.epoch.data();
+        if(row.lease.epoch.size()!=16||std::from_chars(raw,raw+16,proof.stage.core_epoch,16).ptr!=raw+16||
+           !proof.stage.core_epoch||row.lease.generation<=0)return EC_STORAGE_FAILURE;
+        proof.stage.session_generation=static_cast<std::uint64_t>(row.lease.generation);
+        proof.stage.before_xp=row.lease.before;proof.stage.staged_at_unix_ms=row.lease.stagedAt;
+        if(!row.lease.permit.empty()&&!streak15XpReadId(row.lease.permit,proof.permit_id))return EC_STORAGE_FAILURE;
+        proof.observed_at_unix_ms=row.observedAt;proof.reviewed_at_unix_ms=row.reviewedAt;*out=proof;
+        return EC_OK;
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL pinStreak15Xp(const EcStreak15WalletResult* wallet,const EcStreak15XpPermit* permit) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    try {
+        const auto s=streak15XpSource(wallet);
+        if(!s)return EC_CONFLICT;
+        const auto lease=streak15XpLease(*wallet,permit);
+        if(!lease)return EC_CONFLICT;
+        return ec(life->pinStreak15Xp(*s,*lease,wall()));
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL observeStreak15Xp(const EcStreak15WalletResult* wallet,const EcStreak15XpPermit* permit,
+                                  std::int64_t after) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    try {
+        const auto s=streak15XpSource(wallet);
+        if(!s)return EC_CONFLICT;
+        const auto lease=streak15XpLease(*wallet,permit);
+        if(!lease)return EC_CONFLICT;
+        return ec(life->observeStreak15Xp(*s,*lease,after,wall()));
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+constexpr ElStreak15XpApi streak15XpApi{sizeof(ElStreak15XpApi),EC_STREAK15_VERSION,
+    EC_STREAK15_MAJOR,EC_STREAK15_MINOR,stageStreak15Xp,pinStreak15Xp,observeStreak15Xp};
 EcStatus EC_CALL observeNaturalIron(const ElVerifiedNaturalIron* input) noexcept {
     if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
     constexpr int border=30000000;
@@ -1877,7 +1965,7 @@ EcStatus EM_CALL checkinXpOwnerRoute(void*,const EcPhase2Invocation* input,EcUtf
         if(!enabled||!life||!input||!output)return EC_NOT_READY;
         if(input->struct_size!=sizeof(*input)||input->struct_version!=EC_PHASE2_STRUCT_VERSION||
            input->arguments.reserved||!input->arguments.data||!input->arguments.length||
-           input->arguments.length>(Historical?190u:180u))
+           input->arguments.length>(Historical?190u:(!Commission?205u:180u)))
             return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant grant{};
         auto status=authorizeSelf(*input,EC_P2_OP_ROLE_READ,grant);
@@ -1892,6 +1980,36 @@ EcStatus EM_CALL checkinXpOwnerRoute(void*,const EcPhase2Invocation* input,EcUtf
            roles.player_id.low!=grant.subject.low||roles.player_id.high!=grant.subject.high||
            !(roles.role_mask&EC_P2_ROLE_OWNER))return EC_DENIED;
         const std::string_view args(input->arguments.data,input->arguments.length);
+        if constexpr(!Commission&&!Historical) {
+            constexpr std::string_view family="streak15 ";
+            if(args.starts_with(family)) {
+                const auto selected=args.substr(family.size());
+                if(selected.size()==32) {
+                    const auto row=life->streak15XpReviewTarget(selected,wall());
+                    if(row.status!=Status::Ok)return ec(row.status);
+                    if(row.lease.attempt.empty())return EC_NOT_FOUND;
+                    return replyText(output,"15 日里程碑经验原单 "+row.lease.attempt+
+                        " ｜ 北京自然月 "+std::to_string(row.source.month)+" ｜ 隔离存档 "+row.source.world+
+                        " ｜ 写前 "+std::to_string(row.lease.before)+" ｜ 预期写后 "+
+                        std::to_string(row.lease.before+EC_STREAK15_XP)+" ｜ 在线观测毫秒 "+
+                        std::to_string(row.observedAt)+(row.reviewedAt?" ｜ 真实重载证据已复核。":
+                            " ｜ 尚未确认存盘，禁止重发。"));
+                }
+                constexpr std::string_view verb="saved-reload ";
+                if(!selected.starts_with(verb)||selected.size()<=verb.size()+163)return EC_INVALID_ARGUMENT;
+                const auto fields=selected.substr(verb.size());
+                if(fields[32]!=' '||fields[97]!=' '||fields[162]!=' '||fields[163]<'1'||fields[163]>'9')
+                    return EC_INVALID_ARGUMENT;
+                const auto amount=fields.substr(163);
+                std::int64_t saved{};
+                const auto parsed=std::from_chars(amount.data(),amount.data()+amount.size(),saved);
+                if(parsed.ec!=std::errc{}||parsed.ptr!=amount.data()+amount.size())return EC_INVALID_ARGUMENT;
+                status=ec(life->reviewStreak15Xp(fields.substr(0,32),playerKey(grant.subject),
+                    fields.substr(33,64),fields.substr(98,64),saved,wall()));
+                return replyText(output,status==EC_OK?"已记录本次 500 原版经验的独立存档复核；未开放玩家领奖。":
+                    "拒绝复核：原资格、短租约、在线记录、重载值或独立摘要不符。",status);
+            }
+        }
         if constexpr(Historical) {
             if(args.size()==32) {
                 const auto row=life->historicalMakeupXpReviewTarget(args);
@@ -2058,6 +2176,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer streak15Offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_STREAK15_ORIGINAL_SERVICE),
             EC_STREAK15_MAJOR,EC_STREAK15_MINOR,0,&streak15OriginalApi,sizeof(streak15OriginalApi),0};
         if (const auto status=host.publish_service(host.instance,&streak15Offer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
+        const EmServiceOffer streak15XpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_STREAK15_XP_SERVICE),
+            EC_STREAK15_MAJOR,EC_STREAK15_MINOR,0,&streak15XpApi,sizeof(streak15XpApi),0};
+        if (const auto status=host.publish_service(host.instance,&streak15XpOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer walkingOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_WALKING_SERVICE),

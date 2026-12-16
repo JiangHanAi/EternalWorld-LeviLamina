@@ -372,6 +372,17 @@ struct Streak15WalletProof {
     std::int64_t committedAt{},coinAfter{},reputationAfter{};
     bool replayed{};
 };
+struct Streak15XpPermitIntent {
+    Streak15WalletIntent original;
+    std::string walletOrder,walletTransaction,attempt,epoch;
+    std::int64_t walletAt{},coinAfter{},reputationAfter{},generation{},before{},stagedAt{};
+};
+struct Streak15XpPermitProof {
+    Status status{Status::Invalid};
+    std::string permit;
+    std::int64_t issuedAt{},expiresAt{};
+    bool fresh{};
+};
 struct MakeupWalletIntent {
     MakeupFeeIntent fee;
     std::string feeOrder,feeTransaction,item;
@@ -595,6 +606,7 @@ class Core {
     MakeupWalletProof makeupWallet(const Actor&,const MakeupWalletIntent&,bool settle);
     static bool validStreak15WalletPolicy(const Streak15WalletPolicy&);
     Streak15WalletProof streak15Wallet(const Actor&,const Streak15WalletIntent&,const Streak15WalletPolicy&,bool settle);
+    Streak15XpPermitProof streak15XpPermit(const Actor&,const Streak15XpPermitIntent&,const Streak15WalletPolicy&,bool admit);
     // One exact historical native XP handoff. No asset changes, no retry after any permit.
     MakeupXpPermitProof makeupXpPermit(const Actor&,const MakeupXpPermitIntent&,bool admit);
     StarterSilverProof settleStarterSilver(const Actor&,const StarterSilverIntent&);

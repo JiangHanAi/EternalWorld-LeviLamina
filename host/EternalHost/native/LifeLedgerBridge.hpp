@@ -11,7 +11,7 @@
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_draw_abi.h"
-#include "EternalSDK/Life/native_streak15_abi.h"
+#include "EternalSDK/Life/native_streak15_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_start_abi.h"
 #include "EternalSDK/Life/native_makeup_xp_abi.h"
 #include <cstdint>
@@ -48,6 +48,12 @@ EcStatus historicalMakeupDraw(eternal::host::Host&,const std::filesystem::path&,
 EcStatus streak15Wallet(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t calendarMonth,bool settle,
     EcStreak15WalletResult&) noexcept;
+// Internal only. A newly observed write still returns pending. A success
+// requires an original wallet, the original permit, and independent save review.
+using Streak15XpSessionProof=bool (*)(void*) noexcept;
+EcStatus streak15Xp(eternal::host::Host&,const std::filesystem::path&,Player&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t calendarMonth,bool issue,
+    Streak15XpSessionProof currentSession,void*,ElStreak15XpProgress&) noexcept;
 // Internal only: reads the original fixed wallet legs or settles them exactly once.
 EcStatus historicalMakeupWallet(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool settle,EcMakeupWalletResult&) noexcept;

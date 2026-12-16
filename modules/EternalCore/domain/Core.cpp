@@ -1,6 +1,6 @@
 #include "EternalSDK/Commerce/acquisition_rules.hpp"
 #include "EternalSDK/Life/makeup_draw_v1.hpp"
-#include "EternalSDK/Life/native_streak15_abi.h"
+#include "EternalSDK/Life/native_streak15_xp_abi.h"
 #include <array>
 #include "Core.hpp"
 #include "Schema.hpp"
@@ -532,6 +532,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV25))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=26){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=26");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV26))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -543,7 +548,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : version == 23 ? "024-" : version == 24 ? "025-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : version == 23 ? "024-" : version == 24 ? "025-" : version == 25 ? "026-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -722,11 +727,18 @@ struct Core::Impl {
                     gainMigration.number(2,now());
                     gainMigration.done();
                 }
-                execute(db,detail::schemaV25.data());
-                Statement expandableMigration(db,"INSERT INTO schema_migration VALUES(25,?,?)");
-                expandableMigration.text(1,detail::sha256(detail::schemaV25));
-                expandableMigration.number(2,now());
-                expandableMigration.done();
+                if(version<25){
+                    execute(db,detail::schemaV25.data());
+                    Statement expandableMigration(db,"INSERT INTO schema_migration VALUES(25,?,?)");
+                    expandableMigration.text(1,detail::sha256(detail::schemaV25));
+                    expandableMigration.number(2,now());
+                    expandableMigration.done();
+                }
+                execute(db,detail::schemaV26.data());
+                Statement streak15XpMigration(db,"INSERT INTO schema_migration VALUES(26,?,?)");
+                streak15XpMigration.text(1,detail::sha256(detail::schemaV26));
+                streak15XpMigration.number(2,now());
+                streak15XpMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -3737,6 +3749,100 @@ INSERT INTO isolated_streak15_wallet(playerUuid,calendarMonth,tier,world,originI
         proof.replayed=false;
         return proof.status==Status::NotFound?Streak15WalletProof{Status::StorageError}:proof;
     } catch(const SqlError& e) {return {sqlStatus(e)};}
+}
+
+namespace {
+bool streak15XpEpoch(std::string_view epoch) {
+    return epoch.size()==16&&epoch!="0000000000000000"&&epoch.find_first_not_of("0123456789abcdef")==epoch.npos;
+}
+std::string streak15XpSeal(const Actor& actor,const Streak15XpPermitIntent& f,std::string_view permit,
+                          std::int64_t issued,std::int64_t expires) {
+    return detail::sha256(fields({"streak15-xp-one-shot-v1",streak15Terms(actor,f.original),f.walletOrder,f.walletTransaction,
+        f.attempt,f.epoch,std::to_string(f.generation),std::to_string(f.stagedAt),std::to_string(f.before),
+        std::to_string(f.walletAt),std::to_string(f.coinAfter),std::to_string(f.reputationAfter),permit,
+        std::to_string(issued),std::to_string(expires),std::to_string(EC_STREAK15_XP)}));
+}
+Streak15XpPermitProof existingStreak15XpPermit(sqlite3* db,const Actor& actor,const Streak15XpPermitIntent& f,
+                                               std::string_view permit,std::int64_t checkedAt) {
+    Statement q(db,R"SQL(
+SELECT permitId,playerUuid,calendarMonth,tier,walletTransactionId,attemptId,coreEpoch,sessionGeneration,
+       beforeXp,stagedAt,issuedAt,expiresAt,amount,seal
+ FROM isolated_streak15_xp_permits
+ WHERE (playerUuid=?1 AND calendarMonth=?2 AND tier=15) OR walletTransactionId=?3 OR attemptId=?4 LIMIT 2
+)SQL");
+    q.text(1,actor.uuid());q.number(2,f.original.calendarMonth);q.text(3,f.walletTransaction);q.text(4,f.attempt);
+    if(!q.row())return {Status::NotFound};
+    if(q.string(1)!=actor.uuid()||q.integer(2)!=f.original.calendarMonth||q.integer(3)!=EC_STREAK15_TIER||
+       q.string(4)!=f.walletTransaction||q.string(5)!=f.attempt||q.string(6)!=f.epoch||
+       q.integer(7)!=f.generation||q.integer(8)!=f.before||q.integer(9)!=f.stagedAt)return {Status::Conflict};
+    const auto issued=q.integer(10),expires=q.integer(11);
+    if(q.string(0)!=permit||issued<f.stagedAt||issued-f.stagedAt>EC_STREAK15_XP_LEASE_MS||issued>checkedAt||
+       expires<=issued||expires-issued!=EC_STREAK15_XP_LEASE_MS||expires>rewardDateLimit||
+       streak15Month(expires-1)!=f.original.calendarMonth||q.integer(12)!=EC_STREAK15_XP||
+       q.string(13)!=streak15XpSeal(actor,f,permit,issued,expires)||q.row())return {Status::StorageError};
+    return {Status::Ok,std::string(permit),issued,expires,false};
+}
+} // namespace
+Streak15XpPermitProof Core::streak15XpPermit(const Actor& actor,const Streak15XpPermitIntent& f,
+                                            const Streak15WalletPolicy& policy,bool admit) {
+    const auto& s=f.original;
+    if(!rewardId(s.world)||!rewardId(s.origin)||!streak15MonthValid(s.calendarMonth)||
+       streak15Month(s.earnedAt)!=s.calendarMonth||s.triggerDay<0||s.triggerDay>(s.earnedAt+14400000)/streak15DayMs||
+       !rewardId(f.walletOrder)||!f.walletTransaction.starts_with("tx_")||
+       !rewardId(std::string_view(f.walletTransaction).substr(3))||!rewardId(f.attempt)||!streak15XpEpoch(f.epoch)||
+       f.generation<=0||f.before<0||f.before>999999500||f.walletAt<s.earnedAt||
+       f.stagedAt<f.walletAt||streak15Month(f.stagedAt)!=s.calendarMonth||
+       f.coinAfter<streak15Coin(s.makeup)||f.reputationAfter<EC_STREAK15_REPUTATION)return {Status::Invalid};
+    if(!validStreak15WalletPolicy(policy)||s.world!=policy.world)return {Status::PermissionDenied};
+    const auto order=detail::sha256(fields({streak15Operation,actor.playerId(),std::to_string(s.calendarMonth),"15"})).substr(0,32);
+    if(order!=f.walletOrder)return {Status::Conflict};
+    const auto payload=streak15Terms(actor,s),hash=detail::sha256(payload);
+    const auto permit=detail::sha256(fields({"streak15-xp-permit-v1",actor.playerId(),std::to_string(s.calendarMonth),
+                                             f.walletTransaction,f.attempt})).substr(0,32);
+    if(!rewardId(permit))return {Status::StorageError};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!impl_->permits(actor,Permission::MoneyRead)||!impl_->permits(actor,Permission::ReputationRead))
+            return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto matchWallet=[&](std::int64_t time) {
+            const auto ledger=originalStreak15(db,actor,s,order,payload,hash,time);
+            if(ledger.status!=Status::Ok)return ledger.status;
+            return ledger.replayed&&ledger.order==f.walletOrder&&ledger.transaction==f.walletTransaction&&
+                ledger.committedAt==f.walletAt&&ledger.coinAfter==f.coinAfter&&ledger.reputationAfter==f.reputationAfter?
+                Status::Ok:Status::Conflict;
+        };
+        const auto checked=now();
+        if(f.stagedAt>checked)return {Status::Conflict};
+        if(const auto verified=matchWallet(checked);verified!=Status::Ok)return {verified};
+        const auto old=existingStreak15XpPermit(db,actor,f,permit,checked);
+        if(old.status!=Status::NotFound||!admit)
+            return admit&&old.status==Status::Ok?Streak15XpPermitProof{Status::Conflict}:old;
+        if(policy.calendarMonth!=s.calendarMonth||streak15Month(checked)!=s.calendarMonth)
+            return {Status::PermissionDenied};
+        Transaction tx(db);
+        const auto issued=now();
+        if(issued<checked||issued-f.stagedAt>EC_STREAK15_XP_LEASE_MS||issued>rewardDateLimit-EC_STREAK15_XP_LEASE_MS||
+           streak15Month(issued)!=s.calendarMonth)return {Status::PermissionDenied};
+        const auto expires=issued+EC_STREAK15_XP_LEASE_MS;
+        if(streak15Month(expires-1)!=s.calendarMonth)return {Status::PermissionDenied};
+        if(const auto verified=matchWallet(issued);verified!=Status::Ok)return {verified};
+        const auto locked=existingStreak15XpPermit(db,actor,f,permit,issued);
+        if(locked.status!=Status::NotFound)
+            return locked.status==Status::Ok?Streak15XpPermitProof{Status::Conflict}:locked;
+        Statement add(db,R"SQL(
+INSERT INTO isolated_streak15_xp_permits(permitId,playerUuid,calendarMonth,tier,walletTransactionId,
+ attemptId,coreEpoch,sessionGeneration,beforeXp,stagedAt,issuedAt,expiresAt,amount,seal)
+ VALUES(?,?,?,15,?,?,?,?,?,?,?,?,500,?)
+)SQL");
+        add.text(1,permit);add.text(2,actor.uuid());add.number(3,s.calendarMonth);add.text(4,f.walletTransaction);
+        add.text(5,f.attempt);add.text(6,f.epoch);add.number(7,f.generation);add.number(8,f.before);
+        add.number(9,f.stagedAt);add.number(10,issued);add.number(11,expires);
+        add.text(12,streak15XpSeal(actor,f,permit,issued,expires));add.done();
+        tx.commit();
+        return {Status::Ok,permit,issued,expires,true};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,

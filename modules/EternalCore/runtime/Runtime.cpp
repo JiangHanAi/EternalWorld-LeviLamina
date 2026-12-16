@@ -113,6 +113,8 @@ struct Runtime::Impl {
     EcMakeupFeeApi makeupFeeApi{};
     EcMakeupWalletApi makeupWalletApi{};
     EcStreak15WalletApi streak15WalletApi{};
+    EcStreak15XpPermitApi streak15XpPermitApi{};
+    bool streak15XpApproved{};
     std::optional<Streak15WalletPolicy> streak15Policy;
     EcPaidTitleApi paidTitleApi{};
     EcFenghuaApi fenghuaApi{};
@@ -338,6 +340,32 @@ struct Runtime::Impl {
                                     number(config.at("maxAwards"))};
         if(!Core::validStreak15WalletPolicy(policy))throw std::runtime_error("Invalid streak wallet authorization");
         streak15Policy=std::move(policy);
+#endif
+    }
+    void loadStreak15XpScope() {
+        streak15XpApproved=false;
+        const auto file=configDirectory/"streak15-xp-validation.id";
+        std::error_code error;
+        const auto fileStatus=std::filesystem::symlink_status(file,error);
+        if(fileStatus.type()==std::filesystem::file_type::not_found&&
+           (!error||error==std::errc::no_such_file_or_directory))return;
+#ifndef ETERNAL_CORE_VALIDATION_BUILD
+        throw std::runtime_error("Streak milestone native XP validation is prohibited in production");
+#else
+        if(error||fileStatus.type()!=std::filesystem::file_type::regular||!streak15Available())
+            throw std::runtime_error("Streak XP requires separate isolated approval of the wallet world");
+        std::ifstream input(file,std::ios::binary);
+        std::array<char,35> raw{};
+        if(!input)throw std::runtime_error("Streak XP approval unreadable");
+        input.read(raw.data(),static_cast<std::streamsize>(raw.size()));
+        if(input.bad()||!input.eof()||input.gcount()<32||input.gcount()>34)
+            throw std::runtime_error("Invalid streak XP approval size");
+        std::string marker(raw.data(),static_cast<std::size_t>(input.gcount()));
+        if(!marker.empty()&&marker.back()=='\n'){
+            marker.pop_back();if(!marker.empty()&&marker.back()=='\r')marker.pop_back();
+        }
+        if(marker!=streak15Policy->world)throw std::runtime_error("Streak XP approval does not match wallet world");
+        streak15XpApproved=true;
 #endif
     }
     void loadWorldHomeHoldScope() {
@@ -660,6 +688,7 @@ struct Runtime::Impl {
             loadWorldRoamFareScope();
             loadWorldPairFareScope();
             loadStreak15WalletScope();
+            loadStreak15XpScope();
             loaded=true;return true;
         }catch(const std::exception&){failure="Core private configuration or database failed validation";core.reset();policies.clear();return false;}
     }
@@ -684,6 +713,7 @@ struct Runtime::Impl {
         makeupFeeApi={};
         makeupWalletApi={};
         streak15WalletApi={};
+        streak15XpPermitApi={};
         paidTitleApi={};
         fenghuaApi={};
         worldHomeHoldApi={};
@@ -736,6 +766,10 @@ struct Runtime::Impl {
             streak15WalletApi={sizeof(streak15WalletApi),EC_STREAK15_VERSION,EC_STREAK15_MAJOR,
                 EC_STREAK15_MINOR,applyStreak15Wallet};
         }
+        if(streak15Available()&&streak15XpApproved){
+            streak15XpPermitApi={sizeof(streak15XpPermitApi),EC_STREAK15_VERSION,EC_STREAK15_MAJOR,
+                EC_STREAK15_MINOR,applyStreak15XpPermit};
+        }
         if(authorizedRewardAvailable()){
             authorizedRewardLedger={sizeof(authorizedRewardLedger),EC_AUTHORIZED_REWARD_LEDGER_VERSION,
                 EC_AUTHORIZED_REWARD_LEDGER_MAJOR,EC_AUTHORIZED_REWARD_LEDGER_MINOR,applyAuthorizedReward};
@@ -758,7 +792,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};worldRoamFareApi={};worldPairFareApi={};makeupFeeApi={};makeupWalletApi={};streak15WalletApi={};makeupXpPermitApi={};paidTitleApi={};fenghuaApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};worldRoamFareApi={};worldPairFareApi={};makeupFeeApi={};makeupWalletApi={};streak15WalletApi={};streak15XpPermitApi={};makeupXpPermitApi={};paidTitleApi={};fenghuaApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -1555,6 +1589,54 @@ struct Runtime::Impl {
             result.committed_at_unix_ms=proof.committedAt;
             *out=result;
             return EC_OK;
+        });
+    }
+    static EcStatus EC_CALL applyStreak15XpPermit(EcNativeBridgeToken nonce,const EcStreak15XpPermitRequest* input,
+                                                   EcStreak15XpPermit* out) noexcept {
+        return call([&](Impl& self)->EcStatus{
+            const auto trusted=self.bridge(nonce);
+            if(trusted!=EC_OK)return trusted;
+            if(!self.streak15Available()||!self.streak15XpApproved)return EC_UNSUPPORTED;
+            if(!valid(input)||!valid(out)||!valid(&input->wallet)||!valid(&input->wallet.original)||!valid(&input->stage)||
+               input->reserved||(input->action!=EC_STREAK15_XP_READ&&input->action!=EC_STREAK15_XP_ADMIT)||
+               input->wallet.flags!=EC_STREAK15_ORIGINAL||input->wallet.reserved||input->stage.reserved0||input->stage.reserved1||
+               !input->session_generation||!input->stage.core_epoch||!input->stage.session_generation||
+               input->stage.session_generation>static_cast<std::uint64_t>(INT64_MAX)||zero(input->stage.attempt_id))
+                return EC_INVALID_ARGUMENT;
+            const auto& original=input->wallet.original;
+            const bool makeup=original.origin_kind==EL_STREAK15_MAKEUP;
+            if((!makeup&&original.origin_kind!=EL_STREAK15_ORDINARY)||original.tier!=EC_STREAK15_TIER||
+               zero(original.player_id)||zero(original.origin_id)||zero(original.world_instance)||
+               zero(input->wallet.order_id)||zero(input->wallet.receipt_id)||
+               equal(input->wallet.order_id,input->wallet.receipt_id)||original.xp!=EC_STREAK15_XP||
+               original.reputation!=EC_STREAK15_REPUTATION||original.coin_minor!=(makeup?0:EC_STREAK15_STANDARD_COIN))
+                return EC_CONFLICT;
+            Session* session{};
+            const auto authenticated=self.extract(input->player,session);
+            if(authenticated!=EC_OK)return authenticated;
+            if(!equal(playerId(session->actor.playerId()),original.player_id)||
+               session->generation!=input->session_generation)return EC_REVOKED;
+            const bool admit=input->action==EC_STREAK15_XP_ADMIT;
+            if(admit&&(input->stage.core_epoch!=self.epoch||input->stage.session_generation!=session->generation))
+                return EC_REVOKED;
+            const Streak15XpPermitIntent intent{
+                {id(original.world_instance),id(original.origin_id),original.calendar_month,original.trigger_day,
+                    original.earned_at_unix_ms,makeup},id(input->wallet.order_id),"tx_"+id(input->wallet.receipt_id),
+                id(input->stage.attempt_id),hex64(input->stage.core_epoch),input->wallet.committed_at_unix_ms,
+                input->wallet.coin_after,input->wallet.reputation_after,static_cast<int64_t>(input->stage.session_generation),
+                input->stage.before_xp,input->stage.staged_at_unix_ms};
+            const auto proof=self.core->streak15XpPermit(session->actor,intent,*self.streak15Policy,admit);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(proof.fresh!=admit)return EC_STORAGE_FAILURE;
+            auto result=dto<EcStreak15XpPermit>();
+            result.flags=proof.fresh?EC_STREAK15_XP_FRESH:EC_STREAK15_XP_ORIGINAL;
+            result.stage=input->stage;result.permit_id=parseId(proof.permit);
+            if(zero(result.permit_id))return EC_STORAGE_FAILURE;
+            result.player_id=original.player_id;result.world_instance=original.world_instance;
+            result.origin_id=original.origin_id;result.wallet_order=input->wallet.order_id;
+            result.wallet_receipt=input->wallet.receipt_id;result.calendar_month=original.calendar_month;
+            result.issued_at_unix_ms=proof.issuedAt;result.expires_at_unix_ms=proof.expiresAt;result.xp=EC_STREAK15_XP;
+            *out=result;return EC_OK;
         });
     }
     static EcStatus EC_CALL applyStreak15Wallet(EcNativeBridgeToken nonce,const EcStreak15WalletRequest* request,
@@ -2769,6 +2851,9 @@ const EcFenghuaApi* Runtime::fenghuaApi()const noexcept {
 }
 const EcPaidTitleApi* Runtime::paidTitleApi()const noexcept {
     return impl_->paidTitleApi.apply?&impl_->paidTitleApi:nullptr;
+}
+const EcStreak15XpPermitApi* Runtime::streak15XpPermitApi()const noexcept {
+    return impl_->streak15XpPermitApi.apply?&impl_->streak15XpPermitApi:nullptr;
 }
 const EcStreak15WalletApi* Runtime::streak15WalletApi()const noexcept {
     return impl_->streak15WalletApi.apply?&impl_->streak15WalletApi:nullptr;

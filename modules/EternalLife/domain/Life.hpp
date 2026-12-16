@@ -205,6 +205,23 @@ struct Streak15Original {
     std::int64_t calendarMonth{},triggerDay{},earnedAt{},coinMinor{},xp{},reputation{};
     bool madeByMakeup{};
 };
+struct Streak15XpSource {
+    std::string player,world,origin,walletOrder,walletReceipt;
+    std::int64_t month{},day{},earnedAt{},walletAt{};
+    bool makeup{};
+    bool operator==(const Streak15XpSource&) const=default;
+};
+struct Streak15XpLease {
+    std::string permit,attempt,epoch;
+    std::int64_t generation{},before{},stagedAt{},issuedAt{},expiresAt{};
+};
+struct Streak15XpAttempt {
+    Status status{Status::StorageError};
+    Streak15XpSource source;
+    Streak15XpLease lease;
+    std::int64_t pinnedAt{},observedAt{},reviewedAt{};
+    bool created{};
+};
 struct StreakMilestonePage {
     Status status{Status::StorageError};
     std::int64_t calendarMonth{};
@@ -352,6 +369,13 @@ public:
     StreakMilestonePage streakMilestones(std::string_view player,std::int64_t now) const;
     Streak15Original streak15Original(std::string_view player,std::string_view world,
                                       std::int64_t month,std::int64_t now) const;
+    Streak15XpAttempt streak15Xp(const Streak15XpSource&,std::string_view epoch,std::int64_t generation,
+                                 std::int64_t before,std::int64_t now,bool stage);
+    Status pinStreak15Xp(const Streak15XpSource&,const Streak15XpLease&,std::int64_t now);
+    Status observeStreak15Xp(const Streak15XpSource&,const Streak15XpLease&,std::int64_t after,std::int64_t now);
+    Streak15XpAttempt streak15XpReviewTarget(std::string_view attempt,std::int64_t now) const;
+    Status reviewStreak15Xp(std::string_view attempt,std::string_view reviewer,std::string_view trace,
+                            std::string_view reload,std::int64_t saved,std::int64_t now);
     Status equippedTitle(std::string_view player,honorary::Title& out) const;
     PaidTitleAppearance equippedPaidTitle(std::string_view player) const;
     Status equipPaidTitle(std::string_view player,std::uint32_t rank,std::string_view world,

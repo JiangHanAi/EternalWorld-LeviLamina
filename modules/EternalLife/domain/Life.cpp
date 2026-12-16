@@ -1,6 +1,6 @@
 #include "Life.hpp"
 #include "EternalSDK/Life/checkin_economy.hpp"
-#include "EternalSDK/Life/native_streak15_abi.h"
+#include "EternalSDK/Life/native_streak15_xp_abi.h"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Content/commission_rewards_abi.h"
@@ -13,6 +13,7 @@
 #include "Schema.hpp"
 #include "HistoricalMakeupMaterialSchema.hpp"
 #include "StreakMilestoneSchema.hpp"
+#include "Streak15XpSchema.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -439,7 +440,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 33) || owner != appId) {
+            } else if ((version < 1 || version > 34) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -521,6 +522,11 @@ struct Life::Impl {
                 execute(db,detail::commissionAllClearSchema.data());
                 if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
                     throw std::runtime_error("Invalid current-period commission all-clear proof relationships");
+            }
+            if (version < 34) {
+                execute(db,detail::streak15XpSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid streak15 XP original proof relationships");
             }
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
@@ -775,38 +781,42 @@ SELECT t.threshold,t.triggerDay,t.earnedAt,t.coinMinor,t.xp,t.reputation,t.parce
         return page;
     } catch (const std::runtime_error&) {return {Status::StorageError};}
 }
+namespace {
+Streak15Original readStreak15Original(sqlite3* db,std::string_view player,std::string_view world,I month,I now) {
+    Statement q(db,R"SQL(
+SELECT t.world,t.triggerDay,t.earnedAt,t.ordinaryReceipt,t.makeupReservation,t.coinMinor,t.xp,t.reputation,t.parcel,
+   t.leftDays+t.rightDays+1,
+   (SELECT count(*) FROM lifeStreakMilestoneEvidence e JOIN lifeMilestoneDayProofs d
+    ON d.player=e.player AND d.world=t.world AND d.serviceDay=e.serviceDay AND d.closedAt=e.closedAt
+    AND d.ordinaryReceipt IS e.ordinaryReceipt AND d.makeupReservation IS e.makeupReservation
+    WHERE e.player=t.player AND e.calendarMonth=t.calendarMonth AND e.threshold=t.threshold),
+   EXISTS(SELECT 1 FROM lifeStreakMilestoneEvidence e WHERE e.player=t.player
+    AND e.calendarMonth=t.calendarMonth AND e.threshold=t.threshold AND e.serviceDay=t.triggerDay
+    AND e.closedAt=t.earnedAt AND e.ordinaryReceipt IS t.ordinaryReceipt
+    AND e.makeupReservation IS t.makeupReservation)
+ FROM lifeStreakMilestoneEntitlements t WHERE t.player=? AND t.calendarMonth=? AND t.threshold=15
+)SQL");
+    q.bind(1,player);q.bind(2,month);
+    if (!q.row()) return {Status::Ok};
+    const auto earnedAt=q.integer(2);
+    const auto ordinary=q.string(3),makeup=q.string(4);
+    const bool madeByMakeup=!makeup.empty();
+    if (q.string(0)!=world||!validTime(earnedAt)||earnedAt>now||shanghaiCalendarMonth(earnedAt)!=month||
+        q.integer(1)>shanghaiCycle(earnedAt).day||!(madeByMakeup?hexKey(makeup)&&ordinary.empty():hexKey(ordinary))||
+        q.integer(5)!=(madeByMakeup?0:EC_STREAK15_STANDARD_COIN)||q.integer(6)!=EC_STREAK15_XP||
+        q.integer(7)!=EC_STREAK15_REPUTATION||q.integer(8)!=static_cast<I>(StreakParcel::None)||
+        q.integer(9)<EC_STREAK15_TIER||q.integer(9)!=q.integer(10)||q.integer(11)!=1)
+        return {Status::Conflict};
+    return {Status::Ok,madeByMakeup?makeup:ordinary,month,q.integer(1),earnedAt,q.integer(5),
+        q.integer(6),q.integer(7),madeByMakeup};
+}
+}
 Streak15Original Life::streak15Original(std::string_view player,std::string_view world,I month,I now) const {
     if (!hexKey(player)||!hexKey(world)||!validTime(now)||month<197001||month>999912||
         month%100<1||month%100>12) return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
-    try {
-        Statement q(impl_->db,R"SQL(
-SELECT t.world,t.triggerDay,t.earnedAt,t.ordinaryReceipt,t.makeupReservation,t.coinMinor,t.xp,t.reputation,t.parcel,
-       t.leftDays+t.rightDays+1,
-       (SELECT count(*) FROM lifeStreakMilestoneEvidence e JOIN lifeMilestoneDayProofs d
-        ON d.player=e.player AND d.world=t.world AND d.serviceDay=e.serviceDay AND d.closedAt=e.closedAt
-        AND d.ordinaryReceipt IS e.ordinaryReceipt AND d.makeupReservation IS e.makeupReservation
-        WHERE e.player=t.player AND e.calendarMonth=t.calendarMonth AND e.threshold=t.threshold),
-       EXISTS(SELECT 1 FROM lifeStreakMilestoneEvidence e WHERE e.player=t.player
-        AND e.calendarMonth=t.calendarMonth AND e.threshold=t.threshold AND e.serviceDay=t.triggerDay
-        AND e.closedAt=t.earnedAt AND e.ordinaryReceipt IS t.ordinaryReceipt
-        AND e.makeupReservation IS t.makeupReservation)
- FROM lifeStreakMilestoneEntitlements t WHERE t.player=? AND t.calendarMonth=? AND t.threshold=15
-)SQL");
-        q.bind(1,player);q.bind(2,month);
-        if (!q.row()) return {Status::Ok};
-        const auto earnedAt=q.integer(2);
-        const auto ordinary=q.string(3),makeup=q.string(4);
-        const bool madeByMakeup=!makeup.empty();
-        if (q.string(0)!=world||!validTime(earnedAt)||earnedAt>now||shanghaiCalendarMonth(earnedAt)!=month||
-            q.integer(1)>shanghaiCycle(earnedAt).day||!(madeByMakeup?hexKey(makeup)&&ordinary.empty():hexKey(ordinary))||
-            q.integer(5)!=(madeByMakeup?0:EC_STREAK15_STANDARD_COIN)||q.integer(6)!=EC_STREAK15_XP||
-            q.integer(7)!=EC_STREAK15_REPUTATION||q.integer(8)!=static_cast<I>(StreakParcel::None)||
-            q.integer(9)<EC_STREAK15_TIER||q.integer(9)!=q.integer(10)||q.integer(11)!=1)
-            return {Status::Conflict};
-        return {Status::Ok,madeByMakeup?makeup:ordinary,month,q.integer(1),earnedAt,q.integer(5),
-            q.integer(6),q.integer(7),madeByMakeup};
-    } catch (const std::runtime_error&) {return {Status::StorageError};}
+    try {return readStreak15Original(impl_->db,player,world,month,now);}
+    catch (const std::runtime_error&) {return {Status::StorageError};}
 }
 Status Life::equippedTitle(std::string_view player,honorary::Title& out) const {
     if(!hexKey(player))return Status::Invalid;
@@ -1098,6 +1108,8 @@ SELECT 1 FROM nativeCheckinXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN
 SELECT 1 FROM nativeCommissionXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
  UNION ALL
 SELECT 1 FROM historicalMakeupXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
+ UNION ALL
+SELECT 1 FROM lifeStreak15XpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
  LIMIT 1
 )SQL");
     seen.bind(1,trace);seen.bind(2,reload);
@@ -1774,6 +1786,148 @@ Status Life::reviewHistoricalMakeupXp(std::string_view attempt,std::string_view 
         return Status::Ok;
     }catch(const std::runtime_error&){return Status::StorageError;}
 }
+namespace {
+bool streakEpoch(std::string_view epoch) {
+    return epoch.size()==16&&epoch!="0000000000000000"&&epoch.find_first_not_of("0123456789abcdef")==epoch.npos;
+}
+bool validStreak15XpSource(const Streak15XpSource& s,I now) {
+    return hexKey(s.player)&&hexKey(s.world)&&hexKey(s.origin)&&hexKey(s.walletOrder)&&hexKey(s.walletReceipt)&&
+        s.walletOrder!=s.walletReceipt&&validTime(s.earnedAt)&&validTime(s.walletAt)&&s.earnedAt<=s.walletAt&&
+        s.walletAt<=now&&shanghaiCalendarMonth(s.earnedAt)==s.month&&shanghaiCalendarMonth(s.walletAt)==s.month&&
+        s.day>=0&&s.day<=shanghaiCycle(s.earnedAt).day;
+}
+bool matchesStreak15XpSource(sqlite3* db,const Streak15XpSource& s,I now) {
+    if (!validStreak15XpSource(s,now)) return false;
+    const auto row=readStreak15Original(db,s.player,s.world,s.month,now);
+    return row.status==Status::Ok&&row.origin==s.origin&&row.triggerDay==s.day&&row.earnedAt==s.earnedAt&&
+        row.madeByMakeup==s.makeup&&row.coinMinor==(s.makeup?0:EC_STREAK15_STANDARD_COIN)&&
+        row.xp==EC_STREAK15_XP&&row.reputation==EC_STREAK15_REPUTATION;
+}
+Streak15XpAttempt originalStreak15Xp(sqlite3* db,std::string_view attempt,
+                                     std::string_view player={},I month=0) {
+    Statement q(db,R"SQL(
+SELECT a.player,a.world,a.originId,a.walletOrder,a.walletReceipt,a.calendarMonth,a.triggerDay,a.earnedAt,a.walletAt,
+       a.madeByMakeup,h.permitId,a.attemptId,a.coreEpoch,a.sessionGeneration,a.beforeXp,a.stagedAt,h.issuedAt,h.expiresAt,
+       h.pinnedAt,l.observedAt,r.reviewedAt
+ FROM lifeStreak15XpAttempts a LEFT JOIN lifeStreak15XpHandoffs h USING(attemptId)
+ LEFT JOIN lifeStreak15XpLive l USING(attemptId) LEFT JOIN lifeStreak15XpReviews r USING(attemptId)
+ WHERE ((?1<>'' AND a.attemptId=?1) OR (?2<>'' AND a.player=?2 AND a.calendarMonth=?3 AND a.tier=15))
+)SQL");
+    q.bind(1,attempt);q.bind(2,player);q.bind(3,month);
+    if(!q.row())return {Status::Ok};
+    return {Status::Ok,{q.string(0),q.string(1),q.string(2),q.string(3),q.string(4),
+                       q.integer(5),q.integer(6),q.integer(7),q.integer(8),q.integer(9)!=0},
+        {q.string(10),q.string(11),q.string(12),q.integer(13),q.integer(14),q.integer(15),q.integer(16),q.integer(17)},
+        q.integer(18),q.integer(19),q.integer(20)};
+}
+bool validStreak15Lease(const Streak15XpLease& lease,I now) {
+    return hexKey(lease.permit)&&hexKey(lease.attempt)&&streakEpoch(lease.epoch)&&lease.generation>0&&
+        lease.before>=0&&lease.before<=makeupXpLimit-EC_STREAK15_XP&&validTime(lease.stagedAt)&&
+        validTime(lease.issuedAt)&&validTime(lease.expiresAt)&&lease.issuedAt>=lease.stagedAt&&
+        lease.issuedAt-lease.stagedAt<=EC_STREAK15_XP_LEASE_MS&&lease.issuedAt<=now&&
+        lease.expiresAt-lease.issuedAt==EC_STREAK15_XP_LEASE_MS;
+}
+bool sameStreak15Stage(const Streak15XpLease& a,const Streak15XpLease& b) {
+    return a.attempt==b.attempt&&a.epoch==b.epoch&&a.generation==b.generation&&
+        a.before==b.before&&a.stagedAt==b.stagedAt;
+}
+} // namespace
+Streak15XpAttempt Life::streak15Xp(const Streak15XpSource& s,std::string_view epoch,I generation,
+                                   I before,I now,bool stage) {
+    if (!validTime(now)||!validStreak15XpSource(s,now)||!streakEpoch(epoch)||generation<=0||
+        before<0||before>makeupXpLimit-EC_STREAK15_XP||(!stage&&before))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        std::optional<Transaction> tx;
+        if(stage)tx.emplace(db);
+        if(!matchesStreak15XpSource(db,s,now))return {Status::Conflict};
+        const auto found=originalStreak15Xp(db,{},s.player,s.month);
+        if (!found.lease.attempt.empty()) return found.source==s&&found.lease.stagedAt<=now&&
+            found.observedAt<=now&&found.reviewedAt<=now?found:Streak15XpAttempt{Status::Conflict};
+        if(!stage)return {Status::Ok};
+        if(shanghaiCalendarMonth(now)!=s.month)return {Status::Conflict};
+        std::random_device random;
+        const auto attempt=randomHex(random);
+        if(!hexKey(attempt))return {Status::StorageError};
+        Statement add(db,R"SQL(
+INSERT INTO lifeStreak15XpAttempts(attemptId,player,calendarMonth,tier,world,originId,madeByMakeup,triggerDay,earnedAt,
+ walletOrder,walletReceipt,walletAt,coreEpoch,sessionGeneration,beforeXp,stagedAt) VALUES(?,?,?,15,?,?,?,?,?,?,?,?,?,?,?,?)
+)SQL");
+        add.bind(1,attempt);add.bind(2,s.player);add.bind(3,s.month);add.bind(4,s.world);add.bind(5,s.origin);
+        add.bind(6,s.makeup?1:0);add.bind(7,s.day);add.bind(8,s.earnedAt);add.bind(9,s.walletOrder);
+        add.bind(10,s.walletReceipt);add.bind(11,s.walletAt);add.bind(12,epoch);add.bind(13,generation);
+        add.bind(14,before);add.bind(15,now);add.done();
+        tx->commit();
+        return {Status::Ok,s,{{},attempt,std::string(epoch),generation,before,now},0,0,0,true};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::pinStreak15Xp(const Streak15XpSource& s,const Streak15XpLease& lease,I now) {
+    if(!validTime(now)||!validStreak15Lease(lease,now)||now>=lease.expiresAt)return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Transaction tx(db);
+        const auto row=originalStreak15Xp(db,lease.attempt);
+        if(row.source!=s||!sameStreak15Stage(row.lease,lease)||!row.lease.permit.empty()||
+           !matchesStreak15XpSource(db,s,now))return Status::Conflict;
+        Statement store(db,"INSERT INTO lifeStreak15XpHandoffs VALUES(?,?,?,?,?)");
+        store.bind(1,lease.attempt);store.bind(2,lease.permit);store.bind(3,lease.issuedAt);store.bind(4,lease.expiresAt);
+        store.bind(5,now);store.done();tx.commit();return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+Status Life::observeStreak15Xp(const Streak15XpSource& s,const Streak15XpLease& lease,I after,I now) {
+    if(!validTime(now)||!validStreak15Lease(lease,now)||now>=lease.expiresAt||after!=lease.before+EC_STREAK15_XP)
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Transaction tx(db);
+        const auto row=originalStreak15Xp(db,lease.attempt);
+        if(row.source!=s||!sameStreak15Stage(row.lease,lease)||row.lease.permit!=lease.permit||
+           row.lease.issuedAt!=lease.issuedAt||row.lease.expiresAt!=lease.expiresAt||
+           row.pinnedAt<lease.issuedAt||row.pinnedAt>now||row.observedAt||!matchesStreak15XpSource(db,s,now))
+            return Status::Conflict;
+        Statement event(db,"INSERT INTO lifeStreak15XpLive VALUES(?,?,?)");
+        event.bind(1,lease.attempt);event.bind(2,after);event.bind(3,now);event.done();tx.commit();return Status::Ok;
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Streak15XpAttempt Life::streak15XpReviewTarget(std::string_view attempt,I now) const {
+    if(!hexKey(attempt)||!validTime(now))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto row=originalStreak15Xp(impl_->db,attempt);
+        if(!row.lease.attempt.empty()&&(row.lease.stagedAt>now||row.observedAt>now||row.reviewedAt>now||
+           !matchesStreak15XpSource(impl_->db,row.source,now)))return {Status::Conflict};
+        return row;
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::reviewStreak15Xp(std::string_view attempt,std::string_view reviewer,std::string_view trace,
+                             std::string_view reload,I saved,I now) {
+    if(!hexKey(attempt)||!hexKey(reviewer)||!xpEvidenceHash(trace)||!xpEvidenceHash(reload)||trace==reload||
+       !validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Transaction tx(db);
+        const auto row=originalStreak15Xp(db,attempt);
+        if(row.lease.attempt.empty()||!validStreak15Lease(row.lease,now)||!row.observedAt||
+           row.pinnedAt<row.lease.issuedAt||row.observedAt<row.pinnedAt||row.observedAt>=row.lease.expiresAt||
+           now<=row.observedAt||row.reviewedAt>now||saved!=row.lease.before+EC_STREAK15_XP||
+           !matchesStreak15XpSource(db,row.source,now))return Status::Conflict;
+        Statement prior(db,"SELECT reviewer,traceHash,reloadHash,savedXp FROM lifeStreak15XpReviews WHERE attemptId=?");
+        prior.bind(1,attempt);
+        if(prior.row())return prior.string(0)==reviewer&&prior.string(1)==trace&&prior.string(2)==reload&&
+            prior.integer(3)==saved?Status::Ok:Status::Conflict;
+        if(consumedXpEvidence(db,trace,reload))return Status::Conflict;
+        Statement review(db,"INSERT INTO lifeStreak15XpReviews VALUES(?,?,?,?,?,?)");
+        review.bind(1,attempt);review.bind(2,reviewer);review.bind(3,trace);review.bind(4,reload);
+        review.bind(5,saved);review.bind(6,now);review.done();
+        Statement tally(db,"UPDATE profiles SET xpEarned=xpEarned+? WHERE player=? AND xpEarned<=?");
+        tally.bind(1,EC_STREAK15_XP);tally.bind(2,row.source.player);tally.bind(3,maxCounter-EC_STREAK15_XP);tally.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+
 HistoricalMakeupClose Life::historicalMakeupClose(std::string_view player,const HistoricalMakeupCloseInput& f,
                                                  I now,bool apply) {
     if(!hexKey(player)||!hexKey(f.world)||!hexKey(f.reservation)||!hexKey(f.feeReceipt)||

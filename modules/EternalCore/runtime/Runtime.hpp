@@ -12,7 +12,7 @@
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Core/native_makeup_fee_abi.h"
 #include "EternalSDK/Core/native_makeup_wallet_abi.h"
-#include "EternalSDK/Life/native_streak15_abi.h"
+#include "EternalSDK/Life/native_streak15_xp_abi.h"
 #include "EternalSDK/Core/native_paid_title_abi.h"
 #include "EternalSDK/Core/native_fenghua_abi.h"
 #include "EternalSDK/Core/native_makeup_xp_permit_abi.h"
@@ -43,6 +43,7 @@ public:
     const EcMakeupFeeApi* makeupFeeApi()const noexcept;
     const EcMakeupWalletApi* makeupWalletApi()const noexcept;
     const EcStreak15WalletApi* streak15WalletApi()const noexcept;
+    const EcStreak15XpPermitApi* streak15XpPermitApi()const noexcept;
     const EcPaidTitleApi* paidTitleApi()const noexcept;
     const EcFenghuaApi* fenghuaApi()const noexcept;
     const EcMakeupXpPermitApi* makeupXpPermitApi()const noexcept;

@@ -74,14 +74,15 @@ std::string readPrivate(const fs::path& path) {
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
 enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward,
-                         CommissionXp, MakeupReservation, MakeupXp, PaidTitle, MakeupMaterial, HandbookOriginal, Streak15 };
+                         CommissionXp, MakeupReservation, MakeupXp, PaidTitle, MakeupMaterial, HandbookOriginal, Streak15, Streak15Xp };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::Streak15?"streak15-wallet.json":
+    const auto configName=scope==LedgerScope::Streak15Xp?"streak15-xp.json":
+                          scope==LedgerScope::Streak15?"streak15-wallet.json":
                           scope==LedgerScope::HandbookOriginal?"handbook-native.json":
                           scope==LedgerScope::PaidTitle?"paid-titles.json":
                           scope==LedgerScope::MakeupMaterial?"makeup-material.json":
@@ -114,7 +115,8 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::Streak15?".eternalworld-streak15-wallet-id":
+    const auto markerName=scope==LedgerScope::Streak15Xp?".eternalworld-streak15-xp-id":
+                          scope==LedgerScope::Streak15?".eternalworld-streak15-wallet-id":
                           scope==LedgerScope::HandbookOriginal?".eternalworld-handbook-native-id":
                           scope==LedgerScope::PaidTitle?".eternalworld-paid-titles-id":
                           scope==LedgerScope::MakeupMaterial?".eternalworld-makeup-material-id":
@@ -1025,6 +1027,110 @@ int64_t EC_CALL applyHistoricalXp(void* context,int64_t before,int64_t xp) noexc
         return historicalXpPlayer(work.actor,work.identity,work.level)?after:-1;
     }catch(...){return -1;}
 }
+}
+EcStatus streak15Xp(eternal::host::Host& host,const fs::path& mod,Player& actor,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,std::int64_t month,bool issue,Streak15XpSessionProof currentSession,void* context,
+        ElStreak15XpProgress& out) noexcept {
+    out={};
+    bool freshStage=false;
+    try {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!currentSession||!context||!currentSession(context)||!generation||!present(player)||
+           !ingress.instance_epoch||!present(ingress.bridge_nonce))return EC_DENIED;
+        auto& level=actor.getLevel();
+        if(!historicalXpPlayer(actor,identity,level))return EC_REVOKED;
+        const auto xpWorld=isolatedWorld(mod,level,LedgerScope::Streak15Xp);
+        if(!xpWorld)return EC_DENIED;
+        const auto* life=service<ElStreak15XpApi>(host,EL_STREAK15_XP_SERVICE,
+            EC_STREAK15_VERSION,EC_STREAK15_MAJOR,EC_STREAK15_MINOR);
+        const auto* core=service<EcStreak15XpPermitApi>(host,EC_STREAK15_XP_PERMIT_SERVICE,
+            EC_STREAK15_VERSION,EC_STREAK15_MAJOR,EC_STREAK15_MINOR);
+        if(!life||!life->stage||!life->pin||!life->observe||!core||!core->apply)return EC_UNSUPPORTED;
+        ElStreak15XpRequest q{sizeof(q),EC_STREAK15_VERSION};
+        const auto walletStatus=streak15Wallet(host,mod,level,ingress,identity,player,generation,month,false,q.wallet);
+        if(walletStatus!=EC_OK)return walletStatus; // Never creates a wallet payment inside the XP leg.
+        if(!same(q.wallet.original.world_instance,*xpWorld))return EC_DENIED;
+        const auto scoped=[&] {
+            if(!currentSession(context)||!historicalXpPlayer(actor,identity,level))return false;
+            const auto current=isolatedWorld(mod,level,LedgerScope::Streak15Xp);
+            const auto original=isolatedWorld(mod,level,LedgerScope::Streak15);
+            return current&&original&&same(*current,*xpWorld)&&same(*original,*xpWorld);
+        };
+        if(!scoped())return EC_REVOKED;
+        q.action=issue?EL_STREAK15_XP_STAGE:EL_STREAK15_XP_READ;
+        q.core_epoch=ingress.instance_epoch;q.session_generation=generation;
+        const auto before=issue?native_player_xp::total(actor):std::optional<std::int64_t>{0};
+        if(!before)return EC_NOT_READY;
+        q.before_xp=*before;
+        ElStreak15XpProgress progress{sizeof(progress),EC_STREAK15_VERSION};
+        if(const auto status=life->stage(&q,&progress);status!=EC_OK)return status;
+        const auto validStage=[](const ElStreak15XpStage& a) {
+            return a.struct_size==sizeof(a)&&a.struct_version==EC_STREAK15_VERSION&&!a.reserved0&&!a.reserved1;
+        };
+        const auto sameStage=[&](const ElStreak15XpStage& a,const ElStreak15XpStage& b) {
+            return validStage(a)&&validStage(b)&&
+                same(a.attempt_id,b.attempt_id)&&a.core_epoch==b.core_epoch&&
+                a.session_generation==b.session_generation&&a.before_xp==b.before_xp&&
+                a.staged_at_unix_ms==b.staged_at_unix_ms;
+        };
+        freshStage=(progress.flags&EL_STREAK15_XP_CREATED)!=0;
+        const bool verified=(progress.flags&EL_STREAK15_XP_VERIFIED)!=0;
+        if(progress.struct_size!=sizeof(progress)||progress.struct_version!=EC_STREAK15_VERSION||
+           progress.reserved||(progress.flags&~(EL_STREAK15_XP_CREATED|EL_STREAK15_XP_VERIFIED))||
+           !validStage(progress.stage)||!present(progress.stage.attempt_id)||!progress.stage.core_epoch||
+           !progress.stage.session_generation||progress.stage.before_xp<0||progress.stage.before_xp>999999500||
+           progress.stage.staged_at_unix_ms<q.wallet.committed_at_unix_ms||
+           static_cast<std::uint64_t>(progress.stage.staged_at_unix_ms)>wall()||
+           (freshStage&&(!issue||verified||progress.stage.core_epoch!=ingress.instance_epoch||
+                        progress.stage.session_generation!=generation||progress.stage.before_xp!=*before||
+                        present(progress.permit_id)||progress.observed_at_unix_ms||progress.reviewed_at_unix_ms))||
+           (verified&&(!present(progress.permit_id)||!progress.observed_at_unix_ms||
+                       progress.reviewed_at_unix_ms<=progress.observed_at_unix_ms||
+                       static_cast<std::uint64_t>(progress.reviewed_at_unix_ms)>wall())))
+            return EC_STORAGE_FAILURE;
+        out=progress;
+        out.flags&=~EL_STREAK15_XP_VERIFIED; // The original Core lease must also survive and match.
+        if(!scoped())return EC_PENDING;
+        EcStreak15XpPermitRequest request{sizeof(request),EC_STREAK15_VERSION};
+        request.action=freshStage?EC_STREAK15_XP_ADMIT:EC_STREAK15_XP_READ;
+        request.player=identity;request.session_generation=generation;request.wallet=q.wallet;request.stage=progress.stage;
+        EcStreak15XpPermit permission{sizeof(permission),EC_STREAK15_VERSION};
+        const auto admissionStarted=std::chrono::steady_clock::now();
+        if(core->apply(ingress.bridge_nonce,&request,&permission)!=EC_OK)return EC_PENDING;
+        const auto withinLease=[&]() {
+            const auto at=static_cast<std::int64_t>(wall());
+            return at>=permission.issued_at_unix_ms&&at<permission.expires_at_unix_ms&&
+                std::chrono::steady_clock::now()-admissionStarted<std::chrono::milliseconds(EC_STREAK15_XP_LEASE_MS);
+        };
+        const auto at=static_cast<std::int64_t>(wall());
+        const auto& original=q.wallet.original;
+        if(permission.struct_size!=sizeof(permission)||permission.struct_version!=EC_STREAK15_VERSION||permission.reserved||
+           permission.flags!=(freshStage?EC_STREAK15_XP_FRESH:EC_STREAK15_XP_ORIGINAL)||!present(permission.permit_id)||
+           !sameStage(permission.stage,progress.stage)||!same(permission.player_id,player)||
+           !same(permission.world_instance,*xpWorld)||!same(permission.origin_id,original.origin_id)||
+           !same(permission.wallet_order,q.wallet.order_id)||!same(permission.wallet_receipt,q.wallet.receipt_id)||
+           permission.calendar_month!=month||permission.xp!=EC_STREAK15_XP||
+           permission.issued_at_unix_ms<progress.stage.staged_at_unix_ms||permission.issued_at_unix_ms>at||
+           permission.expires_at_unix_ms<=permission.issued_at_unix_ms||
+           permission.expires_at_unix_ms-permission.issued_at_unix_ms!=EC_STREAK15_XP_LEASE_MS)return EC_PENDING;
+        if(!freshStage) {
+            if(!verified||!same(permission.permit_id,progress.permit_id)||
+               progress.observed_at_unix_ms<permission.issued_at_unix_ms||
+               progress.observed_at_unix_ms>=permission.expires_at_unix_ms)return EC_PENDING;
+            out=progress;
+            return EC_OK; // Only a read of independently confirmed delivery.
+        }
+        if(!scoped()||!withinLease()||life->pin(&q.wallet,&permission)!=EC_OK)return EC_PENDING;
+        out.permit_id=permission.permit_id;
+        if(!scoped()||!withinLease())return EC_PENDING;
+        // This is the only native write site. A prior stage or permit can
+        // never reach it, including after unknown results or a restart.
+        const auto after=native_player_xp::applyExact(actor,level,progress.stage.before_xp,EC_STREAK15_XP);
+        if(after!=progress.stage.before_xp+EC_STREAK15_XP||!scoped()||!withinLease()||
+           life->observe(&q.wallet,&permission,after)!=EC_OK)return EC_PENDING;
+        return EC_PENDING; // Online equality alone is not a saved delivery.
+    } catch(...) {return freshStage?EC_PENDING:EC_STORAGE_FAILURE;}
 }
 EcStatus historicalMakeupXp(eternal::host::Host& host,const fs::path& mod,Player& actor,
         const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
