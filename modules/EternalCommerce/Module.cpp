@@ -8,6 +8,7 @@
 #include "domain/Commerce.hpp"
 #include "domain/SystemMarket.hpp"
 #include "domain/MakeupEconomy.hpp"
+#include "EternalSDK/Life/native_makeup_reservation_abi.h"
 #include "domain/Sha256.hpp"
 #include <algorithm>
 #include <array>
@@ -228,31 +229,47 @@ EcStatus EM_CALL onTransfer(void *, const EcPhase2Invocation *invocation,
             return EC_INVALID_ARGUMENT;
         if (!commerce)
             return replyText(reply, "Commerce not ready", EC_NOT_READY);
-        const std::string_view args(invocation->arguments.data, invocation->arguments.length);
-        const auto space = args.find(' ');
-        if (space != 32)
-            return replyText(reply, "usage: transfer <recipientId32> <amountMinor>",
-                             EC_INVALID_ARGUMENT);
-        const auto recipient = parse128(args.substr(0, 32));
-        std::int64_t amount = 0;
-        const auto amountText = args.substr(space + 1);
-        const auto parsed =
-            std::from_chars(amountText.data(), amountText.data() + amountText.size(), amount);
-        if (zero(recipient) || parsed.ec != std::errc{} ||
-            parsed.ptr != amountText.data() + amountText.size() || amount <= 0)
-            return replyText(reply, "invalid recipient or amount", EC_INVALID_ARGUMENT);
-        const auto senderUuid = hex128(invocation->subject);
-        const auto key = hex128(invocation->request_id);
+        if (!invocation->arguments.data || !invocation->arguments.length)
+            return EC_INVALID_ARGUMENT;
+        const std::string_view original(invocation->arguments.data, invocation->arguments.length);
+        const bool confirm=original.starts_with("confirm ");
+        auto args=confirm?original.substr(8):original;
+        const auto space=args.find(' ');
+        if(space!=32)return replyText(reply,"需提供准确收款人和金额。",EC_INVALID_ARGUMENT);
+        const auto recipient=parse128(args.substr(0,32));
+        args.remove_prefix(space+1);
+        const auto split=args.find(' ');
+        const auto amountText=args.substr(0,split);
+        auto number=[](std::string_view value,std::int64_t& out){
+            if(value.empty() || (value.size()>1 && value.front()=='0'))return false;
+            const auto parsed=std::from_chars(value.data(),value.data()+value.size(),out);
+            return parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && out>=0;
+        };
+        std::int64_t amount{},expectedFee{};
+        if(zero(recipient)||!number(amountText,amount)||amount<=0||
+           (!confirm&&split!=std::string_view::npos)||
+           (confirm&&(split==std::string_view::npos||!number(args.substr(split+1),expectedFee)||expectedFee>=amount)))
+            return replyText(reply,"收款人、金额或确认手续费无效。",EC_INVALID_ARGUMENT);
+        const auto senderUuid=hex128(invocation->subject);
+        const auto key=hex128(invocation->request_id);
         Charge charge{*invocation};
-        const auto outcome = commerce->settle(senderUuid, key, "transfer:" + senderUuid, args, wall(),
+        bool quoteChanged=false;
+        const auto outcome=commerce->settle(senderUuid,key,"transfer:"+senderUuid,original,wall(),
             [&](std::int64_t time) {
-                const auto transfer = commerce->recordTransfer(senderUuid, amount, key, time);
-                if (transfer.status != Status::Ok)
-                    return Payment::Rejected;
-                return charge.submit(EC_P2_OP_TRANSFER, recipient, amount, "Commerce transfer",
-                                     transfer.taxMinor);
+                const auto transfer=commerce->recordTransfer(senderUuid,amount,key,time);
+                if(transfer.status!=Status::Ok)return Payment::Rejected;
+                if(confirm&&transfer.taxMinor!=expectedFee){quoteChanged=true;return Payment::Rejected;}
+                return charge.submit(EC_P2_OP_TRANSFER,recipient,amount,"Commerce transfer",transfer.taxMinor);
             });
-        return charge.result(reply, outcome, "Commerce transfer accepted");
+        if(!confirm)return charge.result(reply,outcome,"Commerce transfer accepted");
+        if(outcome==Status::Ok)
+            return replyText(reply,"原转账已记账。可查看本人钱庄账簿。单号 "+key,EC_OK);
+        if(quoteChanged&&outcome==Status::Conflict)
+            return replyText(reply,"当前手续费与确认时不符，未付款。请重新报价。",EC_CONFLICT);
+        if(outcome==Status::Busy||outcome==Status::StorageError)
+            return replyText(reply,"原转账未能核对，请勿重付。请记下单号 "+key+"，先查本人账簿。",EC_PENDING);
+        return replyText(reply,"转账未获批准。单号 "+key,
+                         charge.status==EC_OK?EC_DENIED:charge.status);
     } catch (...) {
         return EC_INTERNAL_ERROR;
     }
@@ -481,16 +498,22 @@ EcStatus EM_CALL onTransferQuote(void *, const EcPhase2Invocation *invocation,
     try {
         if (!invocation || !reply || !commerce) return EC_NOT_READY;
         std::int64_t amount{};
-        if (!invocation->arguments.length || !invocation->arguments.data ||
-            !parsePositive({invocation->arguments.data, invocation->arguments.length}, amount))
-            return replyText(reply,"用法：transfer-quote <转账金额，最小货币单位>",
-                             EC_INVALID_ARGUMENT);
+        if(!invocation->arguments.length||!invocation->arguments.data)return EC_INVALID_ARGUMENT;
+        auto input=std::string_view(invocation->arguments.data,invocation->arguments.length);
+        const bool ui=input.starts_with("ui ");
+        if(ui)input.remove_prefix(3);
+        if(!parsePositive(input,amount))
+            return replyText(reply,"用法：transfer-quote <转账金额，最小货币单位>",EC_INVALID_ARGUMENT);
         EcPhase2AssetSnapshot snapshot{};
         const auto access = readBalance(*invocation, snapshot);
         if (access != EC_OK) return access;
         const auto quote = commerce->previewTransfer(hex128(invocation->subject), amount, wall());
         if (quote.status != Status::Ok)
             return replyText(reply, "无法报价：金额须足以覆盖内扣手续费", domainStatus(quote.status));
+        if(ui){
+            if(snapshot.minor_units<amount)return replyText(reply,"本人余额不足。",EC_DENIED);
+            return replyText(reply,"bank-v1 "+std::to_string(amount)+" "+std::to_string(quote.taxMinor),EC_OK);
+        }
         return replyText(reply, "转账预览（最小货币单位）：总扣 " + std::to_string(amount) +
             " / 免税 " + std::to_string(quote.taxFreeMinor) + " / 手续费 " +
             std::to_string(quote.taxMinor) + " / 到账 " + std::to_string(quote.netMinor) +
@@ -1320,6 +1343,37 @@ EcStatus EM_CALL onConsignmentShelf(void *, const EcPhase2Invocation *invocation
 }
 
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus EC_CALL readMakeupApproval(EcId128 world,EcMakeupReservationApproval* output) noexcept {
+    try{
+        if(!enabled||!commerce)return EC_NOT_READY;
+        if(zero(world)||!output||output->struct_size!=sizeof(*output)||
+           output->struct_version!=EL_MAKEUP_RESERVATION_VERSION)return EC_INVALID_ARGUMENT;
+        const auto path=std::filesystem::u8path(std::string_view(host.data_directory.data,host.data_directory.length))/
+            "makeup-economy-v1.txt";
+        if(std::filesystem::symlink_status(path).type()!=std::filesystem::file_type::regular)return EC_DENIED;
+        std::ifstream file(path,std::ios::binary);
+        std::array<char,4097> bytes{};
+        if(!file)return EC_DENIED;
+        file.read(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+        if(file.bad()||!file.eof()||file.gcount()<1||file.gcount()>=static_cast<std::streamsize>(bytes.size()))return EC_DENIED;
+        std::istringstream source(std::string(bytes.data(),static_cast<std::size_t>(file.gcount())));
+        const auto candidate=eternal::commerce::loadMakeupEconomy(source);
+        if(!candidate||candidate->world!=hex128(world))return EC_DENIED;
+        const auto at=wall();
+        const auto approval=commerce->makeupReservationApproval(*candidate,at);
+        if(approval.status!=Status::Ok)return domainStatus(approval.status);
+        if(!approval.approved)return EC_DENIED;
+        *output={sizeof(*output),EL_MAKEUP_RESERVATION_VERSION,world,approval.reviewId,approval.reviewedAt,
+            (at+14400000)/86400000,approval.firstDay,approval.endDay,eternal::commerce::makeupFixedFeeMinor,
+            approval.expectedUpperNumerator,{},{},{}};
+        std::memcpy(output->scope_digest,approval.digest.data(),64);
+        std::memcpy(output->system_snapshot,approval.systemSnapshot.data(),64);
+        std::memcpy(output->assessment_hash,approval.assessmentHash.data(),64);
+        return EC_OK;
+    }catch(...){return EC_DENIED;}
+}
+const EcMakeupApprovalApi makeupApprovalApi{sizeof(makeupApprovalApi),EL_MAKEUP_RESERVATION_VERSION,
+    EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,readMakeupApproval};
 EcStatus makeupReviewCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,std::string_view args) {
     const auto authority=requireOwner(invocation);
     if(authority!=EC_OK)return authority;
@@ -2105,6 +2159,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             commerce.reset();
             client.reset();
             return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer makeupOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_MAKEUP_APPROVAL_SERVICE),
+            EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,0,&makeupApprovalApi,sizeof(makeupApprovalApi),0};
+        if(host.publish_service(host.instance,&makeupOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
         const EmServiceOffer inventoryOffer{sizeof(EmServiceOffer), EM_STRUCT_VERSION,
             view(EC_COMMERCE_INVENTORY_SERVICE), EC_COMMERCE_INVENTORY_MAJOR,

@@ -2561,14 +2561,30 @@ MakeupEconomyApproval Commerce::makeupEconomyApproval(std::string_view world) co
     std::lock_guard lock(impl_->mutex);
     try {
         Statement q(impl_->db,"SELECT decision,scopeDigest,systemSnapshot,assessmentHash,firstDay,endDay,"
-                             "expectedUpperNumerator,canonicalPlan FROM makeup_economy_reviews "
+                             "expectedUpperNumerator,canonicalPlan,reviewId,reviewedAtMs FROM makeup_economy_reviews "
                              "WHERE worldId=? ORDER BY reviewId DESC LIMIT 1");
         q.text(1,world);
         if(!q.row())return {};
         const auto digest=q.string(1);
         if(!makeupHex(digest,64)||digest!=detail::sha256(q.string(7)))return {Status::StorageError};
-        return {Status::Ok,q.string(0)=="approve",digest,q.string(2),q.string(3),q.integer(4),q.integer(5),q.integer(6)};
+        return {Status::Ok,q.string(0)=="approve",digest,q.string(2),q.string(3),q.integer(4),q.integer(5),q.integer(6),
+                q.integer(8),q.integer(9)};
     }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+MakeupEconomyApproval Commerce::makeupReservationApproval(const MakeupEconomyPolicy& candidate,std::int64_t at) const {
+    if(at<259200000||at>253402271999999LL)return {Status::Invalid};
+    const auto day=(at+14400000)/86400000;
+    const auto ceiling=makeupExpectedUpperNumerator(candidate);
+    if(!ceiling||!meetsCurrentDirectRecycleFloor(candidate)||day<candidate.firstDay||day>=candidate.endDay)
+        return {Status::Conflict};
+    const auto review=makeupEconomyApproval(candidate.world);
+    if(review.status!=Status::Ok)return review;
+    if(!review.approved||review.reviewId<=0||review.reviewedAt<=0||review.reviewedAt>at||
+       review.firstDay!=candidate.firstDay||review.endDay!=candidate.endDay||
+       review.expectedUpperNumerator!=*ceiling||review.systemSnapshot!=candidate.systemSnapshot||
+       review.assessmentHash!=candidate.proofHash||review.digest!=detail::sha256(makeupEconomyCanonical(candidate)))
+        return {Status::Conflict};
+    return review;
 }
 Status Commerce::reviewMakeupEconomy(const MakeupEconomyPolicy* candidate,std::string_view world,
         std::string_view digest,bool approve,std::string_view reviewer,std::string_view requestId,

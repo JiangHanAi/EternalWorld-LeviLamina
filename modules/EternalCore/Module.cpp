@@ -98,6 +98,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             }
         }
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if (const auto* home=runtime->worldHomeHoldApi()) {
+            const EmServiceOffer offerHome{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_WORLD_HOME_HOLD_SERVICE,sizeof(EC_WORLD_HOME_HOLD_SERVICE)-1),
+                EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,0,home,sizeof(*home),0};
+            if(const auto status=host.publish_service(host.instance,&offerHome);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if(const auto* xp=runtime->commissionXpPermitApi()){
             const EmServiceOffer offerXp{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_COMMISSION_XP_PERMIT_SERVICE,sizeof(EC_COMMISSION_XP_PERMIT_SERVICE)-1),

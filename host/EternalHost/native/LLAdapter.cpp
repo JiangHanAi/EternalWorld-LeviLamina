@@ -9,12 +9,14 @@
 #include "CommissionHall.hpp"
 #include "CommerceInbox.hpp"
 #include "CommerceMarket.hpp"
+#include "CommerceBankPanel.hpp"
 #include "CommerceConsignments.hpp"
 #include "CommerceAudit.hpp"
 #include "EncountersValidation.hpp"
 #include "ManagementPanel.hpp"
 #include "LifePanel.hpp"
 #include "LifeLedgerBridge.hpp"
+#include "EternalSDK/Life/makeup_date.hpp"
 #include "NativePlayerXp.hpp"
 #include "WorldValidation.hpp"
 #include "WorldHomePanel.hpp"
@@ -1058,6 +1060,49 @@ struct LLAdapter::Impl {
             else output.error("悬赏经验原单未确认；请核对本人回执与存档。"+ref);
         }catch(...){output.error("悬赏经验结果未确认，请核对原单。");}
     }
+    void historicalMakeupCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try{
+            const std::string_view action=params.request.mText;
+            if(!action.starts_with("reserve ")||action.size()!=18) {
+                output.error("用 /ecore life-makeup reserve YYYY-MM-DD 预留本人漏签原日。这一步不扣费。");return;
+            }
+            const auto label=action.substr(8);
+            const auto missed=eternal::sdk::makeupDate(label);
+            if(!missed){output.error("日期无效；请输入真实原日，格式 YYYY-MM-DD。");return;}
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("补签预留仅限本人已认证的会话。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            const auto session=liveSession(player);
+            if(!api||!api->instance_epoch||!session||!inventoryMode(player)||!player.isPlayerInitialized()||
+               player.isLoading()||!player.isAlive()) {
+                output.error("当前会话未通过隔离服验证。");return;
+            }
+            const auto open=sessions.at(&player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            // A real Core self query ties this reservation to the accepted current session,
+            // never to a player ID, fee, relative day or authority supplied in client text.
+            const auto queried=readCommerceInbox(player,open,epoch,deadline,"invoke life makeup-original "+std::string(label));
+            const auto current=liveSession(player);
+            if(!queried||!current||current->generation!=session->generation||current->id.low!=session->id.low||
+               current->id.high!=session->id.high||std::chrono::steady_clock::now()>=deadline) {
+                output.error("未核验当前本人会话。");return;
+            }
+            EcId128 reservation{};
+            const auto status=life_ledger::reserveHistoricalMakeup(host,modDirectory,player.getLevel(),current->id,
+                *missed,reservation);
+            if(status==EC_OK)output.success("已核对该原日的补签预留。未扣除 150 两、未开奖、不计连签。"
+                "可用 /ecore native invoke life makeup-original "+std::string(label)+" 查看本人原单。");
+            else if(status==EC_DENIED||status==EC_NOT_FOUND)
+                output.error("当前隔离存档没有可用的精确补签经济批准；未建立预留，未扣费。");
+            else output.error("原日不在此前 7 个服务日、已有签到，或批准/原单发生冲突。未扣费。");
+        }catch(...){output.error("补签预留未确认；没有扣费。");}
+    }
     void finalizeCheckinCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             const std::string_view action=params.request.mText;
@@ -1526,7 +1571,12 @@ struct LLAdapter::Impl {
            (response.flags&~EC_NATIVE_REPLY_DEVELOPMENT_ONLY)||
            text.data!=storage.data()||text.capacity!=storage.size()||!text.required||
            text.required>storage.size()||storage[text.required-1]!=0||
-           std::memchr(storage.data(),0,text.required-1))return {};
+           std::memchr(storage.data(),0,text.required-1)){
+            if(command.starts_with("invoke commerce transfer confirm ")||command.starts_with("invoke commerce gift "))
+                return commerce_market::Reply{EC_PENDING,
+                    "原支付回执暂不可用，请勿重付。先查本人钱庄账簿。单号 "+commissionIdText(request.request_id)};
+            return {};
+        }
         return commerce_market::Reply{status,std::string(storage.data(),text.required-1)};
     }
     std::optional<std::string> readCommerceInbox(Player& player,const Session& opened,
@@ -1624,6 +1674,67 @@ struct LLAdapter::Impl {
                 output.success("个人商贸记录已打开。");
             else output.error("个人商贸记录暂不可用。");
         } catch(...) { output.error("个人商贸记录暂不可用。"); }
+    }
+    void openCommerceBank(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
+                output.error("钱庄需要本人在游戏内认证。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("钱庄需要本人在游戏内认证。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            const auto* api=ingress();
+            if(!api||!api->instance_epoch||!liveActor(player)||!player.isPlayerInitialized()||player.isLoading()){
+                output.error("钱庄暂不可用。");return;
+            }
+            const auto opened=sessions.at(&player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            const std::weak_ptr<PanelAccess> weak=panelAccess;
+            auto invoke=[weak,opened,epoch,deadline](Player& sender,std::string_view cmd)
+                ->std::optional<commerce_bank::Reply> {
+                if(cmd!="invoke commerce balance"&&cmd!="invoke commerce rich-list"&&cmd!="invoke commerce ledger"&&
+                   !cmd.starts_with("invoke commerce transfer-quote ui ")&&
+                   !cmd.starts_with("invoke commerce transfer confirm ")&&
+                   !cmd.starts_with("invoke commerce gift ")&&
+                   !cmd.starts_with("invoke commerce gift-claim "))return {};
+                const auto lease=weak.lock();if(!lease)return {};
+                const std::lock_guard lock(lease->mutex);auto* self=lease->owner;
+                if(!self||!self->active||!self->host.onBoundThread()||
+                   !sender.isPlayerInitialized()||sender.isLoading())return {};
+                return self->dispatchCommerceCommand(sender,opened,epoch,deadline,cmd);
+            };
+            auto find=[weak,opened,epoch,deadline](Player& sender,std::string_view name)
+               ->std::optional<commerce_bank::Payee> {
+                if(name.empty()||name.size()>128||std::any_of(name.begin(),name.end(),
+                   [](unsigned char c){return c<32||c==127;}))return {};
+                const auto lease=weak.lock();if(!lease)return {};
+                const std::lock_guard lock(lease->mutex);auto* self=lease->owner;
+                if(!self||!self->active||!self->host.onBoundThread()||
+                   std::chrono::steady_clock::now()>=deadline)return {};
+                const auto* core=self->ingress();const auto current=self->liveSession(sender);
+                if(!core||core->instance_epoch!=epoch||!current||
+                   current->generation!=opened.generation||
+                   current->id.low!=opened.player.low||current->id.high!=opened.player.high)return {};
+                std::optional<commerce_bank::Payee> target;
+                bool ambiguous=false;
+                sender.getLevel().forEachPlayer([&](Player& candidate){
+                    if(!candidate.isPlayerInitialized()||candidate.isLoading()||
+                       candidate.getRealName()!=name)return true;
+                    const auto actor=self->liveActor(candidate);
+                    if(!actor)return true;
+                    if(&candidate==&sender||target){ambiguous=true;return false;}
+                    auto label=std::string(name);
+                    for(std::size_t pos=0;(pos=label.find("§",pos))!=std::string::npos;pos+=2)
+                        label.replace(pos,2,"·");
+                    target=commerce_bank::Payee{commissionIdText(*actor),std::move(label)};
+                    return true;
+                });
+                return ambiguous?std::nullopt:target;
+            };
+            if(commerce_bank::open(player,std::move(invoke),std::move(find)))output.success("江湖钱庄已打开。");
+            else output.error("钱庄暂不可用。");
+        } catch(...) {output.error("钱庄暂不可用。");}
     }
     void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output,bool stalls=false) {
         try {
@@ -1906,7 +2017,23 @@ struct LLAdapter::Impl {
                 .execute([this](CommandOrigin const& origin,CommandOutput& output) {
                     openLife(origin,output);
                 });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("bank")
+                .execute([this](CommandOrigin const& origin,CommandOutput& output) {
+                    openCommerceBank(origin,output);
+                });
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("life-makeup").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if(!lease){output.error("补签预留暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->historicalMakeupCommand(origin,output,params);
+                    else output.error("补签预留暂不可用。");
+                });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("commission-reward").required("request")

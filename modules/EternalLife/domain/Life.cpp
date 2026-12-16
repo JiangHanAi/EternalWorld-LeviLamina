@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <random>
@@ -251,7 +252,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 21) || owner != appId) {
+            } else if ((version < 1 || version > 22) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -282,6 +283,7 @@ struct Life::Impl {
                     throw std::runtime_error("Invalid mature wheat evidence relationships");
             }
             if (version < 21) execute(db,detail::honoraryTitleEquipmentSchema.data());
+            if (version < 22) execute(db,detail::historicalMakeupSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -1128,12 +1130,83 @@ Status Life::reviewCheckinXp(std::string_view attempt,std::string_view reviewer,
         return Status::Ok;
     }catch(const std::runtime_error&){return Status::StorageError;}
 }
+namespace {
+HistoricalMakeup makeupFromRow(const Statement& q,I missed) {
+    return {Status::Ok,q.string(0),missed,q.integer(1),q.integer(2),q.integer(3),q.integer(4)};
+}
+I shanghaiCalendarMonth(I now) {
+    using namespace std::chrono;
+    const year_month_day civil{sys_days{days{(now+8*3600000)/msPerDay}}};
+    return civil.ok()?static_cast<int>(civil.year())*100+static_cast<unsigned>(civil.month()):0;
+}
+}
+HistoricalMakeup Life::reserveHistoricalMakeup(std::string_view player,std::string_view world,
+    I missed,I execution,const MakeupReservationAuthority& authority,I now) {
+    if(!hexKey(player)||!hexKey(world)||!validTime(now)||missed<0||execution<1||missed>=execution||
+       execution-missed>7||execution!=shanghaiCycle(now).day||authority.reviewId<=0||
+       !validTime(authority.approvedAt)||authority.approvedAt>now||authority.feeMinor!=15000||
+       authority.firstDay<0||authority.firstDay>execution||authority.endDay<=execution||
+       authority.endDay-authority.firstDay>31||authority.expectedUpperNumerator<127500||
+       authority.expectedUpperNumerator>=150000||!xpEvidenceHash(authority.scopeDigest)||
+       !xpEvidenceHash(authority.systemSnapshot)||!xpEvidenceHash(authority.assessmentHash))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        if(state(db,player,missed)!=CheckinState::Unrequested)return {Status::Conflict}; // Preserve ordinary records.
+        Statement existing(db,"SELECT reservationId,executionDay,calendarMonth,reservedAt,feeMinor,world,commerceReviewId,"
+                              "commerceApprovedAt,approvalFirstDay,approvalEndDay,expectedUpperNumerator,scopeDigest,"
+                              "systemSnapshot,assessmentHash FROM historicalMakeupRequests WHERE player=? AND missedDay=?");
+        existing.bind(1,player);existing.bind(2,missed);
+        if(existing.row()) {
+            if(existing.string(5)!=world||existing.integer(6)!=authority.reviewId||
+               existing.integer(7)!=authority.approvedAt||existing.integer(8)!=authority.firstDay||
+               existing.integer(9)!=authority.endDay||existing.integer(10)!=authority.expectedUpperNumerator||
+               existing.string(11)!=authority.scopeDigest||existing.string(12)!=authority.systemSnapshot||
+               existing.string(13)!=authority.assessmentHash)return {Status::Conflict};
+            return makeupFromRow(existing,missed);
+        }
+        const auto month=shanghaiCalendarMonth(now);
+        std::random_device rng;
+        const auto id=randomHex(rng);
+        if(!hexKey(id)||month<197001||month>999912)return {Status::StorageError};
+        ensurePlayer(db,player);
+        Statement insert(db,R"SQL(
+INSERT INTO historicalMakeupRequests(player,missedDay,reservationId,world,reservedAt,executionDay,calendarMonth,
+ feeMinor,planVersion,commerceReviewId,commerceApprovedAt,approvalFirstDay,approvalEndDay,scopeDigest,
+ systemSnapshot,assessmentHash,expectedUpperNumerator)
+ VALUES(?,?,?,?,?,?,?,15000,1,?,?,?,?,?,?,?,?)
+)SQL");
+        insert.bind(1,player);insert.bind(2,missed);insert.bind(3,id);insert.bind(4,world);
+        insert.bind(5,now);insert.bind(6,execution);insert.bind(7,month);
+        insert.bind(8,authority.reviewId);insert.bind(9,authority.approvedAt);insert.bind(10,authority.firstDay);
+        insert.bind(11,authority.endDay);insert.bind(12,authority.scopeDigest);insert.bind(13,authority.systemSnapshot);
+        insert.bind(14,authority.assessmentHash);insert.bind(15,authority.expectedUpperNumerator);insert.done();
+        tx.commit();
+        return {Status::Ok,id,missed,execution,month,now,authority.feeMinor,true};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+HistoricalMakeup Life::historicalMakeup(std::string_view player,I missed) const {
+    if(!hexKey(player)||missed<0||missed>2932896)return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,"SELECT reservationId,executionDay,calendarMonth,reservedAt,feeMinor "
+                              "FROM historicalMakeupRequests WHERE player=? AND missedDay=?");
+        q.bind(1,player);q.bind(2,missed);
+        return q.row()?makeupFromRow(q,missed):HistoricalMakeup{Status::Ok};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {
     const auto cycle=shanghaiCycle(now);
     if (!hexKey(player) || daysAgo<1 || daysAgo>7 || cycle.day<static_cast<I>(daysAgo)) return Status::Invalid;
     std::lock_guard lock(impl_->mutex);
     try {
-        return state(impl_->db,player,cycle.day-daysAgo)==CheckinState::Unrequested?Status::Ok:Status::Conflict;
+        const auto target=cycle.day-daysAgo;
+        if(state(impl_->db,player,target)!=CheckinState::Unrequested)return Status::Conflict;
+        Statement pending(impl_->db,"SELECT 1 FROM historicalMakeupRequests WHERE player=? AND missedDay=?");
+        pending.bind(1,player);pending.bind(2,target);
+        return pending.row()?Status::Conflict:Status::Ok;
     } catch (const std::runtime_error&) { return Status::StorageError; }
 }
 ProgressPage Life::currentTasks(std::string_view world,std::string_view player,I now) const {

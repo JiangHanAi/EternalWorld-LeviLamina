@@ -4,6 +4,7 @@
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
+#include "EternalSDK/Life/native_makeup_reservation_abi.h"
 #include "EternalSDK/Life/native_checkin_finalize_abi.h"
 #include "EternalSDK/Life/native_commission_reward_abi.h"
 #include "EternalSDK/Life/native_commission_finalize_abi.h"
@@ -61,14 +62,15 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward, CommissionXp };
+enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward, CommissionXp, MakeupReservation };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::CommissionReward?"commission-rewards.json":
+    const auto configName=scope==LedgerScope::MakeupReservation?"makeup-reservation.json":
+                          scope==LedgerScope::CommissionReward?"commission-rewards.json":
                           scope==LedgerScope::CommissionXp?"commission-xp.json":
                           scope==LedgerScope::CheckinMaterial?"checkin-items.json":
                           scope==LedgerScope::CheckinXp?"checkin-xp.json":
@@ -95,7 +97,8 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::CommissionReward?".eternalworld-commission-rewards-id":
+    const auto markerName=scope==LedgerScope::MakeupReservation?".eternalworld-makeup-reservation-id":
+                          scope==LedgerScope::CommissionReward?".eternalworld-commission-rewards-id":
                           scope==LedgerScope::CommissionXp?".eternalworld-commission-xp-id":
                           scope==LedgerScope::CheckinMaterial?".eternalworld-checkin-items-id":
                           scope==LedgerScope::CheckinXp?".eternalworld-checkin-xp-id":
@@ -463,6 +466,38 @@ EcStatus claimCommissionXp(eternal::host::Host& host,const fs::path& mod,Level& 
            permit.expires_at_unix_ms>static_cast<std::uint64_t>(pinned.ends_at))return EC_PENDING;
         ScopedCommissionXp work{mod,level,*current,pinned,permit.expires_at_unix_ms,applyXp,context};
         return life->issue(&pinned,attempt,&permit,scopedCommissionXpApply,&work);
+    }catch(...){return EC_DENIED;}
+}
+EcStatus reserveHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Level& level,EcPlayerId player,
+                                 std::int64_t missedDay,EcId128& reservation) noexcept {
+    try {
+        if(!host.onBoundThread()||!present(player)||missedDay<0)return EC_INVALID_ARGUMENT;
+        const auto today=cycle(wall());
+        if(today<=missedDay||today-missedDay>7)return EC_INVALID_ARGUMENT;
+        const auto world=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!world)return EC_DENIED;
+        const auto* commerce=service<EcMakeupApprovalApi>(host,EC_MAKEUP_APPROVAL_SERVICE,
+            EL_MAKEUP_RESERVATION_VERSION,EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR);
+        const auto* life=service<ElMakeupReservationApi>(host,EL_MAKEUP_RESERVATION_SERVICE,
+            EL_MAKEUP_RESERVATION_VERSION,EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR);
+        if(!commerce||!commerce->read||!life||!life->reserve)return EC_DENIED;
+        EcMakeupReservationApproval proof{sizeof(proof),EL_MAKEUP_RESERVATION_VERSION};
+        const auto approved=commerce->read(*world,&proof);
+        if(approved!=EC_OK)return approved;
+        if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EL_MAKEUP_RESERVATION_VERSION||
+           !same(proof.world_instance,*world)||proof.execution_day!=today||proof.fee_minor!=15000||
+           proof.review_id<=0||proof.first_day>today||today>=proof.end_day)return EC_CONFLICT;
+        const auto current=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!current||!same(*current,*world)||cycle(wall())!=today)return EC_CONFLICT;
+        const ElHistoricalMakeupRequest request{sizeof(request),EL_MAKEUP_RESERVATION_VERSION,player,*world,missedDay,proof};
+        ElHistoricalMakeupResult result{sizeof(result),EL_MAKEUP_RESERVATION_VERSION};
+        const auto recorded=life->reserve(&request,&result);
+        if(recorded!=EC_OK)return recorded;
+        if(result.struct_size!=sizeof(result)||result.struct_version!=EL_MAKEUP_RESERVATION_VERSION||
+           result.reserved||result.created>1||result.missed_day!=missedDay||result.execution_day<=missedDay||
+           result.execution_day-missedDay>7||result.execution_day>today||!present(result.reservation_id))return EC_CONFLICT;
+        reservation=result.reservation_id;
+        return EC_OK;
     }catch(...){return EC_DENIED;}
 }
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,

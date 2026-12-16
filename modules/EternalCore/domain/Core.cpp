@@ -352,10 +352,11 @@ struct Core::Impl {
     // the sweep; durable receipts and closedBy still decide whether to refund.
     std::optional<std::pair<std::int64_t,std::string>> giftSweepAfter;
     const bool isolatedTransferIncidents;
-    Impl(std::string p, std::string o, FaultHook f,bool transferIncidents)
+    const std::uint32_t isolatedTransferHoldMs;
+    Impl(std::string p, std::string o, FaultHook f,bool transferIncidents,std::uint32_t holdMs)
         : path(std::move(p)), owner(std::move(o)), fault(std::move(f)),
-          isolatedTransferIncidents(transferIncidents) {
-        if (path.empty() || !validXuid(owner))
+          isolatedTransferIncidents(transferIncidents),isolatedTransferHoldMs(holdMs) {
+        if (path.empty() || !validXuid(owner) || (holdMs&&!transferIncidents))
             throw std::invalid_argument("Invalid DB path or owner XUID");
         const bool existed = std::filesystem::exists(path);
         int rc = sqlite3_open_v2(path.c_str(), &db,
@@ -445,6 +446,16 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV10))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=11){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=11");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV11))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
+                if(version>=12){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=12");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV12))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -456,7 +467,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -530,11 +541,25 @@ struct Core::Impl {
                     xpMigration.number(2,now());
                     xpMigration.done();
                 }
-                execute(db,detail::schemaV10.data());
-                Statement ackMigration(db,"INSERT INTO schema_migration VALUES(10,?,?)");
-                ackMigration.text(1,detail::sha256(detail::schemaV10));
-                ackMigration.number(2,now());
-                ackMigration.done();
+                if(version<10){
+                    execute(db,detail::schemaV10.data());
+                    Statement ackMigration(db,"INSERT INTO schema_migration VALUES(10,?,?)");
+                    ackMigration.text(1,detail::sha256(detail::schemaV10));
+                    ackMigration.number(2,now());
+                    ackMigration.done();
+                }
+                if(version<11){
+                    execute(db,detail::schemaV11.data());
+                    Statement holdMigration(db,"INSERT INTO schema_migration VALUES(11,?,?)");
+                    holdMigration.text(1,detail::sha256(detail::schemaV11));
+                    holdMigration.number(2,now());
+                    holdMigration.done();
+                }
+                execute(db,detail::schemaV12.data());
+                Statement worldHomeMigration(db,"INSERT INTO schema_migration VALUES(12,?,?)");
+                worldHomeMigration.text(1,detail::sha256(detail::schemaV12));
+                worldHomeMigration.number(2,now());
+                worldHomeMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -619,6 +644,41 @@ struct Core::Impl {
         if (!checksum)
             throw std::runtime_error("Backup checksum write failed");
     }
+    void removeActiveTransferHold(std::int64_t incident) {
+        Statement remove(db,"DELETE FROM transfer_frequency_active_holds WHERE incidentId=?");
+        remove.number(1,incident);remove.done();
+        if(sqlite3_changes(db)!=1)throw SqlError(SQLITE_CORRUPT,"Transfer hold projection missing");
+    }
+
+    void expireActiveTransferHold(std::int64_t incident,std::int64_t expires,std::int64_t at) {
+        Statement add(db,"INSERT INTO transfer_frequency_hold_ends(incidentId,action,effectiveAt,recordedAt)"
+                         " VALUES(?,'expired',?,?)");
+        add.number(1,incident);add.number(2,expires);add.number(3,at);add.done();
+        removeActiveTransferHold(incident);
+    }
+
+    bool outgoingTransferHeld(std::string_view sender,std::int64_t at) {
+        if(!isolatedTransferHoldMs)return false;
+        std::int64_t incident{},expires{};
+        {
+            Statement lease(db,R"SQL(
+SELECT a.incidentId,a.expiresAt,h.senderUuid,h.expiresAt,
+       EXISTS(SELECT 1 FROM transfer_frequency_hold_ends e WHERE e.incidentId=a.incidentId)
+ FROM transfer_frequency_active_holds a
+ LEFT JOIN transfer_frequency_holds h ON h.incidentId=a.incidentId
+ WHERE a.senderUuid=?
+)SQL");
+            lease.text(1,sender);
+            if(!lease.row())return false;
+            incident=lease.integer(0);expires=lease.integer(1);
+            if(incident<=0||expires<=0||lease.string(2)!=sender||lease.integer(3)!=expires||lease.integer(4))
+                throw SqlError(SQLITE_CORRUPT,"Invalid transfer hold projection");
+        }
+        if(at<expires)return true; // Includes an untrustworthy backward clock while this hold is active.
+        expireActiveTransferHold(incident,expires,at);
+        return false;
+    }
+
     void recordTransferCrossing(std::string_view txId, std::string_view sender, std::int64_t at) {
         if (!isolatedTransferIncidents || at<transferAlertWindowMs) return;
         static_assert(transferAlertWindowMs==300000 && transferAlertThreshold+1==11);
@@ -647,6 +707,16 @@ ORDER BY createdAt DESC LIMIT ?
         incident.number(3,at);
         incident.number(4,count);
         incident.done();
+        if(isolatedTransferHoldMs){
+            const auto id=sqlite3_last_insert_rowid(db);
+            if(at>INT64_MAX-isolatedTransferHoldMs)
+                throw SqlError(SQLITE_TOOBIG,"Transfer hold expiry overflow");
+            const auto expires=at+isolatedTransferHoldMs;
+            Statement hold(db,"INSERT INTO transfer_frequency_holds VALUES(?,?,?,?)");
+            hold.number(1,id);hold.text(2,sender);hold.number(3,at);hold.number(4,expires);hold.done();
+            Statement active(db,"INSERT INTO transfer_frequency_active_holds VALUES(?,?,?)");
+            active.text(1,sender);active.number(2,id);active.number(3,expires);active.done();
+        }
     }
     bool owns(const Actor &actor) const {
         return actor.xuid() == owner && authenticated(db, actor);
@@ -1008,8 +1078,8 @@ ORDER BY createdAt DESC LIMIT ?
     }
 };
 
-Core::Core(std::string p, std::string o, FaultHook f,bool isolatedTransferIncidents)
-    : impl_(std::make_unique<Impl>(std::move(p), std::move(o), std::move(f),isolatedTransferIncidents)) {}
+Core::Core(std::string p, std::string o, FaultHook f,bool isolatedTransferIncidents,std::uint32_t holdMs)
+    : impl_(std::make_unique<Impl>(std::move(p), std::move(o), std::move(f),isolatedTransferIncidents,holdMs)) {}
 Core::~Core() = default;
 IdentityResult Core::ensurePlayer(const VerifiedIdentity &identity) {
     const auto id = uuid(identity.uuid);
@@ -1195,6 +1265,21 @@ DiagnosticResult Core::selfcheck() const {
             "WHERE NOT EXISTS(SELECT 1 FROM entries e WHERE e.transactionId=c.transactionId "
             "AND e.uuid=c.recipient AND e.asset='coin' AND e.delta=g.shareMinor) LIMIT 1");
         if (escrow.row()) value.ledgerConsistent=false;
+        static_assert(worldHomeFeeMinor==500);
+        Statement worldHomeEscrow(impl_->db,R"SQL(
+SELECT 1 FROM world_home_holds h WHERE
+ (SELECT count(*) FROM entries e WHERE e.transactionId=h.holdTx)!=1 OR
+ NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+            WHERE t.transactionId=h.holdTx AND t.actorUuid=h.playerUuid AND t.operation='world_home_hold'
+            AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=-500) OR
+ (h.state=4 AND (
+  (SELECT count(*) FROM entries e WHERE e.transactionId=h.releaseTx)!=1 OR
+  NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+             WHERE t.transactionId=h.releaseTx AND t.actorUuid=h.playerUuid AND t.operation='world_home_release'
+             AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=500)))
+LIMIT 1
+)SQL");
+        if (worldHomeEscrow.row()) value.ledgerConsistent=false;
         Statement receipts(
             impl_->db,
             "SELECT 1 FROM transactions t LEFT JOIN receipts r ON r.transactionId=t.transactionId "
@@ -1362,11 +1447,15 @@ TransferIncidentPage Core::transferFrequencyHistory(const Actor *operatorActor,s
             return {Status::PermissionDenied};
         Statement q(impl_->db,R"SQL(
 SELECT i.id,i.fromExclusive,i.crossedAt,p.playerId,t.operation,t.status,t.resultCode,t.createdAt,
-       coalesce(a.acknowledgedAt,0)
+       coalesce(a.acknowledgedAt,0),coalesce(h.startsAt,0),coalesce(h.expiresAt,0),
+       coalesce(e.effectiveAt,0),coalesce(v.incidentId,0)
 FROM transfer_frequency_incidents i
 LEFT JOIN transactions t ON t.transactionId=i.transactionId
 LEFT JOIN players p ON p.uuid=t.actorUuid
 LEFT JOIN transfer_frequency_acknowledgements a ON a.incidentId=i.id
+LEFT JOIN transfer_frequency_holds h ON h.incidentId=i.id
+LEFT JOIN transfer_frequency_hold_ends e ON e.incidentId=i.id
+LEFT JOIN transfer_frequency_active_holds v ON v.incidentId=i.id
 WHERE i.id<? ORDER BY i.id DESC LIMIT ?
 )SQL");
         q.number(1,before);
@@ -1384,7 +1473,13 @@ WHERE i.id<? ORDER BY i.id DESC LIMIT ?
                 q.string(4)!="transfer" || q.string(5)!="committed" || q.integer(6)!=0 ||
                 q.integer(7)!=q.integer(2)||(q.integer(8)&&q.integer(8)<q.integer(2)))
                 return {Status::StorageError};
-            page.incidents.push_back({q.integer(0),q.integer(1),q.integer(2),std::move(id),q.integer(8)});
+            const auto start=q.integer(9),expires=q.integer(10),ended=q.integer(11);
+            const bool tracked=q.integer(12)>0;
+            if((start&&(start!=q.integer(2)||expires<=start||(ended&&(ended<start||ended>expires))||
+                        tracked==bool(ended)))||(!start&&(expires||ended||tracked)))
+                return {Status::StorageError};
+            page.incidents.push_back({q.integer(0),q.integer(1),q.integer(2),std::move(id),q.integer(8),
+                start,expires,ended,tracked&&isolatedTransferHoldMs&&now()<expires});
         }
         return page;
     } catch (const SqlError& e) {
@@ -1448,6 +1543,109 @@ SELECT i.crossedAt,t.operation,t.status,t.resultCode,t.createdAt,t.actorUuid,
         tx.commit();
         return {Status::Ok,incidentId,at,false};
     }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+TransferHoldRelease Core::releaseTransferHold(const Actor& operatorActor,std::int64_t incidentId,
+    std::string_view requestId,std::string_view reason) {
+    if(!impl_->isolatedTransferIncidents)return {Status::PermissionDenied};
+    if(incidentId<=0||requestId.size()!=32||requestId.find_first_not_of("0123456789abcdef")!=requestId.npos||
+       requestId.find_first_not_of('0')==requestId.npos||reason.size()>256||!reasonValid(reason))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        Transaction tx(db);
+        if(!impl_->role(operatorActor,Role::Admin))return {Status::PermissionDenied};
+        std::int64_t started{},expires{};
+        std::string sender;
+        {
+            Statement q(db,R"SQL(
+SELECT h.startsAt,h.expiresAt,h.senderUuid,i.crossedAt,t.operation,t.status,t.resultCode,t.actorUuid,t.createdAt,
+       CASE WHEN r.transactionId=t.transactionId AND r.requestHash=t.requestHash THEN 1 ELSE 0 END
+ FROM transfer_frequency_holds h JOIN transfer_frequency_incidents i ON i.id=h.incidentId
+ LEFT JOIN transactions t ON t.transactionId=i.transactionId LEFT JOIN receipts r ON r.transactionId=t.transactionId
+ WHERE h.incidentId=?
+)SQL");
+            q.number(1,incidentId);
+            if(!q.row())return {Status::NotFound};
+            started=q.integer(0);expires=q.integer(1);sender=q.string(2);
+            if(started<=0||expires<=started||sender.empty()||q.integer(3)!=started||q.string(4)!="transfer"||
+               q.string(5)!="committed"||q.integer(6)!=0||q.string(7)!=sender||q.integer(8)!=started||q.integer(9)!=1)
+                return {Status::StorageError};
+        }
+        {
+            Statement priorRequest(db,"SELECT incidentId FROM transfer_frequency_hold_ends WHERE operatorUuid=? AND requestId=?");
+            priorRequest.text(1,operatorActor.uuid());priorRequest.text(2,requestId);
+            if(priorRequest.row()&&priorRequest.integer(0)!=incidentId)return {Status::Conflict};
+        }
+        {
+            Statement prior(db,"SELECT action,effectiveAt,operatorUuid,reason FROM transfer_frequency_hold_ends WHERE incidentId=?");
+            prior.number(1,incidentId);
+            if(prior.row()){
+                const auto at=prior.integer(1);
+                if(at<started||at>expires)return {Status::StorageError};
+                if(prior.string(0)=="expired")
+                    return at==expires?TransferHoldRelease{Status::Ok,incidentId,at,true,true}:
+                        TransferHoldRelease{Status::StorageError};
+                if(prior.string(0)!="released"||prior.string(2)!=operatorActor.uuid()||prior.string(3)!=reason)
+                    return {Status::Conflict};
+                return {Status::Ok,incidentId,at,true,false};
+            }
+        }
+        {
+            Statement projection(db,"SELECT senderUuid,expiresAt FROM transfer_frequency_active_holds WHERE incidentId=?");
+            projection.number(1,incidentId);
+            if(!projection.row()||projection.string(0)!=sender||projection.integer(1)!=expires)return {Status::StorageError};
+        }
+        const auto at=now();
+        if(at<started)return {Status::Conflict};
+        if(at>=expires){
+            impl_->expireActiveTransferHold(incidentId,expires,at);
+            tx.commit();
+            return {Status::Ok,incidentId,expires,false,true};
+        }
+        std::int64_t revision{};
+        {
+            Statement role(db,"SELECT permissionRevision FROM players WHERE uuid=?");
+            role.text(1,operatorActor.uuid());
+            if(!role.row()||(revision=role.integer(0))<=0)return {Status::StorageError};
+        }
+        Statement add(db,"INSERT INTO transfer_frequency_hold_ends VALUES(?,'released',?,?,?,?,?,?,?)");
+        add.number(1,incidentId);add.number(2,at);add.number(3,at);add.text(4,operatorActor.uuid());
+        add.text(5,requestId);add.number(6,static_cast<std::int64_t>(operatorActor.identityVersion()));
+        add.number(7,revision);add.text(8,reason);add.done();
+        impl_->removeActiveTransferHold(incidentId);
+        tx.commit();
+        return {Status::Ok,incidentId,at,false,false};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+Status Core::expireTransferHolds(unsigned limit) {
+    if(!impl_->isolatedTransferIncidents||!limit||limit>32)return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        const auto at=now();
+        if(at<=0)return Status::StorageError;
+        std::vector<std::pair<std::int64_t,std::int64_t>> due;
+        {
+            Statement scan(db,R"SQL(
+SELECT a.incidentId,a.expiresAt,h.senderUuid,h.expiresAt,a.senderUuid
+ FROM transfer_frequency_active_holds a LEFT JOIN transfer_frequency_holds h ON h.incidentId=a.incidentId
+ WHERE a.expiresAt<=? ORDER BY a.expiresAt,a.incidentId LIMIT ?
+)SQL");
+            scan.number(1,at);scan.number(2,limit);
+            while(scan.row()){
+                if(scan.string(2)!=scan.string(4)||scan.integer(1)!=scan.integer(3))return Status::StorageError;
+                due.emplace_back(scan.integer(0),scan.integer(1));
+            }
+        }
+        if(due.empty())return Status::Ok;
+        Transaction tx(db);
+        for(const auto& [id,expires]:due)impl_->expireActiveTransferHold(id,expires,at);
+        tx.commit();
+        return Status::Ok;
+    }catch(const SqlError& e){return sqlStatus(e);}
 }
 
 std::optional<unsigned> Core::reserveTransferIncidentNotices() {
@@ -2257,6 +2455,12 @@ Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int
         };
         if (!impl_->permits(actor, Permission::MoneyTransfer))
             return deny(Status::PermissionDenied);
+        // Only new sends. The original receipt check above never replays a
+        // debit and remains available even while the temporary guard is active.
+        // A blocked attempt does not create a rejected payment receipt or
+        // consume this Core idempotency key.
+        if(impl_->outgoingTransferHeld(actor.uuid(),now()))
+            return {Status::PermissionDenied,{},false,"Outgoing transfers temporarily held"};
         if (!playerExists(impl_->db, *target))
             return deny(Status::NotFound);
         const auto before = amount(impl_->db, actor.uuid(), Asset::Coin),
@@ -2638,6 +2842,191 @@ Status Core::expireGifts(unsigned limit) {
     } catch (const SqlError &e) {
         return sqlStatus(e);
     }
+}
+
+namespace {
+constexpr std::string_view worldHomeModule="core.world-home-hold";
+constexpr std::string_view worldHomeDebit="world_home_hold",worldHomeCredit="world_home_release";
+struct StoredWorldHome {
+    std::string owner,world,revision,epoch;
+    std::int64_t session{},slot{},x{},y{},z{};
+    WorldHomeProof proof;
+};
+std::optional<StoredWorldHome> worldHomeRow(sqlite3* db,std::string_view order) {
+    Statement q(db,"SELECT playerUuid,worldId,homeRevision,epoch,session,slot,x,y,z,state,holdTx,"
+                   "coalesce(releaseTx,''),coalesce(attemptId,''),coalesce(arrivalId,''),openedAt,changedAt "
+                   "FROM world_home_holds WHERE orderId=?");
+    q.text(1,order);
+    if (!q.row()) return {};
+    return StoredWorldHome{q.string(0),q.string(1),q.string(2),q.string(3),q.integer(4),q.integer(5),
+        q.integer(6),q.integer(7),q.integer(8),{
+        Status::Ok,static_cast<WorldHomeState>(q.integer(9)),q.string(10),q.string(11),
+        q.string(12),q.string(13),q.integer(14),q.integer(15),false}};
+}
+std::string worldHomeSignature(std::string_view order,const StoredWorldHome& h) {
+    // Ordinary receipts retain an action fingerprint, not private coordinates.
+    return detail::sha256(fields({"own-private-ordinary-home-v1",order,h.owner,h.world,h.revision,h.epoch,
+        std::to_string(h.session),std::to_string(h.slot),std::to_string(h.x),std::to_string(h.y),std::to_string(h.z)}));
+}
+std::string worldHomeLegPayload(std::string_view op,std::string_view terms,std::string_view originalHold) {
+    return fields({op,terms,originalHold,std::to_string(worldHomeFeeMinor)});
+}
+std::string worldHomeLegReceipt(std::string_view tx,std::string_view idempotency,std::string_view hash,
+        std::string_view op,std::string_view terms,std::string_view hold,std::int64_t delta) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(idempotency)+
+        ",\"requestHash\":"+quote(hash)+",\"operation\":"+quote(op)+",\"status\":\"committed\","+
+        "\"homeScopeFingerprint\":"+quote(terms)+",\"originalHold\":"+quote(hold)+
+        ",\"deltaMinor\":"+std::to_string(delta)+"}";
+}
+bool worldHomeLegExists(sqlite3* db,std::string_view tx,std::string_view who,std::string_view op,
+                        std::string_view request,std::string_view terms,std::string_view hold,std::int64_t delta) {
+    if(!giftIdValid(tx))return false;
+    const auto payload=worldHomeLegPayload(op,terms,op==worldHomeCredit?hold:std::string_view{});
+    const auto hash=detail::sha256(payload);
+    Statement rec(db,"SELECT r.payload FROM transactions t JOIN receipts r ON r.transactionId=t.transactionId "
+                     "WHERE t.transactionId=? AND t.actorUuid=? AND t.operation=? AND t.executorScope=? "
+                     "AND t.moduleId=? AND t.idempotencyKey=? AND t.requestId=? AND t.payload=? "
+                     "AND t.requestHash=? AND r.requestHash=t.requestHash AND t.status='committed' AND t.resultCode=0");
+    rec.text(1,tx);rec.text(2,who);rec.text(3,op);rec.text(4,requestScope({std::string(worldHomeModule)}));
+    rec.text(5,worldHomeModule);rec.text(6,request);rec.text(7,request);rec.text(8,payload);rec.text(9,hash);
+    auto expected=worldHomeLegReceipt(tx,request,hash,op,terms,hold,delta);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(worldHomeModule)+",\"requestId\":"+quote(request)+"}";
+    if(!rec.row()||rec.string(0)!=expected)return false;
+    Statement entry(db,"SELECT uuid,asset,delta FROM entries WHERE transactionId=? LIMIT 2");
+    entry.text(1,tx);
+    return entry.row()&&entry.string(0)==who&&entry.string(1)=="coin"&&entry.integer(2)==delta&&!entry.row();
+}
+} // namespace
+
+WorldHomeProof Core::worldHomeHold(const Actor& actor,WorldHomeAction action,const WorldHomeIntent& f) {
+    if (action<WorldHomeAction::Read || action>WorldHomeAction::Release ||
+        !rewardId(f.order) || !rewardId(f.world) || !rewardId(f.revision) || !rewardId(f.epoch) ||
+        !f.session || f.session>INT64_MAX || f.slot<1 || f.slot>4 ||
+        f.x < -1048573 || f.x>1048573 || f.z < -1048573 || f.z>1048573 ||
+        f.y < -2048 || f.y>2047) return {Status::Invalid};
+    if (action==WorldHomeAction::Capture) {
+        if (!rewardId(f.attempt) || !rewardId(f.arrival) || f.attempt==f.arrival || f.arrival==f.order)
+            return {Status::Invalid};
+    } else if (!f.attempt.empty() || !f.arrival.empty()) return {Status::Invalid};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Transaction tx(db);
+        if (!authenticated(db,actor)) return {Status::PermissionDenied};
+        const auto created=now();
+        if (created<=0) return {Status::StorageError};
+        const auto holdKey="hold:"+f.order;
+        const auto releaseKey="release:"+f.order;
+        const auto found=worldHomeRow(db,f.order);
+        if (!found) {
+            if (action!=WorldHomeAction::Hold) return {Status::NotFound};
+            Statement active(db,"SELECT 1 FROM world_home_holds WHERE playerUuid=? AND state IN (1,2) LIMIT 1");
+            active.text(1,actor.uuid());
+            if (active.row()) return {Status::Conflict};
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if (before<worldHomeFeeMinor) return {Status::InsufficientFunds};
+            if (accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX) return {Status::Overflow};
+            const auto transaction=randomId(db);
+            const StoredWorldHome row{actor.uuid(),f.world,f.revision,f.epoch,static_cast<std::int64_t>(f.session),
+                f.slot,f.x,f.y,f.z,{Status::Ok,WorldHomeState::Held,transaction,{},{},{},created,created,false}};
+            const auto terms=worldHomeSignature(f.order,row);
+            const auto payload=worldHomeLegPayload(worldHomeDebit,terms,{});
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata metadata{std::string(worldHomeModule),"world.home.held",holdKey};
+            impl_->record(transaction,holdKey,hash,payload,worldHomeDebit,actor,
+                          "Reserved fixed ordinary home fare",created,metadata,actor.uuid());
+            Statement add(db,"INSERT INTO world_home_holds(orderId,playerUuid,worldId,slot,homeRevision,x,y,z,"
+                             "epoch,session,state,holdTx,openedAt,changedAt) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)");
+            add.text(1,f.order);add.text(2,actor.uuid());add.text(3,f.world);add.number(4,f.slot);
+            add.text(5,f.revision);add.number(6,f.x);add.number(7,f.y);add.number(8,f.z);
+            add.text(9,f.epoch);add.number(10,row.session);add.text(11,transaction);
+            add.number(12,created);add.number(13,created);add.done();
+            const auto after=before-worldHomeFeeMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->inject(FaultPoint::AfterDebit);
+            impl_->entry(transaction,actor.uuid(),Asset::Coin,-worldHomeFeeMinor,after,created);
+            (void)impl_->complete(tx,transaction,hash,worldHomeLegReceipt(transaction,holdKey,hash,
+                worldHomeDebit,terms,transaction,-worldHomeFeeMinor),created,Status::Ok,metadata);
+            return row.proof;
+        }
+        const auto& old=*found;
+        if (old.owner!=actor.uuid()) return {Status::NotFound};
+        if (old.world!=f.world || old.revision!=f.revision || old.slot!=f.slot ||
+            old.x!=f.x || old.y!=f.y || old.z!=f.z) return {Status::Conflict};
+        const auto terms=worldHomeSignature(f.order,old);
+        const auto& proof=old.proof;
+        if (!worldHomeLegExists(db,proof.holdTx,actor.uuid(),worldHomeDebit,holdKey,terms,
+                                proof.holdTx,-worldHomeFeeMinor) ||
+            (proof.state==WorldHomeState::Released && !worldHomeLegExists(db,proof.releaseTx,
+                actor.uuid(),worldHomeCredit,releaseKey,terms,proof.holdTx,worldHomeFeeMinor)))
+            return {Status::StorageError};
+        if (action==WorldHomeAction::Read) {tx.commit();return proof;}
+        if (created<proof.changedAt) return {Status::Conflict};
+        const bool originalSession=old.epoch==f.epoch && old.session==static_cast<std::int64_t>(f.session);
+        if (action==WorldHomeAction::Hold) {
+            if (!originalSession) return {Status::Conflict};
+            tx.commit();
+            return proof; // Never creates a second debit or movement authority.
+        }
+        if (action==WorldHomeAction::Release) {
+            if (proof.state==WorldHomeState::Released) {tx.commit();return proof;}
+            if (proof.state!=WorldHomeState::Held) return {Status::Conflict};
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if (before>INT64_MAX-worldHomeFeeMinor || accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)
+                return {Status::Overflow}; // Escrow remains held; do not silently erase it.
+            const auto refund=randomId(db);
+            const auto payload=worldHomeLegPayload(worldHomeCredit,terms,proof.holdTx);
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata metadata{std::string(worldHomeModule),"world.home.released",releaseKey};
+            impl_->record(refund,releaseKey,hash,payload,worldHomeCredit,actor,
+                          "Released exact unattempted ordinary home hold",created,metadata,actor.uuid());
+            Statement update(db,"UPDATE world_home_holds SET state=4,releaseTx=?,changedAt=? WHERE orderId=? AND state=1");
+            update.text(1,refund);update.number(2,created);update.text(3,f.order);update.done();
+            if (sqlite3_changes(db)!=1) return {Status::Conflict};
+            const auto after=before+worldHomeFeeMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->entry(refund,actor.uuid(),Asset::Coin,worldHomeFeeMinor,after,created);
+            (void)impl_->complete(tx,refund,hash,worldHomeLegReceipt(refund,releaseKey,hash,
+                worldHomeCredit,terms,proof.holdTx,worldHomeFeeMinor),created,Status::Ok,metadata);
+            auto out=proof;out.state=WorldHomeState::Released;out.releaseTx=refund;out.changedAt=created;
+            return out;
+        }
+        if (!originalSession) return {Status::Conflict};
+        if (action==WorldHomeAction::Begin) {
+            if (proof.state==WorldHomeState::Begun) {tx.commit();return proof;}
+            if (proof.state!=WorldHomeState::Held || created-proof.openedAt>=worldHomeHeldWindowMs)
+                return {Status::Conflict};
+            const auto attempt=randomId(db).substr(3);
+            if (!rewardId(attempt)) return {Status::StorageError};
+            Statement update(db,"UPDATE world_home_holds SET state=2,attemptId=?,changedAt=? WHERE state=1 AND orderId=?");
+            update.text(1,attempt);update.number(2,created);update.text(3,f.order);update.done();
+            if (sqlite3_changes(db)!=1) return {Status::Conflict};
+            impl_->inject(FaultPoint::BeforeCommit);
+            tx.commit();
+            impl_->inject(FaultPoint::AfterCommit);
+            auto out=proof;out.state=WorldHomeState::Begun;out.attempt=attempt;out.changedAt=created;out.fresh=true;
+            return out;
+        }
+        if (proof.attempt!=f.attempt) return {Status::Conflict};
+        if (proof.state==WorldHomeState::Captured) {
+            if (proof.arrival!=f.arrival) return {Status::Conflict};
+            tx.commit();
+            return proof;
+        }
+        if (proof.state!=WorldHomeState::Begun || created-proof.changedAt>=worldHomeHeldWindowMs)
+            return {Status::Conflict};
+        Statement update(db,"UPDATE world_home_holds SET state=3,arrivalId=?,changedAt=? WHERE orderId=? AND state=2");
+        update.text(1,f.arrival);update.number(2,created);update.text(3,f.order);update.done();
+        if (sqlite3_changes(db)!=1) return {Status::Conflict};
+        impl_->inject(FaultPoint::BeforeCommit);
+        tx.commit();
+        impl_->inject(FaultPoint::AfterCommit);
+        // Capture spends already-removed escrow. There is no second debit.
+        auto out=proof;out.state=WorldHomeState::Captured;out.arrival=f.arrival;out.changedAt=created;
+        return out;
+    } catch (const SqlError& e) {return {sqlStatus(e)};}
+    catch (...) {return {Status::StorageError};}
 }
 
 Result Core::receipt(const Actor &actor, std::string_view key,

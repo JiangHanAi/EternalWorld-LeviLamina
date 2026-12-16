@@ -184,7 +184,7 @@ struct MakeupEconomyApproval {
     Status status{Status::NotFound};
     bool approved{};
     std::string digest,systemSnapshot,assessmentHash;
-    std::int64_t firstDay{},endDay{},expectedUpperNumerator{};
+    std::int64_t firstDay{},endDay{},expectedUpperNumerator{},reviewId{},reviewedAt{};
 };
 struct MarketApproval {
     Status status{Status::NotFound};
@@ -415,6 +415,7 @@ class Commerce {
                                     std::string_view reference, std::int64_t at);
     std::int64_t acquisitionCustodyCount(std::int64_t order) const;
     MakeupEconomyApproval makeupEconomyApproval(std::string_view world) const;
+    MakeupEconomyApproval makeupReservationApproval(const MakeupEconomyPolicy&,std::int64_t at) const;
     Status reviewMakeupEconomy(const MakeupEconomyPolicy* candidate,std::string_view world,
         std::string_view digest,bool approve,std::string_view reviewer,std::string_view requestId,
         std::string_view evidenceRef,std::int64_t at);

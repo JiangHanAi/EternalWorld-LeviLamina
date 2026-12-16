@@ -80,6 +80,7 @@ struct Runtime::Impl {
     std::filesystem::path configDirectory,dataDirectory;
     TestClock clock;std::string failure;std::unique_ptr<Core> core;
     bool loaded{},enabled{},devValidation{},validatedAssets{},validationTransferIncidents{};
+    std::uint32_t validationTransferHoldMs{};
     EmHostContext host{};std::thread::id thread;std::uint64_t epoch{};HANDLE ownerThread{};
     EternalCorePhase2Api shared{};EcNativeIngressApi ingress{};
     EcNativeLifeCheckinLedgerApi lifeCheckinLedger{};
@@ -89,6 +90,8 @@ struct Runtime::Impl {
     EcId128 lifeStarterWorld{};
     EcAuthorizedRewardLedgerApi authorizedRewardLedger{};
     EcCommissionXpPermitApi commissionXpPermitApi{};
+    EcWorldHomeHoldApi worldHomeHoldApi{};
+    EcId128 worldHomeHoldWorld{};
     std::vector<EcId128> commissionXpWorlds;
     std::vector<CommissionXpPermitPolicy> commissionXpPolicies;
     std::vector<EcId128> rewardWorlds;
@@ -231,6 +234,38 @@ struct Runtime::Impl {
         }
     }
 #endif
+    bool worldHomeHoldAvailable()const noexcept {
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        return core&&devValidation&&validatedAssets&&!zero(worldHomeHoldWorld);
+#else
+        return false;
+#endif
+    }
+    void loadWorldHomeHoldScope() {
+        worldHomeHoldWorld={};
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        const auto file=configDirectory/"world-home-hold-validation.id";
+        std::error_code error;
+        const auto fileStatus=std::filesystem::symlink_status(file,error);
+        if (fileStatus.type()==std::filesystem::file_type::not_found &&
+            (!error || error==std::errc::no_such_file_or_directory)) return;
+        if (error || fileStatus.type()!=std::filesystem::file_type::regular ||
+            !devValidation || !validatedAssets || !core)
+            throw std::runtime_error("World home holds need an isolated Core scope");
+        std::ifstream input(file,std::ios::binary);
+        std::array<char,35> data{};
+        if (!input) throw std::runtime_error("World home hold marker unreadable");
+        input.read(data.data(),static_cast<std::streamsize>(data.size()));
+        if (input.bad() || !input.eof() || input.gcount()<32)
+            throw std::runtime_error("Invalid World home hold marker length");
+        std::string_view line(data.data(),static_cast<std::size_t>(input.gcount()));
+        if (line.ends_with("\n")) line.remove_suffix(1);
+        if (line.ends_with("\r")) line.remove_suffix(1);
+        const auto world=parseId(line);
+        if (zero(world)||id(world)!=line) throw std::runtime_error("Invalid World home hold marker");
+        worldHomeHoldWorld=world;
+#endif
+    }
     bool starterSilverAvailable()const noexcept {
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
         return core&&devValidation&&validatedAssets&&!zero(lifeStarterWorld);
@@ -253,17 +288,18 @@ struct Runtime::Impl {
     bool load(){
         if(loaded){failure="Already loaded";return false;}
         validationTransferIncidents=false;
+        validationTransferHoldMs=0;
         try{
             auto filename=configDirectory/"core.json";
             if(std::filesystem::exists(filename)){
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp"))
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp"))
                     throw std::runtime_error("Validation settings are prohibited in a production build");
 #else
                 if(config.contains("validationCommissionXp"))
@@ -276,6 +312,18 @@ struct Runtime::Impl {
                         throw std::runtime_error("Transfer incidents need isolated validation settings");
                     validationTransferIncidents=node.get<bool>();
                 }
+                if(config.contains("validationTransferSoftFreeze")) {
+                    const auto& policy=config.at("validationTransferSoftFreeze");
+                    if(!validationTransferIncidents||!policy.is_object()||policy.size()!=2||
+                       !policy.contains("scope")||policy.at("scope")!="outbound_transfer"||
+                       !policy.contains("durationMs")||!policy.at("durationMs").is_number_unsigned())
+                        throw std::runtime_error("Transfer hold requires independent narrow validation policy");
+                    const auto duration=policy.at("durationMs").get<std::uint64_t>();
+                    if(!duration||duration>UINT32_MAX)
+                        throw std::runtime_error("Transfer hold duration missing or outside its unsigned encoding");
+                    validationTransferHoldMs=static_cast<std::uint32_t>(duration);
+                }
+
                 if(config.contains("validationLifeStarterWorld")) {
                     const auto& node=config.at("validationLifeStarterWorld");
                     if(!devValidation||!validatedAssets||!node.is_string())
@@ -303,10 +351,11 @@ struct Runtime::Impl {
                 if(config.contains("roleDisplayNames")){if(!config["roleDisplayNames"].is_object())throw std::runtime_error("Invalid role display names");for(auto it=config["roleDisplayNames"].begin();it!=config["roleDisplayNames"].end();++it)if(!role(it.key())||!it.value().is_string()||!textValid(it.value().get<std::string>(),128))throw std::runtime_error("Invalid role display name");}
                 if(config.contains("ownerXuid")){
                     if(!config["ownerXuid"].is_string())throw std::runtime_error("Owner identifier must be a canonical string");auto owner=config["ownerXuid"].get<std::string>();std::uint64_t numeric=0;auto result=std::from_chars(owner.data(),owner.data()+owner.size(),numeric);if(result.ec!=std::errc{}||result.ptr!=owner.data()+owner.size()||!numeric||std::to_string(numeric)!=owner)throw std::runtime_error("Invalid Owner identifier");
-                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner,FaultHook{},validationTransferIncidents);
+                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner,FaultHook{},validationTransferIncidents,validationTransferHoldMs);
                     if(core->registerConsumer("core.notice")!=Status::Ok)throw std::runtime_error("Core notice consumer unavailable");
                 }
             }
+            loadWorldHomeHoldScope();
             loaded=true;return true;
         }catch(const std::exception&){failure="Core private configuration or database failed validation";core.reset();policies.clear();return false;}
     }
@@ -328,7 +377,12 @@ struct Runtime::Impl {
         lifeStarterSilver={};
         authorizedRewardLedger={};
         commissionXpPermitApi={};
+        worldHomeHoldApi={};
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if(worldHomeHoldAvailable()) {
+            worldHomeHoldApi={sizeof(worldHomeHoldApi),EC_WORLD_HOME_HOLD_VERSION,
+                EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,applyWorldHomeHold};
+        }
         if(commissionXpAvailable()){
             commissionXpPermitApi={sizeof(commissionXpPermitApi),EC_COMMISSION_XP_PERMIT_VERSION,
                 EC_COMMISSION_XP_PERMIT_MAJOR,EC_COMMISSION_XP_PERMIT_MINOR,applyCommissionXpPermit};
@@ -355,7 +409,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -1124,6 +1178,82 @@ struct Runtime::Impl {
             return EC_OK;
         });
     }
+    static EcStatus EC_CALL applyWorldHomeHold(EcNativeBridgeToken nonce,const EcWorldHomeHoldRequest* request,
+                                                EcWorldHomeHoldResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bridge=self.bridge(nonce);
+            if(bridge!=EC_OK)return bridge;
+            if(!self.worldHomeHoldAvailable())return EC_UNSUPPORTED;
+            if(!valid(request)||!valid(out)||request->reserved||request->dimension!=0||
+               zero(request->world_instance)||zero(request->order_id)||zero(request->home_revision)||
+               !request->session_generation||request->action<EC_WORLD_HOME_READ||
+               request->action>EC_WORLD_HOME_RELEASE||request->slot<1||request->slot>4)
+                return EC_INVALID_ARGUMENT;
+            if(!equal(request->world_instance,self.worldHomeHoldWorld))return EC_DENIED;
+            const bool capture=request->action==EC_WORLD_HOME_CAPTURE;
+            const bool needsProof=request->action==EC_WORLD_HOME_HOLD||request->action==EC_WORLD_HOME_BEGIN||capture;
+            const unsigned exact=needsProof?EC_WORLD_HOME_EXACT_ORDINARY:0u;
+            const unsigned required=exact|(capture?EC_WORLD_HOME_OBSERVED_ARRIVAL:0u);
+            if(request->proof_flags!=required||
+               (capture?(zero(request->attempt_id)||zero(request->arrival_observation)):
+                        (!zero(request->attempt_id)||!zero(request->arrival_observation))))
+                return EC_INVALID_ARGUMENT;
+            Session* session=nullptr;
+            const auto checked=self.extract(request->player,session);
+            if(checked!=EC_OK)return checked;
+            if(session->generation!=request->session_generation||
+               !equal(playerId(session->actor.playerId()),request->player_id))return EC_REVOKED;
+            static_assert(static_cast<unsigned>(WorldHomeAction::Release)==EC_WORLD_HOME_RELEASE);
+            static_assert(static_cast<unsigned>(WorldHomeState::Released)==EC_WORLD_HOME_RELEASED);
+            const WorldHomeIntent scope{id(request->order_id),id(request->world_instance),id(request->home_revision),
+                id(EcId128{self.epoch,0}),capture?id(request->attempt_id):std::string{},
+                capture?id(request->arrival_observation):std::string{},session->generation,request->slot,
+                request->x,request->y,request->z};
+            const auto proof=self.core->worldHomeHold(session->actor,static_cast<WorldHomeAction>(request->action),scope);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(proof.openedAt<=0||proof.changedAt<proof.openedAt)return EC_STORAGE_FAILURE;
+            const auto tx=[](std::string_view value)->std::optional<EcReceiptId> {
+                if(value.size()!=35||!value.starts_with("tx_"))return {};
+                const auto result=parseId(value.substr(3));
+                if(zero(result)||value.substr(3)!=id(result))return {};
+                return result;
+            };
+            const auto hold=tx(proof.holdTx);
+            if(!hold)return EC_STORAGE_FAILURE;
+            auto result=dto<EcWorldHomeHoldResult>();
+            result.player_id=request->player_id;
+            result.world_instance=request->world_instance;
+            result.order_id=request->order_id;
+            result.home_revision=request->home_revision;
+            result.state=static_cast<uint32_t>(proof.state);
+            result.hold_receipt=*hold;
+            result.opened_at_unix_ms=static_cast<uint64_t>(proof.openedAt);
+            result.changed_at_unix_ms=static_cast<uint64_t>(proof.changedAt);
+            if(!proof.attempt.empty()) {
+                result.attempt_id=parseId(proof.attempt);
+                if(zero(result.attempt_id)||id(result.attempt_id)!=proof.attempt)return EC_STORAGE_FAILURE;
+            }
+            if(!proof.arrival.empty()) {
+                result.arrival_observation=parseId(proof.arrival);
+                if(zero(result.arrival_observation)||id(result.arrival_observation)!=proof.arrival)return EC_STORAGE_FAILURE;
+            }
+            if(proof.state==WorldHomeState::Held||proof.state==WorldHomeState::Begun)
+                result.held_minor=worldHomeFeeMinor;
+            else if(proof.state==WorldHomeState::Captured) result.captured_minor=worldHomeFeeMinor;
+            else if(proof.state==WorldHomeState::Released) {
+                const auto release=tx(proof.releaseTx);
+                if(!release)return EC_STORAGE_FAILURE;
+                result.release_receipt=*release;
+            } else return EC_STORAGE_FAILURE;
+            if(proof.fresh) {
+                if(request->action!=EC_WORLD_HOME_BEGIN||proof.state!=WorldHomeState::Begun||
+                   zero(result.attempt_id))return EC_STORAGE_FAILURE;
+                result.flags=EC_WORLD_HOME_FRESH_ATTEMPT;
+            }
+            *out=result;
+            return EC_OK;
+        });
+    }
     static EcStatus EC_CALL applyStarterSilver(EcNativeBridgeToken nonce,
         const EcStarterSilverRequest* request,EcStarterSilverResult* out) noexcept {
         return call([&](Impl& self)->EcStatus {
@@ -1277,7 +1407,10 @@ struct Runtime::Impl {
                                     {"fromExclusiveUnixMs",incident.fromExclusive},{"throughInclusiveUnixMs",incident.crossedAt},
                                     {"committedTransfers",transferAlertThreshold+1},
                                     {"acknowledged",incident.acknowledgedAt>0},
-                                    {"acknowledgedAtUnixMs",incident.acknowledgedAt}});
+                                    {"acknowledgedAtUnixMs",incident.acknowledgedAt},
+                                    {"outboundHoldActive",incident.holdActive},
+                                    {"holdStartedAtUnixMs",incident.holdStartedAt},{"holdExpiresAtUnixMs",incident.holdExpiresAt},
+                                    {"holdEndedAtUnixMs",incident.holdEndedAt}});
             return result(EC_OK,Json{{"type","transfer_frequency_incidents"},{"incidents",std::move(rows)},
                                      {"nextBefore",page.nextBefore},{"status","recorded_history_only"}}.dump(),flags);
         }
@@ -1298,12 +1431,12 @@ struct Runtime::Impl {
                                  {"alerts",std::move(rows)},{"more",page.more},
                                  {"status","review_only"}}.dump(),flags);
     }
-    Cached acknowledgeTransferAlert(const EcNativeCommandRequest& request,std::istringstream& input) {
+    Cached manageTransferAlert(const EcNativeCommandRequest& request,std::istringstream& input,bool release) {
         constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
         if(!developmentAvailable()||!devValidation||!validatedAssets||!validationTransferIncidents)
-            return result(EC_UNSUPPORTED,"只有启用隔离转账预警时才能签收");
+            return result(EC_UNSUPPORTED,"只有启用隔离转账预警时才能签收或解除暂停");
         if(request.origin!=EC_NATIVE_ORIGIN_PLAYER)
-            return result(EC_DENIED,"签收需要真实在线的服主或 Core 管理员；控制台只能查看",flags);
+            return result(EC_DENIED,"需要真实在线的服主或 Core 管理员；控制台只能查看",flags);
         Session* session=nullptr;
         const auto checked=extract(request.player,session);
         if(checked!=EC_OK||!session)
@@ -1311,13 +1444,26 @@ struct Runtime::Impl {
         std::string selector,reason;
         std::int64_t incidentId{};
         if(!(input>>selector)||selector.front()<'1'||selector.front()>'9')
-            return result(EC_INVALID_ARGUMENT,"用法：transfer-incident-ack <预警编号> <说明>",flags);
+            return result(EC_INVALID_ARGUMENT,release?"用法：transfer-incident-release <原预警编号> <说明>":
+                                                      "用法：transfer-incident-ack <预警编号> <说明>",flags);
         const auto* end=selector.data()+selector.size();
         const auto parsed=std::from_chars(selector.data(),end,incidentId);
         std::getline(input,reason);
         if(!reason.empty()&&reason.front()==' ')reason.erase(0,1);
         if(parsed.ec!=std::errc{}||parsed.ptr!=end||incidentId<=0||reason.empty()||reason.size()>256)
             return result(EC_INVALID_ARGUMENT,"请填写准确预警编号和不超过 256 字节的说明",flags);
+        if(release){
+            const auto outcome=core->releaseTransferHold(session->actor,incidentId,id(request.request_id),reason);
+            if(outcome.status==Status::PermissionDenied)
+                return result(EC_DENIED,"需要当前服主或 Core 管理员权限",flags);
+            if(outcome.status==Status::NotFound)
+                return result(EC_NOT_FOUND,"该原预警没有转账暂停记录",flags);
+            if(outcome.status!=Status::Ok)
+                return result(status(outcome.status),"无法确认解除或改写原记录，请查看原预警",flags);
+            return result(EC_OK,Json{{"type","transfer_outbound_hold_ended"},{"incidentId",outcome.incidentId},
+                                     {"endedAtUnixMs",outcome.endedAt},{"replay",outcome.replayed},
+                                     {"status",outcome.expired?"expired":"released"}}.dump(),flags);
+        }
         const auto ack=core->acknowledgeTransferIncident(session->actor,incidentId,id(request.request_id),reason);
         if(ack.status==Status::PermissionDenied)
             return result(EC_DENIED,"需要当前服主或 Core 管理员权限",flags);
@@ -1341,7 +1487,8 @@ struct Runtime::Impl {
             // Console only reads the aggregate; it cannot act as a player or acquire a grant.
             return transferAlerts(request);
         }
-        if(op=="transfer-incident-ack")return acknowledgeTransferAlert(request,command);
+        if(op=="transfer-incident-ack"||op=="transfer-incident-release")
+            return manageTransferAlert(request,command,op=="transfer-incident-release");
         if(op=="transfer-incidents") {
             std::int64_t before=INT64_MAX;
             std::string cursor,extra;
@@ -1426,6 +1573,8 @@ struct Runtime::Impl {
         if(op=="role"){auto selected=role(kind);if(!selected||(value!="on"&&value!="off"))return result(EC_INVALID_ARGUMENT,"Unknown role or enabled state");operation=value=="on"?EC_P2_OP_ROLE_GRANT:EC_P2_OP_ROLE_REVOKE;roleMask=UINT64_C(1)<<static_cast<unsigned>(*selected);}
         else{auto end=std::from_chars(value.data(),value.data()+value.size(),amount);if(end.ec!=std::errc{}||end.ptr!=value.data()+value.size()||!amount||amount==INT64_MIN)return result(EC_INVALID_ARGUMENT,"Invalid integer amount");if(op=="transfer"){if(amount<0)return result(EC_INVALID_ARGUMENT,"Transfer amount must be positive");which=EC_P2_ASSET_MONEY;operation=EC_P2_OP_TRANSFER;recipient=*target.player;target=core->player(session->actor.playerId());}else{if(kind!="money"&&kind!="reputation")return result(EC_INVALID_ARGUMENT,"Unknown asset");which=kind=="money"?EC_P2_ASSET_MONEY:EC_P2_ASSET_REPUTATION;operation=amount<0?EC_P2_OP_ASSET_DEDUCT:EC_P2_OP_ASSET_ADD;if(amount<0)amount=-amount;}}
         auto requestDto=actionRequest(*session,request.request_id,operation,which,*target.player,recipient?&*recipient:nullptr,amount,roleMask,key,reason);auto answer=mutate(requestDto,true,code);
+        if(operation==EC_P2_OP_TRANSFER&&answer.error=="Outgoing transfers temporarily held")
+            return result(code,"新的对外转账暂时暂停，未扣款。",EC_NATIVE_REPLY_DEVELOPMENT_ONLY);
         return result(code,answer.receipt.empty()?"Core request rejected":answer.receipt,which?EC_NATIVE_REPLY_DEVELOPMENT_ONLY:0);
 #else
         return result(EC_INVALID_ARGUMENT,"Unknown Core native command");
@@ -1481,12 +1630,13 @@ struct Runtime::Impl {
                 self.host.log(self.host.instance,EM_LOG_WARNING,{message.data(),static_cast<uint32_t>(message.size()),0});
             }
         }
+        const auto holdSweep=self.validationTransferIncidents?status(self.core->expireTransferHolds(8)):EC_OK;
         const auto giftSweep=self.giftEscrowAvailable()?status(self.core->expireGifts(8)):EC_OK;
         // A malformed gift is fail-closed but must not stop unrelated outbox work.
         if(!self.host.publish_event)return EC_UNSUPPORTED;for(const auto& row:self.core->outboxFor("core.notice",100)){auto notice=dto<EcPhase2OutboxNotice>();notice.event_cursor=static_cast<uint64_t>(row.id);notice.instance_epoch=self.epoch;const std::string topic=EC_PHASE2_OUTBOX_TOPIC;EmEvent event{sizeof(event),1,{topic.data(),static_cast<uint32_t>(topic.size()),0},&notice,sizeof(notice),1,0};auto sent=self.host.publish_event(self.host.instance,&event);
             // Publishing is not an acknowledgement or delivery guarantee.
             auto retry=std::min<int64_t>(60000,INT64_C(1000)<<std::min<std::uint64_t>(row.retryCount,6));auto saved=self.core->recordOutboxAttempt("core.notice",row.id,sent==EM_OK?"Published advisory notice; consumer acknowledgement pending":"Host event publication failed",retry);if(saved!=Status::Ok)return status(saved);}
-        return giftSweep;});}
+        return giftSweep!=EC_OK?giftSweep:holdSweep;});}
 };
 
 Runtime::Runtime(std::filesystem::path config,std::filesystem::path data,TestClock clock):impl_(std::make_unique<Impl>(std::move(config),std::move(data),std::move(clock))){}
@@ -1498,6 +1648,9 @@ const EternalCorePhase2Api* Runtime::phase2Api()const noexcept{return &impl_->sh
 const EcNativeIngressApi* Runtime::nativeApi()const noexcept{return &impl_->ingress;}
 const EcFirstJoinApi* Runtime::firstJoinApi()const noexcept {
     return impl_->core&&impl_->firstJoin.read?&impl_->firstJoin:nullptr;
+}
+const EcWorldHomeHoldApi* Runtime::worldHomeHoldApi()const noexcept {
+    return impl_->worldHomeHoldApi.apply?&impl_->worldHomeHoldApi:nullptr;
 }
 const EcCommissionXpPermitApi* Runtime::commissionXpPermitApi()const noexcept {
     return impl_->commissionXpPermitApi.apply?&impl_->commissionXpPermitApi:nullptr;

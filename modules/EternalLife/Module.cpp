@@ -4,6 +4,8 @@
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_orb_xp_abi.h"
+#include "EternalSDK/Life/native_makeup_reservation_abi.h"
+#include "EternalSDK/Life/makeup_date.hpp"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_checkin_finalize_abi.h"
@@ -405,6 +407,31 @@ EcStatus EC_CALL submitOrbXp(EcId128 world,const ElVerifiedOrbXp* rows,uint32_t 
     }catch(...){return EC_INTERNAL_ERROR;}
 }
 const ElOrbXpApi orbXpApi{sizeof(orbXpApi),EL_ORB_XP_VERSION,EL_ORB_XP_MAJOR,EL_ORB_XP_MINOR,bindOrbXpWorld,submitOrbXp};
+EcStatus EC_CALL reserveHistoricalMakeup(const ElHistoricalMakeupRequest* request,
+                                                 ElHistoricalMakeupResult* output) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!request||!output||request->struct_size!=sizeof(*request)||request->struct_version!=EL_MAKEUP_RESERVATION_VERSION||
+       output->struct_size!=sizeof(*output)||output->struct_version!=EL_MAKEUP_RESERVATION_VERSION)
+        return EC_INVALID_ARGUMENT;
+    try{
+        const auto& r=request->approval;
+        if(r.struct_size!=sizeof(r)||r.struct_version!=EL_MAKEUP_RESERVATION_VERSION||
+           !sameClosureId(r.world_instance,request->world_instance))return EC_INVALID_ARGUMENT;
+        const MakeupReservationAuthority proof{r.review_id,r.approved_at,r.first_day,r.end_day,
+            r.fee_minor,r.expected_upper_numerator,std::string(r.scope_digest,64),std::string(r.system_snapshot,64),
+            std::string(r.assessment_hash,64)};
+        const auto row=life->reserveHistoricalMakeup(playerKey(request->player_id),playerKey(request->world_instance),
+            request->missed_day,r.execution_day,proof,wall());
+        if(row.status!=Status::Ok)return ec(row.status);
+        const auto id=commissionXpId(row.id);
+        if(!id||(!id->low&&!id->high))return EC_STORAGE_FAILURE;
+        *output={sizeof(*output),EL_MAKEUP_RESERVATION_VERSION,*id,row.missedDay,row.executionDay,
+            row.calendarMonth,row.reservedAt,row.created?1u:0u,0};
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElMakeupReservationApi historicalMakeupApi{sizeof(historicalMakeupApi),EL_MAKEUP_RESERVATION_VERSION,
+    EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,reserveHistoricalMakeup};
 EcStatus EC_CALL issueCheckinXp(const ElCheckinXpRequest* request,ElCheckinXpLiveApply apply,void* context) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_XP_VERSION||
@@ -1197,7 +1224,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
                 return replyText(output,"请输入 1 到 7，查看对应往日前的补签资格。",EC_INVALID_ARGUMENT);
             const auto days=static_cast<unsigned>(input->arguments.data[0]-'0');
             status=ec(life->canRequestMakeup(player,days,now));
-            if (status==EC_CONFLICT) return replyText(output,"该日已经登记或完成签到，不可重复补签。",status);
+            if (status==EC_CONFLICT) return replyText(output,"该日已有签到或补签预留，不可重复登记。",status);
             return replyText(output,status==EC_OK?"该日尚未签到；补签结算尚未开放，未扣除 150 两。":"补签资格暂不可用",status);
         } else if constexpr(action==Action::Progress) {
             const auto* published=publishedCommissions();
@@ -1359,6 +1386,23 @@ EcStatus EM_CALL checkinXpOwnerRoute(void*,const EcPhase2Invocation* input,EcUtf
                                                 "拒绝复核；无可证明的精确原单或证据冲突。",status);
     }catch(...){return EC_INTERNAL_ERROR;}
 }
+EcStatus EM_CALL historicalMakeupRoute(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
+    try{
+        if(!enabled||!life||!input||!output)return EC_NOT_READY;
+        if(input->struct_size!=sizeof(*input)||input->struct_version!=EC_PHASE2_STRUCT_VERSION||
+           !input->arguments.data||input->arguments.length!=10||input->arguments.reserved)return EC_INVALID_ARGUMENT;
+        EcPhase2InvocationGrant self{};
+        const auto access=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
+        if(access!=EC_OK)return access;
+        const auto day=eternal::sdk::makeupDate({input->arguments.data,input->arguments.length});
+        if(!day)return EC_INVALID_ARGUMENT;
+        const auto row=life->historicalMakeup(playerKey(self.subject),*day);
+        if(row.status!=Status::Ok)return ec(row.status);
+        if(row.id.empty())return replyText(output,"未找到本人该原日的补签预留。");
+        return replyText(output,checkinDate(row.missedDay)+" 补签预留 ｜ 私密原单 "+row.id+
+            " ｜ 仅预留，未扣除 150 两、未开奖、未计入签到或连签。");
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
 struct Route { const char* name; uint64_t operations; EcPhase2CommandCallback callback; };
 constexpr auto identity=op(EC_P2_OP_IDENTITY_READ);
 constexpr Route routes[]{
@@ -1373,6 +1417,7 @@ constexpr Route routes[]{
     {"check-in-xp-audit",op(EC_P2_OP_ROLE_READ),checkinXpOwnerRoute<false>},
     {"bounty-xp-audit",op(EC_P2_OP_ROLE_READ),checkinXpOwnerRoute<true>},
     {"makeup-window",identity,run<Action::Makeup>},
+    {"makeup-original",identity,historicalMakeupRoute},
     {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
     {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},
 };
@@ -1497,6 +1542,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer commissionXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_COMMISSION_XP_SERVICE),
             EL_COMMISSION_XP_MAJOR,EL_COMMISSION_XP_MINOR,0,&commissionXpApi,sizeof(commissionXpApi),0};
         if(const auto status=host.publish_service(host.instance,&commissionXpOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
+        const EmServiceOffer makeupReservationOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_MAKEUP_RESERVATION_SERVICE),EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,0,
+            &historicalMakeupApi,sizeof(historicalMakeupApi),0};
+        if(const auto status=host.publish_service(host.instance,&makeupReservationOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer orbXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_ORB_XP_SERVICE),

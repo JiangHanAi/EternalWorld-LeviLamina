@@ -144,12 +144,20 @@ struct TransferFrequencyIncident {
     std::int64_t id{}, fromExclusive{}, crossedAt{};
     std::string playerId;
     std::int64_t acknowledgedAt{}; // No operator identity or internal reason in this projection.
+    std::int64_t holdStartedAt{},holdExpiresAt{},holdEndedAt{};
+    bool holdActive{};
 };
 struct TransferIncidentAcknowledgement {
     Status status{Status::Invalid};
     std::int64_t incidentId{}, acknowledgedAt{};
     bool replayed{};
 };
+struct TransferHoldRelease {
+    Status status{Status::Invalid};
+    std::int64_t incidentId{},endedAt{};
+    bool replayed{},expired{};
+};
+
 struct TransferIncidentPage {
     Status status{Status::Invalid};
     std::vector<TransferFrequencyIncident> incidents;
@@ -196,6 +204,24 @@ struct CommissionXpPermitProof {
     std::string permitId;
     std::int64_t issuedAt{},expiresAt{};
     bool fresh{};
+};
+
+inline constexpr std::int64_t worldHomeFeeMinor=500;
+inline constexpr std::int64_t worldHomeHeldWindowMs=15000;
+enum class WorldHomeAction : std::uint32_t { Read=1, Hold, Begin, Capture, Release };
+enum class WorldHomeState : std::uint32_t { Held=1, Begun, Captured, Released };
+struct WorldHomeIntent {
+    std::string order,world,revision,epoch,attempt,arrival;
+    std::uint64_t session{};
+    std::uint32_t slot{};
+    std::int32_t x{},y{},z{};
+};
+struct WorldHomeProof {
+    Status status{Status::Invalid};
+    WorldHomeState state{};
+    std::string holdTx,releaseTx,attempt,arrival;
+    std::int64_t openedAt{},changedAt{};
+    bool fresh{}; // Only a fresh durable Begin allows the one native call.
 };
 
 struct Result {
@@ -291,7 +317,8 @@ class Core {
     // Throws on an unusable DB, unsupported schema, or different persisted owner.
     // FaultHook is for deterministic tests only; production uses the default.
     explicit Core(std::string dbPath, std::string ownerXuid, FaultHook fault = {},
-                  bool isolatedTransferIncidents = false);
+                  bool isolatedTransferIncidents = false,
+                  std::uint32_t isolatedTransferHoldMs = 0);
     ~Core();
     Core(const Core &) = delete;
     Core &operator=(const Core &) = delete;
@@ -316,6 +343,9 @@ class Core {
     TransferIncidentPage transferFrequencyHistory(const Actor *operatorActor,std::int64_t before) const;
     TransferIncidentAcknowledgement acknowledgeTransferIncident(const Actor& operatorActor,
         std::int64_t incidentId,std::string_view requestId,std::string_view reason);
+    TransferHoldRelease releaseTransferHold(const Actor& operatorActor,std::int64_t incidentId,
+                                             std::string_view requestId,std::string_view reason);
+    Status expireTransferHolds(unsigned limit);
     // Trusted opt-in runtime tick only. Reserve a bounded console notice
     // batch before attempting anonymous emission; no replay after restart.
     std::optional<unsigned> reserveTransferIncidentNotices();
@@ -342,6 +372,9 @@ class Core {
                     const DomainRequestMetadata &metadata = {}, std::int64_t taxMinor = 0);
     // Runtime's exact player-confirmed Commerce market purchase, debit-only.
     // Item/quantity belong to the receipt; Commerce owns catalog and delivery.
+    // Exact native isolated private non-primary home path only. No role,
+    // amount, arbitrary credit target, or generic wallet action is accepted.
+    WorldHomeProof worldHomeHold(const Actor&,WorldHomeAction,const WorldHomeIntent&);
     Result marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,
                        const DomainRequestMetadata &metadata);
     // Indexed read of the existing actor/order key; never calls mutation/replay.

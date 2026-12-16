@@ -83,6 +83,16 @@ struct CheckinReceiptPage {
     Status status{Status::StorageError};
     std::vector<CheckinReceipt> rows;
 };
+struct MakeupReservationAuthority {
+    std::int64_t reviewId{},approvedAt{},firstDay{},endDay{},feeMinor{},expectedUpperNumerator{};
+    std::string scopeDigest,systemSnapshot,assessmentHash;
+};
+struct HistoricalMakeup {
+    Status status{Status::StorageError};
+    std::string id;
+    std::int64_t missedDay{},executionDay{},calendarMonth{},reservedAt{},feeMinor{};
+    bool created{};
+};
 struct CheckinProofPlan {
     Status status{Status::StorageError};
     bool found{}, prepared{}, recordedSettled{};
@@ -274,6 +284,9 @@ public:
     Status reviewCheckinXp(std::string_view attempt,std::string_view reviewer,std::string_view traceHash,
                            std::string_view reloadHash,std::int64_t now);
     // Uses days in the server's current UTC+8/04:00 cycle; no deduction or reward.
+    HistoricalMakeup reserveHistoricalMakeup(std::string_view player,std::string_view world,
+        std::int64_t missedDay,std::int64_t executionDay,const MakeupReservationAuthority&,std::int64_t now);
+    HistoricalMakeup historicalMakeup(std::string_view player,std::int64_t missedDay) const;
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently
     // derived capacity. Operand never supplies actor identity or reputation.
