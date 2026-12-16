@@ -7,6 +7,7 @@
 #define EW_HOME_INSPECTION_MINOR UINT32_C(0)
 #define EW_HOME_INSPECTION_PRIMARY_MINOR UINT32_C(1)
 #define EW_HOME_INSPECTION_PUBLIC_MINOR UINT32_C(2)
+#define EW_HOME_INSPECTION_ORDINARY_MINOR UINT32_C(3)
 #define EW_HOME_INSPECTION_VERSION UINT32_C(1)
 
 #ifdef __cplusplus
@@ -79,7 +80,14 @@ typedef struct EwHomeInspectionApiV12 {
     EwHomeInspectionApiV11 base;
     EwListPublicHomesFn list_public;
 } EwHomeInspectionApiV12;
+/* Exact read of own non-primary private slot. Candidate is not permission
+ * to debit or move; only trusted Host can consume this service. */
+typedef struct EwHomeInspectionApiV13 {
+    EwHomeInspectionApiV12 base;
+    EwResolvePrivateHomeFn resolve_ordinary;
+} EwHomeInspectionApiV13;
 #pragma pack(pop)
+EC_STATIC_ASSERT(sizeof(EwHomeInspectionApiV13)==48, "ordinary home inspection API layout");
 EC_STATIC_ASSERT(sizeof(EwPublicHomeQuery)==64, "public home query layout");
 EC_STATIC_ASSERT(sizeof(EwPublicHomeRow)==40, "public home row layout");
 EC_STATIC_ASSERT(sizeof(EwPublicHomeList)==176, "public home list layout");

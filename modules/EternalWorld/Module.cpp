@@ -76,6 +76,7 @@ const EwNativeApi service{
     sizeof(EwNativeApi),EW_NATIVE_STRUCT_VERSION,EW_NATIVE_MAJOR,EW_NATIVE_FIRE_PLACEMENT_MINOR,observe,checkPolicy,travel
 };
 
+template<bool ordinary>
 EcStatus EC_CALL inspectHome(const EwPrivateHomeQuery* request,EwPrivateHomeLocation* out) noexcept {
     if (const auto active=gate();active!=EC_OK) return active;
     if (!request || !out || request->struct_size!=sizeof(*request) ||
@@ -84,7 +85,7 @@ EcStatus EC_CALL inspectHome(const EwPrivateHomeQuery* request,EwPrivateHomeLoca
         return EC_ABI_MISMATCH;
     try {
         EwPrivateHomeLocation safe{sizeof(safe),EW_HOME_INSPECTION_VERSION,{},0};
-        const auto result=world->resolvePrivateHome(*request,safe.candidate);
+        const auto result=world->resolvePrivateHome(*request,safe.candidate,ordinary);
         if (result==EC_OK) *out=safe;
         return result;
     } catch (...) {return EC_STORAGE_FAILURE;}
@@ -115,10 +116,10 @@ EcStatus EC_CALL listPublicHomes(const EwPublicHomeQuery* request,EwPublicHomeLi
         return result;
     } catch (...) {return EC_STORAGE_FAILURE;}
 }
-const EwHomeInspectionApiV12 homeInspection{
-    {{sizeof(homeInspection),EW_HOME_INSPECTION_VERSION,EW_HOME_INSPECTION_MAJOR,
-      EW_HOME_INSPECTION_PUBLIC_MINOR,inspectHome},inspectPrimaryHome},
-    listPublicHomes
+const EwHomeInspectionApiV13 homeInspection{
+    {{{sizeof(homeInspection),EW_HOME_INSPECTION_VERSION,EW_HOME_INSPECTION_MAJOR,
+       EW_HOME_INSPECTION_ORDINARY_MINOR,inspectHome<false>},inspectPrimaryHome},listPublicHomes},
+    inspectHome<true>
 };
 
 enum class Route { Land, Homes, Deaths, Duel };
@@ -212,7 +213,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             release(count); return status;
         }
         const EmServiceOffer inspectionOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
-            view(EW_HOME_INSPECTION_SERVICE),EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_PUBLIC_MINOR,
+            view(EW_HOME_INSPECTION_SERVICE),EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_ORDINARY_MINOR,
             0,&homeInspection,sizeof(homeInspection),0};
         if (const auto status=host.publish_service(host.instance,&inspectionOffer);status!=EM_OK) {
             release(count); return status;

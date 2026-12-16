@@ -18,14 +18,14 @@
 #include <vector>
 
 namespace eternal::adapter::home_panel {
-enum class Action { Main, Private, Remove, Inspect, Share };
+enum class Action { Main, Private, Remove, Inspect, Share, Ride };
 struct Slot {
     unsigned number{}, flags{};
     std::string revision;
     bool operator==(const Slot&) const = default;
 };
 struct Mutation { Action action; Slot expected; };
-struct Reply { EcStatus status; std::string text; bool canPublish{}; };
+struct Reply { EcStatus status; std::string text; bool canPublish{}, canRide{}; };
 using Invoke=std::function<std::optional<Reply>(Player&,std::optional<Mutation>)>;
 
 inline bool key(std::string_view value) {
@@ -61,7 +61,7 @@ inline std::string command(EcId128 savedWorld,const std::optional<Mutation>& edi
     case Action::Main:result+=" main ";break;
     case Action::Private:result+=" private ";break;
     case Action::Remove:result+=" remove ";break;
-    case Action::Inspect: case Action::Share:return {};
+    case Action::Inspect: case Action::Share: case Action::Ride:return {};
     default:return {};
     }
     return result+std::to_string(slot.number)+' '+slot.revision+' '+std::to_string(slot.flags);
@@ -78,7 +78,8 @@ inline std::optional<unsigned> number(const nlohmann::json& value) {
     return n<0 || n>static_cast<std::int64_t>(max) ? std::nullopt :
         std::optional<unsigned>{static_cast<unsigned>(n)};
 }
-inline std::optional<std::vector<Slot>> read(Player& player,const Invoke& run,bool* canPublish=nullptr) {
+inline std::optional<std::vector<Slot>> read(Player& player,const Invoke& run,bool* canPublish=nullptr,
+                                              bool* canRide=nullptr) {
     const auto reply=run(player,{});
     if (!reply || reply->status!=EC_OK || reply->text.empty() || reply->text.size()>640) return {};
     const auto json=nlohmann::json::parse(reply->text,nullptr,false);
@@ -96,6 +97,7 @@ inline std::optional<std::vector<Slot>> read(Player& player,const Invoke& run,bo
         last=*slot;
     }
     if (canPublish) *canPublish=reply->canPublish;
+    if (canRide) *canRide=reply->canRide;
     return rows;
 }
 inline std::string title(const Slot& row) {
@@ -130,11 +132,11 @@ inline bool open(Player& player,Invoke run) noexcept {
 }
 inline bool detail(Player& player,Invoke run,Slot slot) noexcept {
     try {
-        bool canPublish=false;
-        const auto rows=read(player,run,&canPublish);
+        bool canPublish=false,canRide=false;
+        const auto rows=read(player,run,&canPublish,&canRide);
         if (!rows || std::find(rows->begin(),rows->end(),slot)==rows->end()) return false;
         ll::form::SimpleForm form(title(slot),"选择操作后，还会再请你明确确认。");
-        std::array<Action,4> actions{};
+        std::array<Action,5> actions{};
         std::size_t count{};
         if (!(slot.flags&1)) {
             form.appendButton("设为主居所");
@@ -151,6 +153,10 @@ inline bool detail(Player& player,Invoke run,Slot slot) noexcept {
                 form.appendButton("公开这个居所的精确坐标");
                 actions[count++]=Action::Share;
             }
+        }
+        if (canRide && !slot.flags) {
+            form.appendButton("前往本人居所 · 5 银两");
+            actions[count++]=Action::Ride;
         }
         form.appendButton("移除居所标记");
         actions[count++]=Action::Remove;
@@ -190,10 +196,11 @@ inline bool inspect(Player& player,Invoke run,Slot slot) noexcept {
 
 inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
     try {
-        bool canPublish=false;
-        const auto rows=read(player,run,&canPublish);
+        bool canPublish=false,canRide=false;
+        const auto rows=read(player,run,&canPublish,&canRide);
         if (!rows || std::find(rows->begin(),rows->end(),mutation.expected)==rows->end() ||
-            (mutation.action==Action::Share && (!canPublish || (mutation.expected.flags&2)))) return false;
+            (mutation.action==Action::Share && (!canPublish || (mutation.expected.flags&2))) ||
+            (mutation.action==Action::Ride && (!canRide || mutation.expected.flags))) return false;
         const char* action{};
         const char* explanation{};
         switch (mutation.action) {
@@ -213,6 +220,10 @@ inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
             action="确认公开这个居所的精确坐标";
             explanation="同一存档的认证玩家（包括陌生人）在你在线时可按角色名查到此标记的主世界与精确 X/Y/Z。请只公开你愿意让人到访的入口，先保护箱柜和建筑。撤下后停止新的查询，但不能收回他人已抄下的位置。不传送、不收费，也不授予建造或开箱权限。";
             break;
+        case Action::Ride:
+            action="确认托管 5 银两并前往";
+            explanation="只前往这个仍私有的非主居所。已在目标时不扣费。落点当前安全后才托管 5 两；仅限一次原生尝试。若结果不明保留原单，不重复传送或自动退款。可用 /ecore home-order 核对。";
+            break;
         case Action::Inspect:return false;
         }
         if (!action || !explanation) return false;
@@ -225,6 +236,12 @@ inline bool confirm(Player& player,Invoke run,Mutation mutation) noexcept {
             try {
                 if (reason || (choice!=0 && choice!=1) || used->exchange(true)) return;
                 if (choice==1) {if (!open(sender,run)) expired(sender); return;}
+                if (mutation.action==Action::Ride) {
+                    // Host reports against the re-resolved live session.
+                    // The form's Player& might stop being valid upon a move.
+                    try {if (!run(sender,mutation)) expired(sender);} catch (...) {}
+                    return;
+                }
                 const auto result=run(sender,mutation);
                 if (!result) {expired(sender); return;}
                 if (result->status==EC_OK) sender.sendMessage(mutation.action==Action::Share

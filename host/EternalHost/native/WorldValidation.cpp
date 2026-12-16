@@ -66,6 +66,7 @@ constexpr char publicTerrainName[] = "world-public-terrain-validation.json";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
 constexpr char publicHomeName[] = "world-public-home-validation.id";
+constexpr char ordinaryHomeName[] = "world-ordinary-home-travel-validation.id";
 // Only the five free, operator-provisioned landmarks. No raw coordinates,
 // target players, arbitrary file names or priced destinations on this route.
 struct FreeLandmark {
@@ -521,7 +522,8 @@ struct WorldValidation::State {
     bool homeMarkEnabled{}, homeMarkRegistered{}, primaryHomeRegistered{};
     struct VerifiedSave { fs::path storage; std::string marker; };
     std::optional<VerifiedSave> primaryHomeSave, publicHomeSave;
-    fs::path publicHomeOptIn;
+    fs::path publicHomeOptIn,ordinaryHomeOptIn;
+    std::optional<VerifiedSave> ordinaryHomeSave;
     bool publicHomeRegistered{};
     bool containerProtection{}, fixtureProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
@@ -875,6 +877,223 @@ struct WorldValidation::State {
             publicHomeSave=VerifiedSave{storage,std::string(id)};
         } catch (...) {
             log(EM_LOG_WARNING,"Isolated public home inactive: identifier or command unavailable");
+        }
+    }
+
+    static bool presentId(EcId128 id) noexcept {return id.low || id.high;}
+    static bool equalId(EcId128 a,EcId128 b) noexcept {return a.low==b.low && a.high==b.high;}
+    static std::string orderText(EcId128 order) {
+        constexpr char digits[]="0123456789abcdef";
+        std::string out(32,'0');
+        for (int i=0;i<16;++i) {
+            out[i]=digits[(order.high>>(60-4*i))&15];
+            out[i+16]=digits[(order.low>>(60-4*i))&15];
+        }
+        return out;
+    }
+    const EcWorldHomeHoldApi* homeWallet() noexcept {
+        const EmServiceRequest req{sizeof(req),EM_STRUCT_VERSION,
+            {EC_WORLD_HOME_HOLD_SERVICE,sizeof(EC_WORLD_HOME_HOLD_SERVICE)-1,0},
+            EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(req,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.table_size<sizeof(EcWorldHomeHoldApi)) return nullptr;
+        const auto* api=static_cast<const EcWorldHomeHoldApi*>(ref.table);
+        if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
+            api->struct_version!=EC_WORLD_HOME_HOLD_VERSION ||
+            api->api_major!=EC_WORLD_HOME_HOLD_MAJOR || api->api_minor<EC_WORLD_HOME_HOLD_MINOR ||
+            !api->apply || !api->lookup) return nullptr;
+        return api;
+    }
+    const EwHomeInspectionApiV13* ordinaryHomeApi(std::uint64_t* generation=nullptr) noexcept {
+        const EmServiceRequest req{sizeof(req),EM_STRUCT_VERSION,
+            {EW_HOME_INSPECTION_SERVICE,sizeof(EW_HOME_INSPECTION_SERVICE)-1,0},
+            EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_ORDINARY_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(req,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.table_size<sizeof(EwHomeInspectionApiV13)) return nullptr;
+        const auto* api=static_cast<const EwHomeInspectionApiV13*>(ref.table);
+        const auto& base=api->base.base.base;
+        if (base.struct_size<sizeof(*api) || base.struct_size>ref.table_size ||
+            base.struct_version!=EW_HOME_INSPECTION_VERSION || base.api_major!=EW_HOME_INSPECTION_MAJOR ||
+            base.api_minor<EW_HOME_INSPECTION_ORDINARY_MINOR || !api->resolve_ordinary) return nullptr;
+        if (generation) *generation=ref.generation;
+        return api;
+    }
+    bool ordinaryGate(Player& player) {
+        return active.load(std::memory_order_acquire) && host.onBoundThread() && homeMarkEnabled &&
+            ordinaryHomeSave && !player.isSimulated() && player.isPlayerInitialized() && player.isInWorld() &&
+            hasVerifiedTravelSave(player,ordinaryHomeSave->storage,ordinaryHomeSave->marker) &&
+            fs::symlink_status(ordinaryHomeOptIn).type()==fs::file_type::regular &&
+            matchesMarkerFile(ordinaryHomeOptIn,ordinaryHomeSave->marker);
+    }
+    struct OrdinaryLanding { EwBlock at; std::uint64_t generation; };
+    std::optional<OrdinaryLanding> ordinaryLanding(Player& player,const WorldTravelSession& who,
+                                                   uint32_t slot,EcRequestId revision) {
+        if (!ordinaryGate(player) || !readyForFreeTravel(player) || slot<1 || slot>4 || !presentId(revision)) return {};
+        const auto current=actor(player);
+        if (!current || !sameTravelSession(who,*current)) return {};
+        std::uint64_t generation{};
+        const auto* api=ordinaryHomeApi(&generation);
+        const EwPrivateHomeQuery q{sizeof(q),EW_HOME_INSPECTION_VERSION,who.id,instance,revision,slot,0};
+        EwPrivateHomeLocation out{sizeof(out),EW_HOME_INSPECTION_VERSION,{},0};
+        if (!api || api->resolve_ordinary(&q,&out)!=EC_OK || out.struct_size!=sizeof(out) ||
+            out.struct_version!=EW_HOME_INSPECTION_VERSION || out.reserved ||
+            !equalId(out.candidate.world_instance,instance) || out.candidate.dimension!=0 ||
+            !inspectPrivateHomeLanding(player,0,BlockPos{out.candidate.x,out.candidate.y,out.candidate.z})) return {};
+        return OrdinaryLanding{out.candidate,generation};
+    }
+    static bool sameLanding(const OrdinaryLanding& a,const OrdinaryLanding& b) noexcept {
+        return a.generation==b.generation && equalId(a.at.world_instance,b.at.world_instance) &&
+            a.at.dimension==b.at.dimension && a.at.x==b.at.x && a.at.y==b.at.y && a.at.z==b.at.z;
+    }
+    static bool sameHomeReceipt(const EcWorldHomeHoldRequest& q,const EcWorldHomeHoldResult& r) noexcept {
+        if (r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_HOME_HOLD_VERSION ||
+            !equalId(r.player_id,q.player_id) || !equalId(r.world_instance,q.world_instance) ||
+            !equalId(r.order_id,q.order_id) || !equalId(r.home_revision,q.home_revision) ||
+            !presentId(r.hold_receipt) || !r.opened_at_unix_ms || r.changed_at_unix_ms<r.opened_at_unix_ms ||
+            (r.flags&~EC_WORLD_HOME_FRESH_ATTEMPT)) return false;
+        switch (r.state) {
+        case EC_WORLD_HOME_HELD:return !r.flags && r.held_minor==500 && !r.captured_minor &&
+            !presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_HOME_BEGUN:return r.held_minor==500 && !r.captured_minor &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_HOME_CAPTURED:return !r.flags && !r.held_minor && r.captured_minor==500 &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && presentId(r.arrival_observation);
+        case EC_WORLD_HOME_RELEASED:return !r.flags && !r.held_minor && !r.captured_minor &&
+            presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        default:return false;
+        }
+    }
+    EcWorldHomeHoldRequest homeOrder(const EcNativePlayerIdentity& identity,const WorldTravelSession& who,
+                                    EcId128 order,uint32_t slot,EcRequestId revision,const EwBlock& at) const noexcept {
+        EcWorldHomeHoldRequest q{};
+        q.struct_size=sizeof(q);q.struct_version=EC_WORLD_HOME_HOLD_VERSION;
+        q.player=identity;q.session_generation=who.generation;q.player_id=who.id;q.world_instance=instance;
+        q.order_id=order;q.home_revision=revision;q.slot=slot;q.dimension=at.dimension;q.x=at.x;q.y=at.y;q.z=at.z;
+        return q;
+    }
+    void notifyHome(const WorldTravelSession& who,std::string_view message) noexcept {
+        try {
+            if (auto live=ll::service::getLevel();
+                active.load(std::memory_order_acquire) && live && &*live==level) {
+                live->forEachPlayer([&](Player& current) {
+                    if (!isBoundSave(current) || !current.isInWorld()) return true;
+                    const auto session=actor(current);
+                    if (!session || !sameTravelSession(who,*session)) return true;
+                    current.sendMessage(message);
+                    return false;
+                });
+            }
+        } catch (...) {}
+    }
+
+    void goToOrdinaryHome(Player& player,uint32_t slot,EcRequestId revision,const EcNativePlayerIdentity& identity,
+                          const EcNativeIngressApi& ingress) noexcept {
+        std::optional<WorldTravelSession> who;
+        EcId128 order{};
+        bool observed=false;
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !ordinaryGate(player)) {player.sendMessage("普通居所交通暂未开放。");return;}
+            who=actor(player);
+            if (!who || !who->generation) return;
+            const auto* wallet=homeWallet();
+            auto* free=freeTravelSlot(*who);
+            const auto a=ordinaryLanding(player,*who,slot,revision);
+            const auto b=ordinaryLanding(player,*who,slot,revision);
+            if (!wallet || !free || !a || !b || !sameLanding(*a,*b)) {
+                notifyHome(*who,"未通过私有非主居所复核，或仍在传送冷却。没有扣费。");return;
+            }
+            const BlockPos base{a->at.x,a->at.y,a->at.z};
+            const auto point=centered(base);
+            if (atFreeTravelLanding(player,point)) {
+                notifyHome(*who,"你已在该居所，不扣费。");return;
+            }
+            order=issue();
+            if (!presentId(order)) {notifyHome(*who,"未能创建原单，没有扣费。");return;}
+            const auto code=orderText(order);
+            auto q=homeOrder(identity,*who,order,slot,revision,a->at);
+            const auto submit=[&](uint32_t action,uint32_t proof,EcWorldHomeHoldResult& out) {
+                out={};out.struct_size=sizeof(out);out.struct_version=EC_WORLD_HOME_HOLD_VERSION;
+                q.action=action;q.proof_flags=proof;
+                return wallet->apply(ingress.bridge_nonce,&q,&out);
+            };
+            EcWorldHomeHoldResult held{};
+            const auto reserved=submit(EC_WORLD_HOME_HOLD,EC_WORLD_HOME_EXACT_ORDINARY,held);
+            if (reserved==EC_INSUFFICIENT_COIN) {notifyHome(*who,"银两不足 5 两，没有传送。");return;}
+            if (reserved==EC_CONFLICT) {notifyHome(*who,"当前有其他待核对居所原单，请用 /ecore home-order。");return;}
+            const auto pending=[&]{notifyHome(*who,"居所原单状态待核对："+code+"；使用 /ecore home-order "+code+"。不会自动重试或退款。");};
+            if (reserved!=EC_OK || !sameHomeReceipt(q,held) || held.state!=EC_WORLD_HOME_HELD) {pending();return;}
+            notifyHome(*who,"5 两已托管，居所原单："+code);
+            const auto exact=ordinaryLanding(player,*who,slot,revision);
+            if (!exact || !sameLanding(*a,*exact) || atFreeTravelLanding(player,point)) {
+                EcWorldHomeHoldResult released{};
+                if (submit(EC_WORLD_HOME_RELEASE,0,released)==EC_OK && sameHomeReceipt(q,released) &&
+                    released.state==EC_WORLD_HOME_RELEASED && equalId(released.hold_receipt,held.hold_receipt))
+                    notifyHome(*who,"未发出传送，原单 5 两已退回："+code);
+                else pending();
+                return;
+            }
+            EcWorldHomeHoldResult started{};
+            if (submit(EC_WORLD_HOME_BEGIN,EC_WORLD_HOME_EXACT_ORDINARY,started)!=EC_OK ||
+                !sameHomeReceipt(q,started) || started.state!=EC_WORLD_HOME_BEGUN ||
+                started.flags!=EC_WORLD_HOME_FRESH_ATTEMPT || !equalId(started.hold_receipt,held.hold_receipt)) {pending();return;}
+            const auto final=ordinaryLanding(player,*who,slot,revision);
+            if (!final || !sameLanding(*a,*final) || atFreeTravelLanding(player,point)) {pending();return;}
+            bool attempted=false;
+            observed=performFreeMove(player,point,*who,*free,attempted);
+            // No use of the pre-call Player after the engine mutation.
+            if (!observed) {pending();return;}
+            q.attempt_id=started.attempt_id;
+            q.arrival_observation=issue();
+            EcWorldHomeHoldResult captured{};
+            if (!presentId(q.arrival_observation) ||
+                submit(EC_WORLD_HOME_CAPTURE,EC_WORLD_HOME_EXACT_ORDINARY|EC_WORLD_HOME_OBSERVED_ARRIVAL,captured)!=EC_OK ||
+                !sameHomeReceipt(q,captured) || captured.state!=EC_WORLD_HOME_CAPTURED ||
+                !equalId(captured.hold_receipt,held.hold_receipt) || !equalId(captured.attempt_id,q.attempt_id) ||
+                !equalId(captured.arrival_observation,q.arrival_observation)) {pending();return;}
+            notifyHome(*who,"已抵达本人居所，原单 5 两已结算："+code);
+        } catch (...) {
+            if (who && presentId(order)) notifyHome(*who,observed?"已观察到抵达，原单结算待核对。":"原单状态未确认，请用 /ecore home-order。");
+            else if (who) notifyHome(*who,"普通居所暂不可用，没有创建扣款原单。");
+        }
+    }
+
+    std::string checkHomeOrder(Player& player,const EcNativePlayerIdentity& identity,const EcNativeIngressApi& ingress,
+                               EcId128 order,bool release) {
+        auto dispatch=host.guardTrustedDispatch();
+        if (!dispatch || !ordinaryGate(player) || (release && !presentId(order))) return {};
+        const auto who=actor(player);
+        const auto* wallet=homeWallet();
+        if (!who || !wallet) return {};
+        EcWorldHomeJournalQuery q{sizeof(q),EC_WORLD_HOME_HOLD_VERSION,identity,who->generation,who->id,instance,order};
+        EcWorldHomeJournalResult r{};
+        r.struct_size=sizeof(r);r.struct_version=EC_WORLD_HOME_HOLD_VERSION;
+        const auto status=wallet->lookup(ingress.bridge_nonce,&q,&r);
+        if (status==EC_NOT_FOUND)
+            return presentId(order)?"未查到本人该原单。":"当前没有待核对居所原单；可用原单号查询已办记录。";
+        if (status!=EC_OK || r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_HOME_HOLD_VERSION ||
+            r.reserved || r.dimension!=0 || r.slot<1 || r.slot>4 || !presentId(r.receipt.order_id) ||
+            !presentId(r.receipt.home_revision) || (presentId(order) && !equalId(order,r.receipt.order_id))) return {};
+        auto exact=homeOrder(identity,*who,r.receipt.order_id,r.slot,r.receipt.home_revision,{instance,0,r.x,r.y,r.z});
+        if (!sameHomeReceipt(exact,r.receipt) || r.receipt.flags) return {};
+        const auto code=orderText(r.receipt.order_id);
+        if (release && r.receipt.state==EC_WORLD_HOME_HELD) {
+            exact.action=EC_WORLD_HOME_RELEASE;
+            EcWorldHomeHoldResult out{};
+            out.struct_size=sizeof(out);out.struct_version=EC_WORLD_HOME_HOLD_VERSION;
+            if (wallet->apply(ingress.bridge_nonce,&exact,&out)!=EC_OK || !sameHomeReceipt(exact,out) ||
+                out.state!=EC_WORLD_HOME_RELEASED || !equalId(out.hold_receipt,r.receipt.hold_receipt))
+                return "退回结果待核验，请按同一原单号查询："+code;
+            r.receipt=out;
+        }
+        switch (r.receipt.state) {
+        case EC_WORLD_HOME_HELD:return "原单 "+code+"：已托管 5 两，未获准发出位移。可用 /ecore home-order release "+code+" 退回。";
+        case EC_WORLD_HOME_BEGUN:return "原单 "+code+"：尝试已锁定，抵达未获账本确认。保持托管，不重发、不自动退款。";
+        case EC_WORLD_HOME_CAPTURED:return "原单 "+code+"：已确认抵达并结算 5 两。";
+        case EC_WORLD_HOME_RELEASED:return "原单 "+code+"：未开始传送，5 两已退回。";
+        default:return {};
         }
     }
 
@@ -1353,6 +1572,21 @@ std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player
         return PrivateHomeLease{state.instance,provider};
     } catch (...) { return {}; }
 }
+bool WorldValidation::ordinaryHomeAvailable(Player& player) noexcept {
+    try {
+        auto& state=*state_;
+        return state.ordinaryGate(player) && state.homeWallet() && state.ordinaryHomeApi();
+    } catch (...) {return false;}
+}
+void WorldValidation::visitOrdinaryHome(Player& player,uint32_t slot,EcRequestId revision,
+                                       const EcNativePlayerIdentity& identity,const EcNativeIngressApi& ingress) noexcept {
+    state_->goToOrdinaryHome(player,slot,revision,identity,ingress);
+}
+std::string WorldValidation::ordinaryHomeOrder(Player& player,const EcNativePlayerIdentity& identity,
+    const EcNativeIngressApi& ingress,EcId128 order,bool release) noexcept {
+    try {return state_->checkHomeOrder(player,identity,ingress,order,release);}
+    catch (...) {return {};}
+}
 bool WorldValidation::publicHomesAvailable(Player& player) noexcept {
     try {
         auto& state=*state_;
@@ -1492,6 +1726,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.homeMarkEnabled=false;
         state.primaryHomeSave.reset();
         state.publicHomeSave.reset();
+        state.ordinaryHomeSave.reset();
         state.recentPublicHomes={};
         state.noticeBoard.reset();
         state.recentNotices={};
@@ -1606,6 +1841,14 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.configureHome(modDirectory,configured->instanceText,access);
             state.configurePrimaryHome(modDirectory,storage,configured->instanceText,access);
             state.configurePublicHome(modDirectory,storage,configured->instanceText,access);
+            try {
+                if (state.homeMarkEnabled && homeOptIn(modDirectory,configured->instanceText,ordinaryHomeName)) {
+                    state.ordinaryHomeOptIn=modDirectory/"config"/ordinaryHomeName;
+                    state.ordinaryHomeSave=State::VerifiedSave{storage,configured->instanceText};
+                }
+            } catch (...) {
+                state.log(EM_LOG_WARNING,"Isolated ordinary home inactive: identifier unavailable");
+            }
         }
         if (blastOptIn(modDirectory,configured->instanceText))
             state.explosions.enable(*live,state.rawStorage,state.instance,state.publicTerrain);

@@ -14,7 +14,7 @@ extern "C" {
 #define EC_WORLD_HOME_HOLD_SERVICE "core.native.world-home-hold.v1"
 #define EC_WORLD_HOME_HOLD_VERSION UINT32_C(1)
 #define EC_WORLD_HOME_HOLD_MAJOR UINT32_C(1)
-#define EC_WORLD_HOME_HOLD_MINOR UINT32_C(0)
+#define EC_WORLD_HOME_HOLD_MINOR UINT32_C(1)
 enum { EC_WORLD_HOME_READ=1, EC_WORLD_HOME_HOLD, EC_WORLD_HOME_BEGIN,
        EC_WORLD_HOME_CAPTURE, EC_WORLD_HOME_RELEASE };
 enum { EC_WORLD_HOME_HELD=1, EC_WORLD_HOME_BEGUN, EC_WORLD_HOME_CAPTURED, EC_WORLD_HOME_RELEASED };
@@ -41,12 +41,33 @@ typedef struct EcWorldHomeHoldResult {
 } EcWorldHomeHoldResult;
 typedef EcStatus (EC_CALL *EcWorldHomeHoldApply)(EcNativeBridgeToken,
     const EcWorldHomeHoldRequest*,EcWorldHomeHoldResult*) EC_NOEXCEPT;
+/* A zero order finds only the caller's single unresolved original in this
+ * verified save. An exact order can also show a terminal receipt. The
+ * destination returned for matching/release never goes to player output. */
+typedef struct EcWorldHomeJournalQuery {
+    uint32_t struct_size,struct_version;
+    EcNativePlayerIdentity player;
+    uint64_t session_generation;
+    EcPlayerId player_id;
+    EcId128 world_instance,order_id;
+} EcWorldHomeJournalQuery;
+typedef struct EcWorldHomeJournalResult {
+    uint32_t struct_size,struct_version;
+    EcWorldHomeHoldResult receipt;
+    uint32_t slot,reserved;
+    int32_t dimension,x,y,z;
+} EcWorldHomeJournalResult;
+typedef EcStatus (EC_CALL *EcWorldHomeJournalLookup)(EcNativeBridgeToken,
+    const EcWorldHomeJournalQuery*,EcWorldHomeJournalResult*) EC_NOEXCEPT;
 typedef struct EcWorldHomeHoldApi {
     uint32_t struct_size,struct_version,api_major,api_minor;
     EcWorldHomeHoldApply apply;
+    EcWorldHomeJournalLookup lookup;
 } EcWorldHomeHoldApi;
 #pragma pack(pop)
-EC_STATIC_ASSERT(sizeof(EcWorldHomeHoldApi)==24,"world home hold API layout");
+EC_STATIC_ASSERT(sizeof(EcWorldHomeJournalQuery)==136,"world home journal request layout");
+EC_STATIC_ASSERT(sizeof(EcWorldHomeJournalResult)==208,"world home journal result layout");
+EC_STATIC_ASSERT(sizeof(EcWorldHomeHoldApi)==32,"world home hold API layout");
 EC_STATIC_ASSERT(sizeof(EcWorldHomeHoldRequest)==216,"world home hold request layout");
 EC_STATIC_ASSERT(sizeof(EcWorldHomeHoldResult)==176,"world home hold result layout");
 

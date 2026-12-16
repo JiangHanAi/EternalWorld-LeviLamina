@@ -82,6 +82,7 @@ struct Runtime::Impl {
     TestClock clock;std::string failure;std::unique_ptr<Core> core;
     bool loaded{},enabled{},devValidation{},validatedAssets{},validationTransferIncidents{};
     std::uint32_t validationTransferHoldMs{};
+    bool validationGiftFundingHold{};
     EmHostContext host{};std::thread::id thread;std::uint64_t epoch{};HANDLE ownerThread{};
     EternalCorePhase2Api shared{};EcNativeIngressApi ingress{};
     EcNativeLifeCheckinLedgerApi lifeCheckinLedger{};
@@ -377,17 +378,18 @@ struct Runtime::Impl {
         if(loaded){failure="Already loaded";return false;}
         validationTransferIncidents=false;
         validationTransferHoldMs=0;
+        validationGiftFundingHold=false;
         try{
             auto filename=configDirectory/"core.json";
             if(std::filesystem::exists(filename)){
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="validationAcquisitionPayout"&&it.key()!="validationMakeupFee"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationGiftFundingSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="validationAcquisitionPayout"&&it.key()!="validationMakeupFee"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp")||config.contains("validationAcquisitionPayout")||config.contains("validationMakeupFee"))
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationGiftFundingSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp")||config.contains("validationAcquisitionPayout")||config.contains("validationMakeupFee"))
                     throw std::runtime_error("Validation settings are prohibited in a production build");
 #else
                 if(config.contains("validationAcquisitionPayout"))
@@ -414,6 +416,12 @@ struct Runtime::Impl {
                     if(!duration||duration>UINT32_MAX)
                         throw std::runtime_error("Transfer hold duration missing or outside its unsigned encoding");
                     validationTransferHoldMs=static_cast<std::uint32_t>(duration);
+                }
+                if(config.contains("validationGiftFundingSoftFreeze")){
+                    const auto& giftPolicy=config.at("validationGiftFundingSoftFreeze");
+                    if(!giftPolicy.is_boolean()||(giftPolicy.get<bool>()&&!validationTransferHoldMs))
+                        throw std::runtime_error("Gift funding hold requires the isolated transfer incident hold policy");
+                    validationGiftFundingHold=giftPolicy.get<bool>();
                 }
 
                 if(config.contains("validationLifeStarterWorld")) {
@@ -443,7 +451,7 @@ struct Runtime::Impl {
                 if(config.contains("roleDisplayNames")){if(!config["roleDisplayNames"].is_object())throw std::runtime_error("Invalid role display names");for(auto it=config["roleDisplayNames"].begin();it!=config["roleDisplayNames"].end();++it)if(!role(it.key())||!it.value().is_string()||!textValid(it.value().get<std::string>(),128))throw std::runtime_error("Invalid role display name");}
                 if(config.contains("ownerXuid")){
                     if(!config["ownerXuid"].is_string())throw std::runtime_error("Owner identifier must be a canonical string");auto owner=config["ownerXuid"].get<std::string>();std::uint64_t numeric=0;auto result=std::from_chars(owner.data(),owner.data()+owner.size(),numeric);if(result.ec!=std::errc{}||result.ptr!=owner.data()+owner.size()||!numeric||std::to_string(numeric)!=owner)throw std::runtime_error("Invalid Owner identifier");
-                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner,FaultHook{},validationTransferIncidents,validationTransferHoldMs);
+                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner,FaultHook{},validationTransferIncidents,validationTransferHoldMs,validationGiftFundingHold);
                     if(core->registerConsumer("core.notice")!=Status::Ok)throw std::runtime_error("Core notice consumer unavailable");
                 }
             }
@@ -475,7 +483,7 @@ struct Runtime::Impl {
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
         if(worldHomeHoldAvailable()) {
             worldHomeHoldApi={sizeof(worldHomeHoldApi),EC_WORLD_HOME_HOLD_VERSION,
-                EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,applyWorldHomeHold};
+                EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,applyWorldHomeHold,lookupWorldHomeHold};
         }
         if(core&&devValidation&&validatedAssets&&!zero(acquisitionWorld)) {
             acquisitionEarningApi={sizeof(acquisitionEarningApi),EC_ACQUISITION_PAYOUT_VERSION,
@@ -1423,6 +1431,40 @@ struct Runtime::Impl {
             return EC_OK;
         });
     }
+    static EcStatus EC_CALL lookupWorldHomeHold(EcNativeBridgeToken nonce,const EcWorldHomeJournalQuery* query,
+                                                 EcWorldHomeJournalResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bridge=self.bridge(nonce);
+            if(bridge!=EC_OK)return bridge;
+            if(!self.worldHomeHoldAvailable())return EC_UNSUPPORTED;
+            if(!valid(query)||!valid(out)||zero(query->player_id)||!query->session_generation||
+               !equal(query->world_instance,self.worldHomeHoldWorld))return EC_INVALID_ARGUMENT;
+            Session* session=nullptr;
+            const auto checked=self.extract(query->player,session);
+            if(checked!=EC_OK)return checked;
+            if(session->generation!=query->session_generation||
+               !equal(playerId(session->actor.playerId()),query->player_id))return EC_REVOKED;
+            const auto [result,scope]=self.core->worldHomeJournal(session->actor,id(query->world_instance),
+                zero(query->order_id)?std::string{}:id(query->order_id));
+            if(result!=Status::Ok)return status(result);
+            auto check=dto<EcWorldHomeHoldRequest>();
+            check.action=EC_WORLD_HOME_READ;
+            check.player=query->player;
+            check.session_generation=query->session_generation;
+            check.player_id=query->player_id;
+            check.world_instance=query->world_instance;
+            check.order_id=parseId(scope.order);
+            check.home_revision=parseId(scope.revision);
+            check.slot=scope.slot;check.x=scope.x;check.y=scope.y;check.z=scope.z;
+            auto answer=dto<EcWorldHomeJournalResult>();
+            answer.receipt=dto<EcWorldHomeHoldResult>();
+            const auto confirmed=applyWorldHomeHold(nonce,&check,&answer.receipt);
+            if(confirmed!=EC_OK)return confirmed;
+            answer.slot=check.slot;answer.x=check.x;answer.y=check.y;answer.z=check.z;
+            *out=answer;
+            return EC_OK;
+        });
+    }
     static EcStatus EC_CALL applyStarterSilver(EcNativeBridgeToken nonce,
         const EcStarterSilverRequest* request,EcStarterSilverResult* out) noexcept {
         return call([&](Impl& self)->EcStatus {
@@ -1578,6 +1620,8 @@ struct Runtime::Impl {
                                     {"acknowledged",incident.acknowledgedAt>0},
                                     {"acknowledgedAtUnixMs",incident.acknowledgedAt},
                                     {"outboundHoldActive",incident.holdActive},
+                                    {"giftFundingHoldScoped",incident.giftFundingScoped},
+                                    {"giftFundingHoldActive",incident.giftFundingHoldActive},
                                     {"holdStartedAtUnixMs",incident.holdStartedAt},{"holdExpiresAtUnixMs",incident.holdExpiresAt},
                                     {"holdEndedAtUnixMs",incident.holdEndedAt}});
             return result(EC_OK,Json{{"type","transfer_frequency_incidents"},{"incidents",std::move(rows)},
@@ -1631,6 +1675,7 @@ struct Runtime::Impl {
                 return result(status(outcome.status),"无法确认解除或改写原记录，请查看原预警",flags);
             return result(EC_OK,Json{{"type","transfer_outbound_hold_ended"},{"incidentId",outcome.incidentId},
                                      {"endedAtUnixMs",outcome.endedAt},{"replay",outcome.replayed},
+                                     {"giftFundingHoldScoped",outcome.giftFundingScoped},
                                      {"status",outcome.expired?"expired":"released"}}.dump(),flags);
         }
         const auto ack=core->acknowledgeTransferIncident(session->actor,incidentId,id(request.request_id),reason);

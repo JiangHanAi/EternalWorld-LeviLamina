@@ -617,7 +617,7 @@ Result World::homes(EcPlayerId player,Text args) {
     return {EC_OK,"居所已更新。"};
 }
 
-EcStatus World::resolvePrivateHome(const EwPrivateHomeQuery& input,EwBlock& candidate) {
+EcStatus World::resolvePrivateHome(const EwPrivateHomeQuery& input,EwBlock& candidate,bool ordinaryOnly) {
     if (!nonzero(input.actor) || !nonzero(input.world_instance) || !nonzero(input.expected_revision) ||
         input.slot<1 || input.slot>4 || input.reserved) return EC_INVALID_ARGUMENT;
     const auto owner=key(input.actor);
@@ -626,8 +626,9 @@ EcStatus World::resolvePrivateHome(const EwPrivateHomeQuery& input,EwBlock& cand
     Tx read(state->db,false); // Consistent read snapshot, no writer reservation.
     int x{},y{},z{};
     {
-        Query exact(state->db,"SELECT dimension,x,y,z FROM homes WHERE owner=? AND world=? "
-                            "AND slot=? AND revision=? AND shared=0");
+        Query exact(state->db,ordinaryOnly
+            ?"SELECT dimension,x,y,z FROM homes WHERE owner=? AND world=? AND slot=? AND revision=? AND shared=0 AND main=0"
+            :"SELECT dimension,x,y,z FROM homes WHERE owner=? AND world=? AND slot=? AND revision=? AND shared=0");
         exact.put(1,owner); exact.put(2,world); exact.put(3,input.slot); exact.put(4,revision);
         if (!exact.row()) return EC_CONFLICT; // Stale, missing, public or not this owner's slot.
         if (exact.num(0)!=0) return EC_DENIED; // Isolated inspection supports only the Overworld.

@@ -1029,6 +1029,14 @@ struct LLAdapter::Impl {
                 if (!identity || !api || api->instance_epoch!=epoch ||
                     identity->value.trusted_xuid!=opened.xuid ||
                     std::memcmp(&identity->value.client_uuid,&opened.client,sizeof(EcUuid))) return {};
+                if (change && change->action==home_panel::Action::Ride) {
+                    const auto revision=home_panel::decodeRevision(change->expected.revision);
+                    if (!revision || change->expected.flags ||
+                        !self->worldValidation.ordinaryHomeAvailable(sender)) return {};
+                    identity->bindName();
+                    self->worldValidation.visitOrdinaryHome(sender,change->expected.number,*revision,identity->value,*api);
+                    return home_panel::Reply{EC_PENDING,{}}; // This form must not use sender again.
+                }
                 if (change && (change->action==home_panel::Action::Inspect ||
                                change->action==home_panel::Action::Share)) {
                     const auto revision=home_panel::decodeRevision(change->expected.revision);
@@ -1058,11 +1066,38 @@ struct LLAdapter::Impl {
                     text.required>storage.size() || storage[text.required-1]!=0 ||
                     std::memchr(storage.data(),0,text.required-1)) return {};
                 return home_panel::Reply{status,change ? std::string{} : std::string(storage.data(),text.required-1),
-                    !change && self->worldValidation.publicHomesAvailable(sender)};
+                    !change && self->worldValidation.publicHomesAvailable(sender),
+                    !change && self->worldValidation.ordinaryHomeAvailable(sender)};
             };
             if (home_panel::open(player,std::move(invoke))) output.success("已请求打开我的居所。");
             else output.error("居所表单暂不可用。");
         } catch (...) {output.error("居所表单暂不可用。");}
+    }
+
+    void homeOrderCommand(CommandOrigin const& origin,CommandOutput& output,std::string_view raw) {
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            auto* entity=origin.getEntity();
+            if (!dispatch || !active || origin.getOriginType()!=CommandOriginType::Player ||
+                !entity || !entity->isPlayer()) {output.error("原单仅供本人认证会话查询。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {output.error("原单需要本人直接连接。");return;}
+            const bool release=raw.starts_with("release ");
+            if (release) raw.remove_prefix(8);
+            const auto order=home_panel::decodeRevision(raw);
+            if ((!raw.empty() || release) && !order) {
+                output.error("用法：/ecore home-order [原单号] 或 /ecore home-order release <原单号>。");return;
+            }
+            auto identity=authenticated(player);
+            const auto* api=ingress();
+            if (!identity || !api || !liveSession(player)) {output.error("原单暂不可查询。");return;}
+            identity->bindName();
+            const auto message=worldValidation.ordinaryHomeOrder(player,identity->value,*api,
+                                                                 order.value_or(EcId128{}),release);
+            if (message.empty()) output.error("原单暂不可核验，未确认退款或结算。");
+            else output.success(message);
+        } catch (...) {output.error("原单暂不可核验，未确认退款或结算。");}
     }
 
     void starterItemsCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
@@ -2295,6 +2330,24 @@ struct LLAdapter::Impl {
                     const std::lock_guard lock(lease->mutex);
                     if (lease->owner) lease->owner->openWorldHomes(origin,output);
                     else output.error("居所表单暂不可用。");
+                });
+            auto& homeOrder=ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any);
+            homeOrder.overload().text("home-order")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("原单暂不可查询。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->homeOrderCommand(origin,output,{});
+                    else output.error("原单暂不可查询。");
+                });
+            homeOrder.overload<NativeParams>().text("home-order").required("request")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("原单暂不可查询。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->homeOrderCommand(origin,output,params.request.mText);
+                    else output.error("原单暂不可查询。");
                 });
             const std::weak_ptr<PanelAccess> weakEditor=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

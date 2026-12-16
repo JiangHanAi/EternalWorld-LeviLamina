@@ -37,7 +37,7 @@ public:
     Result duel(EcPlayerId player, std::string_view args);
     Result land(EcPlayerId player, EcRequestId request, std::string_view args, Time now);
     Result homes(EcPlayerId player, std::string_view args);
-    EcStatus resolvePrivateHome(const EwPrivateHomeQuery&,EwBlock& candidate);
+    EcStatus resolvePrivateHome(const EwPrivateHomeQuery&,EwBlock& candidate,bool ordinaryOnly=false);
     EcStatus resolvePrimaryHome(const EwPrimaryHomeQuery&,EwPrimaryHomeLocation&);
     EcStatus listPublicHomes(const EwPublicHomeQuery&,EwPublicHomeList&);
     Result deaths(EcPlayerId player);

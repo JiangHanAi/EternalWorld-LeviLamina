@@ -240,6 +240,86 @@ int main(int argc, char **argv) {
             require(db.query("SELECT count(*) FROM transactions WHERE operation='gift_refund' "
                              "AND actorUuid IS NULL")=="1","Refund not attributed to trusted system");
         });
+        test("015 gift funding scope matches the embedded migration", [&] {
+            const auto sql=fs::path(__FILE__).parent_path().parent_path().parent_path()/
+                           "migrations/EternalCore/015_transfer_frequency_gift_scope.sql";
+            require(read(sql)==detail::schemaV15,"015 SQL differs from embedded schema");
+        });
+        test("gift hold opt-in does not broaden a preexisting outbound-only incident", [&] {
+            const auto path=root/"transfer-gift-old-scope.sqlite";
+            {
+                Core core(path.string(),"1000",{},true,600000);
+                const auto owner=actor(core,ownerIdentity),sender=actor(core,aliceIdentity),
+                           recipient=actor(core,bobIdentity);
+                equal(core.ownerGrant(owner,sender.uuid(),Asset::Coin,20000,"Synthetic seed","seed").status,
+                      Status::Ok);
+                for(unsigned i=0;i<11;++i)
+                    equal(core.transfer(sender,recipient.uuid(),1,"Synthetic send","send-"+std::to_string(i)).status,
+                          Status::Ok);
+            }
+            Core core(path.string(),"1000",{},true,600000,true);
+            const auto owner=actor(core,ownerIdentity),sender=actor(core,aliceIdentity),
+                       recipient=actor(core,bobIdentity);
+            const auto page=core.transferFrequencyHistory(&owner,INT64_MAX);
+            equal(page.status,Status::Ok);
+            require(page.incidents.size()==1&&page.incidents[0].holdActive&&
+                    !page.incidents[0].giftFundingScoped&&!page.incidents[0].giftFundingHoldActive,
+                    "Previous hold gained gift authority retroactively");
+            equal(core.transfer(sender,recipient.uuid(),1,"Synthetic send","extra").status,
+                  Status::PermissionDenied);
+            equal(core.fundGift(sender,1000,3,"fund-after-policy",1).status,Status::Ok);
+        });
+        test("gift-scoped incident blocks only new funding across reopen until exact release", [&] {
+            const auto path=root/"transfer-gift-exact-scope.sqlite";
+            std::string originalReceipt;
+            {
+                Core core(path.string(),"1000",{},true,600000,true);
+                const auto owner=actor(core,ownerIdentity),sender=actor(core,aliceIdentity),
+                           recipient=actor(core,bobIdentity);
+                equal(core.ownerGrant(owner,sender.uuid(),Asset::Coin,20000,"Synthetic seed","seed").status,
+                      Status::Ok);
+                const auto original=core.fundGift(sender,1000,3,"fund-before-incident",1);
+                equal(original.status,Status::Ok);
+                originalReceipt=original.receipt;
+                for(unsigned i=0;i<11;++i)
+                    equal(core.transfer(sender,recipient.uuid(),1,"Synthetic send","send-"+std::to_string(i)).status,
+                          Status::Ok);
+            }
+            Core core(path.string(),"1000",{},true,600000,true);
+            const auto owner=actor(core,ownerIdentity),sender=actor(core,aliceIdentity),
+                       recipient=actor(core,bobIdentity);
+            const auto before=balance(core,sender);
+            const auto page=core.transferFrequencyHistory(&owner,INT64_MAX);
+            equal(page.status,Status::Ok);
+            require(page.incidents.size()==1&&page.incidents[0].holdActive&&
+                    page.incidents[0].giftFundingScoped&&page.incidents[0].giftFundingHoldActive,
+                    "Original gift authority did not persist");
+            const auto incident=page.incidents[0].id;
+            const auto original=core.fundGift(sender,1000,3,"fund-before-incident",1);
+            require(original.status==Status::Ok&&original.replayed&&original.receipt==originalReceipt,
+                    "An already funded gift stopped replaying");
+            equal(core.fundGift(sender,1000,3,"fund-blocked-until-release",1).status,Status::PermissionDenied);
+            require(balance(core,sender)==before,"Blocked funding debited or changed sender");
+            {
+                Db db(path);
+                require(db.query("SELECT count(*) FROM coin_gift_escrow")=="1"&&
+                        db.query("SELECT count(*) FROM transactions WHERE idempotencyKey='fund-blocked-until-release'")=="0",
+                        "Blocked funding created escrow or consumed its key");
+                const auto oldGift=db.query("SELECT giftId FROM coin_gift_escrow");
+                equal(core.claimGift(recipient,oldGift,"claim-old-funded-gift",1).status,Status::Ok);
+            }
+            equal(core.releaseTransferHold(sender,incident,std::string(32,'b'),"Synthetic review").status,
+                  Status::PermissionDenied);
+            const auto released=core.releaseTransferHold(owner,incident,std::string(32,'a'),"Synthetic review");
+            require(released.status==Status::Ok&&released.giftFundingScoped&&!released.expired,
+                    "Release did not report the original gift scope");
+            equal(core.fundGift(sender,1000,3,"fund-blocked-until-release",1).status,Status::Ok);
+            const auto closed=core.transferFrequencyHistory(&owner,INT64_MAX);
+            equal(closed.status,Status::Ok);
+            require(closed.incidents.size()==1&&closed.incidents[0].giftFundingScoped&&
+                    !closed.incidents[0].giftFundingHoldActive&&closed.incidents[0].holdEndedAt>0,
+                    "Review erased scope history or failed to close the guard");
+        });
         test("008 embedded reward migration equals its checked-in bytes", [&] {
             const auto sql=fs::path(__FILE__).parent_path().parent_path().parent_path()/
                            "migrations/EternalCore/008_authorized_isolated_reward_ledger.sql";
@@ -1073,6 +1153,64 @@ int main(int argc, char **argv) {
             require(final.revision == after.revision &&
                         final.ledgerRevision == after.ledgerRevision,
                     "Replay or denial changed revisions");
+        });
+        test("ordinary home fare only captures an original observed arrival", [&] {
+            Core core((root / "world-home-fare.sqlite").string(), "1000");
+            const auto owner=actor(core,ownerIdentity), a=actor(core,aliceIdentity), b=actor(core,bobIdentity);
+            equal(core.ownerGrant(owner,a.uuid(),Asset::Coin,1000,"home-fare-seed","fixture").status,Status::Ok);
+            WorldHomeIntent trip{std::string(32,'1'),std::string(32,'2'),std::string(32,'3'),
+                std::string(32,'4'),{},{},1,2,10,68,12};
+            const auto hold=core.worldHomeHold(a,WorldHomeAction::Hold,trip);
+            equal(hold.status,Status::Ok);
+            require(hold.state==WorldHomeState::Held&&!hold.fresh&&balance(core,a)==500,"Original fare not reserved");
+            equal(core.worldHomeHold(b,WorldHomeAction::Read,trip).status,Status::NotFound);
+            auto wrong=trip;wrong.x+=1;
+            equal(core.worldHomeHold(a,WorldHomeAction::Begin,wrong).status,Status::Conflict);
+            const auto began=core.worldHomeHold(a,WorldHomeAction::Begin,trip);
+            equal(began.status,Status::Ok);
+            require(began.fresh && began.state==WorldHomeState::Begun && !began.attempt.empty(),"Missing one-shot attempt");
+            require(!core.worldHomeHold(a,WorldHomeAction::Begin,trip).fresh,"Original attempt replay reauthorized a move");
+            equal(core.worldHomeHold(a,WorldHomeAction::Release,trip).status,Status::Conflict);
+            auto proof=trip;proof.attempt=began.attempt;proof.arrival=std::string(32,'5');
+            const auto result=core.worldHomeHold(a,WorldHomeAction::Capture,proof);
+            equal(result.status,Status::Ok);
+            require(result.state==WorldHomeState::Captured&&balance(core,a)==500,"Capture must not debit again");
+            equal(core.worldHomeHold(a,WorldHomeAction::Capture,proof).status,Status::Ok);
+            proof.arrival=std::string(32,'6');
+            equal(core.worldHomeHold(a,WorldHomeAction::Capture,proof).status,Status::Conflict);
+            trip.order=std::string(32,'7');
+            equal(core.worldHomeHold(a,WorldHomeAction::Hold,trip).status,Status::Ok);
+            const auto released=core.worldHomeHold(a,WorldHomeAction::Release,trip);
+            equal(released.status,Status::Ok);
+            require(released.state==WorldHomeState::Released&&balance(core,a)==500,"No exact held-funds return");
+            require(core.worldHomeHold(a,WorldHomeAction::Release,trip).releaseTx==released.releaseTx&&balance(core,a)==500,
+                    "Release replay must identify the same original credit");
+        });
+        test("historical makeup fee must match trusted original and cannot debit twice", [&] {
+            Core core((root / "historical-makeup-fee.sqlite").string(), "1000");
+            const auto owner=actor(core,ownerIdentity), a=actor(core,aliceIdentity), b=actor(core,bobIdentity);
+            equal(core.ownerGrant(owner,a.uuid(),Asset::Coin,40000,"makeup-fee-seed","fixture").status,Status::Ok);
+            const auto at=testWallMs();
+            const auto day=(at+14400000)/86400000;
+            const MakeupFeeIntent exact{std::string(32,'1'),std::string(32,'2'),std::string(64,'a'),
+                std::string(64,'b'),std::string(64,'c'),day-1,at,day,1,at,day,day+2,127500,1};
+            const MakeupFeeAdmission approved{day,at};
+            equal(core.makeupFee(a,exact,std::nullopt).status,Status::NotFound);
+            equal(core.makeupFee(a,exact,MakeupFeeAdmission{day-1,at}).status,Status::PermissionDenied);
+            require(balance(core,a)==40000,"Non-authoritative makeup read/debit consumed funds");
+            const auto original=core.makeupFee(a,exact,approved);
+            equal(original.status,Status::Ok);
+            require(balance(core,a)==25000&&!original.replayed&&!original.transaction.empty(),"Missing single 150 liang fee");
+            const auto replay=core.makeupFee(a,exact,approved);
+            const auto readback=core.makeupFee(a,exact,std::nullopt);
+            require(replay.status==Status::Ok&&replay.replayed&&replay.transaction==original.transaction&&
+                    readback.status==Status::Ok&&readback.transaction==original.transaction&&balance(core,a)==25000,
+                    "Original fee replay or independent read changed funds");
+            auto changed=exact;changed.world=std::string(32,'3');
+            equal(core.makeupFee(a,changed,approved).status,Status::Conflict);
+            equal(core.makeupFee(b,exact,std::nullopt).status,Status::Conflict);
+            auto other=exact;other.reservation=std::string(32,'4');
+            equal(core.makeupFee(b,other,std::nullopt).status,Status::NotFound);
         });
         test("reputation board is authoritative, tied stably and only reports the viewer's own rank", [&] {
             Core core((root / "reputation-board.sqlite").string(), "1000");

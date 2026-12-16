@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eternal::core {
@@ -145,7 +146,7 @@ struct TransferFrequencyIncident {
     std::string playerId;
     std::int64_t acknowledgedAt{}; // No operator identity or internal reason in this projection.
     std::int64_t holdStartedAt{},holdExpiresAt{},holdEndedAt{};
-    bool holdActive{};
+    bool holdActive{},giftFundingScoped{},giftFundingHoldActive{};
 };
 struct TransferIncidentAcknowledgement {
     Status status{Status::Invalid};
@@ -155,7 +156,7 @@ struct TransferIncidentAcknowledgement {
 struct TransferHoldRelease {
     Status status{Status::Invalid};
     std::int64_t incidentId{},endedAt{};
-    bool replayed{},expired{};
+    bool replayed{},expired{},giftFundingScoped{};
 };
 
 struct TransferIncidentPage {
@@ -345,7 +346,8 @@ class Core {
     // FaultHook is for deterministic tests only; production uses the default.
     explicit Core(std::string dbPath, std::string ownerXuid, FaultHook fault = {},
                   bool isolatedTransferIncidents = false,
-                  std::uint32_t isolatedTransferHoldMs = 0);
+                  std::uint32_t isolatedTransferHoldMs = 0,
+                  bool isolatedGiftFundingHold = false);
     ~Core();
     Core(const Core &) = delete;
     Core &operator=(const Core &) = delete;
@@ -402,6 +404,8 @@ class Core {
     // Exact native isolated private non-primary home path only. No role,
     // amount, arbitrary credit target, or generic wallet action is accepted.
     WorldHomeProof worldHomeHold(const Actor&,WorldHomeAction,const WorldHomeIntent&);
+    // Journal lookup by the authenticated owner: one active row, or exact code.
+    std::pair<Status,WorldHomeIntent> worldHomeJournal(const Actor&,std::string_view world,std::string_view order) const;
     Result marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,
                        const DomainRequestMetadata &metadata);
     // Indexed read of the existing actor/order key; never calls mutation/replay.

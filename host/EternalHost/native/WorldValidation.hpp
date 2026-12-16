@@ -1,5 +1,6 @@
 #pragma once
 #include "EternalSDK/World/native_world_abi.h"
+#include "EternalSDK/Core/native_world_home_hold_abi.h"
 #include "TravelValidation.hpp"
 #include "runtime/Host.hpp"
 #include <filesystem>
@@ -36,6 +37,10 @@ public:
     EcStatus inspectPrivateHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
     EcStatus publishHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
     bool publicHomesAvailable(Player&) noexcept;
+    bool ordinaryHomeAvailable(Player&) noexcept;
+    void visitOrdinaryHome(Player&,uint32_t,EcRequestId,const EcNativePlayerIdentity&,const EcNativeIngressApi&) noexcept;
+    std::string ordinaryHomeOrder(Player&,const EcNativePlayerIdentity&,const EcNativeIngressApi&,
+                                  EcId128 order,bool release) noexcept;
     void onTravelTick(Level&) noexcept;
     void onTravelDisconnect(WorldTravelSession) noexcept;
 };

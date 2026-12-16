@@ -355,10 +355,12 @@ struct Core::Impl {
     std::optional<std::pair<std::int64_t,std::string>> giftSweepAfter;
     const bool isolatedTransferIncidents;
     const std::uint32_t isolatedTransferHoldMs;
-    Impl(std::string p, std::string o, FaultHook f,bool transferIncidents,std::uint32_t holdMs)
+    const bool isolatedGiftFundingHold;
+    Impl(std::string p, std::string o, FaultHook f,bool transferIncidents,std::uint32_t holdMs,bool giftFundingHold)
         : path(std::move(p)), owner(std::move(o)), fault(std::move(f)),
-          isolatedTransferIncidents(transferIncidents),isolatedTransferHoldMs(holdMs) {
-        if (path.empty() || !validXuid(owner) || (holdMs&&!transferIncidents))
+          isolatedTransferIncidents(transferIncidents),isolatedTransferHoldMs(holdMs),
+          isolatedGiftFundingHold(giftFundingHold) {
+        if (path.empty() || !validXuid(owner) || (holdMs&&!transferIncidents) || (giftFundingHold&&!holdMs))
             throw std::invalid_argument("Invalid DB path or owner XUID");
         const bool existed = std::filesystem::exists(path);
         int rc = sqlite3_open_v2(path.c_str(), &db,
@@ -468,6 +470,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV14))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=15){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=15");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV15))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -479,7 +486,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -581,11 +588,20 @@ struct Core::Impl {
                     acquisitionMigration.number(2,now());
                     acquisitionMigration.done();
                 }
-                execute(db,detail::schemaV14.data());
-                Statement makeupMigration(db,"INSERT INTO schema_migration VALUES(14,?,?)");
-                makeupMigration.text(1,detail::sha256(detail::schemaV14));
-                makeupMigration.number(2,now());
-                makeupMigration.done();
+                if(version<14){
+                    execute(db,detail::schemaV14.data());
+                    Statement makeupMigration(db,"INSERT INTO schema_migration VALUES(14,?,?)");
+                    makeupMigration.text(1,detail::sha256(detail::schemaV14));
+                    makeupMigration.number(2,now());
+                    makeupMigration.done();
+                }
+                if(version<15){
+                    execute(db,detail::schemaV15.data());
+                    Statement giftScopeMigration(db,"INSERT INTO schema_migration VALUES(15,?,?)");
+                    giftScopeMigration.text(1,detail::sha256(detail::schemaV15));
+                    giftScopeMigration.number(2,now());
+                    giftScopeMigration.done();
+                }
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -683,13 +699,15 @@ struct Core::Impl {
         removeActiveTransferHold(incident);
     }
 
-    bool outgoingTransferHeld(std::string_view sender,std::int64_t at) {
-        if(!isolatedTransferHoldMs)return false;
+    enum class TransferHoldLeg { Outbound, GiftFunding };
+    bool transferIncidentHeld(std::string_view sender,std::int64_t at,TransferHoldLeg leg) {
+        if(!isolatedTransferHoldMs||(leg==TransferHoldLeg::GiftFunding&&!isolatedGiftFundingHold))return false;
         std::int64_t incident{},expires{};
         {
             Statement lease(db,R"SQL(
 SELECT a.incidentId,a.expiresAt,h.senderUuid,h.expiresAt,
-       EXISTS(SELECT 1 FROM transfer_frequency_hold_ends e WHERE e.incidentId=a.incidentId)
+       EXISTS(SELECT 1 FROM transfer_frequency_hold_ends e WHERE e.incidentId=a.incidentId),
+       EXISTS(SELECT 1 FROM transfer_frequency_gift_funding_scope g WHERE g.incidentId=a.incidentId)
  FROM transfer_frequency_active_holds a
  LEFT JOIN transfer_frequency_holds h ON h.incidentId=a.incidentId
  WHERE a.senderUuid=?
@@ -699,6 +717,7 @@ SELECT a.incidentId,a.expiresAt,h.senderUuid,h.expiresAt,
             incident=lease.integer(0);expires=lease.integer(1);
             if(incident<=0||expires<=0||lease.string(2)!=sender||lease.integer(3)!=expires||lease.integer(4))
                 throw SqlError(SQLITE_CORRUPT,"Invalid transfer hold projection");
+            if(leg==TransferHoldLeg::GiftFunding&&!lease.integer(5))return false;
         }
         if(at<expires)return true; // Includes an untrustworthy backward clock while this hold is active.
         expireActiveTransferHold(incident,expires,at);
@@ -742,6 +761,10 @@ ORDER BY createdAt DESC LIMIT ?
             hold.number(1,id);hold.text(2,sender);hold.number(3,at);hold.number(4,expires);hold.done();
             Statement active(db,"INSERT INTO transfer_frequency_active_holds VALUES(?,?,?)");
             active.text(1,sender);active.number(2,id);active.number(3,expires);active.done();
+            if(isolatedGiftFundingHold){
+                Statement giftScope(db,"INSERT INTO transfer_frequency_gift_funding_scope(incidentId) VALUES(?)");
+                giftScope.number(1,id);giftScope.done();
+            }
         }
     }
     bool owns(const Actor &actor) const {
@@ -1110,8 +1133,10 @@ ORDER BY createdAt DESC LIMIT ?
     }
 };
 
-Core::Core(std::string p, std::string o, FaultHook f,bool isolatedTransferIncidents,std::uint32_t holdMs)
-    : impl_(std::make_unique<Impl>(std::move(p), std::move(o), std::move(f),isolatedTransferIncidents,holdMs)) {}
+Core::Core(std::string p, std::string o, FaultHook f,bool isolatedTransferIncidents,std::uint32_t holdMs,
+           bool giftFundingHold)
+    : impl_(std::make_unique<Impl>(std::move(p), std::move(o), std::move(f),isolatedTransferIncidents,
+                                    holdMs,giftFundingHold)) {}
 Core::~Core() = default;
 IdentityResult Core::ensurePlayer(const VerifiedIdentity &identity) {
     const auto id = uuid(identity.uuid);
@@ -1480,7 +1505,7 @@ TransferIncidentPage Core::transferFrequencyHistory(const Actor *operatorActor,s
         Statement q(impl_->db,R"SQL(
 SELECT i.id,i.fromExclusive,i.crossedAt,p.playerId,t.operation,t.status,t.resultCode,t.createdAt,
        coalesce(a.acknowledgedAt,0),coalesce(h.startsAt,0),coalesce(h.expiresAt,0),
-       coalesce(e.effectiveAt,0),coalesce(v.incidentId,0)
+       coalesce(e.effectiveAt,0),coalesce(v.incidentId,0),coalesce(g.incidentId,0)
 FROM transfer_frequency_incidents i
 LEFT JOIN transactions t ON t.transactionId=i.transactionId
 LEFT JOIN players p ON p.uuid=t.actorUuid
@@ -1488,6 +1513,7 @@ LEFT JOIN transfer_frequency_acknowledgements a ON a.incidentId=i.id
 LEFT JOIN transfer_frequency_holds h ON h.incidentId=i.id
 LEFT JOIN transfer_frequency_hold_ends e ON e.incidentId=i.id
 LEFT JOIN transfer_frequency_active_holds v ON v.incidentId=i.id
+LEFT JOIN transfer_frequency_gift_funding_scope g ON g.incidentId=i.id
 WHERE i.id<? ORDER BY i.id DESC LIMIT ?
 )SQL");
         q.number(1,before);
@@ -1506,12 +1532,13 @@ WHERE i.id<? ORDER BY i.id DESC LIMIT ?
                 q.integer(7)!=q.integer(2)||(q.integer(8)&&q.integer(8)<q.integer(2)))
                 return {Status::StorageError};
             const auto start=q.integer(9),expires=q.integer(10),ended=q.integer(11);
-            const bool tracked=q.integer(12)>0;
+            const bool tracked=q.integer(12)>0,giftScoped=q.integer(13)>0;
             if((start&&(start!=q.integer(2)||expires<=start||(ended&&(ended<start||ended>expires))||
-                        tracked==bool(ended)))||(!start&&(expires||ended||tracked)))
+                        tracked==bool(ended)))||(!start&&(expires||ended||tracked||giftScoped)))
                 return {Status::StorageError};
+            const bool active=tracked&&impl_->isolatedTransferHoldMs&&now()<expires;
             page.incidents.push_back({q.integer(0),q.integer(1),q.integer(2),std::move(id),q.integer(8),
-                start,expires,ended,tracked&&impl_->isolatedTransferHoldMs&&now()<expires});
+                start,expires,ended,active,giftScoped,active&&giftScoped&&impl_->isolatedGiftFundingHold});
         }
         return page;
     } catch (const SqlError& e) {
@@ -1589,18 +1616,20 @@ TransferHoldRelease Core::releaseTransferHold(const Actor& operatorActor,std::in
         Transaction tx(db);
         if(!impl_->role(operatorActor,Role::Admin))return {Status::PermissionDenied};
         std::int64_t started{},expires{};
+        bool giftScoped{};
         std::string sender;
         {
             Statement q(db,R"SQL(
 SELECT h.startsAt,h.expiresAt,h.senderUuid,i.crossedAt,t.operation,t.status,t.resultCode,t.actorUuid,t.createdAt,
-       CASE WHEN r.transactionId=t.transactionId AND r.requestHash=t.requestHash THEN 1 ELSE 0 END
+       CASE WHEN r.transactionId=t.transactionId AND r.requestHash=t.requestHash THEN 1 ELSE 0 END,
+       EXISTS(SELECT 1 FROM transfer_frequency_gift_funding_scope g WHERE g.incidentId=h.incidentId)
  FROM transfer_frequency_holds h JOIN transfer_frequency_incidents i ON i.id=h.incidentId
  LEFT JOIN transactions t ON t.transactionId=i.transactionId LEFT JOIN receipts r ON r.transactionId=t.transactionId
  WHERE h.incidentId=?
 )SQL");
             q.number(1,incidentId);
             if(!q.row())return {Status::NotFound};
-            started=q.integer(0);expires=q.integer(1);sender=q.string(2);
+            started=q.integer(0);expires=q.integer(1);sender=q.string(2);giftScoped=q.integer(10)!=0;
             if(started<=0||expires<=started||sender.empty()||q.integer(3)!=started||q.string(4)!="transfer"||
                q.string(5)!="committed"||q.integer(6)!=0||q.string(7)!=sender||q.integer(8)!=started||q.integer(9)!=1)
                 return {Status::StorageError};
@@ -1617,11 +1646,11 @@ SELECT h.startsAt,h.expiresAt,h.senderUuid,i.crossedAt,t.operation,t.status,t.re
                 const auto at=prior.integer(1);
                 if(at<started||at>expires)return {Status::StorageError};
                 if(prior.string(0)=="expired")
-                    return at==expires?TransferHoldRelease{Status::Ok,incidentId,at,true,true}:
+                    return at==expires?TransferHoldRelease{Status::Ok,incidentId,at,true,true,giftScoped}:
                         TransferHoldRelease{Status::StorageError};
                 if(prior.string(0)!="released"||prior.string(2)!=operatorActor.uuid()||prior.string(3)!=reason)
                     return {Status::Conflict};
-                return {Status::Ok,incidentId,at,true,false};
+                return {Status::Ok,incidentId,at,true,false,giftScoped};
             }
         }
         {
@@ -1634,7 +1663,7 @@ SELECT h.startsAt,h.expiresAt,h.senderUuid,i.crossedAt,t.operation,t.status,t.re
         if(at>=expires){
             impl_->expireActiveTransferHold(incidentId,expires,at);
             tx.commit();
-            return {Status::Ok,incidentId,expires,false,true};
+            return {Status::Ok,incidentId,expires,false,true,giftScoped};
         }
         std::int64_t revision{};
         {
@@ -1648,7 +1677,7 @@ SELECT h.startsAt,h.expiresAt,h.senderUuid,i.crossedAt,t.operation,t.status,t.re
         add.number(7,revision);add.text(8,reason);add.done();
         impl_->removeActiveTransferHold(incidentId);
         tx.commit();
-        return {Status::Ok,incidentId,at,false,false};
+        return {Status::Ok,incidentId,at,false,false,giftScoped};
     }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 
@@ -2748,7 +2777,7 @@ Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int
         // debit and remains available even while the temporary guard is active.
         // A blocked attempt does not create a rejected payment receipt or
         // consume this Core idempotency key.
-        if(impl_->outgoingTransferHeld(actor.uuid(),now()))
+        if(impl_->transferIncidentHeld(actor.uuid(),now(),Impl::TransferHoldLeg::Outbound))
             return {Status::PermissionDenied,{},false,"Outgoing transfers temporarily held"};
         if (!playerExists(impl_->db, *target))
             return deny(Status::NotFound);
@@ -2971,9 +3000,13 @@ Result Core::fundGift(const Actor &sender, std::int64_t share, unsigned slots,
             if (prior->replayed) tx.commit();
             return *prior;
         }
+        const auto time=now();
+        // A scoped circuit breaker blocks a new debit, not the original
+        // receipt, claims on an existing gift, or expiry repayments.
+        if(impl_->transferIncidentHeld(sender.uuid(),time,Impl::TransferHoldLeg::GiftFunding))
+            return {Status::PermissionDenied,{},false,"New gift funding temporarily held"};
         const auto deny=[&](Status s){return impl_->reject(tx,sender,sender.uuid(),op,key,payload,hash,reason,s,meta);};
         const auto before=amount(db,sender.uuid(),Asset::Coin);
-        const auto time=now();
         if (before<principal+fee) return deny(Status::InsufficientFunds);
         if (accountRevision(db,sender.uuid(),Asset::Coin)==INT64_MAX || time>INT64_MAX-giftLifetimeMs)
             return deny(Status::Overflow);
@@ -3187,6 +3220,30 @@ bool worldHomeLegExists(sqlite3* db,std::string_view tx,std::string_view who,std
     return entry.row()&&entry.string(0)==who&&entry.string(1)=="coin"&&entry.integer(2)==delta&&!entry.row();
 }
 } // namespace
+
+std::pair<Status,WorldHomeIntent> Core::worldHomeJournal(const Actor& actor,std::string_view world,
+                                                        std::string_view order) const {
+    if (!rewardId(world) || (!order.empty() && !rewardId(order))) return {Status::Invalid,{}};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if (!authenticated(db,actor)) return {Status::PermissionDenied,{}};
+        std::string exact(order);
+        if (exact.empty()) {
+            Statement active(db,"SELECT orderId FROM world_home_holds WHERE playerUuid=? AND state IN (1,2) AND worldId=?");
+            active.text(1,actor.uuid());active.text(2,world);
+            if(!active.row())return {Status::NotFound,{}};
+            exact=active.string(0);
+            if(!rewardId(exact)||active.row())return {Status::StorageError,{}};
+        }
+        const auto row=worldHomeRow(db,exact);
+        if(!row||row->owner!=actor.uuid()||row->world!=world)return {Status::NotFound,{}};
+        return {Status::Ok,{exact,row->world,row->revision,row->epoch,{}, {},
+            static_cast<uint64_t>(row->session),static_cast<uint32_t>(row->slot),static_cast<int32_t>(row->x),
+            static_cast<int32_t>(row->y),static_cast<int32_t>(row->z)}};
+    } catch(const SqlError& e) {return {sqlStatus(e),{}};}
+    catch(...) {return {Status::StorageError,{}};}
+}
 
 WorldHomeProof Core::worldHomeHold(const Actor& actor,WorldHomeAction action,const WorldHomeIntent& f) {
     if (action<WorldHomeAction::Read || action>WorldHomeAction::Release ||
