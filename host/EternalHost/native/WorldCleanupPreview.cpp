@@ -1,5 +1,6 @@
 #include "WorldCleanupPreview.hpp"
 #include "WorldRemainsValidation.hpp"
+#include "NativeOrbMergeWatch.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/entity/components/ActorUniqueIDComponent.h"
@@ -167,6 +168,9 @@ struct Run {
     Meter meter;
     Round round;
     Clock::time_point nextRegular, nextEmergency;
+    NativeOrbMergeWatch orbMerge;
+    fs::path orbMarker;
+    Clock::time_point nextOrbMarkerCheck{};
 
     bool bound(Level& source) const {
         const auto live=ll::service::getLevel();
@@ -184,6 +188,7 @@ struct Run {
         try{if(worldMarker(config.marker,config.instance))return true;}catch(...){}
         // Fail closed once, not one file error on every native tick.
         enabled.store(false,std::memory_order_release);
+        orbMerge.disable();
         round={};
         try{log(EM_LOG_WARNING,"隔离清扫预演停用：无法复核实际存档标记。实际删除 0。");}catch(...){}
         return false;
@@ -253,11 +258,30 @@ struct Run {
         for(const auto& ref:experience)if(select(ref.get()))++out.experience;
         return out;
     }
+    void reviewOrbOptIn(Clock::time_point now) {
+        if(orbMarker.empty()||now<nextOrbMarkerCheck)return;
+        nextOrbMarkerCheck=now+30s;
+        try{if(worldMarker(orbMarker,config.instance))return;}catch(...){}
+        orbMerge.disable();
+        orbMarker.clear();
+        try{log(EM_LOG_INFO,"隔离原生经验球合并观测已停用；原版行为未改。");}catch(...){}
+    }
+    void reportOrbOutcomes() {
+        if(const auto metrics=orbMerge.read(level)){
+            // Operator-only cumulative outcomes. No XP amount/merge count,
+            // player identity, bank evidence or performance savings claim.
+            auto message="清扫预演附记：本次启用以来，隔离盒中原生经验球合并函数累计观测调用 "+std::to_string(metrics->attempts)+
+                " 次，返回 true "+std::to_string(metrics->reportedTrue)+" 次；不是 XP、实体合并数或守恒证明。";
+            if(metrics->saturated)message+="计数达到上限。";
+            try{log(EM_LOG_INFO,message);}catch(...){}
+        }
+    }
     void tick(Level& levelTick,const WorldRemainsValidation& remains) {
         if(!bound(levelTick))return;
         const auto now=Clock::now();
         const auto native=level.getCurrentServerTick().tickID.get();
         if(!meter.update(now,native))return;
+        reviewOrbOptIn(now);
         if(round.reason==Reason::LowTps&&!meter.slow(now)){
             round={};
             if(!approved())return;
@@ -290,6 +314,7 @@ struct Run {
         if(reason==Reason::Regular)nextRegular=now+cadence;
         else nextEmergency=now+lowCooldown;
         if(!bound(levelTick))return;
+        reportOrbOutcomes();
         const auto result=preview(remains);
         if(!result.skipped.empty()){
             announce("清扫预演跳过："+std::string(result.skipped)+"。实际删除 0。");return;
@@ -300,7 +325,7 @@ struct Run {
             "，原件变化或证据不足 "+std::to_string(result.uncertainRelics)+
             "，带来源 "+std::to_string(result.sourceMarked)+
             "，其他保留 "+std::to_string(result.keep)+"，归属未核实的名单物品 "+std::to_string(result.observeUnresolved)+
-            "，经验球 "+std::to_string(result.experience)+"。实际删除 0，经验球未合并。");
+            "，经验球 "+std::to_string(result.experience)+"。实际删除 0，预演没有合并经验球。");
     }
 };
 } // namespace
@@ -321,9 +346,17 @@ void WorldCleanupPreview::enable(eternal::host::Host& host,eternal::host::LogSin
         if(error)throw std::runtime_error("Could not inspect preview opt-in");
         const auto now=Clock::now();
         auto run=std::shared_ptr<Run>(new Run{host,log,level,settings(path,storage,raw,world),std::move(actor),true,
-            {},{},now+cadence,now});
+            {},{},now+cadence,now,{},{},{}});
         if(!run->bound(level))return;
         impl_->active.store(run,std::memory_order_release);
+        try {
+            const auto marker=storage/".eternalworld-native-orb-merge-watch-id";
+            if(fs::symlink_status(marker).type()==fs::file_type::regular&&worldMarker(marker,world)){
+                run->orbMarker=marker;
+                run->nextOrbMarkerCheck=now+30s;
+                run->orbMerge.enable(host,log,level,raw,run->config.dimension,run->config.box);
+            }
+        }catch(...){run->orbMerge.disable();run->orbMarker.clear();}
         log(EM_LOG_INFO,"隔离清扫预演已启用；该入口不删除实体、不合并经验球。");
     }catch(...){
         disable();
@@ -331,7 +364,10 @@ void WorldCleanupPreview::enable(eternal::host::Host& host,eternal::host::LogSin
     }
 }
 void WorldCleanupPreview::disable() noexcept {
-    if(auto run=impl_->active.exchange({},std::memory_order_acq_rel))run->enabled.store(false,std::memory_order_release);
+    if(auto run=impl_->active.exchange({},std::memory_order_acq_rel)){
+        run->enabled.store(false,std::memory_order_release);
+        run->orbMerge.disable();
+    }
 }
 void WorldCleanupPreview::onTick(Level& level,const WorldRemainsValidation& remains) noexcept {
     try{
