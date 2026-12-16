@@ -73,7 +73,7 @@ std::shared_ptr<const Scope> settings(const fs::path& path,std::string_view inst
     const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const auto& expiry=json.at("until_unix_ms");
-    if(expiry.is_number_unsigned()&&expiry.get<std::uint64_t>()>253402300799999ULL)
+    if(expiry.is_number_unsigned()&&expiry.get<std::uint64_t>()>253402271999999ULL)
         throw std::runtime_error("Invalid maintenance expiry");
     const auto end=expiry.get<std::int64_t>();
     if(end<=now)return {};

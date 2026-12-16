@@ -16,6 +16,11 @@ try {
         }
     }
     Add-TestResult 'SDKLayoutChecks'
+    $marketAuditOutput = @(& $Python 'tools/Audit-MarketRecipes.py' '--self-test' 2>&1)
+    $marketAuditExit = $LASTEXITCODE
+    $marketAuditOutput | Out-Host
+    Add-TestResult 'MarketRecipeCertificateTests' $marketAuditOutput $(if ($marketAuditExit -eq 0) {'PASS'} else {'FAIL'})
+    if ($marketAuditExit -ne 0) { throw 'Market recipe certificate tests failed' }
     $sqlite = Join-Path $dependencyRoot 'sqlite/sqlite-amalgamation-3530400'
     $flags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalCore/domain","/I$projectRoot/modules/EternalCore/api","/I$projectRoot/modules/EternalCore/runtime","/I$projectRoot/host/EternalHost/runtime","/I$projectRoot/host/EternalHost/native")
     $runtimeLibraries = @('msvcrt.lib','msvcprt.lib','vcruntime.lib','ucrt.lib','kernel32.lib')
