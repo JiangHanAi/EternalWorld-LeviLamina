@@ -259,7 +259,7 @@ struct ClaimPolicy {
     std::vector<PlotCenter> centers;
     std::vector<Reserved> reserved;
     bool permits(const PlotCenter& selected) const {
-        if (std::find(centers.begin(),centers.end(),selected)==centers.end()) return false;
+        if (std::none_of(centers.begin(),centers.end(),[&](const PlotCenter& center){return center==selected;})) return false;
         return std::none_of(reserved.begin(),reserved.end(),[&](const Reserved& r) {
             return r.dimension==selected.dimension &&
                 r.x0<selected.x+plotHalf && r.x1>selected.x-plotHalf &&
@@ -322,7 +322,7 @@ public_terrain::Snapshot publicTerrainSettings(const fs::path& modDirectory,std:
         constexpr int maxAxis=4096;
         if (area.dimension<0 || area.dimension>2 || area.x0>=area.x1 || area.z0>=area.z1 ||
             area.x1-area.x0>maxAxis || area.z1-area.z0>maxAxis ||
-            std::find(bounds.begin(),bounds.end(),area)!=bounds.end())
+            std::any_of(bounds.begin(),bounds.end(),[&](const public_terrain::Bounds& existing){return existing==area;}))
             throw std::runtime_error("Invalid size, dimension or duplicate public terrain bounds");
         bounds.push_back(area);
     }
@@ -366,7 +366,7 @@ std::optional<ClaimPolicy> claimSettings(const fs::path& modDirectory,std::strin
         if (center.dimension<0 || center.x-plotHalf < -EW_COORDINATE_LIMIT ||
             center.x+plotHalf > EW_COORDINATE_LIMIT || center.z-plotHalf < -EW_COORDINATE_LIMIT ||
             center.z+plotHalf > EW_COORDINATE_LIMIT ||
-            std::find(policy.centers.begin(),policy.centers.end(),center)!=policy.centers.end())
+            std::any_of(policy.centers.begin(),policy.centers.end(),[&](const PlotCenter& existing){return existing==center;}))
             throw std::runtime_error("Invalid or duplicate plot center");
         policy.centers.push_back(center);
     }
