@@ -12,6 +12,7 @@
 #include "mc/entity/components/PlayerPreMobTravelComponent.h"
 #include "mc/server/commands/standard/TeleportCommand.h"
 #include "mc/server/commands/standard/TeleportTarget.h"
+#include "mc/util/rotation_command_utils/RotationData.h"
 #include "mc/world/actor/player/PlayerMovementSettings.h"
 #include "mc/world/actor/provider/PlayerMovement.h"
 #include "mc/world/level/Tick.h"
@@ -170,14 +171,17 @@ LL_STATIC_HOOK(ObserveTravelNativeCycle,ll::memory::HookPriority::Normal,
     }
     origin(context,owner,pre,state);
 }
-LL_STATIC_HOOK(InvalidateTravelNativeTeleport,ll::memory::HookPriority::Normal,&TeleportCommand::applyTarget,void,
-    Actor& who,TeleportTarget target,int commandVersion,bool keepVelocity) {
+// Invalidate when the native command computes a target, even if application
+// is later cancelled. TeleportTarget is not copyable on this pinned server.
+LL_STATIC_HOOK(InvalidateTravelNativeTeleport,ll::memory::HookPriority::Normal,&TeleportCommand::computeTarget,TeleportTarget,
+    Actor& who,Vec3 destination,Vec3* facing,DimensionType dimension,
+    std::optional<RotationCommandUtils::RotationData> const& rotation,int commandVersion) {
     if (const auto fn=activeCycle.load(std::memory_order_acquire)) {
         try {
             if (!who.isClientSide() && who.isPlayer()) (*fn)(static_cast<Player&>(who),nullptr);
         } catch (...) {}
     }
-    origin(who,std::move(target),commandVersion,keepVelocity);
+    return origin(who,destination,facing,dimension,rotation,commandVersion);
 }
 EcStatus route(const EwNativeApi* api,std::uint32_t operation,const WorldTravelSession& actor,
                const WorldTravelSession& peer={},EcRequestId invitation={}) noexcept {
