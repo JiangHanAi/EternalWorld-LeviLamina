@@ -11,6 +11,7 @@
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_draw_abi.h"
+#include "EternalSDK/Life/native_makeup_start_abi.h"
 #include "EternalSDK/Life/native_makeup_xp_abi.h"
 #include <cstdint>
 #include <filesystem>
@@ -36,7 +37,8 @@ EcStatus reserveHistoricalMakeup(eternal::host::Host&,const std::filesystem::pat
                                 std::int64_t missedDay,EcId128& reservation) noexcept;
 // Internal only until historical reward recovery is wired; do not expose a standalone game charge.
 EcStatus fundHistoricalMakeup(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
-    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool debit,EcMakeupFeeResult&) noexcept;
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool debit,EcMakeupFeeResult&,
+    const ElHistoricalMakeupStartResult* newStart=nullptr,bool preflight=false) noexcept;
 // Both actions read the original Core fee; neither ever submits a debit.
 EcStatus historicalMakeupDraw(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,
@@ -57,6 +59,14 @@ struct MakeupCloseProgress {
     bool reserved{},paid{},frozen{},wallet{},xp{},material{},empty{},ready{},closed{},created{};
 };
 using MakeupSessionProof=bool (*)(void*) noexcept;
+enum class MakeupPaidAction { Check, Start, Continue };
+struct MakeupPaidProgress {
+    bool ready{},startPinned{},fee{},wallet{},material{},xp{};
+};
+EcStatus historicalMakeupPaid(eternal::host::Host&,const std::filesystem::path&,Player&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,MakeupPaidAction,
+    EcId128 materialAttempt,EcCommercePrepareClaim,EcCommerceApplyStack,void* inventory,
+    MakeupSessionProof alive,void* lease,MakeupPaidProgress&) noexcept;
 // No debit, draw freeze, native grant, payout or retry. Status is read-only;
 // close can register the original day only after each proven reward leg.
 EcStatus historicalMakeupClose(eternal::host::Host&,const std::filesystem::path&,Player&,const EcNativeIngressApi&,

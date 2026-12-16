@@ -11,13 +11,16 @@
 enum {
     EC_MAKEUP_FEE_READ=0,
     EC_MAKEUP_FEE_DEBIT=1,
+    EC_MAKEUP_FEE_PREFLIGHT=2,
     EC_MAKEUP_FEE_POSTED=1,
-    EC_MAKEUP_FEE_ORIGINAL=2
+    EC_MAKEUP_FEE_ORIGINAL=2,
+    EC_MAKEUP_FEE_READY=4
 };
 /* Trusted isolated Host only. Life 022 supplies the exact immutable original.
- * Only DEBIT needs a fresh Commerce same-review approval for this service day.
- * READ must send an all-zero current_approval and never moves assets. A success
- * is one real fixed coin debit, not authority to award/re-draw any reward. */
+ * DEBIT/PREFLIGHT need a fresh same-review Commerce approval. READ sends
+ * zero current_approval. Only DEBIT can change balances. READY means the
+ * live original can be charged, NOT that a transaction exists: IDs and
+ * committed timestamp are zero. It is not a permit or reward proof. */
 #pragma pack(push,8)
 typedef struct EcMakeupFeeRequest {
     uint32_t struct_size,struct_version,action,reserved;

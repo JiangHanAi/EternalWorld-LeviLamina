@@ -1216,6 +1216,25 @@ DeliveryResult Commerce::returnUnlistedNativeCustody(std::string_view reference,
     } catch (const SqlError &e) { return {sqlStatus(e), {}, "Return unavailable"}; }
 }
 
+Status Commerce::preflightMakeupMaterial(std::string_view player,std::string_view reservation,std::int64_t missed) const {
+    if(!acquisitionProofId(player)||!acquisitionProofId(reservation)||missed<0||missed>2932896)
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db)||sqlite3_db_readonly(db,"main")!=0)return Status::Conflict;
+        Statement prior(db,"SELECT 1 FROM native_makeup_materials WHERE (player=? AND missed=?) OR reservation=?");
+        prior.text(1,player);prior.number(2,missed);prior.text(3,reservation);
+        if(prior.row())return Status::Conflict;
+        // A surviving parcel/orphan from separately restored data must not
+        // become a new fee for the same natural player and day.
+        eternal::sdk::MakeupMaterialOriginal key{};
+        key.player=player;key.missed=missed;
+        Statement parcel(db,"SELECT 1 FROM delivery_requests WHERE source=?");
+        parcel.text(1,makeupMaterialSource(key));
+        return parcel.row()?Status::Conflict:Status::Ok;
+    }catch(const SqlError& e){return sqlStatus(e);}
+}
 DeliveryResult Commerce::reserveMakeupMaterial(const MakeupMaterialKey& k,std::int64_t at) {
     using namespace eternal::sdk;
     const auto& o=k.origin;

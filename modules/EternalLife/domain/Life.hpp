@@ -106,6 +106,12 @@ struct HistoricalMakeupOriginal {
     MakeupReservationAuthority authority;
     bool ordinaryConflict{};
 };
+struct HistoricalMakeupStart {
+    Status status{Status::StorageError};
+    std::string id;
+    std::int64_t day{},stagedAt{};
+    bool fresh{},existingDraw{};
+};
 struct HistoricalMakeupFeeProof {
     std::string_view world,reservation,order,receipt;
     std::int64_t missedDay{},chargedDay{},feeMinor{},committedAt{};
@@ -185,6 +191,17 @@ struct NativeCheckinXp {
     std::string attempt,world;
     std::int64_t day{}, amount{}, before{}, startedAt{}, exactLiveAt{};
     bool verified{}, created{};
+};
+enum class StreakParcel { None, BasicSupplies, BetterSupplies, MonthlyInvitation };
+struct StreakMilestone {
+    std::int64_t threshold{},triggerDay{},earnedAt{},coinMinor{},xp{},reputation{};
+    StreakParcel parcel{};
+    bool madeByMakeup{};
+};
+struct StreakMilestonePage {
+    Status status{Status::StorageError};
+    std::int64_t calendarMonth{};
+    std::vector<StreakMilestone> pending;
 };
 struct PlayerSummary {
     Status status{Status::StorageError};
@@ -311,6 +328,7 @@ public:
     // Indexed, best-effort presentation read. No receipt, streak scan or writes.
     Status todayCheckin(std::string_view player, std::int64_t now, CheckinState& out) const;
     PlayerSummary summary(std::string_view player, std::int64_t now,bool includePendingReceipt=false) const;
+    StreakMilestonePage streakMilestones(std::string_view player,std::int64_t now) const;
     Status equippedTitle(std::string_view player,honorary::Title& out) const;
     PaidTitleAppearance equippedPaidTitle(std::string_view player) const;
     Status equipPaidTitle(std::string_view player,std::uint32_t rank,std::string_view world,
@@ -357,6 +375,8 @@ public:
     HistoricalMakeup historicalMakeup(std::string_view player,std::int64_t missedDay) const;
     HistoricalMakeupOriginal historicalMakeupOriginal(std::string_view player,std::string_view world,
         std::int64_t missedDay) const;
+    HistoricalMakeupStart historicalMakeupStart(std::string_view player,std::string_view world,
+        std::string_view reservation,std::int64_t missedDay,std::int64_t chargedDay,std::int64_t now,bool stage);
     // Trusted Host presents a fresh exact Core original READ for either
     // operation. A lookup never creates even when the fee already exists.
     HistoricalMakeupMaterialLink historicalMakeupMaterial(const eternal::sdk::MakeupMaterialOriginal&,

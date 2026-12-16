@@ -366,6 +366,7 @@ class Commerce {
     // counterparty data, NBT, evidence refs, staff notes or financial receipt payloads.
     // Host-only validation flow. A nonzero original ID is never replaced or re-created.
     DeliveryResult reserveMakeupMaterial(const MakeupMaterialKey&,std::int64_t at);
+    Status preflightMakeupMaterial(std::string_view player,std::string_view reservation,std::int64_t missed) const;
     CheckinMaterialSavedProof readMakeupMaterialProof(const MakeupMaterialKey&,std::int64_t attempt) const;
     DeliveryResult reserveCheckinMaterial(const CheckinMaterialKey&,std::int64_t nowMs);
     CheckinMaterialSavedProof readCheckinMaterialSavedProof(const CheckinMaterialKey&,

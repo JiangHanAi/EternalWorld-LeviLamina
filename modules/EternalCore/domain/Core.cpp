@@ -2847,8 +2847,9 @@ INSERT INTO life_makeup_xp_permits(playerUuid,missedDay,worldId,reservationId,fe
         return {Status::Ok,permit,issued,expires,true};
     }catch(const SqlError& e){return {sqlStatus(e)};}
 }
-MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::optional<MakeupFeeAdmission> admission) {
-    if(!validMakeupFeeIntent(f))return {Status::Invalid};
+MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::optional<MakeupFeeAdmission> admission,
+                              bool preflight) {
+    if(!validMakeupFeeIntent(f)||(preflight&&!admission))return {Status::Invalid};
     const auto order=detail::sha256(fields({makeupFeeOperation,actor.playerId(),std::to_string(f.missedDay)})).substr(0,32);
     if(!rewardId(order))return {Status::StorageError};
     const auto terms=makeupFeeTerms(actor,f),hash=detail::sha256(terms);
@@ -2859,6 +2860,23 @@ MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::
         if(!sqlite3_get_autocommit(db))return {Status::Busy};
         const auto prior=priorMakeupFee(db,actor,f,order,terms,hash);
         if(prior.status!=Status::NotFound||!admission)return prior;
+        if(!impl_->permits(actor,Permission::ReputationRead))return {Status::PermissionDenied};
+        constexpr auto maxOriginalCoin=[]() -> std::int64_t {
+            std::int64_t maxExtra=0;
+            for(const auto& branch:eternal::sdk::checkinV1Drops)
+                if(branch.id.empty())maxExtra=std::max<std::int64_t>(maxExtra,100LL*branch.max);
+            return 100LL*eternal::sdk::checkinV1BaseMax+maxExtra;
+        }();
+        const auto checkWallet=[&](std::int64_t current) {
+            if(current<makeupFeeMinor)return Status::InsufficientFunds;
+            // Even an undisclosed maximum draw must fit after the fixed fee.
+            // Coin needs room for two write revisions, reputation for one.
+            if(current-makeupFeeMinor>INT64_MAX-maxOriginalCoin||
+               amount(db,actor.uuid(),Asset::Reputation)>INT64_MAX-eternal::sdk::checkinV1Reputation||
+               accountRevision(db,actor.uuid(),Asset::Coin)>=INT64_MAX-1||
+               accountRevision(db,actor.uuid(),Asset::Reputation)==INT64_MAX)return Status::Overflow;
+            return Status::Ok;
+        };
         const auto first=now();
         const auto fresh=[&](std::int64_t now){
             return makeupServiceDay(now)==admission->day&&makeupFeeEligible(f,admission->day)&&
@@ -2866,6 +2884,11 @@ MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::
                 now>=admission->verifiedAt&&now-admission->verifiedAt<=5000;
         };
         if(!fresh(first))return {Status::PermissionDenied};
+        if(preflight) {
+            const auto funds=amount(db,actor.uuid(),Asset::Coin);
+            if(const auto fit=checkWallet(funds);fit!=Status::Ok)return {fit};
+            return {Status::Ok,{},{},admission->day,funds,0,false,true};
+        }
         Transaction tx(db);
         const auto locked=priorMakeupFee(db,actor,f,order,terms,hash);
         if(locked.status!=Status::NotFound)return locked;
@@ -2874,8 +2897,7 @@ MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::
         const auto at=now();
         if(at<first||!fresh(at))return {Status::PermissionDenied};
         const auto old=amount(db,actor.uuid(),Asset::Coin);
-        if(old<makeupFeeMinor)return {Status::InsufficientFunds};
-        if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+        if(const auto fit=checkWallet(old);fit!=Status::Ok)return {fit};
         const auto after=old-makeupFeeMinor;
         std::uint64_t permissionRevision{};
         {

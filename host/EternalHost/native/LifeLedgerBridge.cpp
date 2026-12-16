@@ -1,6 +1,7 @@
 #include "EternalSDK/Life/makeup_material.hpp"
 #include "LifeLedgerBridge.hpp"
 #include "EternalSDK/Life/native_makeup_close_abi.h"
+#include "EternalSDK/Life/native_makeup_material_preflight_abi.h"
 #include "NativePlayerXp.hpp"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
@@ -731,11 +732,13 @@ EcStatus historicalMakeupMaterial(eternal::host::Host& host,const fs::path& mod,
 
 EcStatus fundHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Level& level,
         const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
-        std::uint64_t generation,std::int64_t missed,bool debit,EcMakeupFeeResult& result) noexcept {
+        std::uint64_t generation,std::int64_t missed,bool debit,EcMakeupFeeResult& result,
+        const ElHistoricalMakeupStartResult* start,bool preflight) noexcept {
     try{
         result={};
         auto dispatch=host.guardTrustedDispatch();
-        if(!dispatch||!generation||!present(player)||missed<0)return EC_INVALID_ARGUMENT;
+        if(!dispatch||!generation||!present(player)||missed<0||debit!=(start!=nullptr)||(debit&&preflight))
+            return EC_INVALID_ARGUMENT;
         const auto world=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
         if(!world)return EC_DENIED;
         const auto* life=service<ElMakeupOriginalApi>(host,EL_MAKEUP_ORIGINAL_SERVICE,
@@ -761,6 +764,17 @@ EcStatus fundHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Leve
             EcMakeupFeeResult proof{sizeof(proof),EC_MAKEUP_FEE_VERSION};
             const auto status=core->apply(ingress.bridge_nonce,&request,&proof);
             if(status!=EC_OK)return status;
+            if(proof.flags==EC_MAKEUP_FEE_READY) {
+                if(request.action!=EC_MAKEUP_FEE_PREFLIGHT||proof.struct_size!=sizeof(proof)||
+                   proof.struct_version!=EC_MAKEUP_FEE_VERSION||proof.reserved||
+                   !same(proof.player_id,player)||!same(proof.world_instance,*world)||
+                   !same(proof.reservation_id,original.reservation_id)||proof.missed_day!=missed||
+                   proof.charged_day!=request.current_approval.execution_day||
+                   proof.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS||proof.coin_after||
+                   present(proof.order_id)||present(proof.receipt_id)||proof.committed_at_unix_ms)
+                    return EC_STORAGE_FAILURE;
+                result=proof;return EC_OK;
+            }
             if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_MAKEUP_FEE_VERSION||proof.reserved||
                (proof.flags!=EC_MAKEUP_FEE_ORIGINAL&&
                 (request.action!=EC_MAKEUP_FEE_DEBIT||proof.flags!=EC_MAKEUP_FEE_POSTED))||
@@ -778,11 +792,18 @@ EcStatus fundHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Leve
         // Recovery is never a debit. An old or revoked policy or an ordinary
         // record later restored to Life must not conceal an actual original ledger.
         const auto originalFee=apply();
-        if(originalFee!=EC_NOT_FOUND||!debit)return originalFee;
+        if(originalFee!=EC_NOT_FOUND||(!debit&&!preflight))return originalFee;
         if(original.ordinary_conflict)return EC_CONFLICT;
         const auto now=wall();
         const auto today=cycle(now);
         if(today<=missed||today-missed>7||today<stored.execution_day)return EC_DENIED;
+        if(debit&&(!start||start->struct_size!=sizeof(*start)||start->struct_version!=EL_MAKEUP_START_VERSION||
+           start->reserved||start->flags!=EL_MAKEUP_START_FRESH||!present(start->start_id)||
+           !same(start->player_id,player)||!same(start->world_instance,*world)||
+           !same(start->reservation_id,original.reservation_id)||start->missed_day!=missed||start->charged_day!=today||
+           start->fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS||start->staged_at_unix_ms<original.reserved_at_unix_ms||
+           static_cast<uint64_t>(start->staged_at_unix_ms)>now||
+           now-static_cast<uint64_t>(start->staged_at_unix_ms)>5000))return EC_DENIED;
         const auto* commerce=service<EcMakeupApprovalApi>(host,EC_MAKEUP_APPROVAL_SERVICE,
             EL_MAKEUP_RESERVATION_VERSION,EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR);
         if(!commerce||!commerce->read)return EC_UNSUPPORTED;
@@ -803,7 +824,7 @@ EcStatus fundHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Leve
            !std::equal(std::begin(stored.assessment_hash),std::end(stored.assessment_hash),std::begin(approval.assessment_hash)))
             return EC_CONFLICT;
         request.commerce_verified_at_unix_ms=static_cast<int64_t>(verified);
-        request.action=EC_MAKEUP_FEE_DEBIT;
+        request.action=debit?EC_MAKEUP_FEE_DEBIT:EC_MAKEUP_FEE_PREFLIGHT;
         return apply();
     }catch(...){return EC_STORAGE_FAILURE;}
 }
@@ -1019,6 +1040,160 @@ EcStatus historicalMakeupXp(eternal::host::Host& host,const fs::path& mod,Player
         if(at>=permit.expires_at_unix_ms)return EC_PENDING;
         HistoricalXpWork work{mod,actor,level,identity,*world,permit.expires_at_unix_ms};
         return life->issue(&q.draw,&permit,applyHistoricalXp,&work);
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+EcStatus historicalMakeupPaid(eternal::host::Host& host,const fs::path& mod,Player& actor,
+    const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+    std::uint64_t generation,std::int64_t missed,MakeupPaidAction action,EcId128 materialAttempt,
+    EcCommercePrepareClaim prepare,EcCommerceApplyStack apply,void* inventory,
+    MakeupSessionProof alive,void* lease,MakeupPaidProgress& output) noexcept {
+    output={};
+    try {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!alive||!lease||!alive(lease)||!generation||!present(player)||missed<0)
+            return EC_DENIED;
+        auto& level=actor.getLevel();
+        const auto world=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!world||!historicalXpPlayer(actor,identity,level))return EC_DENIED;
+        const auto* originals=service<ElMakeupOriginalApi>(host,EL_MAKEUP_ORIGINAL_SERVICE,
+            EL_MAKEUP_ORIGINAL_VERSION,EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR);
+        const auto* starts=service<ElMakeupStartApi>(host,EL_MAKEUP_START_SERVICE,
+            EL_MAKEUP_START_VERSION,EL_MAKEUP_START_MAJOR,EL_MAKEUP_START_MINOR);
+        if(!originals||!originals->read||!starts||!starts->apply)return EC_UNSUPPORTED;
+        ElHistoricalMakeupStartRequest request{};
+        request.struct_size=sizeof(request);request.struct_version=EL_MAKEUP_START_VERSION;
+        request.original={sizeof(request.original),EL_MAKEUP_ORIGINAL_VERSION};
+        const auto original=originals->read(player,*world,missed,&request.original);
+        if(original!=EC_OK)return original;
+        const auto& o=request.original;
+        if(o.struct_size!=sizeof(o)||o.struct_version!=EL_MAKEUP_ORIGINAL_VERSION||o.plan_version!=1||
+           o.ordinary_conflict||!same(o.player_id,player)||!same(o.world_instance,*world)||
+           !present(o.reservation_id)||o.missed_day!=missed)return EC_CONFLICT;
+        ElHistoricalMakeupStartResult staged{sizeof(staged),EL_MAKEUP_START_VERSION};
+        const auto exactStage=[&](bool allowFresh) {
+            return staged.struct_size==sizeof(staged)&&staged.struct_version==EL_MAKEUP_START_VERSION&&
+                !staged.reserved&&(!staged.flags||(allowFresh&&staged.flags==EL_MAKEUP_START_FRESH))&&
+                same(staged.player_id,player)&&same(staged.world_instance,*world)&&
+                same(staged.reservation_id,o.reservation_id)&&present(staged.start_id)&&staged.missed_day==missed&&
+                staged.fee_minor==EC_MAKEUP_FEE_MINOR_UNITS&&staged.staged_at_unix_ms>=o.reserved_at_unix_ms&&
+                staged.charged_day==cycle(static_cast<uint64_t>(staged.staged_at_unix_ms))&&
+                staged.charged_day>missed&&staged.charged_day-missed<=7;
+        };
+        const auto stage=starts->apply(&request,&staged);
+        if(stage!=EC_OK&&stage!=EC_NOT_FOUND&&stage!=EC_PENDING)return stage;
+        output.startPinned=stage==EC_OK||stage==EC_PENDING;
+        if(stage==EC_OK&&!exactStage(false))return EC_STORAGE_FAILURE;
+        EcMakeupFeeResult fee{};
+        auto paid=fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,false,fee);
+        if(paid!=EC_OK&&paid!=EC_NOT_FOUND)return paid;
+        if(paid==EC_OK) {
+            if(stage==EC_OK&&(fee.charged_day!=staged.charged_day||
+               fee.committed_at_unix_ms<staged.staged_at_unix_ms))return EC_CONFLICT;
+            output.fee=true;
+            // A repeated START/quote returns the old original, without touching any reward.
+            if(action!=MakeupPaidAction::Continue)return EC_OK;
+        } else {
+            if(output.startPinned)return EC_PENDING; // No fee retry across ambiguity or an independent restore.
+            if(action==MakeupPaidAction::Continue)return EC_NOT_FOUND;
+        }
+        const auto bound=[&] {
+            if(!alive(lease)||!historicalXpPlayer(actor,identity,level))return false;
+            const auto f=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+            const auto m=isolatedWorld(mod,level,LedgerScope::MakeupMaterial);
+            const auto x=isolatedWorld(mod,level,LedgerScope::MakeupXp);
+            return f&&m&&x&&same(*f,*world)&&same(*m,*world)&&same(*x,*world);
+        };
+        if(!prepare||!apply||!inventory||(action!=MakeupPaidAction::Check&&!present(materialAttempt))||!bound())
+            return EC_DENIED;
+        const auto* parcels=service<EcMakeupMaterialApi>(host,EC_MAKEUP_MATERIAL_SERVICE,EC_MAKEUP_MATERIAL_VERSION,
+            EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR);
+        const auto* link=service<ElMakeupMaterialLinkApi>(host,EL_MAKEUP_MATERIAL_LINK_SERVICE,EC_MAKEUP_MATERIAL_VERSION,
+            EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR);
+        const auto* xp=service<ElMakeupXpApi>(host,EL_MAKEUP_XP_SERVICE,EL_MAKEUP_XP_VERSION,EL_MAKEUP_XP_MAJOR,EL_MAKEUP_XP_MINOR);
+        const auto* permit=service<EcMakeupXpPermitApi>(host,EC_MAKEUP_XP_PERMIT_SERVICE,EC_MAKEUP_XP_PERMIT_VERSION,
+            EC_MAKEUP_XP_PERMIT_MAJOR,EC_MAKEUP_XP_PERMIT_MINOR);
+        const auto* draw=service<ElMakeupDrawApi>(host,EL_MAKEUP_DRAW_SERVICE,EL_MAKEUP_DRAW_VERSION,
+            EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR);
+        const auto* wallet=service<EcMakeupWalletApi>(host,EC_MAKEUP_WALLET_SERVICE,EC_MAKEUP_WALLET_VERSION,
+            EC_MAKEUP_WALLET_MAJOR,EC_MAKEUP_WALLET_MINOR);
+        const auto* close=service<ElMakeupCloseApi>(host,EL_MAKEUP_CLOSE_SERVICE,EL_MAKEUP_CLOSE_VERSION,
+            EL_MAKEUP_CLOSE_MAJOR,EL_MAKEUP_CLOSE_MINOR);
+        if(!parcels||!parcels->reserve||!parcels->pickup||!parcels->read_saved||!link||!link->apply||!xp||!xp->lookup||
+           !xp->issue||!permit||!permit->apply||!draw||!draw->apply||!wallet||!wallet->apply||!close||!close->apply)
+            return EC_UNSUPPORTED;
+        if(paid==EC_NOT_FOUND) {
+            const auto* pool=service<EcMakeupMaterialPreflightApi>(host,EC_MAKEUP_MATERIAL_PREFLIGHT_SERVICE,
+                EC_MAKEUP_MATERIAL_PREFLIGHT_VERSION,EC_MAKEUP_MATERIAL_PREFLIGHT_MAJOR,EC_MAKEUP_MATERIAL_PREFLIGHT_MINOR);
+            if(!pool||!pool->read)return EC_UNSUPPORTED;
+            EcMakeupMaterialPreflightResult preflight{sizeof(preflight),EC_MAKEUP_MATERIAL_PREFLIGHT_VERSION};
+            if(const auto status=pool->read(&o,&preflight);status!=EC_OK)return status;
+            const auto total=native_player_xp::total(actor);
+            if(!total||*total<0||*total>Player::getXpNeededForLevelRange(0,10000)-eternal::sdk::checkinV1XpMax)
+                return EC_NOT_READY;
+            using namespace eternal::sdk;
+            if(preflight.struct_size!=sizeof(preflight)||preflight.struct_version!=EC_MAKEUP_MATERIAL_PREFLIGHT_VERSION||
+               preflight.reserved||preflight.variants!=EC_MAKEUP_MATERIAL_PREFLIGHT_ALL||
+               !same(preflight.approval.world_instance,*world)||preflight.approval.review_id!=o.original_approval.review_id)
+                return EC_CONFLICT;
+            // This callback is the same engine-only preparation used by the
+            // real parcel. Reinitialize and encode every possible quantity in
+            // one actual empty slot, without sending or inserting any item.
+            const auto v=[](std::string_view s){return EcUtf8View{s.data(),static_cast<uint32_t>(s.size()),0};};
+            std::optional<uint32_t> slot;
+            for(uint32_t code=1;code<=checkinMaterials.size();++code) {
+                const auto& spec=checkinMaterials[code-1];
+                for(auto count=spec.minimum;count<=spec.maximum;++count) {
+                    const auto instruction=makeupMaterialInstruction(code,count);
+                    EcCommerceClaimPlan plan{sizeof(plan)};
+                    if(instruction.empty()||!alive(lease)||
+                       prepare(inventory,v(spec.stackItem()),v(instruction),&plan)!=EC_COMMERCE_INVENTORY_APPLIED||
+                       plan.struct_size!=sizeof(plan)||plan.slot>35||plan.reserved||
+                       !plan.expected_after.data||!plan.expected_after.length||plan.expected_after.reserved||
+                       plan.expected_after.length>EC_COMMERCE_INVENTORY_MAX_NBT||(slot&&plan.slot!=*slot))
+                        return EC_NOT_READY;
+                    slot=plan.slot;
+                }
+            }
+            if(!slot||!bound())return EC_NOT_READY;
+            auto status=fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,false,
+                request.readiness,nullptr,true);
+            if(status!=EC_OK)return status;
+            if(request.readiness.flags==EC_MAKEUP_FEE_ORIGINAL) {
+                output.fee=true;return EC_OK;
+            }
+            if(request.readiness.flags!=EC_MAKEUP_FEE_READY||
+               request.readiness.charged_day!=preflight.approval.execution_day||!bound())return EC_CONFLICT;
+            output.ready=true;
+            if(action==MakeupPaidAction::Check)return EC_OK;
+            request.action=EL_MAKEUP_START_STAGE;
+            status=starts->apply(&request,&staged);
+            output.startPinned=true;
+            if(status!=EC_OK||!exactStage(true)||staged.flags!=EL_MAKEUP_START_FRESH||!bound())return EC_PENDING;
+            EcMakeupFeeResult submitted{};
+            // This is the only path issuing a fee. Do not use its mutation
+            // result as a reward proof; take the exact Core read afterward.
+            (void)fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,true,submitted,&staged);
+            if(!bound())return EC_PENDING;
+            paid=fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,false,fee);
+            if(paid!=EC_OK||fee.charged_day!=staged.charged_day||fee.committed_at_unix_ms<staged.staged_at_unix_ms)
+                return EC_PENDING;
+            output.fee=true;
+        }
+        if(fee.flags!=EC_MAKEUP_FEE_ORIGINAL||!bound())return EC_PENDING;
+        ElHistoricalMakeupDrawResult immutable{};
+        if(historicalMakeupDraw(host,mod,level,ingress,identity,player,generation,missed,true,immutable)!=EC_OK||
+           !same(immutable.fee_receipt_id,fee.receipt_id)||!bound())return EC_PENDING;
+        EcMakeupWalletResult actualWallet{};
+        if(historicalMakeupWallet(host,mod,level,ingress,identity,player,generation,missed,true,actualWallet)!=EC_OK||
+           !same(actualWallet.fee_receipt_id,fee.receipt_id)||!bound())return EC_PENDING;
+        output.wallet=true;
+        EcMakeupMaterialProof material{};
+        output.material=historicalMakeupMaterial(host,mod,level,ingress,identity,player,generation,missed,true,
+            materialAttempt,prepare,apply,inventory,material)==EC_OK;
+        if(!bound())return EC_PENDING;
+        ElHistoricalMakeupXpResult native{};
+        output.xp=historicalMakeupXp(host,mod,actor,ingress,identity,player,generation,missed,true,native)==EC_OK&&native.verified;
+        return output.material&&output.xp?EC_OK:EC_PENDING;
     }catch(...){return EC_STORAGE_FAILURE;}
 }
 EcStatus historicalMakeupClose(eternal::host::Host& host,const fs::path& mod,Player& actor,

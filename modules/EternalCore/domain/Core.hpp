@@ -300,6 +300,7 @@ struct MakeupFeeProof {
     std::string order,transaction;
     std::int64_t chargedDay{},balanceAfter{},committedAt{};
     bool replayed{};
+    bool ready{};
 };
 struct MakeupWalletIntent {
     MakeupFeeIntent fee;
@@ -508,7 +509,8 @@ class Core {
     // A day-specific self debit only; admission is present only after the
     // native Host independently revalidates this exact Commerce approval.
     PaidTitleProof paidTitle(const Actor&,std::string_view world,std::uint32_t rank,bool buy);
-    MakeupFeeProof makeupFee(const Actor&,const MakeupFeeIntent&,std::optional<MakeupFeeAdmission> admission);
+    MakeupFeeProof makeupFee(const Actor&,const MakeupFeeIntent&,std::optional<MakeupFeeAdmission> admission,
+        bool preflight=false);
     // Exact original fee + immutable v1 draw only; never generic wallet or XP.
     MakeupWalletProof makeupWallet(const Actor&,const MakeupWalletIntent&,bool settle);
     // One exact historical native XP handoff. No asset changes, no retry after any permit.

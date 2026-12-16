@@ -7,6 +7,7 @@
 #include "EternalSDK/Life/native_makeup_reservation_abi.h"
 #include "EternalSDK/Life/native_makeup_original_abi.h"
 #include "EternalSDK/Life/native_makeup_draw_abi.h"
+#include "EternalSDK/Life/native_makeup_start_abi.h"
 #include "EternalSDK/Life/native_makeup_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_close_abi.h"
 #include "EternalSDK/Life/makeup_date.hpp"
@@ -542,6 +543,38 @@ EcStatus EC_CALL applyHistoricalMakeupDraw(const ElHistoricalMakeupDrawRequest* 
 }
 const ElMakeupDrawApi historicalMakeupDrawApi{sizeof(historicalMakeupDrawApi),EL_MAKEUP_DRAW_VERSION,
     EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR,applyHistoricalMakeupDraw};
+EcStatus EC_CALL applyHistoricalMakeupStart(const ElHistoricalMakeupStartRequest* input,
+                                            ElHistoricalMakeupStartResult* out) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!input||!out||input->struct_size!=sizeof(*input)||input->struct_version!=EL_MAKEUP_START_VERSION||
+       input->reserved||input->action>EL_MAKEUP_START_STAGE||out->struct_size!=sizeof(*out)||
+       out->struct_version!=EL_MAKEUP_START_VERSION)return EC_INVALID_ARGUMENT;
+    try {
+        const auto& o=input->original;
+        const auto& ready=input->readiness;
+        const bool stage=input->action==EL_MAKEUP_START_STAGE;
+        if(o.struct_size!=sizeof(o)||o.struct_version!=EL_MAKEUP_ORIGINAL_VERSION||o.plan_version!=1||
+           o.ordinary_conflict>1||(stage&&o.ordinary_conflict))return EC_CONFLICT;
+        if(stage&&(ready.struct_size!=sizeof(ready)||ready.struct_version!=EC_MAKEUP_FEE_VERSION||
+           ready.flags!=EC_MAKEUP_FEE_READY||ready.reserved||ready.committed_at_unix_ms||ready.coin_after||
+           ready.order_id.low||ready.order_id.high||ready.receipt_id.low||ready.receipt_id.high||
+           !sameClosureId(ready.player_id,o.player_id)||!sameClosureId(ready.world_instance,o.world_instance)||
+           !sameClosureId(ready.reservation_id,o.reservation_id)||ready.missed_day!=o.missed_day||
+           ready.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS))return EC_CONFLICT;
+        const auto row=life->historicalMakeupStart(playerKey(o.player_id),playerKey(o.world_instance),
+            playerKey(o.reservation_id),o.missed_day,stage?ready.charged_day:0,wall(),stage);
+        if(row.status!=Status::Ok)return ec(row.status);
+        if(row.existingDraw)return EC_PENDING;
+        if(row.id.empty())return EC_NOT_FOUND;
+        const auto id=commissionXpId(row.id);
+        if(!id||(!id->high&&!id->low))return EC_STORAGE_FAILURE;
+        *out={sizeof(*out),EL_MAKEUP_START_VERSION,row.fresh?EL_MAKEUP_START_FRESH:0u,0,
+            o.player_id,o.world_instance,o.reservation_id,*id,o.missed_day,row.day,EC_MAKEUP_FEE_MINOR_UNITS,row.stagedAt};
+        return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+const ElMakeupStartApi historicalMakeupStartApi{sizeof(historicalMakeupStartApi),EL_MAKEUP_START_VERSION,
+    EL_MAKEUP_START_MAJOR,EL_MAKEUP_START_MINOR,applyHistoricalMakeupStart};
 struct MakeupXpKeys {
     std::string player,world,reservation,order,receipt;
     explicit MakeupXpKeys(const ElHistoricalMakeupDrawResult& draw):
@@ -1692,6 +1725,13 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             std::string text=row.welcomeAcknowledged?"江湖档案":"初入江湖：欢迎来到永恒世界";
             text+=" ｜ 累计已记录经验 "+std::to_string(row.xpEarned)+" ｜ "+std::string(checkinLabel(row.checkin))+
                 " ｜ 已结算签到 "+std::to_string(row.lifetimeCheckins)+" 日，连续 "+std::to_string(row.streak)+" 日";
+            const auto milestones=life->streakMilestones(player,now);
+            if (milestones.status==Status::Ok&&!milestones.pending.empty()) {
+                text+=" ｜ 本月已记录连签资格（未发放）：";
+                for (const auto& item:milestones.pending)
+                    text+=" "+std::to_string(item.threshold)+" 日"+
+                        (item.madeByMakeup?"（补签触发，无里程碑银两）":"");
+            } else if (milestones.status!=Status::Ok) text+=" ｜ 本月连签资格暂无法核验";
             if (row.starter.state==StarterState::AwaitingSettlement)
                 text+=" ｜ 新手行囊已登记，整包尚未结算；可在新手行囊页查看本人回执。";
             else if (row.starter.state!=StarterState::Unverified) text+=" ｜ "+starterLabel(row.starter);
@@ -1999,6 +2039,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EL_MAKEUP_DRAW_SERVICE),EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR,0,
             &historicalMakeupDrawApi,sizeof(historicalMakeupDrawApi),0};
         if(const auto status=host.publish_service(host.instance,&makeupDrawOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
+        const EmServiceOffer makeupStartOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_MAKEUP_START_SERVICE),EL_MAKEUP_START_MAJOR,EL_MAKEUP_START_MINOR,0,
+            &historicalMakeupStartApi,sizeof(historicalMakeupStartApi),0};
+        if(const auto status=host.publish_service(host.instance,&makeupStartOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer makeupXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,

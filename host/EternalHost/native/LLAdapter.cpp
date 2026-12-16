@@ -241,7 +241,7 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                 }
                 expected=encodeStack(*stack);
                 if (expected.empty()) return EC_COMMERCE_INVENTORY_UNCHANGED;
-                if (aux) {
+                if (aux||work.makeupLevel) {
                     const auto roundtrip=decodeStack(expected);
                     if (!roundtrip || roundtrip->getTypeName()!=itemId || roundtrip->mCount!=count ||
                         roundtrip->getAuxValue()!=aux) return EC_COMMERCE_INVENTORY_UNCHANGED;
@@ -1464,10 +1464,14 @@ struct LLAdapter::Impl {
             const bool reserve=action.starts_with("reserve ")&&action.size()==18;
             const bool statusOnly=action.starts_with("status ")&&action.size()==17;
             const bool close=action.starts_with("close ")&&action.size()==16;
-            if(!reserve&&!statusOnly&&!close) {
-                output.error("用 /ecore life-makeup reserve|status|close YYYY-MM-DD。这里只预留、查验或登记已有凭证，不扣费、不发奖。");return;
+            const bool preflight=action.starts_with("preflight ")&&action.size()==20;
+            const bool start=action.starts_with("start ")&&action.size()==28&&action.substr(16)==" confirm-150";
+            const bool resume=action.starts_with("continue ")&&action.size()==19;
+            if(!reserve&&!statusOnly&&!close&&!preflight&&!start&&!resume) {
+                output.error("用 /ecore life-makeup reserve|preflight|status|continue|close YYYY-MM-DD。"
+                    "仅 /ecore life-makeup start YYYY-MM-DD confirm-150 明确确认一次 150 两费用。");return;
             }
-            const auto label=action.substr(reserve?8:statusOnly?7:6);
+            const auto label=action.substr(reserve?8:statusOnly?7:preflight?10:resume?9:6,10);
             const auto missed=eternal::sdk::makeupDate(label);
             if(!missed){output.error("日期无效；请输入真实原日，格式 YYYY-MM-DD。");return;}
             if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
@@ -1532,6 +1536,47 @@ struct LLAdapter::Impl {
                         live->id.high==retained.session.id.high;
                 }catch(...){return false;}
             };
+            if(preflight||start||resume) {
+                const auto day="原日 "+std::string(label)+"：";
+                if(!inventoryService(true)){
+                    output.error(day+"当前隔离存档没有经核验的原生物资服务。此次未扣费。");return;
+                }
+                InventoryWork inventory{&player,-1,false};
+                inventory.makeupLevel=&player.getLevel();
+                const auto request=preflight?life_ledger::MakeupPaidAction::Check:
+                    start?life_ledger::MakeupPaidAction::Start:life_ledger::MakeupPaidAction::Continue;
+                life_ledger::MakeupPaidProgress progress{};
+                const auto status=life_ledger::historicalMakeupPaid(host,modDirectory,player,*api,identity->value,
+                    session->id,session->generation,*missed,request,preflight?EcId128{}:requestId(),prepareClaimStack,applyStack,
+                    &inventory,alive,&lease,progress);
+                if(progress.fee) {
+                    if(preflight||(!progress.wallet&&start&&status==EC_OK)){
+                        output.success(day+"已找到本人原始 150 两账单，不会再扣。"
+                            "用 /ecore life-makeup continue "+std::string(label)+" 继续原单。");return;
+                    }
+                    if(status==EC_OK&&progress.wallet&&progress.material&&progress.xp){
+                        output.success(day+"各项奖励已有保存凭证，尚未登记。用 /ecore life-makeup close "+
+                            std::string(label)+" 核验并登记；登记不扣费、不发奖。");return;
+                    }
+                    output.success(day+"已核验原始 150 两扣费。尚未确认整笔补签；未核验的经验或物资需要独立存档复核。"
+                        "请用 status "+std::string(label)+" 查看本人原单，不要重复付款。");return;
+                }
+                if(preflight&&status==EC_OK&&progress.ready){
+                    output.success(day+"当前通过隔离、资金、经验和全部物资检查，尚未扣费。"
+                        "可补此前 1–7 个北京时间 04:00 服务日。确认一次扣 150 两请用 /ecore life-makeup start "+
+                        std::string(label)+" confirm-150。");return;
+                }
+                if(progress.startPinned){
+                    output.error(day+"该原日已有历史记录，暂未核验收费结果。只核查原账，不会重扣。");return;
+                }
+                if(status==EC_INSUFFICIENT_COIN){
+                    output.error(day+"银两不足 150 两。此次未扣费。");return;
+                }
+                if(resume&&status==EC_NOT_FOUND){
+                    output.error(day+"没有可核验的原收费记录。此次未扣费。");return;
+                }
+                output.error(day+"当前隔离、批准、资金或原生物资/经验就绪检查未通过。此次未扣费。");return;
+            }
             life_ledger::MakeupCloseProgress state{};
             const auto status=life_ledger::historicalMakeupClose(host,modDirectory,player,*api,identity->value,session->id,
                 session->generation,*missed,close,alive,&lease,state);

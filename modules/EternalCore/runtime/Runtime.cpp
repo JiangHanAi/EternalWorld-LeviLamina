@@ -1460,7 +1460,7 @@ struct Runtime::Impl {
             if(bridge!=EC_OK)return bridge;
             if(!self.makeupFeeAvailable())return EC_UNSUPPORTED;
             if(!valid(request)||!valid(out)||!valid(&request->player)||!request->session_generation||request->reserved||
-               (request->action!=EC_MAKEUP_FEE_READ&&request->action!=EC_MAKEUP_FEE_DEBIT)||
+               request->action>EC_MAKEUP_FEE_PREFLIGHT||
                !valid(&request->original))return EC_INVALID_ARGUMENT;
             const auto& original=request->original;
             const auto& stored=original.original_approval;
@@ -1476,7 +1476,7 @@ struct Runtime::Impl {
                !equal(playerId(session->actor.playerId()),original.player_id))return EC_REVOKED;
             const auto& current=request->current_approval;
             std::optional<MakeupFeeAdmission> admission;
-            if(request->action==EC_MAKEUP_FEE_DEBIT){
+            if(request->action!=EC_MAKEUP_FEE_READ){
                 if(original.ordinary_conflict||!valid(&current)||
                    !equal(current.world_instance,stored.world_instance)||current.review_id!=stored.review_id||
                    current.approved_at!=stored.approved_at||current.first_day!=stored.first_day||
@@ -1500,13 +1500,23 @@ struct Runtime::Impl {
                 std::string(stored.scope_digest,64),std::string(stored.system_snapshot,64),std::string(stored.assessment_hash,64),
                 original.missed_day,original.reserved_at_unix_ms,stored.execution_day,stored.review_id,
                 stored.approved_at,stored.first_day,stored.end_day,stored.expected_upper_numerator,original.plan_version};
-            const auto proof=self.core->makeupFee(session->actor,terms,admission);
+            const bool preflight=request->action==EC_MAKEUP_FEE_PREFLIGHT;
+            const auto proof=self.core->makeupFee(session->actor,terms,admission,preflight);
             if(proof.status!=Status::Ok)return status(proof.status);
             auto result=dto<EcMakeupFeeResult>();
             result.flags=proof.replayed?EC_MAKEUP_FEE_ORIGINAL:EC_MAKEUP_FEE_POSTED;
             result.player_id=original.player_id;
             result.world_instance=original.world_instance;
             result.reservation_id=original.reservation_id;
+            if(proof.ready) {
+                if(!preflight||proof.replayed||proof.committedAt||!proof.order.empty()||!proof.transaction.empty()||
+                   proof.balanceAfter<EC_MAKEUP_FEE_MINOR_UNITS)return EC_STORAGE_FAILURE;
+                result.flags=EC_MAKEUP_FEE_READY;result.missed_day=original.missed_day;
+                result.charged_day=proof.chargedDay;result.fee_minor=EC_MAKEUP_FEE_MINOR_UNITS;
+                result.coin_after=0; // No quote exposes the pre-debit balance.
+                *out=result;
+                return EC_OK;
+            }
             if(!std::string_view(proof.transaction).starts_with("tx_"))return EC_STORAGE_FAILURE;
             result.order_id=parseId(proof.order);
             result.receipt_id=parseId(std::string_view(proof.transaction).substr(3));

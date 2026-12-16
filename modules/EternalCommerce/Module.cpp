@@ -11,6 +11,7 @@
 #include "domain/SystemMarket.hpp"
 #include "domain/MakeupEconomy.hpp"
 #include "EternalSDK/Life/native_makeup_reservation_abi.h"
+#include "EternalSDK/Life/native_makeup_material_preflight_abi.h"
 #include "domain/Sha256.hpp"
 #include <algorithm>
 #include <array>
@@ -1491,6 +1492,54 @@ EcStatus EC_CALL readMakeupApproval(EcId128 world,EcMakeupReservationApproval* o
 }
 const EcMakeupApprovalApi makeupApprovalApi{sizeof(makeupApprovalApi),EL_MAKEUP_RESERVATION_VERSION,
     EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,readMakeupApproval};
+EcStatus EC_CALL readMakeupMaterialPreflight(const ElHistoricalMakeupOriginal* o,
+    EcMakeupMaterialPreflightResult* out) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        if(!o||!out||o->struct_size!=sizeof(*o)||o->struct_version!=EL_MAKEUP_ORIGINAL_VERSION||
+           o->ordinary_conflict||o->plan_version!=1||zero(o->player_id)||zero(o->world_instance)||
+           zero(o->reservation_id)||out->struct_size!=sizeof(*out)||
+           out->struct_version!=EC_MAKEUP_MATERIAL_PREFLIGHT_VERSION)return EC_INVALID_ARGUMENT;
+        EcMakeupReservationApproval current{sizeof(current),EL_MAKEUP_RESERVATION_VERSION};
+        if(const auto read=readMakeupApproval(o->world_instance,&current);read!=EC_OK)return read;
+        const auto& old=o->original_approval;
+        if(old.struct_size!=sizeof(old)||old.struct_version!=EL_MAKEUP_RESERVATION_VERSION||
+           !makeupIdEqual(old.world_instance,o->world_instance)||current.review_id!=old.review_id||
+           current.approved_at!=old.approved_at||current.first_day!=old.first_day||current.end_day!=old.end_day||
+           current.fee_minor!=old.fee_minor||current.expected_upper_numerator!=old.expected_upper_numerator||
+           current.execution_day<old.execution_day||o->missed_day<0||current.execution_day<=o->missed_day||
+           current.execution_day-o->missed_day>7||std::memcmp(current.scope_digest,old.scope_digest,64)||
+           std::memcmp(current.system_snapshot,old.system_snapshot,64)||
+           std::memcmp(current.assessment_hash,old.assessment_hash,64))return EC_CONFLICT;
+        std::uint32_t variants{};
+        for(const auto& branch:checkinV1Drops) {
+            if(branch.id.empty())continue;
+            std::uint32_t code=0;
+            for(std::uint32_t i=1;i<=checkinMaterials.size();++i) {
+                const auto& spec=checkinMaterials[i-1];
+                if(spec.item!=branch.id)continue;
+                if(code||spec.minimum!=static_cast<std::uint32_t>(branch.min)||
+                   spec.maximum!=static_cast<std::uint32_t>(branch.max))return EC_STORAGE_FAILURE;
+                code=i;
+                for(auto n=spec.minimum;n<=spec.maximum;++n) {
+                    const auto decoded=makeupNativeStack(spec.stackItem(),makeupMaterialInstruction(code,n));
+                    if(!decoded||decoded->code!=code||decoded->count!=n||decoded->aux!=spec.aux)
+                        return EC_STORAGE_FAILURE;
+                }
+            }
+            if(!code||(variants&(1u<<(code-1))))return EC_STORAGE_FAILURE;
+            variants|=1u<<(code-1);
+        }
+        if(variants!=EC_MAKEUP_MATERIAL_PREFLIGHT_ALL)return EC_STORAGE_FAILURE;
+        const auto status=commerce->preflightMakeupMaterial(hex128(o->player_id),hex128(o->reservation_id),o->missed_day);
+        if(status!=Status::Ok)return domainStatus(status);
+        *out={sizeof(*out),EC_MAKEUP_MATERIAL_PREFLIGHT_VERSION,variants,0,current};
+        return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+const EcMakeupMaterialPreflightApi makeupMaterialPreflightApi{sizeof(makeupMaterialPreflightApi),
+    EC_MAKEUP_MATERIAL_PREFLIGHT_VERSION,EC_MAKEUP_MATERIAL_PREFLIGHT_MAJOR,EC_MAKEUP_MATERIAL_PREFLIGHT_MINOR,
+    readMakeupMaterialPreflight};
 EcStatus makeupReviewCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,std::string_view args) {
     const auto authority=requireOwner(invocation);
     if(authority!=EC_OK)return authority;
@@ -2329,6 +2378,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EC_MAKEUP_MATERIAL_SERVICE),EC_MAKEUP_MATERIAL_MAJOR,EC_MAKEUP_MATERIAL_MINOR,0,
             &makeupMaterialApi,sizeof(makeupMaterialApi),0};
         if(host.publish_service(host.instance,&makeupMaterialOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer makeupMaterialPreflightOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_MAKEUP_MATERIAL_PREFLIGHT_SERVICE),EC_MAKEUP_MATERIAL_PREFLIGHT_MAJOR,EC_MAKEUP_MATERIAL_PREFLIGHT_MINOR,0,
+            &makeupMaterialPreflightApi,sizeof(makeupMaterialPreflightApi),0};
+        if(host.publish_service(host.instance,&makeupMaterialPreflightOffer)!=EM_OK) {
             removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
         const EmServiceOffer checkinMaterialProofOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,

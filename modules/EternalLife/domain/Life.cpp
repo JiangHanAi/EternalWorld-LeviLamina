@@ -5,9 +5,11 @@
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "MakeupDrawV1.hpp"
 #include "MakeupXpSchema.hpp"
+#include "MakeupStartSchema.hpp"
 #include "MakeupCloseSchema.hpp"
 #include "Schema.hpp"
 #include "HistoricalMakeupMaterialSchema.hpp"
+#include "StreakMilestoneSchema.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -19,6 +21,7 @@
 #include <stdexcept>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace eternal::life {
 namespace {
@@ -182,6 +185,153 @@ LedgerRow checkinLedgerRow(sqlite3* db,std::string_view player,std::string_view 
     return {{Status::Ok,true,q.integer(0),q.integer(1),q.integer(2),q.integer(3)},
              q.string(6),q.string(8),q.integer(7),q.integer(9),q.integer(4),q.integer(5)!=0};
 }
+I shanghaiCalendarMonth(I now);
+I milestoneMonthStart(I now) {
+    using namespace std::chrono;
+    const year_month_day civil{sys_days{days{(now+8*3600000)/msPerDay}}};
+    return duration_cast<milliseconds>(sys_days{civil.year()/civil.month()/day{1}}.time_since_epoch()).count()-8*3600000;
+}
+struct MilestoneTerms {I days,coinMinor,xp,reputation;StreakParcel parcel;};
+constexpr std::array<MilestoneTerms,4> streakTerms{{
+    {3,10000,100,0,StreakParcel::BasicSupplies},
+    {7,30000,250,20,StreakParcel::BetterSupplies},
+    {15,60000,500,50,StreakParcel::None},
+    {30,120000,1000,100,StreakParcel::MonthlyInvitation}
+}};
+constexpr I milestoneMax=30;
+constexpr unsigned allMilestones=(1u<<streakTerms.size())-1;
+unsigned crossed(I left,I right) {
+    unsigned result=0;
+    for (std::size_t i=0;i<streakTerms.size();++i) {
+        const auto t=streakTerms[i].days;
+        if (left<t&&right<t&&left+right+1>=t) result|=1u<<i;
+    }
+    return result;
+}
+struct StreakDayProof {
+    I day{},closedAt{};
+    std::string ordinary,makeup;
+};
+bool exactMilestoneDay(const StreakDayProof& fact) {
+    return validTime(fact.closedAt)&&fact.day>=0&&fact.day<=shanghaiCycle(fact.closedAt).day&&
+        (fact.ordinary.empty()?hexKey(fact.makeup):hexKey(fact.ordinary)&&fact.makeup.empty());
+}
+// A deployment never materializes old entitlements. However, a prior crossing
+// in this same civil month still excludes the matching threshold, even if that
+// historical event was closed before this version was installed.
+unsigned previouslyCrossedThisMonth(sqlite3* db,std::string_view player,
+        const StreakDayProof& added,I monthStart) {
+    Statement uncertain(db,R"SQL(
+SELECT 1 FROM checkins c WHERE c.player=?1 AND c.settledAt>=?2
+ AND NOT EXISTS(SELECT 1 FROM lifeMilestoneDayProofs p
+                WHERE p.player=c.player AND p.serviceDay=c.day AND p.ordinaryReceipt IS NOT NULL)
+ LIMIT 1
+)SQL");
+    uncertain.bind(1,player);uncertain.bind(2,monthStart);
+    if (uncertain.row()) return allMilestones;
+    Statement days(db,R"SQL(
+SELECT serviceDay,closedAt,ordinaryReceipt,makeupReservation,world FROM lifeMilestoneDayProofs
+ WHERE player=?1 AND NOT(serviceDay=?2 AND ordinaryReceipt IS NULLIF(?3,'')
+                                         AND makeupReservation IS NULLIF(?4,''))
+ ORDER BY closedAt,serviceDay,world LIMIT 16385
+)SQL");
+    days.bind(1,player);days.bind(2,added.day);days.bind(3,added.ordinary);days.bind(4,added.makeup);
+    std::unordered_map<std::string,std::unordered_map<I,I>> spans;
+    std::unordered_set<I> seenServiceDays;
+    unsigned mask=0;
+    I lastMonthTime=-1;
+    while (days.row()) {
+        const StreakDayProof previous{days.integer(0),days.integer(1),days.string(2),days.string(3)};
+        const auto world=days.string(4);
+        if (!exactMilestoneDay(previous)||!hexKey(world)||previous.closedAt>added.closedAt||previous.day==added.day||
+            !seenServiceDays.insert(previous.day).second||seenServiceDays.size()>16384)
+            return allMilestones;
+        if (previous.closedAt>=monthStart) {
+            // Old receipts in separate transactions can have identical wall
+            // times. Without immutable ordering there is no safe back-claim.
+            if (previous.closedAt==lastMonthTime) return allMilestones;
+            lastMonthTime=previous.closedAt;
+        }
+        auto& byDay=spans[world];
+        const auto leftAt=byDay.find(previous.day-1),rightAt=byDay.find(previous.day+1);
+        const auto left=leftAt==byDay.end()?0:leftAt->second;
+        const auto right=rightAt==byDay.end()?0:rightAt->second;
+        const auto length=left+1+right;
+        byDay[previous.day]=length;
+        byDay[previous.day-left]=length;
+        byDay[previous.day+right]=length;
+        if (previous.closedAt>=monthStart) mask|=crossed(left,right);
+    }
+    return mask;
+}
+void recognizeStreakMilestones(sqlite3* db,std::string_view player,std::string_view world,
+        I day,std::string_view receipt,bool makeup,I now) {
+    if (!hexKey(world)||!hexKey(receipt)||!validTime(now)) return;
+    std::array<std::optional<StreakDayProof>,2*milestoneMax+1> nearby{};
+    Statement run(db,R"SQL(
+SELECT serviceDay,closedAt,ordinaryReceipt,makeupReservation FROM lifeMilestoneDayProofs
+ WHERE player=? AND world=? AND serviceDay BETWEEN ? AND ? ORDER BY serviceDay
+)SQL");
+    run.bind(1,player);run.bind(2,world);run.bind(3,day-milestoneMax);run.bind(4,day+milestoneMax);
+    while (run.row()) {
+        StreakDayProof proof{run.integer(0),run.integer(1),run.string(2),run.string(3)};
+        const auto index=proof.day-day+milestoneMax;
+        if (index<0||index>=static_cast<I>(nearby.size())||!exactMilestoneDay(proof)||
+            proof.closedAt>now||nearby[index]) return;
+        nearby[index]=std::move(proof);
+    }
+    const auto& trigger=nearby[milestoneMax];
+    if (!trigger||trigger->closedAt!=now||
+        (makeup?(trigger->makeup!=receipt||!trigger->ordinary.empty()):
+                (trigger->ordinary!=receipt||!trigger->makeup.empty()))) return;
+    I left=0,right=0;
+    while (left<milestoneMax&&nearby[milestoneMax-left-1]) ++left;
+    while (right<milestoneMax&&nearby[milestoneMax+right+1]) ++right;
+    auto eligible=crossed(left,right);
+    if (!eligible) return;
+    {
+        Statement ambiguous(db,R"SQL(
+SELECT 1 FROM checkins c WHERE c.player=?1 AND c.day IN (?2,?3) AND c.settledAt IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM lifeMilestoneDayProofs d
+                WHERE d.player=c.player AND d.serviceDay=c.day AND d.ordinaryReceipt IS NOT NULL)
+ LIMIT 1
+)SQL");
+        ambiguous.bind(1,player);ambiguous.bind(2,day-left-1);ambiguous.bind(3,day+right+1);
+        if (ambiguous.row()) return;
+    }
+    const auto month=shanghaiCalendarMonth(now);
+    if (!month) return;
+    eligible&=~previouslyCrossedThisMonth(db,player,*trigger,milestoneMonthStart(now));
+    if (!eligible) return;
+    const auto bindOriginal=[](Statement& q,int column,const StreakDayProof& p) {
+        if (p.ordinary.empty()) q.bindNull(column);else q.bind(column,p.ordinary);
+        if (p.makeup.empty()) q.bindNull(column+1);else q.bind(column+1,p.makeup);
+    };
+    for (std::size_t i=0;i<streakTerms.size();++i) {
+        if (!(eligible&(1u<<i))) continue;
+        const auto& t=streakTerms[i];
+        Statement entitlement(db,R"SQL(
+INSERT INTO lifeStreakMilestoneEntitlements(player,calendarMonth,threshold,world,triggerDay,
+ ordinaryReceipt,makeupReservation,earnedAt,leftDays,rightDays,coinMinor,xp,reputation,parcel)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(player,calendarMonth,threshold) DO NOTHING
+)SQL");
+        entitlement.bind(1,player);entitlement.bind(2,month);entitlement.bind(3,t.days);
+        entitlement.bind(4,world);entitlement.bind(5,day);bindOriginal(entitlement,6,*trigger);
+        entitlement.bind(8,now);entitlement.bind(9,left);entitlement.bind(10,right);
+        entitlement.bind(11,makeup?0:t.coinMinor);entitlement.bind(12,t.xp);
+        entitlement.bind(13,t.reputation);entitlement.bind(14,static_cast<I>(t.parcel));entitlement.done();
+        if (!sqlite3_changes(db)) continue;
+        for (I offset=-left;offset<=right;++offset) {
+            const auto& evidence=*nearby[milestoneMax+offset];
+            Statement seal(db,R"SQL(
+INSERT INTO lifeStreakMilestoneEvidence(player,calendarMonth,threshold,serviceDay,closedAt,
+ ordinaryReceipt,makeupReservation) VALUES(?,?,?,?,?,?,?)
+)SQL");
+            seal.bind(1,player);seal.bind(2,month);seal.bind(3,t.days);
+            seal.bind(4,evidence.day);seal.bind(5,evidence.closedAt);bindOriginal(seal,6,evidence);seal.done();
+        }
+    }
+}
 honorary::Title readEquippedTitle(sqlite3* db,std::string_view player) {
     // The foreign key requires a matching permanent Life entitlement.
     Statement q(db,"SELECT e.title FROM lifeHonoraryTitleEquipment e "
@@ -286,7 +436,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 30) || owner != appId) {
+            } else if ((version < 1 || version > 32) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -353,6 +503,16 @@ struct Life::Impl {
                 execute(db,detail::historicalMakeupCloseSchema.data());
                 if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
                     throw std::runtime_error("Invalid historical makeup finalization relationships");
+            }
+            if (version < 31) {
+                execute(db,detail::historicalMakeupStartSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid historical makeup confirmation relationships");
+            }
+            if (version < 32) {
+                execute(db,detail::streakMilestoneSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid check-in streak milestone proof relationships");
             }
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
@@ -583,6 +743,29 @@ PlayerSummary Life::summary(std::string_view player, I now,bool includePendingRe
         while (rows.row() && rows.integer(0)==expected) { ++out.streak; --expected; }
         return out;
     } catch (const std::runtime_error&) { return {Status::StorageError}; }
+}
+StreakMilestonePage Life::streakMilestones(std::string_view player,I now) const {
+    if (!hexKey(player)||!validTime(now)) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        StreakMilestonePage page{Status::Ok,shanghaiCalendarMonth(now)};
+        Statement q(impl_->db,R"SQL(
+SELECT t.threshold,t.triggerDay,t.earnedAt,t.coinMinor,t.xp,t.reputation,t.parcel,t.makeupReservation IS NOT NULL,
+       t.leftDays+t.rightDays+1,
+       (SELECT count(*) FROM lifeStreakMilestoneEvidence e JOIN lifeMilestoneDayProofs d
+        ON d.player=e.player AND d.world=t.world AND d.serviceDay=e.serviceDay AND d.closedAt=e.closedAt
+        AND d.ordinaryReceipt IS e.ordinaryReceipt AND d.makeupReservation IS e.makeupReservation
+        WHERE e.player=t.player AND e.calendarMonth=t.calendarMonth AND e.threshold=t.threshold)
+ FROM lifeStreakMilestoneEntitlements t WHERE t.player=? AND t.calendarMonth=? ORDER BY t.threshold
+)SQL");
+        q.bind(1,player);q.bind(2,page.calendarMonth);
+        while (q.row()) {
+            if (q.integer(2)>now||q.integer(8)!=q.integer(9)) return {Status::Conflict};
+            page.pending.push_back({q.integer(0),q.integer(1),q.integer(2),q.integer(3),q.integer(4),q.integer(5),
+                static_cast<StreakParcel>(q.integer(6)),q.integer(7)!=0});
+        }
+        return page;
+    } catch (const std::runtime_error&) {return {Status::StorageError};}
 }
 Status Life::equippedTitle(std::string_view player,honorary::Title& out) const {
     if(!hexKey(player))return Status::Invalid;
@@ -1143,6 +1326,7 @@ INSERT INTO checkinOrdinaryFinalizations(player,day,claimReceipt,coreReceipt,xpA
         Statement settled(db,"UPDATE checkins SET settledAt=? WHERE player=? AND day=? AND settledAt IS NULL");
         settled.bind(1,now);settled.bind(2,player);settled.bind(3,plan.day);settled.done();
         if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        recognizeStreakMilestones(db,player,world,plan.day,claim,false,now);
         tx.commit();
         plan.recordedAt=now;
         return plan;
@@ -1319,6 +1503,50 @@ HistoricalMakeupOriginal Life::historicalMakeupOriginal(std::string_view player,
             {q.integer(6),q.integer(7),q.integer(8),q.integer(9),q.integer(4),q.integer(10),
              q.string(11),q.string(12),q.string(13)},state(db,player,missed)!=CheckinState::Unrequested};
     }catch(const std::runtime_error&){return {{Status::StorageError}};}
+}
+HistoricalMakeupStart Life::historicalMakeupStart(std::string_view player,std::string_view world,
+    std::string_view reservation,I missed,I charged,I now,bool stage) {
+    if(!hexKey(player)||!hexKey(world)||!hexKey(reservation)||!validTime(now)||missed<0||missed>2932896||
+       (stage&&(charged!=shanghaiCycle(now).day||charged<=missed||charged-missed>7))||(!stage&&charged))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        std::optional<Transaction> tx;
+        if(stage)tx.emplace(db);
+        Statement original(db,"SELECT world,reservationId,reservedAt,executionDay,approvalEndDay,feeMinor,planVersion"
+                              " FROM historicalMakeupRequests WHERE player=? AND missedDay=?");
+        original.bind(1,player);original.bind(2,missed);
+        if(!original.row()||original.string(0)!=world||original.string(1)!=reservation||
+           original.integer(2)>now||original.integer(5)!=15000||original.integer(6)!=1)return {Status::Conflict};
+        Statement old(db,"SELECT startId,world,reservationId,chargedDay,stagedAt,feeMinor "
+                         "FROM historicalMakeupStarts WHERE player=? AND missedDay=?");
+        old.bind(1,player);old.bind(2,missed);
+        if(old.row()) {
+            if(!hexKey(old.string(0))||old.string(1)!=world||old.string(2)!=reservation||old.integer(5)!=15000||
+               old.integer(4)<original.integer(2)||old.integer(4)>now||shanghaiCycle(old.integer(4)).day!=old.integer(3))
+                return {Status::StorageError};
+            return {Status::Ok,old.string(0),old.integer(3),old.integer(4)};
+        }
+        // A surviving post-fee draw with a missing Core original must never
+        // trigger a replacement fee, including after independent rollback.
+        Statement paid(db,"SELECT 1 FROM historicalMakeupDraws WHERE player=? AND missedDay=?");
+        paid.bind(1,player);paid.bind(2,missed);
+        if(paid.row())return stage?HistoricalMakeupStart{Status::Conflict}:
+            HistoricalMakeupStart{Status::Ok,{},0,0,false,true};
+        if(!stage)return {Status::Ok};
+        if(charged<original.integer(3)||charged>=original.integer(4)||
+           state(db,player,missed)!=CheckinState::Unrequested)return {Status::Conflict};
+        std::random_device rng;
+        const auto id=randomHex(rng);
+        if(!hexKey(id))return {Status::StorageError};
+        Statement pin(db,"INSERT INTO historicalMakeupStarts(player,missedDay,world,reservationId,startId,"
+                         "stagedAt,chargedDay,feeMinor) VALUES(?,?,?,?,?,?,?,15000)");
+        pin.bind(1,player);pin.bind(2,missed);pin.bind(3,world);pin.bind(4,reservation);
+        pin.bind(5,id);pin.bind(6,now);pin.bind(7,charged);pin.done();
+        tx->commit();
+        return {Status::Ok,id,charged,now,true};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 HistoricalMakeupDraw Life::historicalMakeupDraw(std::string_view player,const HistoricalMakeupFeeProof& fee,
                                               I now,bool freeze) {
@@ -1569,6 +1797,7 @@ INSERT INTO historicalMakeupFinalizations(player,missedDay,world,reservation,fee
             insert.bindNull(13);insert.bindNull(14);insert.bindNull(15);
         }
         insert.bind(16,f.materialDigest);insert.bind(17,now);insert.done();
+        recognizeStreakMilestones(db,player,f.world,f.missedDay,f.reservation,true,now);
         tx->commit();
         return {Status::Ok,true,true,now};
     }catch(const std::runtime_error&){return {Status::StorageError};}
