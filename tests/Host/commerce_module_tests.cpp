@@ -253,10 +253,18 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
     const bool exempt = scalar(db, "SELECT coalesce(sum(exemptUsedMinor),0) FROM transfer_allowance") == 0 &&
                         scalar(db, "SELECT count(*) FROM transfers") == 0;
     run.command(run.owner, "asset self money 200000 settlement-seed settlement-seed");
+    const auto bankQuote=run.command(run.owner,"invoke commerce transfer-quote ui 100000");
+    require(bankQuote=="bank-v1 100000 0","Exact bank confirmation quote mismatch");
+    const auto send="invoke commerce transfer confirm "+hex128(run.recipientId)+" 100000 0";
     const EcId128 first{101, 901};
-    run.command(run.owner, transfer, true, first);
+    run.command(run.owner, send, true, first);
     const bool firstFree = scalar(db, "SELECT taxMinor FROM transfers ORDER BY id DESC LIMIT 1") == 0;
-    run.command(run.owner, transfer, true, first);
+    run.command(run.owner, send, true, first);
+    const auto stale=run.command(run.owner,send,false);
+    require(stale.find("未付款")!=std::string::npos &&
+            scalar(db,"SELECT count(*) FROM transfers")==1 &&
+            scalar(accounts,"SELECT max(balance) FROM accounts WHERE asset='coin'")==100000,
+            "Fee drift must not consume new quota or send money");
     run.command(run.owner, transfer);
     const bool taxed = scalar(accounts, "SELECT min(balance) FROM accounts WHERE asset='coin'") == 0 &&
                        scalar(accounts, "SELECT max(balance) FROM accounts WHERE asset='coin'") == 198000 &&

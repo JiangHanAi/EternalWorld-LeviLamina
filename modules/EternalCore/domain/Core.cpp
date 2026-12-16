@@ -1479,7 +1479,7 @@ WHERE i.id<? ORDER BY i.id DESC LIMIT ?
                         tracked==bool(ended)))||(!start&&(expires||ended||tracked)))
                 return {Status::StorageError};
             page.incidents.push_back({q.integer(0),q.integer(1),q.integer(2),std::move(id),q.integer(8),
-                start,expires,ended,tracked&&isolatedTransferHoldMs&&now()<expires});
+                start,expires,ended,tracked&&impl_->isolatedTransferHoldMs&&now()<expires});
         }
         return page;
     } catch (const SqlError& e) {
