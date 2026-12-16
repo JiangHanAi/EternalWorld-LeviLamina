@@ -83,6 +83,7 @@ struct Runtime::Impl {
     EmHostContext host{};std::thread::id thread;std::uint64_t epoch{};HANDLE ownerThread{};
     EternalCorePhase2Api shared{};EcNativeIngressApi ingress{};
     EcNativeLifeCheckinLedgerApi lifeCheckinLedger{};
+    EcFirstJoinApi firstJoin{};
     EcId128 lifeCheckinWorld{};
     EcStarterSilverApi lifeStarterSilver{};
     EcId128 lifeStarterWorld{};
@@ -199,6 +200,7 @@ struct Runtime::Impl {
         shared.read_market_debit_receipt=readMarketDebitReceipt;
         shared.read_acquisition_credit=readAcquisitionCredit;
         ingress={sizeof(ingress),1,EC_NATIVE_INGRESS_MAJOR,EC_NATIVE_INGRESS_MINOR,randomId(),epoch,bindModule,revokeModule,authenticate,disconnect,command,complete,tick,{}};
+        firstJoin={sizeof(firstJoin),EC_FIRST_JOIN_VERSION,EC_FIRST_JOIN_MAJOR,EC_FIRST_JOIN_MINOR,readFirstJoin};
         lifeCheckinLedger={};
         lifeStarterSilver={};
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
@@ -220,7 +222,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};lifeCheckinLedger={};lifeStarterSilver={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -591,9 +593,14 @@ struct Runtime::Impl {
                 result=self.core->fundGift(actor,share,slots,ticket.requestId,ticket.roleRevision);
                 if(result.status==Status::Ok&&!result.replayed)binding.moneySpent+=debit;
             } else {
-                if(args.size()!=32||zero(parseId(args)))return EC_INVALID_ARGUMENT;
-                // Canonicalize the opaque token. Recipient is the very same authenticated actor.
-                result=self.core->claimGift(actor,"tx_"+id(parseId(args)),ticket.requestId,ticket.roleRevision);
+                const bool recover=args.starts_with("recover ");
+                const auto token=recover?args.substr(8):args;
+                const auto gift=parseId(token);
+                if(token.size()!=32||zero(gift)||id(gift)!=token)return EC_INVALID_ARGUMENT;
+                // Recovery never creates a claim or money write. Both paths are
+                // restricted to the authenticated recipient in the Core ticket.
+                result=recover?self.core->readGiftClaim(actor,"tx_"+id(gift)):
+                    self.core->claimGift(actor,"tx_"+id(gift),ticket.requestId,ticket.roleRevision);
             }
             *out=dto<EcPhase2CoinGiftResult>();
             if(result.status!=Status::Ok)return status(result.status);
@@ -960,6 +967,28 @@ struct Runtime::Impl {
 #endif
     static EcStatus EC_CALL bindModule(EcNativeBridgeToken nonce,const EcNativeModuleBindingRequest* request,EcNativeModuleBindingResult* out)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(!valid(request)||!valid(out)||request->flags||request->reserved0||request->reserved1||(request->approved_module_capabilities&~EC_MODULE_CAP_ALL)||(request->approved_permissions&~EC_P2_PERMISSION_ALL)||!request->module_generation||!request->budget_period_ms||request->money_limit_per_request<0||request->reputation_limit_per_request<0||request->money_budget_per_period<0||request->reputation_budget_per_period<0)return EC_INVALID_ARGUMENT;auto module=text(request->module_id,64);if(!module||!moduleName(*module))return EC_INVALID_ARGUMENT;auto policy=self.policies.find(*module);if(policy==self.policies.end())return EC_DENIED;auto caps=policy->second&request->approved_module_capabilities;if(!caps)return EC_DENIED;if(self.bindings.size()>=128)return EC_LIMIT_EXCEEDED;if(self.generations[*module]>=request->module_generation)return EC_CONFLICT;auto key=self.createBinding(*module,request->module_generation,caps,request->approved_permissions,std::min<INT64>(request->money_limit_per_request,1000000),std::min<INT64>(request->reputation_limit_per_request,10000),std::min<INT64>(request->money_budget_per_period,6000000),std::min<INT64>(request->reputation_budget_per_period,60000),std::max<std::uint64_t>(request->budget_period_ms,60000));self.generations[*module]=request->module_generation;auto& b=*self.bindings.at(key);*out=dto<EcNativeModuleBindingResult>();out->scoped_api=&b.table;out->table_size=sizeof(b.table);out->caller_context=b.table.caller_context;out->caller_generation=b.generation;out->instance_epoch=self.epoch;return EC_OK;});}
     static EcStatus EC_CALL revokeModule(EcNativeBridgeToken nonce,const EcNativeModuleRevokeRequest* request)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce,true);if(code!=EC_OK)return code;if(!valid(request)||request->reserved||!text(request->reason,256))return EC_INVALID_ARGUMENT;auto binding=self.bindings.find(id(request->caller_context));if(binding==self.bindings.end())return EC_NOT_FOUND;if(binding->second->generation!=request->caller_generation)return EC_CONFLICT;if(self.activeCallbacks)return EC_CONFLICT;binding->second->active=false;auto key=binding->first;std::erase_if(self.routes,[&](const auto& row){return row.second.binding==key;});std::erase_if(self.invocations,[&](const auto& row){return row.second.binding==key;});std::erase_if(self.deliveries,[&](const auto& row){auto consumer=self.consumers.find(row.second.consumer);return consumer==self.consumers.end()||consumer->second.binding==key;});std::erase_if(self.consumers,[&](const auto& row){return row.second.binding==key;});std::erase_if(self.capabilities,[&](const auto& row){return row.second.binding==key;});return EC_OK;});}
+    static EcStatus EC_CALL readFirstJoin(EcNativeBridgeToken nonce,const EcFirstJoinQuery* request,
+                                           EcFirstJoinFact* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto allowed=self.bridge(nonce);
+            if(allowed!=EC_OK)return allowed;
+            if(!valid(request)||!valid(out)||request->reserved||!request->session_generation||zero(request->player_id))
+                return EC_INVALID_ARGUMENT;
+            Session* session=nullptr;
+            const auto checked=self.extract(request->player,session);
+            if(checked!=EC_OK)return checked;
+            const auto player=playerId(session->actor.playerId());
+            if(session->generation!=request->session_generation||!equal(player,request->player_id))return EC_REVOKED;
+            const auto fact=self.core->firstJoinOrigin(session->actor);
+            if(fact.status!=Status::Ok)return status(fact.status);
+            auto result=dto<EcFirstJoinFact>();
+            result.player_id=player;
+            result.session_generation=session->generation;
+            result.first_seen_unix_ms=fact.firstSeen;
+            *out=result;
+            return EC_OK;
+        });
+    }
     static EcStatus EC_CALL authenticate(EcNativeBridgeToken nonce,const EcNativePlayerIdentity* request,EcNativeJoinResult* out)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(!valid(request)||!valid(out)||request->is_fully_authenticated!=1||request->is_simulated||!request->trusted_xuid||zero(request->trusted_uuid)||!equal(request->trusted_uuid,request->client_uuid))return EC_DENIED;auto display=text(request->display_name,128);if(!display)return EC_INVALID_UTF8;auto result=self.core->ensurePlayer({uuid(request->trusted_uuid),std::to_string(request->trusted_xuid),*display});if(result.status!=Status::Ok||!result.actor)return status(result.status);auto found=self.sessions.find(result.actor->uuid());if(found==self.sessions.end()){if(self.sessions.size()>=4096)return EC_LIMIT_EXCEEDED;found=self.sessions.emplace(result.actor->uuid(),Session{*result.actor,1,true}).first;}else{if(found->second.generation==UINT64_MAX)return EC_LIMIT_EXCEEDED;++found->second.generation;found->second.actor=*result.actor;found->second.online=true;}*out=dto<EcNativeJoinResult>();out->player_id=playerId(result.actor->playerId());out->session_token=randomId();out->identity_revision=result.actor->identityVersion();out->role_revision=self.core->permissionRevision(result.actor->uuid()).value_or(0);out->session_generation=found->second.generation;out->created=result.created;return EC_OK;});}
     static EcStatus EC_CALL disconnect(EcNativeBridgeToken nonce,const EcNativeDisconnectRequest* request)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(!valid(request)||request->reserved||zero(request->client_uuid))return EC_INVALID_ARGUMENT;auto found=self.sessions.find(uuid(request->client_uuid));if(found==self.sessions.end())return EC_NOT_FOUND;if(request->expected_session_generation&&request->expected_session_generation!=found->second.generation)return EC_CONFLICT;found->second.online=false;return EC_OK;});}
     PlayerResult select(std::string_view selector,const Session& caller){if(selector=="self")return core->player(caller.actor.playerId());if(selector.starts_with("player_"))return core->player(selector);return core->findPlayerByDisplayName(selector);}
@@ -981,10 +1010,44 @@ struct Runtime::Impl {
         auto receipt=core->recordRejectedRequest(actor.actor,{},operation,payload,reason,id(keyId(key)),resultCode,meta);
         return result(status(receipt.status),receipt.receipt.empty()?"Player selector missing or ambiguous":receipt.receipt);
     }
+    Cached transferAlerts(const EcNativeCommandRequest& request) {
+        if(!developmentAvailable() || !devValidation || !validatedAssets)
+            return result(EC_UNSUPPORTED,"转账频次预警仅在资产隔离验证模式可用");
+        Session* session=nullptr;
+        if(request.origin==EC_NATIVE_ORIGIN_PLAYER) {
+            const auto code=extract(request.player,session);
+            if(code!=EC_OK || !session)return result(code==EC_OK?EC_DENIED:code,"需要实时认证的玩家会话");
+        } else if(request.origin!=EC_NATIVE_ORIGIN_SERVER_CONSOLE) {
+            return result(EC_DENIED,"仅支持服主、Core 管理员或专用服务器控制台");
+        }
+        const auto page=core->transferFrequencyAlerts(session?&session->actor:nullptr);
+        constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
+        if(page.status==Status::PermissionDenied)
+            return result(EC_DENIED,"需要服主或 Core 管理员权限",flags);
+        if(page.status==Status::Busy)
+            return result(EC_NOT_READY,"本次账本检查未完成，无法判断是否有预警",flags);
+        if(page.status!=Status::Ok)
+            return result(status(page.status),"本次账本无法核验",flags);
+        Json rows=Json::array();
+        for(const auto& alert:page.alerts)
+            rows.push_back(Json{{"playerId",alert.playerId},{"committedTransfers",alert.committedTransfers}});
+        return result(EC_OK,Json{{"type","transfer_frequency_alerts"},
+                                 {"fromExclusiveUnixMs",page.fromExclusive},
+                                 {"throughInclusiveUnixMs",page.throughInclusive},
+                                 {"thresholdExclusive",transferAlertThreshold},
+                                 {"alerts",std::move(rows)},{"more",page.more},
+                                 {"status","review_only"}}.dump(),flags);
+    }
     Cached execute(const EcNativeCommandRequest& request,std::string_view commandText){
         std::istringstream command{std::string(commandText)};std::string op;command>>op;
         if(op=="status"||op=="selfcheck"){std::string extra;if(command>>extra)return result(EC_INVALID_ARGUMENT,"Unexpected diagnostic arguments");return result(EC_OK,diagnostics());}
         if(!core)return result(EC_UNSUPPORTED,"Core health-only mode: private Owner configuration required");
+        if(op=="transfer-alerts") {
+            std::string extra;
+            if(command>>extra)return result(EC_INVALID_ARGUMENT,"transfer-alerts 不接受参数");
+            // Console only reads the aggregate; it cannot act as a player or acquire a grant.
+            return transferAlerts(request);
+        }
         if(request.origin!=EC_NATIVE_ORIGIN_PLAYER)return result(EC_DENIED,"Server console cannot mint a player or Owner actor");
         Session* session=nullptr;auto code=extract(request.player,session);if(code!=EC_OK){audit(code,nullptr,"core",op,"");return result(code,"Authenticated live player session required");}
         if(op=="invoke"){
@@ -1090,14 +1153,12 @@ struct Runtime::Impl {
 #endif
     }
     static EcStatus EC_CALL tick(EcNativeBridgeToken nonce,std::uint64_t)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(self.noticePolled&&self.now()-self.lastNoticePoll<1000)return EC_OK;self.noticePolled=true;self.lastNoticePoll=self.now();self.purge();
-        if(self.giftEscrowAvailable()){
-            const auto expired=self.core->expireGifts(8);
-            if(expired!=Status::Ok)return status(expired);
-        }
+        const auto giftSweep=self.giftEscrowAvailable()?status(self.core->expireGifts(8)):EC_OK;
+        // A malformed gift is fail-closed but must not stop unrelated outbox work.
         if(!self.host.publish_event)return EC_UNSUPPORTED;for(const auto& row:self.core->outboxFor("core.notice",100)){auto notice=dto<EcPhase2OutboxNotice>();notice.event_cursor=static_cast<uint64_t>(row.id);notice.instance_epoch=self.epoch;const std::string topic=EC_PHASE2_OUTBOX_TOPIC;EmEvent event{sizeof(event),1,{topic.data(),static_cast<uint32_t>(topic.size()),0},&notice,sizeof(notice),1,0};auto sent=self.host.publish_event(self.host.instance,&event);
             // Publishing is not an acknowledgement or delivery guarantee.
             auto retry=std::min<int64_t>(60000,INT64_C(1000)<<std::min<std::uint64_t>(row.retryCount,6));auto saved=self.core->recordOutboxAttempt("core.notice",row.id,sent==EM_OK?"Published advisory notice; consumer acknowledgement pending":"Host event publication failed",retry);if(saved!=Status::Ok)return status(saved);}
-        return EC_OK;});}
+        return giftSweep;});}
 };
 
 Runtime::Runtime(std::filesystem::path config,std::filesystem::path data,TestClock clock):impl_(std::make_unique<Impl>(std::move(config),std::move(data),std::move(clock))){}
@@ -1107,6 +1168,9 @@ EmStatus Runtime::enable(const EmHostContext& host){try{return impl_->enable(hos
 EmStatus Runtime::disable()noexcept{return impl_->disable();}
 const EternalCorePhase2Api* Runtime::phase2Api()const noexcept{return &impl_->shared;}
 const EcNativeIngressApi* Runtime::nativeApi()const noexcept{return &impl_->ingress;}
+const EcFirstJoinApi* Runtime::firstJoinApi()const noexcept {
+    return impl_->core&&impl_->firstJoin.read?&impl_->firstJoin:nullptr;
+}
 const EcStarterSilverApi* Runtime::starterSilverApi()const noexcept {
     return impl_->lifeStarterSilver.apply?&impl_->lifeStarterSilver:nullptr;
 }

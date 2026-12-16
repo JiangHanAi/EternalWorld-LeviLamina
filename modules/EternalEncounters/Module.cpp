@@ -222,12 +222,47 @@ const EeNativeApi native{sizeof(EeNativeApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,E
                          queueSpawn<SpawnWork::Existing>,queueHits,queueFinish,poll};
 const EeNativeIsolatedSpawnApi isolatedSpawn{sizeof(EeNativeIsolatedSpawnApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
                                             queueSpawn<SpawnWork::Reserve>,queueSpawn<SpawnWork::Bind>};
+enum class ScopedWork { Existing, Bind, Close };
+template<ScopedWork op>
+EcStatus enqueueScoped(const EeNativeScopedRound* input,EcId128 terminalKey,uint64_t* ticket) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!ticket||!input||!valid(&input->instance)||input->instance.reserved||
+       !validText(input->instance.template_key)||!validText(input->instance.entity_type)||
+       zero(input->world_instance)||!input->canonical_storage.data||!input->canonical_storage.length||
+       input->canonical_storage.length>4096||input->canonical_storage.reserved||
+       (op==ScopedWork::Close&&zero(terminalKey)))return EC_INVALID_ARGUMENT;
+    *ticket=0;
+    try {
+        const auto& round=input->instance;
+        return inbox->post([db=repository.get(),rk=hex128(round.round_key),sk=hex128(round.spawn_key),
+            key=std::string(round.template_key.data,round.template_key.length),
+            type=std::string(round.entity_type.data,round.entity_type.length),
+            revision=round.template_revision,stamp=round.observed_at_unix_ms,
+            world=hex128(input->world_instance),storage=std::string(input->canonical_storage.data,input->canonical_storage.length),
+            terminal=hex128(terminalKey)]{
+            const SaveBinding scope{world,storage};
+            const Spawn original{rk,sk,key,type,revision,stamp};
+            if constexpr(op==ScopedWork::Close)return ec(db->closeUnmonitored(original,scope,terminal));
+            else return ec(db->spawn(original,op==ScopedWork::Bind,&scope));
+        },ticket);
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+template<ScopedWork op>
+EcStatus EC_CALL queueScopedSpawn(const EeNativeScopedRound* input,uint64_t* ticket) noexcept {
+    return enqueueScoped<op>(input,{},ticket);
+}
+EcStatus EC_CALL queueUnmonitoredClosure(const EeNativeCloseUnmonitored* input,uint64_t* ticket) noexcept {
+    return input?enqueueScoped<ScopedWork::Close>(&input->selection,input->terminal_key,ticket):EC_INVALID_ARGUMENT;
+}
+const EeNativeScopedRoundApi scopedRound{sizeof(EeNativeScopedRoundApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
+    queueScopedSpawn<ScopedWork::Existing>,queueScopedSpawn<ScopedWork::Bind>,queueUnmonitoredClosure};
 
 static_assert(static_cast<uint32_t>(AuditState::ReservedUnbound)==EE_AUDIT_RESERVED_UNBOUND &&
               static_cast<uint32_t>(AuditState::Active)==EE_AUDIT_ACTIVE &&
               static_cast<uint32_t>(AuditState::Killed)==EE_AUDIT_KILLED &&
               static_cast<uint32_t>(AuditState::Aborted)==EE_AUDIT_ABORTED &&
-              static_cast<uint32_t>(AuditState::OperatorAborted)==EE_AUDIT_OPERATOR_ABORTED);
+              static_cast<uint32_t>(AuditState::OperatorAborted)==EE_AUDIT_OPERATOR_ABORTED &&
+              static_cast<uint32_t>(AuditState::OperatorClosedUnmonitored)==EE_AUDIT_OPERATOR_CLOSED_UNMONITORED);
 EcStatus EC_CALL readOperatorAudit(const EeNativeAuditRequest* request,EeNativeAudit* output) noexcept {
     if(const auto access=owner();access!=EC_OK)return access;
     if(!valid(request)||!valid(output)||zero(request->round_key))return EC_INVALID_ARGUMENT;
@@ -489,6 +524,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer operatorOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_OPERATOR_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&operatorApi,sizeof(operatorApi),0};
         if(const auto status=host.publish_service(host.instance,&operatorOffer);status!=EM_OK) {
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
+        }
+        const EmServiceOffer scopedOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SCOPED_ROUND_SERVICE_ID),
+            EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&scopedRound,sizeof(scopedRound),0};
+        if(const auto status=host.publish_service(host.instance,&scopedOffer);status!=EM_OK) {
             removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         enabled=true;nativeOwner.store(&thisThread,std::memory_order_release);

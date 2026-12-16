@@ -348,6 +348,9 @@ struct Core::Impl {
     std::string path, owner;
     FaultHook fault;
     mutable std::mutex mutex;
+    // In-memory traversal only. Never used as payment authority. Reopen restarts
+    // the sweep; durable receipts and closedBy still decide whether to refund.
+    std::optional<std::pair<std::int64_t,std::string>> giftSweepAfter;
     Impl(std::string p, std::string o, FaultHook f)
         : path(std::move(p)), owner(std::move(o)), fault(std::move(f)) {
         if (path.empty() || !validXuid(owner))
@@ -415,6 +418,11 @@ struct Core::Impl {
                     if (!q.row() || q.string(0) != detail::sha256(detail::schemaV5))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if (version >= 6) {
+                    Statement q(db, "SELECT checksum FROM schema_migration WHERE version=6");
+                    if (!q.row() || q.string(0) != detail::sha256(detail::schemaV6))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -465,9 +473,16 @@ struct Core::Impl {
                     migration.number(2, now());
                     migration.done();
                 }
-                execute(db, detail::schemaV5.data());
-                Statement migration(db, "INSERT INTO schema_migration VALUES(5,?,?)");
-                migration.text(1, detail::sha256(detail::schemaV5));
+                if (version < 5) {
+                    execute(db, detail::schemaV5.data());
+                    Statement migration(db, "INSERT INTO schema_migration VALUES(5,?,?)");
+                    migration.text(1, detail::sha256(detail::schemaV5));
+                    migration.number(2, now());
+                    migration.done();
+                }
+                execute(db, detail::schemaV6.data());
+                Statement migration(db, "INSERT INTO schema_migration VALUES(6,?,?)");
+                migration.text(1, detail::sha256(detail::schemaV6));
                 migration.number(2, now());
                 migration.done();
                 verifyDatabase(db);
@@ -968,11 +983,27 @@ IdentityResult Core::ensurePlayer(const VerifiedIdentity &identity) {
         accounts.text(1, *id);
         accounts.text(2, *id);
         accounts.done();
+        Statement onboarding(impl_->db,"INSERT INTO life_first_join_origin(playerUuid,firstSeen) VALUES(?,?)");
+        onboarding.text(1,*id);onboarding.number(2,time);onboarding.done();
         tx.commit();
         return {Status::Ok, Actor(*id, identity.xuid, playerId, 1), true, {}};
     } catch (const SqlError &e) {
         return {sqlStatus(e), {}, false, e.what()};
     }
+}
+FirstJoinOrigin Core::firstJoinOrigin(const Actor& actor) const {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!authenticated(impl_->db,actor))return {Status::PermissionDenied};
+        Statement q(impl_->db,"SELECT f.firstSeen,p.firstSeen FROM life_first_join_origin f "
+                              "JOIN players p ON p.uuid=f.playerUuid WHERE p.uuid=? AND p.playerId=?");
+        q.text(1,actor.uuid());q.text(2,actor.playerId());
+        if(!q.row())return {Status::NotFound};
+        const auto original=q.integer(0);
+        if(original<259200000||original>253402271999999LL||original!=q.integer(1))
+            return {Status::StorageError};
+        return {Status::Ok,original};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 PlayerResult Core::player(std::string_view value) const {
     const auto canonical = uuid(value);
@@ -1138,6 +1169,71 @@ CoinLedger Core::coinLedger(const Actor &actor) const {
         return page;
     } catch (const SqlError &e) {
         return {sqlStatus(e), {}};
+    }
+}
+TransferFrequencyPage Core::transferFrequencyAlerts(const Actor *operatorActor) const {
+    std::lock_guard lock(impl_->mutex);
+    auto *db=impl_->db;
+    try {
+        // Core's Admin role already includes the configured Owner. This is
+        // not the engine's operator flag or a delegated specialist role.
+        if (operatorActor && !impl_->role(*operatorActor,Role::Admin))
+            return {Status::PermissionDenied};
+        const auto nowMs=now();
+        if (nowMs<transferAlertWindowMs) return {Status::StorageError};
+
+        // The existing schema has no (operation,status,createdAt) index.
+        // Bound this read on the game thread and do not interpret an interrupted
+        // scan as an empty result. This mutex owns the connection and its
+        // otherwise unused progress handler until the statement is destroyed.
+        struct Budget {
+            sqlite3 *connection;
+            unsigned checks{};
+            std::chrono::steady_clock::time_point deadline;
+            explicit Budget(sqlite3 *value)
+                : connection(value),deadline(std::chrono::steady_clock::now()+std::chrono::milliseconds(8)) {
+                sqlite3_progress_handler(connection,1000,[](void *context) noexcept -> int {
+                    auto& state=*static_cast<Budget*>(context);
+                    return ++state.checks>=256 || std::chrono::steady_clock::now()>=state.deadline;
+                },this);
+            }
+            ~Budget() { sqlite3_progress_handler(connection,0,nullptr,nullptr); }
+        } budget(db);
+        TransferFrequencyPage page{Status::Ok,nowMs-transferAlertWindowMs,nowMs};
+        // Every transfer has one unique transaction row; retry / recipient
+        // credit entries cannot multiply the count. Read from the same durable
+        // Core ledger that executes the transfer, never a Commerce projection.
+        Statement q(db,R"SQL(
+WITH senders AS (
+  SELECT actorUuid,count(*) AS committedCount FROM transactions
+  WHERE operation='transfer' AND status='committed' AND resultCode=0
+    AND createdAt>? AND createdAt<=? AND actorUuid IS NOT NULL
+  GROUP BY actorUuid HAVING count(*)>?
+)
+SELECT p.playerId,s.committedCount FROM senders s JOIN players p ON p.uuid=s.actorUuid
+ORDER BY s.committedCount DESC,p.playerId LIMIT ?
+)SQL");
+        q.number(1,page.fromExclusive);
+        q.number(2,page.throughInclusive);
+        q.number(3,transferAlertThreshold);
+        q.number(4,transferAlertPageSize+1);
+        while (q.row()) {
+            if (page.alerts.size()==transferAlertPageSize) {
+                page.more=true;
+                break;
+            }
+            auto id=q.string(0);
+            const auto count=q.integer(1);
+            if (!id.starts_with("player_") || id.size()!=39 ||
+                id.find_first_not_of("0123456789abcdef",7)!=std::string::npos ||
+                id.find_first_not_of('0',7)==std::string::npos || count<=transferAlertThreshold)
+                return {Status::StorageError};
+            page.alerts.push_back({std::move(id),count});
+        }
+        if (std::chrono::steady_clock::now()>=budget.deadline) return {Status::Busy};
+        return page;
+    } catch (const SqlError& e) {
+        return {(e.code&255)==SQLITE_INTERRUPT?Status::Busy:sqlStatus(e)};
     }
 }
 BalanceResult Core::balance(std::string_view value, Asset asset) const {
@@ -1731,6 +1827,85 @@ bool giftIdValid(std::string_view value) {
                return (c>='0' && c<='9') || (c>='a' && c<='f');
            });
 }
+
+struct RecordedGiftLeg {
+    std::string receipt;
+    std::int64_t at{};
+};
+
+// Gifts have one exact coin ledger leg. Verify the Core-owned transaction,
+// receipt and actual entry without relying on the current wallet balance.
+std::optional<RecordedGiftLeg> recordedGiftLeg(sqlite3* db,std::string_view txId,
+        std::string_view who,std::string_view op,std::string_view giftId,std::string_view payload,
+        std::int64_t value,std::int64_t fee,std::int64_t expires,std::int64_t delta) {
+    if(!giftIdValid(txId)||!giftIdValid(giftId)||!uuid(who))return {};
+    const auto hash=detail::sha256(payload);
+    Statement transaction(db,R"SQL(
+SELECT t.idempotencyKey,t.createdAt,t.requestId,r.payload
+  FROM transactions t JOIN receipts r ON r.transactionId=t.transactionId
+ WHERE t.transactionId=? AND t.executorScope=? AND t.actorUuid=? AND t.operation=?
+       AND t.moduleId='commerce' AND t.status='committed' AND t.resultCode=0 AND t.payload=?
+       AND t.requestHash=? AND r.requestHash=t.requestHash
+)SQL");
+    transaction.text(1,txId); transaction.text(2,requestScope({"commerce"})); transaction.text(3,who);
+    transaction.text(4,op); transaction.text(5,payload); transaction.text(6,hash);
+    if(!transaction.row())return {};
+    const auto key=transaction.string(0);
+    const auto at=transaction.integer(1);
+    const auto receipt=transaction.string(3);
+    if(!textValid(key,160)||key!=transaction.string(2)||at<=0)return {};
+    auto expected=giftReceiptPayload(txId,key,hash,op,giftId,value,fee,expires);
+    expected.pop_back();
+    expected+=",\"moduleId\":\"commerce\",\"requestId\":"+quote(key)+"}";
+    if(receipt!=expected)return {};
+    Statement entries(db,"SELECT uuid,asset,delta FROM entries WHERE transactionId=? LIMIT 2");
+    entries.text(1,txId);
+    if(!entries.row()||entries.string(0)!=who||entries.string(1)!="coin"||
+       entries.integer(2)!=delta||entries.row())return {};
+    return RecordedGiftLeg{receipt,at};
+}
+
+struct VerifiedGiftFunding {
+    std::string sender;
+    std::int64_t share{},slots{},remaining{},expires{},at{};
+    bool closed{};
+};
+std::optional<VerifiedGiftFunding> verifyGiftFunding(sqlite3* db,std::string_view giftId) {
+    Statement escrow(db,"SELECT sender,shareMinor,slots,remaining,expiresAt,closedBy IS NOT NULL "
+                         "FROM coin_gift_escrow WHERE giftId=?");
+    escrow.text(1,giftId);
+    if(!escrow.row())return {};
+    VerifiedGiftFunding f{escrow.string(0),escrow.integer(1),escrow.integer(2),escrow.integer(3),
+                          escrow.integer(4),0,escrow.integer(5)!=0};
+    if(f.slots<giftMinSlots||f.slots>giftMaxSlots||f.share<giftMinShareMinor||
+       f.share>giftMaxTotalMinor/f.slots||f.remaining<0||f.remaining>f.slots||(f.closed&&f.remaining))return {};
+    const auto principal=f.share*f.slots,fee=principal*giftFeePermille/1000;
+    const auto payload=fields({"gift_fund",f.sender,std::to_string(f.share),std::to_string(f.slots)});
+    const auto proof=recordedGiftLeg(db,giftId,f.sender,"gift_fund",giftId,payload,
+                                    principal,fee,f.expires,-principal-fee);
+    if(!proof||proof->at>INT64_MAX-giftLifetimeMs||f.expires!=proof->at+giftLifetimeMs)return {};
+    f.at=proof->at;
+    return f;
+}
+std::optional<RecordedGiftLeg> verifyGiftClaim(sqlite3* db,std::string_view giftId,
+        std::string_view recipient,std::string_view txId,const VerifiedGiftFunding& funding) {
+    const auto payload=fields({"gift_claim",recipient,giftId});
+    auto proof=recordedGiftLeg(db,txId,recipient,"gift_claim",giftId,payload,
+                               funding.share,0,funding.expires,funding.share);
+    if(!proof||proof->at<funding.at||proof->at>=funding.expires)return {};
+    return proof;
+}
+bool verifyOpenGiftRemainder(sqlite3* db,std::string_view giftId,const VerifiedGiftFunding& funding) {
+    if(funding.closed)return false;
+    const auto expected=funding.slots-funding.remaining;
+    Statement claims(db,"SELECT recipient,transactionId FROM coin_gift_claims WHERE giftId=? LIMIT ?");
+    claims.text(1,giftId);claims.number(2,funding.slots+1);
+    std::int64_t found=0;
+    while(claims.row()){
+        if(++found>expected||!verifyGiftClaim(db,giftId,claims.string(0),claims.string(1),funding))return false;
+    }
+    return found==expected;
+}
 }
 
 Result Core::fundGift(const Actor &sender, std::int64_t share, unsigned slots,
@@ -1804,6 +1979,9 @@ Result Core::claimGift(const Actor &recipient, std::string_view giftId,
         const auto share=lookup.integer(0), expires=lookup.integer(2), time=now();
         if (!lookup.integer(1) || time>=expires || lookup.integer(3) || lookup.integer(4))
             return deny(Status::Conflict);
+        const auto funding=verifyGiftFunding(db,giftId);
+        if(!funding||time<funding->at||!verifyOpenGiftRemainder(db,giftId,*funding))
+            return {Status::StorageError,{},false,"Gift escrow provenance differs from its ledger"};
         const auto before=amount(db,recipient.uuid(),Asset::Coin);
         if (before>INT64_MAX-share || accountRevision(db,recipient.uuid(),Asset::Coin)==INT64_MAX)
             return deny(Status::Overflow);
@@ -1811,8 +1989,10 @@ Result Core::claimGift(const Actor &recipient, std::string_view giftId,
         impl_->record(txId,key,hash,payload,op,recipient,reason,time,meta,recipient.uuid());
         Statement claim(db,"INSERT INTO coin_gift_claims(giftId,recipient,transactionId) VALUES(?,?,?)");
         claim.text(1,giftId); claim.text(2,recipient.uuid()); claim.text(3,txId); claim.done();
-        Statement consume(db,"UPDATE coin_gift_escrow SET remaining=remaining-1 WHERE giftId=?");
-        consume.text(1,giftId); consume.done();
+        Statement consume(db,"UPDATE coin_gift_escrow SET remaining=remaining-1 "
+                             "WHERE giftId=? AND remaining=? AND closedBy IS NULL");
+        consume.text(1,giftId); consume.number(2,funding->remaining); consume.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict};
         writeBalance(db,recipient.uuid(),Asset::Coin,before+share);
         impl_->entry(txId,recipient.uuid(),Asset::Coin,share,before+share,time);
         return impl_->complete(tx,txId,hash,giftReceiptPayload(txId,key,hash,op,giftId,share,0,expires),
@@ -1822,12 +2002,30 @@ Result Core::claimGift(const Actor &recipient, std::string_view giftId,
     }
 }
 
+Result Core::readGiftClaim(const Actor& recipient,std::string_view giftId) const {
+    if(!giftIdValid(giftId))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        if(!impl_->permits(recipient,Permission::MoneyRead))return {Status::PermissionDenied};
+        Statement original(db,"SELECT transactionId FROM coin_gift_claims WHERE giftId=? AND recipient=?");
+        original.text(1,giftId); original.text(2,recipient.uuid());
+        if(!original.row())return {Status::NotFound};
+        const auto funding=verifyGiftFunding(db,giftId);
+        if(!funding)return {Status::StorageError};
+        auto proof=verifyGiftClaim(db,giftId,recipient.uuid(),original.string(0),*funding);
+        if(!proof)return {Status::StorageError};
+        return {Status::Ok,std::move(proof->receipt),true,{}};
+    }catch(const SqlError& e){return {sqlStatus(e),{},false,e.what()};}
+}
+
 Status Core::expireGifts(unsigned limit) {
     if (!limit || limit>32) return Status::Invalid;
     constexpr std::string_view op="gift_refund", reason="Automatic gift escrow expiry";
     std::lock_guard lock(impl_->mutex);
     auto *db=impl_->db;
     try {
+        Status observed=Status::Ok;
         for (unsigned i=0;i<limit;++i) {
             Transaction tx(db);
             const auto time=now();
@@ -1836,15 +2034,35 @@ Status Core::expireGifts(unsigned limit) {
             {
                 // A wallet at its integer limit keeps its refund in escrow. Don't block
                 // unrelated due gifts; retry this one when its balance drops.
-                Statement due(db,"SELECT g.giftId,g.sender,g.remaining*g.shareMinor,g.expiresAt,a.balance "
-                                 "FROM coin_gift_escrow g JOIN accounts a ON a.uuid=g.sender AND a.asset='coin' "
-                                 "WHERE g.closedBy IS NULL AND g.remaining>0 AND g.expiresAt<=? "
-                                 "AND a.balance<=?-g.remaining*g.shareMinor AND a.revision<? "
-                                 "ORDER BY g.expiresAt,g.giftId LIMIT 1");
+                static constexpr const char* prefix=
+                    "SELECT g.giftId,g.sender,g.remaining*g.shareMinor,g.expiresAt,a.balance "
+                    "FROM coin_gift_escrow g JOIN accounts a ON a.uuid=g.sender AND a.asset='coin' "
+                    "WHERE g.closedBy IS NULL AND g.remaining>0 AND g.expiresAt<=? "
+                    "AND a.balance<=?-g.remaining*g.shareMinor AND a.revision<? ";
+                static constexpr const char* order="ORDER BY g.expiresAt,g.giftId LIMIT 1";
+                static const auto first=std::string(prefix)+order;
+                static const auto next=std::string(prefix)+"AND (g.expiresAt,g.giftId)>(?,?) "+order;
+                const auto& after=impl_->giftSweepAfter;
+                Statement due(db,(after?next:first).c_str());
                 due.number(1,time); due.number(2,INT64_MAX); due.number(3,INT64_MAX);
-                if (!due.row()) return Status::Ok;
+                if(after){due.number(4,after->first);due.text(5,after->second);}
+                if(!due.row()){
+                    // Wrap on a later tick, never retest a known-invalid row
+                    // repeatedly inside this bounded invocation.
+                    impl_->giftSweepAfter.reset();
+                    break;
+                }
                 giftId=due.string(0); sender=due.string(1); refund=due.integer(2);
                 expires=due.integer(3); balance=due.integer(4);
+            }
+            // Move past every inspected row, including failed provenance.
+            // A poisoned first row cannot monopolize the refund tick.
+            impl_->giftSweepAfter.emplace(expires,giftId);
+            const auto funding=verifyGiftFunding(db,giftId);
+            if(!funding||funding->sender!=sender||funding->expires!=expires||
+               funding->remaining*funding->share!=refund||!verifyOpenGiftRemainder(db,giftId,*funding)){
+                observed=Status::StorageError;
+                continue; // No receipt, ledger change or closed marker on this row.
             }
             const auto txId=randomId(db), payload=fields({op,giftId,sender,std::to_string(refund)});
             const auto hash=detail::sha256(payload);
@@ -1857,14 +2075,16 @@ Status Core::expireGifts(unsigned limit) {
             record.number(4,time); record.number(5,time); record.text(6,payload);
             record.text(7,hash); record.text(8,meta.requestId); record.done();
             impl_->audit(txId,std::nullopt,sender,meta.action,reason,hash,Status::Ok,meta,time);
-            Statement close(db,"UPDATE coin_gift_escrow SET remaining=0,closedBy=? WHERE giftId=?");
-            close.text(1,txId); close.text(2,giftId); close.done();
+            Statement close(db,"UPDATE coin_gift_escrow SET remaining=0,closedBy=? "
+                               "WHERE giftId=? AND remaining=? AND closedBy IS NULL");
+            close.text(1,txId); close.text(2,giftId); close.number(3,funding->remaining); close.done();
+            if(sqlite3_changes(db)!=1)return Status::Conflict;
             writeBalance(db,sender,Asset::Coin,balance+refund);
             impl_->entry(txId,sender,Asset::Coin,refund,balance+refund,time);
             (void)impl_->complete(tx,txId,hash,giftReceiptPayload(txId,giftId,hash,op,giftId,refund,0,expires),
                                   time,Status::Ok,meta);
         }
-        return Status::Ok;
+        return observed;
     } catch (const SqlError &e) {
         return sqlStatus(e);
     }

@@ -1,0 +1,26 @@
+#pragma once
+
+#include "EternalSDK/World/native_world_abi.h"
+#include <memory>
+#include <string_view>
+
+class Level;
+namespace eternal::host { class Host; }
+
+namespace eternal::adapter {
+namespace fire { struct Scope; }
+
+// Guards precisely the two positions supplied by the native burn check.
+// It must only be enabled after the operator's isolated save is proven.
+class WorldFireValidation final {
+    std::shared_ptr<fire::Scope> scope_;
+    bool hooked_{};
+public:
+    WorldFireValidation()=default;
+    ~WorldFireValidation();
+    WorldFireValidation(const WorldFireValidation&)=delete;
+    WorldFireValidation& operator=(const WorldFireValidation&)=delete;
+    void enable(eternal::host::Host&,Level&,std::string_view storage,EcId128 instance);
+    void disable() noexcept;
+};
+} // namespace eternal::adapter

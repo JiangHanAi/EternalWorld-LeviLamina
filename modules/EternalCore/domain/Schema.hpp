@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::core::detail {
-inline constexpr int schemaVersion = 5;
+inline constexpr int schemaVersion = 6;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -125,5 +125,16 @@ CREATE TABLE life_starter_silver(
 ) STRICT;
 CREATE INDEX entries_transaction ON entries(transactionId);
 PRAGMA user_version=5;
+)SQL";
+inline constexpr std::string_view schemaV6 = R"SQL(
+-- No history is inferred. Only the real player creation path inserts a fact,
+-- in the same transaction that establishes the stable identity and accounts.
+CREATE TABLE life_first_join_origin(
+    playerUuid TEXT PRIMARY KEY REFERENCES players(uuid),
+    firstSeen INTEGER NOT NULL CHECK(firstSeen BETWEEN 259200000 AND 253402271999999)
+) STRICT;
+CREATE TRIGGER life_first_join_origin_immutable BEFORE UPDATE ON life_first_join_origin
+BEGIN SELECT RAISE(ABORT,'first join origin is immutable'); END;
+PRAGMA user_version=6;
 )SQL";
 } // namespace eternal::core::detail

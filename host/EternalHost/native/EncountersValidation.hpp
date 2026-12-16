@@ -31,6 +31,8 @@ public:
     bool requestConsoleSpawn();
     void pollConsoleSpawn() noexcept;
     bool requestConsoleHalt(std::string_view roundKey);
+    bool requestConsoleRecovery(std::string_view confirmedRound);
+    void pollConsoleRecovery() noexcept;
     std::string consoleAudit(std::string_view roundKey) const;
 };
 } // namespace eternal::adapter

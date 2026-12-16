@@ -1,5 +1,6 @@
 #pragma once
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Module/module_abi.h"
@@ -23,6 +24,7 @@ public:
     EmStatus disable() noexcept;
     const EternalCorePhase2Api* phase2Api()const noexcept;
     const EcNativeIngressApi* nativeApi()const noexcept;
+    const EcFirstJoinApi* firstJoinApi()const noexcept;
     const EcNativeLifeCheckinLedgerApi* lifeCheckinLedgerApi()const noexcept;
     const EcStarterSilverApi* starterSilverApi()const noexcept;
     std::string diagnostics()const;

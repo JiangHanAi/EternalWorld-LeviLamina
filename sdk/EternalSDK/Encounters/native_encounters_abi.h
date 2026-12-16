@@ -11,6 +11,7 @@ extern "C" {
 #define EE_NATIVE_SERVICE_ID "encounters.native.ingress.v1"
 #define EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID "encounters.native.isolated-spawn.v1"
 #define EE_NATIVE_OPERATOR_SERVICE_ID "encounters.native.operator.v1"
+#define EE_NATIVE_SCOPED_ROUND_SERVICE_ID "encounters.native.scoped-round.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -70,7 +71,7 @@ typedef struct EeNativeIsolatedSpawnApi {
 /* Private console audit and verified same-run operator halt. No actor names,
  * access tokens, damage, player proofs or asset balances are exposed. */
 enum { EE_AUDIT_RESERVED_UNBOUND=1, EE_AUDIT_ACTIVE=2, EE_AUDIT_KILLED=3,
-       EE_AUDIT_ABORTED=4, EE_AUDIT_OPERATOR_ABORTED=5 };
+       EE_AUDIT_ABORTED=4, EE_AUDIT_OPERATOR_ABORTED=5, EE_AUDIT_OPERATOR_CLOSED_UNMONITORED=6 };
 typedef struct EeNativeAuditRequest {
     uint32_t struct_size,struct_version;
     EcId128 round_key;
@@ -91,6 +92,27 @@ typedef struct EeNativeOperatorApi {
     EeAuditFn audit;
     EeOperatorAbortFn abort;
 } EeNativeOperatorApi;
+/* New registration must bind the exact verified isolated save in the same
+ * transaction as the round. Existing rows never acquire a guessed binding.
+ * Submit the close only from the dedicated console when this Host no longer
+ * has a live monitor for the selected round; it has no engine/asset effect. */
+typedef struct EeNativeScopedRound {
+    EeNativeSpawn instance;
+    EcId128 world_instance;
+    EcUtf8View canonical_storage;
+} EeNativeScopedRound;
+typedef struct EeNativeCloseUnmonitored {
+    EeNativeScopedRound selection;
+    EcId128 terminal_key;
+} EeNativeCloseUnmonitored;
+typedef EcStatus (EC_CALL *EeScopedSpawnFn)(const EeNativeScopedRound*,uint64_t*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EeCloseUnmonitoredFn)(const EeNativeCloseUnmonitored*,uint64_t*) EC_NOEXCEPT;
+typedef struct EeNativeScopedRoundApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeScopedSpawnFn observe;
+    EeScopedSpawnFn bind_reserved;
+    EeCloseUnmonitoredFn close_unmonitored;
+} EeNativeScopedRoundApi;
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(EeNativeSpawn)==96, "Boss spawn layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHit)==56, "Boss hit layout");
@@ -102,6 +124,9 @@ EC_STATIC_ASSERT(sizeof(EeNativeAudit)==112, "Boss operator audit view");
 EC_STATIC_ASSERT(sizeof(EeNativeOperatorAbort)==88, "Boss operator abort request");
 EC_STATIC_ASSERT(sizeof(EeNativeOperatorApi)==32, "Boss operator audit table");
 EC_STATIC_ASSERT(sizeof(EeNativeIsolatedSpawnApi)==32, "Isolated Boss spawn Host API layout");
+EC_STATIC_ASSERT(sizeof(EeNativeScopedRound)==128, "Boss scoped round layout");
+EC_STATIC_ASSERT(sizeof(EeNativeCloseUnmonitored)==144, "Boss close unmonitored layout");
+EC_STATIC_ASSERT(sizeof(EeNativeScopedRoundApi)==40, "Boss scoped round service layout");
 #ifdef __cplusplus
 }
 #endif

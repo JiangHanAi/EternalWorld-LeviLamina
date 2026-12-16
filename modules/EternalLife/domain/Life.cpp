@@ -239,6 +239,13 @@ Status Life::recordVerifiedJoin(std::string_view player, bool created, I at) {
     std::lock_guard lock(impl_->mutex);
     try {
         auto db=impl_->db;
+        // A host can replay trusted creation on every authenticated reconnect.
+        // An existing plan is immutable here; the common case stays read-only.
+        {
+            Statement prior(db,"SELECT 1 FROM starterPlans WHERE player=?");
+            prior.bind(1,player);
+            if(prior.row())return Status::Ok;
+        }
         Transaction tx(db);
         ensurePlayer(db,player);
         Statement q(db,"INSERT INTO starterPlans(player,requestedAt,planVersion,coinMinor,bread,torches,woodenSword,leatherBoots,handbook) "

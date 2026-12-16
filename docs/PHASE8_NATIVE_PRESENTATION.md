@@ -31,6 +31,12 @@
 
 使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。正式环境的 MOTD 热更新、风华持久资产与全服装备仍未接入；配置示例仍默认关闭。
 
+## 本人档案的默认称号
+
+Life 和 Presentation 均启用、玩家已经完成认证与加载时，打开 `/ecore life`，首页和「本人档案」会显示 `[初入江湖] 玩家名`。身份取当前连接已通过核验的游戏显示名，称号取 Life 定义的零声望门槛、零价格默认称号；无需申请或购买，较高声望也不会改变这项永久基础资格。使用原生 SimpleForm 私下显示，所有返回页面重新验证本人会话。
+
+这不是试穿，也不凭声望推断付费拥有或装备状态；不读取其他玩家、不改头顶名牌和公开聊天、不写玩家存档、不扣银两或声望。不满足条件时仍可使用原档案，称号一行不显示。付费称号、公开名牌同步和正式风华仍需权威装备来源及客户端验收。本批次未运行构建、BDS、客户端验证或改动实际服务器配置。
+
 ## 单次个人风华预览（仅隔离测试存档）
 
 这是视觉验证入口，不是购买、解锁、装备或多人可见的风华系统。默认不会注册；在已经通过 WorldValidation **实际路径及标记**核验的隔离存档，运营者可在私有 `config/presentation-particle-preview.id` 放入同一存档标记。程序不会生成该文件。Presentation 也须显式启用，并在其 `presentation.json` 中开启粒子、将 `ink` 样式绑定到确切的 `minecraft:basic_portal_particle`（五阶数量字段沿用既有规范；此入口一律只申请一粒）。任何其他标识均不发送。

@@ -9,6 +9,7 @@
 #include "EternalSDK/World/native_home_inspection_abi.h"
 #include "WorldDuelValidation.hpp"
 #include "WorldExplosionValidation.hpp"
+#include "WorldFireValidation.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -16,6 +17,7 @@
 #include "ll/api/event/player/PlayerInteractBlockEvent.h"
 #include "ll/api/event/player/PlayerPlaceBlockEvent.h"
 #include "ll/api/service/Bedrock.h"
+#include "ll/api/form/SimpleForm.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/network/NetworkIdentifier.h"
@@ -56,6 +58,7 @@ constexpr auto noticeRepeatWindow = std::chrono::milliseconds(650);
 constexpr char containerName[] = "world-container-validation.id";
 constexpr char fixtureName[] = "world-fixture-validation.id";
 constexpr char blastName[] = "world-explosion-validation.id";
+constexpr char fireName[] = "world-fire-validation.id";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
 // Only the five free, operator-provisioned landmarks. No raw coordinates,
@@ -63,14 +66,15 @@ constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
 struct FreeLandmark {
     const char* warp; // nullptr preserves the original standalone /ecore hub.
     const char* config;
+    const char* stationLabel;
     const char* arrived;
 };
 constexpr std::array freeLandmarks{
-    FreeLandmark{nullptr, "world-hub-validation.json",         "已免费返回主城。"},
-    FreeLandmark{"notice","world-warp-notice-validation.json","已免费抵达江湖告示。"},
-    FreeLandmark{"market","world-warp-market-validation.json","已免费抵达江湖集市。"},
-    FreeLandmark{"arena", "world-warp-arena-validation.json", "已免费抵达演武场。"},
-    FreeLandmark{"farm",  "world-warp-farm-validation.json",  "已免费抵达公共农田。"}
+    FreeLandmark{nullptr, "world-hub-validation.json",        "前往主城",    "已免费返回主城。"},
+    FreeLandmark{"notice","world-warp-notice-validation.json","前往江湖告示","已免费抵达江湖告示。"},
+    FreeLandmark{"market","world-warp-market-validation.json","前往江湖集市","已免费抵达江湖集市。"},
+    FreeLandmark{"arena", "world-warp-arena-validation.json", "前往演武场",  "已免费抵达演武场。"},
+    FreeLandmark{"farm",  "world-warp-farm-validation.json",  "前往公共农田","已免费抵达公共农田。"}
 };
 constexpr auto freeTravelRepeatWindow = std::chrono::seconds(2);
 constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
@@ -178,6 +182,17 @@ bool blastOptIn(const fs::path& modDirectory,std::string_view id) {
         (!error || error==std::errc::no_such_file_or_directory)) return false;
     if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
         throw std::runtime_error("Explosion-validation opt-in does not match configured save");
+    return true;
+}
+
+bool fireOptIn(const fs::path& modDirectory,std::string_view id) {
+    const auto file=modDirectory/"config"/fireName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return false;
+    if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
+        throw std::runtime_error("Fire-validation opt-in does not match configured save");
     return true;
 }
 
@@ -433,6 +448,7 @@ struct WorldValidation::State {
     TravelValidation travel;
     WorldDuelValidation duel;
     WorldExplosionValidation explosions;
+    WorldFireValidation fire;
     WorldServiceNpc serviceNpc;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
@@ -709,13 +725,60 @@ struct WorldValidation::State {
         }
     }
 
-    void goToLandmark(std::size_t index,CommandOrigin const& origin,CommandOutput& output) {
+    struct LandmarkAnswer { bool arrived; const char* message; };
+    bool landmarkAvailable(std::size_t index) const noexcept {
+        return active.load(std::memory_order_acquire) && host.onBoundThread() &&
+            index<landings.size() && landmarkRegistered[index] && landings[index] &&
+            (instance.high || instance.low);
+    }
+
+    LandmarkAnswer moveToLandmark(std::size_t index,Player& player,
+                                  const WorldServiceNpc::NpcLease* npc=nullptr) noexcept {
         bool attempted=false;
         try {
-            if (!active.load(std::memory_order_acquire) || !host.onBoundThread() ||
-                index>=landings.size() || !landmarkRegistered[index] || !landings[index] ||
-                (!instance.high && !instance.low) ||
-                origin.getOriginType()!=CommandOriginType::Player) {
+            if (!landmarkAvailable(index)) return {false,"此处未开放该免费地标。"};
+            if (!readyForFreeTravel(player))
+                return {false,"请在隔离主世界以生存或冒险模式站稳后传送。"};
+            if (npc && !(*npc)(player)) return {false,"驿站已失效，请回到原驿站重新打开。"};
+            const auto who=actor(player);
+            if (!who || !who->generation) return {false,"传送需要当前已认证的会话。"};
+            auto* free=freeTravelSlot(*who);
+            if (!free) return {false,"传送操作过于频繁，请稍后再试。"};
+
+            // EW_HUB_LANDING checks an unclaimed 3x3 footprint, not a fixed
+            // point. Host alone authorizes the actual public destination.
+            const auto& landing=*landings[index];
+            std::uint64_t provider{};
+            const auto* policy=findPolicy(host,&provider);
+            if (!policy || !provider || !hasVerifiedTravelSave(player,landing.storage,landing.marker) ||
+                !allowed(*policy,who->id,0,EW_HUB_LANDING,landing.position) ||
+                !inspectLoadedOverworldLanding(player,landing.position))
+                return {false,"地标落点暂不可用：无法确认载入、安全或权限。"};
+            const auto point=centered(landing.position);
+            if (atFreeTravelLanding(player,point)) return {true,"你已在地标落点。"};
+
+            // Repeat exact identity, World and terrain, and (if applicable)
+            // the originating station immediately before one native call.
+            const auto current=actor(player);
+            std::uint64_t freshProvider{};
+            const auto* freshPolicy=findPolicy(host,&freshProvider);
+            if (!current || !sameTravelSession(*who,*current) || !freshPolicy || freshProvider!=provider ||
+                !landmarkAvailable(index) || !readyForFreeTravel(player) ||
+                !hasVerifiedTravelSave(player,landing.storage,landing.marker) ||
+                !allowed(*freshPolicy,current->id,0,EW_HUB_LANDING,landing.position) ||
+                !inspectLoadedOverworldLanding(player,landing.position) ||
+                (npc && !(*npc)(player)))
+                return {false,"传送核验已失效，没有发出传送。"};
+
+            if (performFreeMove(player,point,*current,*free,attempted)) return {true,freeLandmarks[index].arrived};
+        } catch (...) {}
+        return {false,attempted ? "已请求传送，但暂无法确认抵达；不会自动重试或扣费。" :
+                                  "传送核验暂不可用，没有发出传送。"};
+    }
+
+    void goToLandmark(std::size_t index,CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if (!landmarkAvailable(index) || origin.getOriginType()!=CommandOriginType::Player) {
                 output.error("此处未开放该免费地标。");
                 return;
             }
@@ -726,64 +789,70 @@ struct WorldValidation::State {
                 return;
             }
             auto& player=static_cast<Player&>(*entity);
-            // Direct game connection only. Console, block, execute/virtual
-            // origins, a different connection, and another subclient cannot
-            // spend the recipient's authority to move.
-            if (!readyForFreeTravel(player) || !(origin.getSourceId()==player.getNetworkIdentifier()) ||
+            // Preserve direct network/subclient verification for the command.
+            // The NPC has a different source proof, not a synthetic command.
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
                 origin.getSourceSubId()!=player.getClientSubId()) {
-                output.error("请在隔离主世界以生存或冒险模式站稳后传送。");
+                output.error("请从已认证的玩家会话传送。");
                 return;
             }
-            const auto who=actor(player);
-            if (!who || !who->generation) {
-                output.error("传送需要当前已认证的会话。");
-                return;
-            }
-            auto* free=freeTravelSlot(*who);
-            if (!free) {
-                output.error("传送操作过于频繁，请稍后再试。");
-                return;
-            }
+            const auto result=moveToLandmark(index,player);
+            if (result.arrived) output.success(result.message);
+            else output.error(result.message);
+        } catch (...) {output.error("传送结果未确认，请先核对当前位置。");}
+    }
 
-            // EW_HUB_LANDING checks an unclaimed 3x3 footprint, not a fixed
-            // point. Host alone authorizes the actual public destination.
-            const auto& landing=*landings[index];
-            std::uint64_t provider{};
-            const auto* policy=findPolicy(host,&provider);
-            if (!policy || !provider || !hasVerifiedTravelSave(player,landing.storage,landing.marker) ||
-                !allowed(*policy,who->id,0,EW_HUB_LANDING,landing.position) ||
-                !inspectLoadedOverworldLanding(player,landing.position)) {
-                output.error("地标落点暂不可用：无法确认载入、安全或权限。");
-                return;
-            }
-            const auto point=centered(landing.position);
-            if (atFreeTravelLanding(player,point)) {
-                output.success("你已在地标落点。");
-                return;
-            }
-
-            // No waits, chunk-load requests, stored readiness, or second
-            // teleport. Repeat exact identity, World and terrain immediately
-            // before the single native call on the currently bound thread.
-            const auto current=actor(player);
-            std::uint64_t freshProvider{};
-            const auto* freshPolicy=findPolicy(host,&freshProvider);
-            if (!current || !sameTravelSession(*who,*current) || !freshPolicy || freshProvider!=provider ||
-                !active.load(std::memory_order_acquire) || !readyForFreeTravel(player) ||
-                !hasVerifiedTravelSave(player,landing.storage,landing.marker) ||
-                !allowed(*freshPolicy,current->id,0,EW_HUB_LANDING,landing.position) ||
-                !inspectLoadedOverworldLanding(player,landing.position)) {
-                output.error("传送核验已失效，没有发出传送。");
-                return;
-            }
-
-            if (performFreeMove(player,point,*current,*free,attempted))
-                output.success(freeLandmarks[index].arrived);
-            else output.error("已请求传送，但暂无法确认抵达；不会自动重试或扣费。");
-        } catch (...) {
-            output.error(attempted ? "已请求传送，但暂无法确认抵达；不会自动重试或扣费。" :
-                                     "传送核验暂不可用，没有发出传送。");
+    void sendStationResult(const WorldTravelSession& who,const char* text) {
+        // Never use the form's Player reference after requesting a native move.
+        // Reacquire the live connection and apply the same-session check.
+        if (auto live=ll::service::getLevel(); active.load(std::memory_order_acquire) &&
+            live && &*live==level && live->getLevelStorage().getFullPath().value==rawStorage) {
+            live->forEachPlayer([&](Player& candidate) {
+                const auto current=actor(candidate);
+                if (!current || !sameTravelSession(*current,who)) return true;
+                candidate.sendMessage(text);
+                return false;
+            });
         }
+    }
+
+    bool openStation(Player& player,WorldServiceNpc::NpcLease lease,std::weak_ptr<State> access) {
+        if (!lease || !host.onBoundThread() || !active.load(std::memory_order_acquire) ||
+            !readyForFreeTravel(player) || !lease(player) || !findPolicy(host)) return false;
+        const auto session=actor(player);
+        if (!session || !session->generation) return false;
+        std::array<std::size_t,freeLandmarks.size()> choices{};
+        std::size_t count=0;
+        ll::form::SimpleForm form("江湖驿站 · 隔离地标",
+            "选择后会立即尝试传送。仅列此隔离存档已启用的免费验证地标；抵达前会重新核对落点。");
+        for (std::size_t index=0;index<freeLandmarks.size();++index) {
+            if (!landmarkAvailable(index)) continue;
+            choices[count++]=index;
+            form.appendButton(freeLandmarks[index].stationLabel);
+        }
+        if (!count) return false;
+        form.appendButton("关闭");
+        const auto expires=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+        auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[access=std::move(access),lease=std::move(lease),choices,count,expires,opened=*session,used=std::move(used)](
+                Player& sender,int choice,ll::form::FormCancelReason reason) {
+            try {
+                if (reason || choice<0 || static_cast<std::size_t>(choice)>=count) return;
+                const auto owner=access.lock();
+                if (!owner || !owner->host.onBoundThread()) return;
+                auto dispatch=owner->host.guardTrustedDispatch();
+                if (!dispatch || !owner->active.load(std::memory_order_acquire)) return;
+                const auto who=owner->actor(sender);
+                if (!who || !sameTravelSession(*who,opened) || used->exchange(true)) return;
+                if (std::chrono::steady_clock::now()>=expires || !lease(sender)) {
+                    owner->sendStationResult(opened,"驿站菜单已失效，请回到原驿站重新打开。");
+                    return;
+                }
+                const auto result=owner->moveToLandmark(choices[static_cast<std::size_t>(choice)],sender,&lease);
+                owner->sendStationResult(opened,result.message);
+            } catch (...) { /* Do not report a move without observed evidence. */ }
+        });
+        return true;
     }
 
     void claimFirst(CommandOrigin const& origin,CommandOutput& output) {
@@ -1071,6 +1140,7 @@ void WorldValidation::disable() noexcept {
     state_->travel.disable();
     state_->duel.disable();
     state_->explosions.disable();
+    state_->fire.disable();
     state_->active.store(false,std::memory_order_release);
 }
 std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player) noexcept {
@@ -1298,6 +1368,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         }
         if (blastOptIn(modDirectory,configured->instanceText))
             state.explosions.enable(*live,state.rawStorage,state.instance);
+        if (fireOptIn(modDirectory,configured->instanceText))
+            state.fire.enable(state.host,*live,state.rawStorage,state.instance);
         state.duel.enable(modDirectory,configured->instanceText,state.instance,*live,state.rawStorage);
         if (identified && findPolicy(state.host))
             state.log(EM_LOG_INFO,"Isolated World validation: block break and place policies armed");
@@ -1323,7 +1395,11 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         }
         if (identified) {
             try {
-                state.serviceNpc.enable(*live,state.rawStorage,state.instance,configured->instanceText,modDirectory);
+                state.serviceNpc.enable(*live,state.rawStorage,state.instance,configured->instanceText,modDirectory,
+                    [access](Player& player,WorldServiceNpc::NpcLease lease) {
+                        if (auto owner=access.lock()) return owner->openStation(player,std::move(lease),access);
+                        return false;
+                    });
             } catch (...) {
                 state.serviceNpc.disable();
                 state.log(EM_LOG_WARNING,"Isolated service NPCs inactive: binding or interaction hook unavailable");
@@ -1334,6 +1410,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.runtimeMotd.revoke();
         state.duel.disable();
         state.explosions.disable();
+        state.fire.disable();
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");
         // No matching save is known: do not deny play in an unrelated world.
         // Registration failure for an exact opted-in world fails Host Enable.

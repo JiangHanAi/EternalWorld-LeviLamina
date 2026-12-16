@@ -201,9 +201,15 @@ int main(int argc, char **argv) {
             }
             {
                 Db fixture(path,true);
-                // Move only this synthetic fixture's deadline into the past. The
-                // production API never accepts caller-supplied wall-clock time.
-                fixture.exec("UPDATE coin_gift_escrow SET expiresAt=0");
+                // Backdate the synthetic original funding and claim together
+                // with their matched receipt expiry. Only changing the escrow
+                // row would now correctly fail the ledger provenance check.
+                fixture.exec("UPDATE transactions SET createdAt=1000 WHERE operation='gift_fund';"
+                             "UPDATE transactions SET createdAt=1001 WHERE operation='gift_claim';"
+                             "UPDATE receipts SET payload=json_set(payload,'$.expiresAt',301000) "
+                             "WHERE transactionId IN(SELECT transactionId FROM transactions "
+                             "WHERE operation IN('gift_fund','gift_claim'));"
+                             "UPDATE coin_gift_escrow SET expiresAt=301000");
             }
             Core core(path.string(),"1000");
             equal(core.expireGifts(8),Status::Ok);

@@ -1,6 +1,7 @@
 #include "LLAdapter.hpp"
 #include "LoginPoem.hpp"
 #include "PersonalHud.hpp"
+#include "DefaultTitle.hpp"
 #include "ContentEditorPanel.hpp"
 #include "CommerceInbox.hpp"
 #include "CommerceAudit.hpp"
@@ -13,6 +14,7 @@
 #include "LifeCommissionHooks.hpp"
 #include "FriendPresencePrompt.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/World/native_world_abi.h"
@@ -300,9 +302,48 @@ struct LLAdapter::Impl {
     EcRequestId requestId() {
         return {++sequence, static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count())};
     }
-    void lifeJoin(const EcNativeJoinResult& authenticated) {
-        auto dispatch = host.guardTrustedDispatch();
-        if (!dispatch) return;
+    void lifeJoin(const EcNativeIngressApi& ingressApi,const EcNativePlayerIdentity& identity,
+                  const EcNativeJoinResult& authenticated) {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!ingressApi.instance_epoch||authenticated.struct_size!=sizeof(authenticated)||
+           authenticated.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION||authenticated.created>1||
+           authenticated.reserved0||authenticated.reserved1||
+           !authenticated.session_generation||(!authenticated.player_id.low&&!authenticated.player_id.high))return;
+        const auto query=[&](std::string_view name,EmServiceReference& ref) {
+            const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+                {name.data(),static_cast<uint32_t>(name.size()),0},EC_FIRST_JOIN_MAJOR,EC_FIRST_JOIN_MINOR,0,0};
+            return host.queryService(request,ref);
+        };
+        const auto table=[]<class T>(const EmServiceReference& ref)->const T* {
+            if(ref.reserved||!ref.generation||!ref.table||ref.table_size<sizeof(T)||ref.api_major!=EC_FIRST_JOIN_MAJOR||
+               ref.api_minor<EC_FIRST_JOIN_MINOR)return nullptr;
+            const auto* api=static_cast<const T*>(ref.table);
+            return api->struct_size>=sizeof(T)&&api->struct_size<=ref.table_size&&
+                   api->struct_version==EC_FIRST_JOIN_VERSION&&api->api_major==EC_FIRST_JOIN_MAJOR&&
+                   api->api_minor>=EC_FIRST_JOIN_MINOR?api:nullptr;
+        };
+        EmServiceReference coreRef{sizeof(coreRef),EM_STRUCT_VERSION},lifeRef{sizeof(lifeRef),EM_STRUCT_VERSION};
+        const auto coreStatus=query(EC_FIRST_JOIN_SERVICE,coreRef),lifeStatus=query(EL_FIRST_JOIN_SERVICE,lifeRef);
+        // Only the lack of a versioned provider allows compatibility with the genuine
+        // one-shot old creation signal. A conflicting or malformed provider never does.
+        if((coreStatus!=EM_OK&&coreStatus!=EM_NOT_FOUND)||(lifeStatus!=EM_OK&&lifeStatus!=EM_NOT_FOUND))return;
+        const auto* core=coreStatus==EM_OK?table.operator()<EcFirstJoinApi>(coreRef):nullptr;
+        const auto* life=lifeStatus==EM_OK?table.operator()<ElFirstJoinApi>(lifeRef):nullptr;
+        if((coreStatus==EM_OK&&(!core||!core->read))||(lifeStatus==EM_OK&&(!life||!life->apply)))return;
+        if(core&&life) {
+            const EcFirstJoinQuery source{sizeof(source),EC_FIRST_JOIN_VERSION,identity,authenticated.player_id,
+                                         authenticated.session_generation,0};
+            EcFirstJoinFact fact{sizeof(fact),EC_FIRST_JOIN_VERSION};
+            const auto status=core->read(ingressApi.bridge_nonce,&source,&fact);
+            if(status==EC_NOT_FOUND&&!authenticated.created)return; // A pre-006 player: do not guess first join.
+            if(status!=EC_OK||fact.struct_size!=sizeof(fact)||fact.struct_version!=EC_FIRST_JOIN_VERSION||
+               fact.reserved||fact.first_seen_unix_ms<=0||fact.session_generation!=authenticated.session_generation||
+               fact.player_id.low!=authenticated.player_id.low||fact.player_id.high!=authenticated.player_id.high||
+               life->apply(&fact)!=EC_OK)
+                log(EM_LOG_WARNING,"Life first-join plan not confirmed; durable Core origin may be retried");
+            return;
+        }
+        if(authenticated.created!=1)return;
         const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
             {EL_NATIVE_SERVICE_ID,sizeof(EL_NATIVE_SERVICE_ID)-1,0}, EL_NATIVE_MAJOR,EL_NATIVE_MINOR,0,0};
         EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
@@ -356,7 +397,7 @@ struct LLAdapter::Impl {
                 sessions[&player] = {identity->value.client_uuid, result.session_generation, result.player_id,
                                      identity->value.trusted_xuid};
                 log(EM_LOG_INFO, "Core authenticated online player accepted");
-                lifeJoin(result);
+                lifeJoin(*api,identity->value,result);
                 worldJoin(result);
                 if (genuine) {
                     friendPresence.candidate({result.player_id,result.session_generation},epoch);
@@ -918,6 +959,12 @@ struct LLAdapter::Impl {
             // submitting a Core command. Actions still use fresh protected
             // Core invocations; this never confers action authority.
             if (life_panel::leaseOnly(page)) return life_panel::Reply{EC_OK,{}};
+            if (page.action==life_panel::Action::DefaultTitle) {
+                if (page.parameter || !sender.isPlayerInitialized() || sender.isLoading()) return {};
+                auto line=presentation::defaultTitleLine(self->host,current->second.player,identity->name);
+                if (!line) return {};
+                return life_panel::Reply{EC_OK,std::move(*line)};
+            }
             // Only fixed, self-scoped Life commands and bounded form parameters.
             const auto command=life_panel::command(page);
             if (command.empty()) return {};
@@ -1219,7 +1266,10 @@ struct LLAdapter::Impl {
                     });
                 }
                 worldValidation.onTravelTick(event.level());
-                if(active)encountersValidation.pollConsoleSpawn();
+                if(active) {
+                    encountersValidation.pollConsoleSpawn();
+                    encountersValidation.pollConsoleRecovery();
+                }
             });
             if (!joins || !disconnects || !ticks) {
                 active = false;
@@ -1409,6 +1459,23 @@ struct LLAdapter::Impl {
                 .overload<NativeParams>().text("encounter-halt").required("request")
                 .execute([consoleAudit](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     consoleAudit(true,origin,output,params);
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("encounter-recover").required("request")
+                .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    if(origin.getOriginType()!=CommandOriginType::DedicatedServer||origin.getEntity()) {
+                        output.error("封存失联的隔离回合仅允许专用服务器控制台。");return;
+                    }
+                    const auto lease=weakEncounter.lock();
+                    if(!lease){output.error("隔离回合封存暂不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    try {
+                        if(self&&self->active&&self->encountersValidation.requestConsoleRecovery(params.request.mText))
+                            output.success("原回合封存已排队。请用 encounter-audit 核验持久结果；不改动实体，不发奖。");
+                        else output.error("仅可封存同一隔离存档、已无监测的原回合：encounter-recover <回合键> confirm。");
+                    } catch(...) {output.error("原回合封存请求无效或当前不可用。");}
                 });
             registered = true;
         }

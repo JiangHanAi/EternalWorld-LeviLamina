@@ -184,6 +184,20 @@ const EeNativeOperatorApi* operatorService(eternal::host::Host& host,uint64_t& g
     generation=ref.generation;
     return api;
 }
+const EeNativeScopedRoundApi* scopedService(eternal::host::Host& host,uint64_t& generation) noexcept {
+    const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        {EE_NATIVE_SCOPED_ROUND_SERVICE_ID,sizeof(EE_NATIVE_SCOPED_ROUND_SERVICE_ID)-1,0},
+        EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(EeNativeScopedRoundApi)||
+       ref.api_major!=EE_NATIVE_MAJOR||!ref.generation)return nullptr;
+    const auto* api=static_cast<const EeNativeScopedRoundApi*>(ref.table);
+    if(api->struct_size<sizeof(*api)||api->struct_size>ref.table_size||
+       api->struct_version!=EE_NATIVE_VERSION||api->api_major!=EE_NATIVE_MAJOR||
+       !api->observe||!api->bind_reserved||!api->close_unmonitored)return nullptr;
+    generation=ref.generation;
+    return api;
+}
 struct Anchor {
     Level* level{};
     BlockSource* region{};
@@ -216,6 +230,19 @@ std::optional<float> health(Actor& mob) {
     return std::isfinite(hp)&&hp>=0?std::optional<float>{hp}:std::nullopt;
 }
 EcUtf8View view(std::string_view text){return {text.data(),static_cast<uint32_t>(text.size()),0};}
+std::optional<std::string> storageBinding(const Settings& settings,std::string_view raw) {
+    if(raw.empty())return {};
+    const auto canonical=fs::canonical(fs::u8path(raw));
+    if(!fs::equivalent(settings.storage,canonical)||!matchesMarker(settings))return {};
+    const auto encoded=canonical.u8string();
+    if(encoded.empty()||encoded.size()>4096)return {};
+    return std::string(reinterpret_cast<const char*>(encoded.data()),encoded.size());
+}
+EeNativeScopedRound selectedRound(const Settings& settings,std::string_view path,int64_t now) {
+    return {{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,settings.round,
+             {settings.round.low|1,settings.round.high},view(settings.definition),view(settings.entityType),
+             settings.revision,now,0},id(settings.marker),view(path)};
+}
 
 // Keep values only: origin() may remove or replace either actor. None of
 // these transient engine/session identifiers enter the worker or ledger.
@@ -404,9 +431,11 @@ struct Run final {
         if(status!=EC_PENDING||!pending)return false;
         ticket=pending;work=type;sentAt=Clock::now();replayed=false;return true;
     }
-    bool spawn(EeSpawnFn submit) {
-        const EeNativeSpawn spawn{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,settings.round,key(1),
-            view(settings.definition),view(settings.entityType),settings.revision,startedAt,0};
+    bool spawn(EeScopedSpawnFn submit) {
+        if(!scope())return false;
+        const auto save=storageBinding(settings,storage);
+        if(!save)return false;
+        const auto spawn=selectedRound(settings,*save,startedAt);
         uint64_t pending{};
         const auto status=submit(&spawn,&pending);
         return request(Work::Spawn,status,pending);
@@ -546,17 +575,19 @@ struct EncountersValidation::Impl {
     eternal::host::LogSink log;
     ResolveActor resolve;
     std::shared_ptr<Run> run;
-    std::optional<Settings> spawnSettings;
+    std::optional<Settings> spawnSettings,recoverySettings;
     std::optional<Anchor> pendingAnchor;
-    Clock::time_point reserveAt{};
-    uint64_t reserveTicket{}, pendingIngressGeneration{}, pendingSpawnGeneration{};
-    bool spawnRequested{};
+    Clock::time_point reserveAt{},recoveryAt{};
+    uint64_t reserveTicket{},pendingIngressGeneration{},pendingSpawnGeneration{},pendingScopedGeneration{};
+    uint64_t recoveryTicket{},recoveryIngress{},recoveryScope{};
+    bool spawnRequested{},recoveryRequested{};
     ll::event::ListenerPtr death,tick;
     bool hooked{};
     Impl(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup)
         :host(h),log(std::move(sink)),resolve(std::move(lookup)){}
     void stop() noexcept {
-        reserveTicket=0;pendingIngressGeneration=pendingSpawnGeneration=0;
+        reserveTicket=0;pendingIngressGeneration=pendingSpawnGeneration=pendingScopedGeneration=0;
+        recoveryTicket=recoveryIngress=recoveryScope=0;recoverySettings.reset();recoveryRequested=false;
         pendingAnchor.reset();spawnSettings.reset();spawnRequested=false;
         if(run) {
             run->closed.store(true,std::memory_order_release);
@@ -571,7 +602,7 @@ struct EncountersValidation::Impl {
         } catch(...) {}
         death.reset();tick.reset();run.reset();
     }
-    void arm(Settings settings,Level& level,std::string raw,Actor& entity,uint64_t generation,EeSpawnFn submit) {
+    void arm(Settings settings,Level& level,std::string raw,Actor& entity,uint64_t generation,EeScopedSpawnFn submit) {
         auto& self=*this;
         if(!entity.isInWorld()||!entity.isAlive()||entity.isDead()||entity.isPlayer()||
            &entity.getLevel()!=&level||!entity.hasCategory(ActorCategory::Monster)||
@@ -614,6 +645,7 @@ bool EncountersValidation::enable(const fs::path& root) {
         if(!config||!self.host.onBoundThread())return true;
         // Low 16 bits define the per-round namespace for immutable event keys.
         if(config->round.low&0xffffu)throw std::runtime_error("Round key suffix must be 0000");
+        self.recoverySettings=*config;
         if(config->consoleSpawn) {
             // No metadata lookup, hooks or engine effect until the explicit
             // dedicated-console action rechecks the actual cloned save.
@@ -626,10 +658,11 @@ bool EncountersValidation::enable(const fs::path& root) {
         if(raw.empty()||!fs::equivalent(config->storage,fs::canonical(fs::u8path(raw)))||
            !matchesMarker(*config))return true;
         auto* entity=live->fetchEntity(config->entity,false);
-        uint64_t generation{};
+        uint64_t generation{},scopeGeneration{};
         const auto* api=service(self.host,generation);
-        if(!api||!entity)return true;
-        self.arm(std::move(*config),*live,raw,*entity,generation,api->spawn);
+        const auto* scoped=scopedService(self.host,scopeGeneration);
+        if(!api||!scoped||!entity)return true;
+        self.arm(std::move(*config),*live,raw,*entity,generation,scoped->observe);
         self.log(EM_LOG_INFO,"Isolated existing encounter registration queued");
     } catch(...) {
         self.stop();
@@ -639,11 +672,11 @@ bool EncountersValidation::enable(const fs::path& root) {
 }
 bool EncountersValidation::requestConsoleSpawn() {
     auto& self=*impl_;
-    if(!self.host.onBoundThread()||!self.spawnSettings||self.spawnRequested||self.run)return false;
+    if(!self.host.onBoundThread()||!self.spawnSettings||self.spawnRequested||self.recoveryRequested||self.run)return false;
     auto anchor=anchorInVerifiedSave(*self.spawnSettings);
-    uint64_t spawnGeneration{},ingressGeneration{};
+    uint64_t spawnGeneration{},ingressGeneration{},scopeGeneration{};
     const auto* spawn=isolatedService(self.host,spawnGeneration);
-    if(!anchor||!spawn||!service(self.host,ingressGeneration))return false;
+    if(!anchor||!spawn||!service(self.host,ingressGeneration)||!scopedService(self.host,scopeGeneration))return false;
     const auto& config=*self.spawnSettings;
     const EeNativeSpawn request{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,config.round,
        {config.round.low|1,config.round.high},view(config.definition),view(config.entityType),config.revision,unixMs(),0};
@@ -652,6 +685,7 @@ bool EncountersValidation::requestConsoleSpawn() {
     self.pendingAnchor=std::move(anchor);
     self.reserveTicket=pending;self.reserveAt=Clock::now();
     self.pendingIngressGeneration=ingressGeneration;self.pendingSpawnGeneration=spawnGeneration;
+    self.pendingScopedGeneration=scopeGeneration;
     self.spawnRequested=true;
     return true;
 }
@@ -659,10 +693,11 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
     auto& self=*impl_;
     if(!self.host.onBoundThread()||!self.reserveTicket||!self.spawnSettings||!self.pendingAnchor)return;
     try {
-        uint64_t ingressGeneration{},spawnGeneration{};
+        uint64_t ingressGeneration{},spawnGeneration{},scopeGeneration{};
         const auto* api=service(self.host,ingressGeneration);
         const auto* lease=isolatedService(self.host,spawnGeneration);
-        if(!api||!lease||ingressGeneration!=self.pendingIngressGeneration||spawnGeneration!=self.pendingSpawnGeneration)
+        if(!api||!lease||!scopedService(self.host,scopeGeneration)||scopeGeneration!=self.pendingScopedGeneration||
+           ingressGeneration!=self.pendingIngressGeneration||spawnGeneration!=self.pendingSpawnGeneration)
             throw std::runtime_error("Isolated spawn service revoked or changed generation");
         EcStatus result=EC_INTERNAL_ERROR;
         const auto polled=api->poll(self.reserveTicket,&result);
@@ -685,11 +720,12 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
         const auto rechecked=anchorInVerifiedSave(*self.spawnSettings);
         if(!rechecked||!rechecked->matches(*anchor))throw std::runtime_error("Isolated save changed during engine action");
         // Engine callbacks can invalidate a provider; never reuse its old table.
-        const auto* binding=isolatedService(self.host,spawnGeneration);
-        if(!binding||spawnGeneration!=self.pendingSpawnGeneration||!service(self.host,ingressGeneration)||
+        const auto* binding=scopedService(self.host,scopeGeneration);
+        if(!binding||scopeGeneration!=self.pendingScopedGeneration||
+           !isolatedService(self.host,spawnGeneration)||spawnGeneration!=self.pendingSpawnGeneration||!service(self.host,ingressGeneration)||
            ingressGeneration!=self.pendingIngressGeneration)
             throw std::runtime_error("Isolated spawn provider changed during engine action");
-        self.arm(std::move(settings),*anchor->level,anchor->storage,*mob,ingressGeneration,binding->bind);
+        self.arm(std::move(settings),*anchor->level,anchor->storage,*mob,ingressGeneration,binding->bind_reserved);
         self.log(EM_LOG_INFO,"Isolated engine entity confirmed; encounter registration queued");
     } catch(...) {
         self.stop(); // A committed reservation still prevents replay after restart.
@@ -699,6 +735,46 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
 bool EncountersValidation::requestConsoleHalt(std::string_view roundKey) {
     if(!impl_->host.onBoundThread()||!impl_->run)return false;
     return impl_->run->haltFromConsole(id(roundKey));
+}
+bool EncountersValidation::requestConsoleRecovery(std::string_view confirmedRound) {
+    auto& self=*impl_;
+    if(!self.host.onBoundThread()||!self.recoverySettings||self.reserveTicket||self.recoveryTicket||
+       (self.run&&!self.run->closed)||confirmedRound.size()!=40||!confirmedRound.ends_with(" confirm"))return false;
+    const auto& settings=*self.recoverySettings;
+    if(!same(settings.round,id(confirmedRound.substr(0,32))))return false;
+    auto level=ll::service::getLevel();
+    if(!level)return false;
+    const auto path=storageBinding(settings,level->getLevelStorage().getFullPath().value);
+    uint64_t generation{},scope{};
+    const auto* scoped=scopedService(self.host,scope);
+    if(!path||!scoped||!service(self.host,generation))return false;
+    const EeNativeCloseUnmonitored close{selectedRound(settings,*path,unixMs()),
+        {settings.round.low|0xffffu,settings.round.high}};
+    uint64_t ticket{};
+    if(scoped->close_unmonitored(&close,&ticket)!=EC_PENDING||!ticket)return false;
+    self.recoveryTicket=ticket;self.recoveryIngress=generation;self.recoveryScope=scope;
+    self.recoveryAt=Clock::now();self.recoveryRequested=true;
+    return true;
+}
+void EncountersValidation::pollConsoleRecovery() noexcept {
+    auto& self=*impl_;
+    if(!self.host.onBoundThread()||!self.recoveryTicket)return;
+    try {
+        uint64_t generation{},scope{};
+        const auto* api=service(self.host,generation);
+        if(!api||generation!=self.recoveryIngress||!scopedService(self.host,scope)||scope!=self.recoveryScope)
+            throw std::runtime_error("Isolated closure service changed");
+        EcStatus result=EC_INTERNAL_ERROR;
+        const auto status=api->poll(self.recoveryTicket,&result);
+        if(status==EC_PENDING&&Clock::now()-self.recoveryAt<=workDeadline)return;
+        self.recoveryTicket=0;
+        if(status==EC_OK&&result==EC_OK) {
+            self.log(EM_LOG_INFO,"Isolated unmonitored encounter closed; no entity or reward was changed");
+            return;
+        }
+    } catch(...) {self.recoveryTicket=0;}
+    try {self.log(EM_LOG_WARNING,"Isolated unmonitored closure not confirmed; inspect the exact round");}
+    catch(...) {}
 }
 namespace {
 std::string auditTime(int64_t milliseconds) {
@@ -739,6 +815,7 @@ std::string EncountersValidation::consoleAudit(std::string_view roundKey) const 
     case EE_AUDIT_KILLED:state="已记录核验击杀终态；不代表奖励已发放";break;
     case EE_AUDIT_ABORTED:state="已记录监测中止；不代表实体已消失";break;
     case EE_AUDIT_OPERATOR_ABORTED:state="已持久化控制台停止监测；实体未因本指令修改";break;
+    case EE_AUDIT_OPERATOR_CLOSED_UNMONITORED:state="已封存失去监测的原回合；未推断击杀、未修改实体或发奖";break;
     default:return {};
     }
     std::string out="回合 "+std::string(roundKey)+"："+state+" ｜ 模板版本 "+std::to_string(report.template_revision)+

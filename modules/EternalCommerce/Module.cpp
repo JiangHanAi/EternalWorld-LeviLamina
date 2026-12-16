@@ -424,14 +424,18 @@ EcStatus EM_CALL onGiftClaim(void *, const EcPhase2Invocation *invocation,
     try {
         if (!invocation || !reply || !commerce)
             return EC_NOT_READY;
+        if(!invocation->arguments.data||!invocation->arguments.length)return EC_INVALID_ARGUMENT;
         const std::string_view args(invocation->arguments.data,invocation->arguments.length);
-        if(args.size()==32){
+        const auto recovery=args.starts_with("recover ");
+        if(args.size()==32||recovery){
             EcPhase2CoinGiftResult gift{};
             const auto status=client.coinGift(invocation->invocation,gift);
             if(status!=EC_OK)
-                return replyText(reply,"Gift unavailable, expired or already claimed",status);
-            return replyText(reply,"Gift credited " + std::to_string(gift.principal_minor) +
-                                   " minor; receipt " + hex128(gift.receipt_id),EC_OK);
+                return replyText(reply,recovery?"未能核验本人的伴礼入账回执；没有再次领取。":
+                    "伴礼不可领取、已过期或已领取。用 gift-claim recover <礼包号> 核对本人原回执。",status);
+            return replyText(reply,(recovery?"已核验原伴礼入账：":"伴礼入账：")+std::to_string(gift.principal_minor) +
+                                   "（最小货币单位），回执 "+hex128(gift.receipt_id)+
+                                   (recovery?"。未再次入账。":""),EC_OK);
         }
         // Numbered migration-008 gifts had different custody. Their manual
         // review process is never handed to the new Core worker.

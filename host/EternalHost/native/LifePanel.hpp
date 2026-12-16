@@ -16,7 +16,7 @@
 #include <utility>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinReceipts, Makeup, Progress, Contacts };
+enum class Action { Status, Profile, DefaultTitle, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinReceipts, Makeup, Progress, Contacts };
 struct Request { Action action; std::int64_t parameter{}; contacts_panel::Request contacts{}; };
 using Reply=contacts_panel::Reply;
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
@@ -106,6 +106,14 @@ inline bool displayable(const std::string& text) {
     return !text.empty() && text.size()<=8192 && text.find("§")==text.npos &&
         std::none_of(text.begin(),text.end(),[](unsigned char c){return c<0x20 || c==0x7f;});
 }
+inline std::optional<std::string> defaultTitle(Player& player,const Invoke& invoke) noexcept {
+    try {
+        const auto result=invoke(player,{Action::DefaultTitle});
+        if (!result || result->result!=EC_OK || result->text.size()>194 || !displayable(result->text))
+            return {};
+        return result->text;
+    } catch (...) {return {};}
+}
 inline std::string formatted(std::string text) {
     constexpr std::string_view separator=" ｜ ";
     std::size_t at=0;
@@ -139,7 +147,12 @@ inline bool readPage(Player& player,Invoke invoke,Request request,std::string ti
             (request.action==Action::Progress&&reply->result==EC_NOT_READY) ||
             (request.action==Action::Makeup&&reply->result==EC_CONFLICT);
         if (!allowed) return false;
-        return show(player,std::move(invoke),std::move(title),formatted(reply->text));
+        auto content=formatted(reply->text);
+        if (request.action==Action::Profile) {
+            if (const auto identity=defaultTitle(player,invoke))
+                content=*identity+"\n默认称号 · 免费永久持有\n\n"+content;
+        }
+        return show(player,std::move(invoke),std::move(title),std::move(content));
     } catch (...) {return false;}
 }
 inline bool confirm(Player& player,Invoke invoke,Request request,std::string title,
@@ -278,6 +291,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         std::string info=self->checkin==0?"今日尚未登记签到。":
             self->checkin==1?"今日签到已登记，奖励尚未结算。":"今日已签到。";
         if (!self->welcomed) info+="\n你还可以查看入门引导。";
+        if (const auto identity=defaultTitle(player,invoke)) info=*identity+"\n\n"+info;
         ll::form::SimpleForm form("江湖档案",info);
         form.appendButton("本人档案");
         form.appendButton("入门引导");

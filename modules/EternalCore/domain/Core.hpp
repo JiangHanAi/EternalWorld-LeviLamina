@@ -120,6 +120,21 @@ struct CoinLedger {
     std::vector<CoinEntry> rows;
 };
 
+// Internal risk projection, not a cross-module account-reading capability.
+inline constexpr std::int64_t transferAlertWindowMs=300000;
+inline constexpr std::int64_t transferAlertThreshold=10;
+inline constexpr unsigned transferAlertPageSize=8;
+struct TransferFrequencyAlert {
+    std::string playerId;
+    std::int64_t committedTransfers{};
+};
+struct TransferFrequencyPage {
+    Status status{Status::Invalid};
+    std::int64_t fromExclusive{}, throughInclusive{};
+    std::vector<TransferFrequencyAlert> alerts;
+    bool more{};
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -171,6 +186,10 @@ struct PlayerSnapshot {
     std::int64_t firstSeen{}, lastSeen{};
     std::uint64_t identityVersion{}, permissionRevision{};
 };
+struct FirstJoinOrigin {
+    Status status{Status::NotFound};
+    std::int64_t firstSeen{};
+};
 struct PlayerResult {
     Status status{Status::Invalid};
     std::optional<PlayerSnapshot> player;
@@ -215,6 +234,8 @@ class Core {
 
     // Server-only registration primitive. Player commands have no create endpoint.
     IdentityResult ensurePlayer(const VerifiedIdentity &identity);
+    // Read only the committed creation fact for this authenticated immutable identity.
+    FirstJoinOrigin firstJoinOrigin(const Actor&) const;
     // Private server-only lookup after authenticating an existing session. No writes.
     IdentityResult restoreActor(std::string_view playerIdOrUuid) const;
     PlayerResult player(std::string_view playerIdOrUuid) const;
@@ -224,6 +245,9 @@ class Core {
     std::optional<std::uint64_t> permissionRevision(std::string_view uuid) const;
     CoinLeaders coinLeaders() const;
     CoinLedger coinLedger(const Actor &actor) const;
+    // Internal to the trusted native bridge. nullptr is only for its verified
+    // dedicated console origin. Non-null subjects are checked against Core roles.
+    TransferFrequencyPage transferFrequencyAlerts(const Actor *operatorActor) const;
     BalanceResult balance(std::string_view uuid, Asset asset = Asset::Coin) const;
     bool hasRole(const Actor &actor, Role role) const;
     // Action capability only. Runtime must additionally enforce self/target scopes.
@@ -273,6 +297,8 @@ class Core {
                    std::string_view key, std::uint64_t roleRevision);
     Result claimGift(const Actor &recipient, std::string_view giftId,
                     std::string_view key, std::uint64_t roleRevision);
+    // Read only the already-credited claim belonging to the authenticated recipient.
+    Result readGiftClaim(const Actor& recipient,std::string_view giftId) const;
     // Trusted native tick only. Does not require the sender online.
     Status expireGifts(unsigned limit);
     Result receipt(const Actor &actor, std::string_view idempotencyKey,

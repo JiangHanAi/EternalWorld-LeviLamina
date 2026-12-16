@@ -1,10 +1,12 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Life/native_life_abi.h"
+#include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_friend_presence_abi.h"
 #include "EternalSDK/Life/native_hud_abi.h"
+#include "EternalSDK/Life/native_default_title_abi.h"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
 #include "EternalSDK/Content/commissions_abi.h"
@@ -109,7 +111,40 @@ EcStatus EC_CALL hudCheckin(EcPlayerId id,ElHudCheckin* out) noexcept {
 }
 const ElHudNative hudApi{sizeof(ElHudNative),EL_HUD_NATIVE_VERSION,EL_HUD_NATIVE_MAJOR,
                          EL_HUD_NATIVE_MINOR,hudCheckin};
+EcStatus EC_CALL freeDefaultTitle(EcPlayerId viewer,ElDefaultTitle* out) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if (!owner) return EC_NOT_READY;
+    if (owner!=&thisThread) return EC_WRONG_THREAD;
+    if ((!viewer.low && !viewer.high) || !out || out->struct_size!=sizeof(*out) ||
+        out->struct_version!=EL_DEFAULT_TITLE_VERSION) return EC_INVALID_ARGUMENT;
+    // Authority is the Life catalog's unconditional permanent rank, not
+    // reputation thresholds, guesses about equipment, or an owned asset row.
+    const auto catalog=titles();
+    if (catalog.empty()) return EC_NOT_FOUND;
+    const auto& base=catalog.front();
+    if (base.name!="初入江湖" || base.reputation!=0 || base.costMinor!=0 ||
+        base.name.size()>=sizeof(out->name)) return EC_NOT_FOUND;
+    *out={sizeof(*out),EL_DEFAULT_TITLE_VERSION};
+    std::memcpy(out->name,base.name.data(),base.name.size());
+    return EC_OK;
+}
+const ElDefaultTitleApi defaultTitleApi{sizeof(ElDefaultTitleApi),EL_DEFAULT_TITLE_VERSION,
+    EL_DEFAULT_TITLE_MAJOR,EL_DEFAULT_TITLE_MINOR,freeDefaultTitle};
 const ElNativeApi native{sizeof(ElNativeApi),EL_NATIVE_VERSION,EL_NATIVE_MAJOR,EL_NATIVE_MINOR,onAuthenticatedJoin};
+EcStatus EC_CALL applyFirstJoin(const EcFirstJoinFact* fact) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if(!owner)return EC_NOT_READY;
+    if(owner!=&thisThread)return EC_WRONG_THREAD;
+    if(!fact||fact->struct_size!=sizeof(*fact)||fact->struct_version!=EC_FIRST_JOIN_VERSION||
+       fact->reserved||!fact->session_generation||(!fact->player_id.low&&!fact->player_id.high))
+        return EC_INVALID_ARGUMENT;
+    try {
+        if(fact->first_seen_unix_ms>wall())return EC_CONFLICT;
+        return ec(life->recordVerifiedJoin(playerKey(fact->player_id),true,fact->first_seen_unix_ms));
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElFirstJoinApi firstJoinApi{sizeof(firstJoinApi),EC_FIRST_JOIN_VERSION,
+    EC_FIRST_JOIN_MAJOR,EC_FIRST_JOIN_MINOR,applyFirstJoin};
 EcStatus checkinLedgerThread() {
     const auto* owner=nativeOwner.load(std::memory_order_acquire);
     return !owner?EC_NOT_READY:owner!=&thisThread?EC_WRONG_THREAD:EC_OK;
@@ -796,6 +831,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if (const auto status=host.publish_service(host.instance,&hudOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
+        const EmServiceOffer defaultTitleOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_DEFAULT_TITLE_SERVICE),EL_DEFAULT_TITLE_MAJOR,EL_DEFAULT_TITLE_MINOR,0,
+            &defaultTitleApi,sizeof(defaultTitleApi),0};
+        if (const auto status=host.publish_service(host.instance,&defaultTitleOffer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
         const EmServiceOffer progressOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
             view(EL_COMMISSIONS_NATIVE_SERVICE),EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,
             0,&progressIngress,sizeof(progressIngress),0};
@@ -806,6 +847,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             EL_NATIVE_MAJOR,EL_NATIVE_MINOR,0,&native,sizeof(native),0};
         if (const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer firstJoinOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_FIRST_JOIN_SERVICE),
+            EC_FIRST_JOIN_MAJOR,EC_FIRST_JOIN_MINOR,0,&firstJoinApi,sizeof(firstJoinApi),0};
+        if(const auto status=host.publish_service(host.instance,&firstJoinOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer invitePolicy{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
             view(EL_WORLD_INVITE_POLICY_SERVICE),EL_WORLD_INVITE_POLICY_MAJOR,EL_WORLD_INVITE_POLICY_MINOR,0,

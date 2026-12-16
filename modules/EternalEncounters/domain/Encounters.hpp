@@ -11,7 +11,7 @@ enum class Result { Ok, Invalid, Conflict, Denied, NotFound, Limit, StorageError
 enum class Mode { FinalHit=1, DamageShare=2 };
 enum class DamageSource { Direct=1, OwnedProjectile=2 };
 enum class TerminalState { Killed=1, Aborted=2 };
-enum class AuditState { ReservedUnbound=1, Active=2, Killed=3, Aborted=4, OperatorAborted=5 };
+enum class AuditState { ReservedUnbound=1, Active=2, Killed=3, Aborted=4, OperatorAborted=5, OperatorClosedUnmonitored=6 };
 enum class RewardDecision { None=0, Approved=1, Revoked=2 };
 struct EncounterAudit {
     Result status{Result::StorageError};
@@ -37,6 +37,9 @@ struct Template {
 struct Spawn {
     std::string_view roundKey, spawnKey, templateKey, entityType;
     std::int64_t templateRevision{}, observedAt{};
+};
+struct SaveBinding {
+    std::string_view worldKey,storagePath;
 };
 struct Hit {
     std::string_view eventKey, player;
@@ -89,11 +92,14 @@ public:
     // A fresh reservation returns OK exactly once. On unknown result NEVER
     // repeat the engine effect. Only a verified live entity can bind a lease.
     Result reserveIsolatedSpawn(const Spawn&);
-    Result spawn(const Spawn&,bool reservedIsolatedSpawn=false);
+    Result spawn(const Spawn&,bool reservedIsolatedSpawn=false,const SaveBinding* verifiedSave=nullptr);
     Result hits(std::string_view roundKey, std::span<const Hit>);
     // expectedOperatorSpawn is reserved for the verified Host console flow.
     // It cannot close an unbound reservation or act as an ordinary abort.
     Result finish(std::string_view roundKey,const Terminal&,std::string_view expectedOperatorSpawn={});
+    // Console/Host only, after proving no local live monitor and the same private
+    // save. This retires the original record without inferring any engine outcome.
+    Result closeUnmonitored(const Spawn& selection,const SaveBinding&,std::string_view terminalKey);
     EncounterAudit audit(std::string_view roundKey) const;
     PendingRewards pending(std::string_view player) const;
     RewardConsent confirmReward(std::string_view authenticatedPlayer,std::string_view claimRef,

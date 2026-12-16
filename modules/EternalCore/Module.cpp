@@ -89,6 +89,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         };
         const auto nativeResult = host.publish_service(host.instance, &ingress);
         if (nativeResult != EM_OK) { runtime->disable(); return nativeResult; }
+        if (const auto* firstJoin=runtime->firstJoinApi()) {
+            const EmServiceOffer joinOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_FIRST_JOIN_SERVICE,sizeof(EC_FIRST_JOIN_SERVICE)-1),
+                EC_FIRST_JOIN_MAJOR,EC_FIRST_JOIN_MINOR,0,firstJoin,sizeof(*firstJoin),0};
+            if(const auto status=host.publish_service(host.instance,&joinOffer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
         if (const auto* starter=runtime->starterSilverApi()) {
             const EmServiceOffer offerStarter{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
