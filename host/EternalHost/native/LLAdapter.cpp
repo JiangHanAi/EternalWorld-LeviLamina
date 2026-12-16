@@ -518,10 +518,12 @@ struct LLAdapter::Impl {
                 std::erase_if(sessions, [&](const auto& entry) {
                     if (std::memcmp(&entry.second.client,&identity->value.client_uuid,sizeof(EcUuid)) != 0)
                         return false;
+                    commissionHooks.resetWalking(entry.first);
                     worldValidation.onTravelDisconnect({entry.second.player,entry.second.generation});
                     personalHud.remove({entry.second.player,entry.second.generation});
                     return true;
                 });
+                commissionHooks.resetWalking(&player);
                 sessions[&player] = {identity->value.client_uuid, result.session_generation, result.player_id,
                                      identity->value.trusted_xuid};
                 log(EM_LOG_INFO, "Core authenticated online player accepted");
@@ -542,6 +544,8 @@ struct LLAdapter::Impl {
             if (found == sessions.end()) return;
             const auto confirmed=found->second;
             orbXp.flush(); // Actual disconnect of a current authenticated session.
+            commissionHooks.flush(); // Drain original walking facts before removing this live identity.
+            commissionHooks.resetWalking(&player);
             sessions.erase(found);
             personalHud.remove({confirmed.player,confirmed.generation});
             friendPresence.left({confirmed.player,confirmed.generation});
@@ -551,7 +555,6 @@ struct LLAdapter::Impl {
             if (!api) return;
             const EcNativeDisconnectRequest request{sizeof(request), EC_NATIVE_INGRESS_STRUCT_VERSION,
                 confirmed.client, confirmed.generation, 0};
-            commissionHooks.flush();
             api->disconnect(api->bridge_nonce, &request);
         } catch (...) { log(EM_LOG_ERROR, "Core disconnect adapter failed safely"); }
     }
@@ -1537,7 +1540,7 @@ struct LLAdapter::Impl {
                 std::memchr(storage.data(),0,text.required-1))
                 return {};
             if (page.action==life_panel::Action::ActiveTitle) {
-                if (text.required!=2 || storage[0]<'0' || storage[0]>'2') return {};
+                if (text.required!=2 || !life::honorary::validWire(storage[0]-'0')) return {};
                 const auto title=static_cast<life::honorary::Title>(storage[0]-'0');
                 auto line=title==life::honorary::Title::Default?
                     presentation::defaultTitleLine(self->host,current->second.player,identity->name):

@@ -4,7 +4,12 @@
 #include "ll/api/event/entity/MobDieEvent.h"
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
+#include "mc/common/Globals.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/entity/components/ActorOwnerComponent.h"
+#include "mc/entity/components/MoveInputComponent.h"
+#include "mc/entity/components/MobHurtTimeComponent.h"
+#include "mc/entity/components/PlayerPreMobTravelComponent.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/world/gamemode/SurvivalMode.h"
 #include "mc/world/level/BlockPos.h"
@@ -13,7 +18,10 @@
 #include "mc/world/level/block/Block.h"
 #include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/Player.h"
+#include "mc/world/actor/player/PlayerMovementSettings.h"
+#include "mc/world/actor/provider/PlayerMovement.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/Tick.h"
 #include "mc/world/level/dimension/DimensionType.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
@@ -131,13 +139,16 @@ const ElMatureWheatApi* wheatApi(eternal::host::Host& host) {
         api->struct_version==EL_COMMISSIONS_NATIVE_VERSION&&api->api_major==EL_COMMISSIONS_NATIVE_MAJOR&&
         api->observe&&api->flush?api:nullptr;
 }
-bool wheatMarker(const fs::path& storage,std::string_view expected) {
-    auto value=readPrivate(storage/".eternalworld-commission-wheat-id");
+bool markerMatches(const fs::path& storage,std::string_view filename,std::string_view expected) {
+    auto value=readPrivate(storage/fs::u8path(filename));
     if (!value.empty()&&value.back()=='\n') {
         value.pop_back();
         if (!value.empty()&&value.back()=='\r') value.pop_back();
     }
     return value==expected;
+}
+bool wheatMarker(const fs::path& storage,std::string_view expected) {
+    return markerMatches(storage,".eternalworld-commission-wheat-id",expected);
 }
 bool sameId(EcId128 left,EcId128 right) noexcept {
     return left.low==right.low&&left.high==right.high;
@@ -224,6 +235,158 @@ LL_TYPE_INSTANCE_HOOK(
     }
     return applied;
 }
+const ElWalkingApi* walkingApi(eternal::host::Host& host) {
+    const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+        {EL_WALKING_SERVICE,sizeof(EL_WALKING_SERVICE)-1,0},
+        EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if (host.queryService(request,ref)!=EM_OK||!ref.table||!ref.generation||
+        ref.table_size<sizeof(ElWalkingApi)||ref.api_major!=EL_COMMISSIONS_NATIVE_MAJOR) return nullptr;
+    const auto* api=static_cast<const ElWalkingApi*>(ref.table);
+    return api->struct_size>=sizeof(*api)&&api->struct_size<=ref.table_size&&
+        api->struct_version==EL_COMMISSIONS_NATIVE_VERSION&&api->api_major==EL_COMMISSIONS_NATIVE_MAJOR&&
+        api->observe&&api->flush?api:nullptr;
+}
+struct WalkingScope {
+    eternal::host::Host& host;
+    Level& level;
+    std::string raw,marker;
+    fs::path path;
+    EcId128 world;
+    LifeCommissionHooks::LiveActor actor;
+    struct Route {
+        EcPlayerId player{};
+        std::uint64_t tick{};
+        Vec3 end{};
+        bool primed{};
+        ElVerifiedWalkSlice slice{};
+    };
+    std::unordered_map<const Player*,Route> routes;
+    Steady::time_point nextDrain{Steady::now()+std::chrono::milliseconds(900)};
+    bool allowed{true};
+    bool matchesSave() const {
+        try {
+            const auto live=ll::service::getLevel();
+            return live && &*live==&level && level.getLevelStorage().getFullPath().value==raw &&
+                fs::equivalent(path,fs::canonical(fs::u8path(raw)))&&
+                markerMatches(path,".eternalworld-commission-id",marker)&&
+                markerMatches(path,".eternalworld-commission-walking-id",marker);
+        } catch (...) {return false;}
+    }
+    static bool coordinates(const Vec3& v) noexcept {
+        return std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.z)&&
+               std::abs(v.x)<30000000&&std::abs(v.z)<30000000&&std::abs(v.y)<2047;
+    }
+    static bool equal(const Vec3& a,const Vec3& b) noexcept {
+        return a.x==b.x&&a.y==b.y&&a.z==b.z;
+    }
+    void record(Player& player,const Vec3& start) {
+        if (!allowed||&player.getLevel()!=&level) return;
+        const auto at=routes.find(&player);
+        const auto unprime=[&](){if (at!=routes.end()) at->second.primed=false;};
+        if (player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||
+            !player.isInWorld()||!player.isAlive()||player.isDead()||
+            static_cast<int>(player.getDimensionId())!=0||player.isInsidePortal()||
+            !player.isOnGround()||player.isSleeping()||player.getVehicle()||player.hasPassenger()||
+            player.isCrawling()||player.isSwimming()||player.isGliding()||player.isFlying()||
+            player.isJumping()||player.onClimbableBlock()||player.isInWater()||
+            player.isUnderLiquid(SharedTypes::v1_26_20::MaterialType::Lava)) {unprime();return;}
+        const auto mode=player.getPlayerGameType();
+        const auto& settings=player.getMovementSettings();
+        const auto& context=player.getEntityContext();
+        const auto input=context.tryGetComponent<MoveInputComponent>();
+        const auto hurt=context.tryGetComponent<MobHurtTimeComponent>();
+        const auto position=PlayerMovement::getPositionMode(context);
+        if ((mode!=GameType::Survival&&mode!=GameType::Adventure)||
+            !settings.mPlayerTickConfig.get().mIsStrictMovement.get()||
+            settings.mReplay.get().mMode.get()==ReplayStateMode::Off||
+            position!=PlayerPositionModeComponent::PositionMode::Normal||
+            !input||(hurt&&hurt->mValue.get()>0)) {unprime();return;}
+        const auto& desired=input->mMove.get();
+        const auto intent=desired.x*desired.x+desired.y*desired.y;
+        if (!std::isfinite(intent)||intent<0.0001f||intent>2.01f) {unprime();return;}
+        const auto finish=player.getPosition();
+        if (!coordinates(start)||!coordinates(finish)) {unprime();return;}
+        const auto dx=static_cast<double>(finish.x)-start.x;
+        const auto dz=static_cast<double>(finish.z)-start.z;
+        const auto horizontal=std::hypot(dx,dz);
+        if (std::abs(static_cast<double>(finish.y)-start.y)>.625||
+            horizontal>static_cast<double>(EL_WALK_MAX_STEP_MM)/1000.0) {unprime();return;}
+        const auto& region=player.getDimensionBlockSourceConst();
+        const auto block=[](const Vec3& v) {
+            return BlockPos{static_cast<int>(std::floor(v.x)),static_cast<int>(std::floor(v.y)),
+                            static_cast<int>(std::floor(v.z))};
+        };
+        const auto startCell=block(start),endCell=block(finish);
+        if (!region.getChunkAt(startCell)||!region.getChunkAt(endCell)) {unprime();return;}
+        const auto current=actor(player);
+        if (!current||(!current->low&&!current->high)) {unprime();return;}
+        if (at==routes.end()&&routes.size()>=EL_WALK_MAX_SLICES) return;
+        auto& route=routes.try_emplace(&player).first->second;
+        if (!sameId(route.player,*current)) {route=Route{};route.player=*current;}
+        const auto tick=level.getCurrentTick().tickID.get();
+        if (route.primed&&tick<=route.tick) return; // Never credit replay/catch-up steps twice per server tick.
+        const bool continuous=route.primed&&tick-route.tick==1&&equal(route.end,start);
+        route.primed=true;
+        route.tick=tick;
+        route.end=finish;
+        const auto mm=static_cast<std::uint32_t>(horizontal*1000.0);
+        if (!continuous||!mm) return;
+        const auto timestamp=wall();
+        if (timestamp<=0) return;
+        auto& slice=route.slice;
+        if (!slice.steps) {
+            slice={sizeof(slice),EL_COMMISSIONS_NATIVE_VERSION,world,*current,timestamp,timestamp,0,0};
+        }
+        if (timestamp<slice.last_at_unix_ms||timestamp-slice.first_at_unix_ms>1000||
+            slice.steps>=EL_WALK_MAX_SLICE_STEPS) return;
+        slice.last_at_unix_ms=timestamp;
+        slice.milliblocks+=mm;
+        ++slice.steps;
+    }
+    EcStatus drain(bool persist) {
+        const auto now=Steady::now();
+        if (!persist&&now<nextDrain) return EC_OK;
+        nextDrain=now+std::chrono::milliseconds(900);
+        allowed=matchesSave();
+        if (!allowed) {routes.clear();return EC_DENIED;}
+        auto guard=host.guardTrustedDispatch();
+        const auto* api=guard?walkingApi(host):nullptr;
+        if (!api) {routes.clear();return EC_NOT_READY;}
+        std::array<ElVerifiedWalkSlice,EL_WALK_MAX_SLICES> observations;
+        std::uint32_t count=0;
+        for (auto& [_,route]:routes) {
+            if (!route.slice.steps) continue;
+            // The provider owns accepted batches/retries; Host never resends motions.
+            observations[count++]=std::exchange(route.slice,{});
+        }
+        EcStatus status=count?api->observe(observations.data(),count):EC_OK;
+        if (persist) {
+            if (const auto saved=api->flush();saved!=EC_OK) status=saved;
+        }
+        return status;
+    }
+};
+std::atomic<std::shared_ptr<WalkingScope>> activeWalking{};
+LL_STATIC_HOOK(
+    IsolatedOverworldTravel,ll::memory::HookPriority::Normal,&doPlayerMovementStatsEventSystem,void,
+    StrictEntityContext& context,ActorOwnerComponent& owner,
+    PlayerPreMobTravelComponent const& pre,StateVectorComponent const& state
+) {
+    // This is the native movement stats system's pre-travel position and
+    // current server state, not client positions or two sampled tick endpoints.
+    const auto scope=activeWalking.load(std::memory_order_acquire);
+    if (scope&&scope->host.onBoundThread()) {
+        try {
+            auto* self=owner.mActor.get().get();
+            // The ECS travel output must be the actual active server
+            // actor's state vector, never a detached simulation snapshot.
+            if (self&&!self->isClientSide()&&self->isPlayer() && &state.mPos.get()==&self->getPosition())
+                scope->record(static_cast<Player&>(*self),pre.mPos.get());
+        } catch (...) {}
+    }
+    origin(context,owner,pre,state);
+}
 } // namespace
 
 struct LifeCommissionHooks::Impl {
@@ -233,6 +396,8 @@ struct LifeCommissionHooks::Impl {
     ll::event::ListenerPtr deaths;
     std::atomic<std::shared_ptr<WheatScope>> wheat{};
     std::atomic_bool wheatHooked{false};
+    std::atomic<std::shared_ptr<WalkingScope>> walking{};
+    std::atomic_bool walkingHooked{false};
     std::atomic_bool active{false};
     const Level* optedLevel{};
     std::string rawStorage,optedMarker;
@@ -281,6 +446,34 @@ struct LifeCommissionHooks::Impl {
         if (!wheat.load(std::memory_order_acquire)) return;
         if (const auto* api=wheatApi(host);api && api->flush()!=EC_OK)
             warning("Life mature wheat batch not saved");
+    }
+    void stopWalking() noexcept {
+        auto current=walking.exchange({},std::memory_order_acq_rel);
+        if (current) (void)activeWalking.compare_exchange_strong(current,{},std::memory_order_acq_rel);
+        if (walkingHooked.exchange(false,std::memory_order_acq_rel)) (void)IsolatedOverworldTravel::unhook();
+    }
+    void armWalking(Level& level) {
+        if (!walkingApi(host)||!markerMatches(optedStorage,".eternalworld-commission-walking-id",optedMarker)) return;
+        auto scope=std::make_shared<WalkingScope>(WalkingScope{
+            host,level,rawStorage,optedMarker,optedStorage,optedInstance,liveActor});
+        std::shared_ptr<WalkingScope> expected;
+        if (!activeWalking.compare_exchange_strong(expected,scope,std::memory_order_acq_rel)) return;
+        try {
+            if (IsolatedOverworldTravel::hook()!=0) throw std::runtime_error("Overworld travel hook unavailable");
+            walking.store(scope,std::memory_order_release);
+            walkingHooked.store(true,std::memory_order_release);
+            if (!active.load(std::memory_order_acquire)) {stopWalking();return;}
+            try {log(EM_LOG_INFO,"Life grounded Overworld walking observer active for one isolated save");} catch (...) {}
+        } catch (...) {
+            (void)activeWalking.compare_exchange_strong(scope,{},std::memory_order_acq_rel);
+            warning("Life could not enable the Overworld walking observer");
+        }
+    }
+    void drainWalking(bool persist) {
+        const auto scope=walking.load(std::memory_order_acquire);
+        if (!scope) return;
+        const auto status=scope->drain(persist);
+        if (status!=EC_OK) warning("Life Overworld walking batch declined or pending retry");
     }
     bool inScope(Level& level) const {
         return &level==optedLevel && level.getLevelStorage().getFullPath().value==rawStorage;
@@ -366,6 +559,7 @@ void LifeCommissionHooks::enable(const std::filesystem::path& modDirectory) noex
         if (!impl_->host.onBoundThread()) return;
         impl_->active.store(false,std::memory_order_release);
         impl_->stopWheat();
+        impl_->stopWalking();
         if (!contentEnabled(impl_->host)) return;
         const auto selection=optIn(modDirectory);
         if (!selection) return;
@@ -418,13 +612,19 @@ void LifeCommissionHooks::enable(const std::filesystem::path& modDirectory) noex
                     impl_->armWheat(*live);
             }
             catch (...) {}
+            try {
+                if (fs::symlink_status(storage/".eternalworld-commission-walking-id").type()==fs::file_type::regular)
+                    impl_->armWalking(*live);
+            } catch (...) {}
         } else impl_->warning("Life hostile defeat observer unavailable");
     } catch (...) {impl_->warning("Life hostile defeat observer unavailable");}
 }
 void LifeCommissionHooks::onTick(Level& level) noexcept {
     if (!impl_->active.load(std::memory_order_acquire) || !impl_->host.onBoundThread()) return;
     try {
-        if (impl_->candidates.empty() && Steady::now()-impl_->lastFlush<std::chrono::minutes(1)) return;
+        const auto due=Steady::now()-impl_->lastFlush>=std::chrono::minutes(1);
+        if (&level==impl_->optedLevel) impl_->drainWalking(due);
+        if (impl_->candidates.empty()&&!due) return;
         impl_->poll(level);
     } catch (...) {impl_->warning("Life hostile defeat processing interrupted");}
 }
@@ -454,6 +654,12 @@ std::optional<EcId128> LifeCommissionHooks::rewardWorld(Level& level) noexcept {
         return impl_->optedInstance;
     } catch (...) {return {};}
 }
+void LifeCommissionHooks::resetWalking(const Player* player) noexcept {
+    if (!impl_->host.onBoundThread()) return;
+    try {
+        if (const auto scope=impl_->walking.load(std::memory_order_acquire)) scope->routes.erase(player);
+    } catch (...) {}
+}
 void LifeCommissionHooks::flush() noexcept {
     if (!impl_->active.load(std::memory_order_acquire) || !impl_->host.onBoundThread()) return;
     try {
@@ -462,6 +668,7 @@ void LifeCommissionHooks::flush() noexcept {
         if (const auto* api=ingress(impl_->host);api && api->flush()!=EC_OK)
             impl_->warning("Life verified defeats not saved; batch retained");
         impl_->flushWheat();
+        impl_->drainWalking(true);
     } catch (...) {impl_->warning("Life verified defeat flush interrupted");}
 }
 void LifeCommissionHooks::disable() noexcept {
@@ -470,5 +677,6 @@ void LifeCommissionHooks::disable() noexcept {
     // queue or remove a listener concurrently. The weak callback becomes inert.
     impl_->active.store(false,std::memory_order_release);
     impl_->stopWheat();
+    impl_->stopWalking();
 }
 } // namespace eternal::adapter

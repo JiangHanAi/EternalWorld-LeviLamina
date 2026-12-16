@@ -463,6 +463,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV13))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=14){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=14");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV14))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -474,7 +479,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -569,11 +574,18 @@ struct Core::Impl {
                     worldHomeMigration.number(2,now());
                     worldHomeMigration.done();
                 }
-                execute(db,detail::schemaV13.data());
-                Statement acquisitionMigration(db,"INSERT INTO schema_migration VALUES(13,?,?)");
-                acquisitionMigration.text(1,detail::sha256(detail::schemaV13));
-                acquisitionMigration.number(2,now());
-                acquisitionMigration.done();
+                if(version<13){
+                    execute(db,detail::schemaV13.data());
+                    Statement acquisitionMigration(db,"INSERT INTO schema_migration VALUES(13,?,?)");
+                    acquisitionMigration.text(1,detail::sha256(detail::schemaV13));
+                    acquisitionMigration.number(2,now());
+                    acquisitionMigration.done();
+                }
+                execute(db,detail::schemaV14.data());
+                Statement makeupMigration(db,"INSERT INTO schema_migration VALUES(14,?,?)");
+                makeupMigration.text(1,detail::sha256(detail::schemaV14));
+                makeupMigration.number(2,now());
+                makeupMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -2565,6 +2577,136 @@ StarterSilverProof Core::settleStarterSilver(const Actor& actor,const StarterSil
         save.text(4,txId);save.number(5,entry);save.number(6,at);save.done();
         const auto final=impl_->complete(tx,txId,hash,starterSilverReceipt(txId,key,hash,actor,f,at),at,Status::Ok,meta);
         return final.status==Status::Ok?StarterSilverProof{Status::Ok,txId,at,false}:StarterSilverProof{final.status};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::int64_t makeupFeeMinor=15000;
+constexpr std::string_view makeupFeeOperation="life.makeup.fee.v1";
+constexpr std::string_view makeupFeeModule="core.life-makeup-fee";
+constexpr std::int64_t makeupServiceDay(std::int64_t at) {
+    return at>=259200000&&at<=rewardDateLimit?(at+14400000)/86400000:-1;
+}
+bool makeupFeeHash(std::string_view value) {
+    return value.size()==64&&value.find_first_not_of("0123456789abcdef")==value.npos&&
+        value.find_first_not_of('0')!=value.npos;
+}
+bool makeupFeeEligible(const MakeupFeeIntent& f,std::int64_t day) {
+    return day>f.missedDay&&day-f.missedDay<=7&&day>=f.reservedDay&&day>=f.firstDay&&day<f.endDay;
+}
+bool validMakeupFeeIntent(const MakeupFeeIntent& f) {
+    return f.planVersion==1&&rewardId(f.world)&&rewardId(f.reservation)&&f.missedDay>=0&&
+        f.missedDay<=2932896&&f.reservedDay>=0&&f.reservedDay==makeupServiceDay(f.reservedAt)&&
+        f.approvalId>0&&f.approvedAt>0&&f.approvedAt<=f.reservedAt&&f.firstDay>=0&&
+        f.firstDay<=f.reservedDay&&f.endDay>f.firstDay&&f.endDay-f.firstDay<=31&&
+        makeupFeeEligible(f,f.reservedDay)&&f.expectedUpper>=127500&&f.expectedUpper<150000&&
+        makeupFeeHash(f.scopeDigest)&&makeupFeeHash(f.systemSnapshot)&&makeupFeeHash(f.assessmentHash);
+}
+std::string makeupFeeTerms(const Actor& actor,const MakeupFeeIntent& f) {
+    return fields({makeupFeeOperation,actor.uuid(),actor.playerId(),f.world,f.reservation,
+        std::to_string(f.missedDay),std::to_string(f.reservedAt),std::to_string(f.reservedDay),
+        std::to_string(f.approvalId),std::to_string(f.approvedAt),std::to_string(f.firstDay),std::to_string(f.endDay),
+        std::to_string(f.expectedUpper),f.scopeDigest,f.systemSnapshot,f.assessmentHash,"1","15000"});
+}
+std::string makeupFeeReceipt(std::string_view tx,std::string_view order,std::string_view hash,
+                             const Actor& actor,const MakeupFeeIntent& f,std::int64_t when,std::int64_t after) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(order)+",\"operation\":"+quote(makeupFeeOperation)+
+        ",\"status\":\"committed\",\"requestHash\":"+quote(hash)+",\"targetUuid\":"+quote(actor.uuid())+
+        ",\"reservationId\":"+quote(f.reservation)+",\"missedDay\":"+std::to_string(f.missedDay)+
+        ",\"chargedDay\":"+std::to_string(makeupServiceDay(when))+",\"feeMinor\":15000,\"coinAfter\":"+
+        std::to_string(after)+",\"completedAt\":"+std::to_string(when)+"}";
+}
+MakeupFeeProof priorMakeupFee(sqlite3* db,const Actor& actor,const MakeupFeeIntent& f,
+                             std::string_view order,std::string_view terms,std::string_view hash) {
+    const DomainRequestMetadata meta{std::string(makeupFeeModule)};
+    Statement q(db,R"SQL(
+SELECT h.playerUuid,h.missedDay,h.worldId,h.reservationId,h.orderId,h.transactionId,
+       h.entryId,h.termsHash,h.chargedDay,h.committedAt,h.coinAfter,
+       t.executorScope,t.actorUuid,t.moduleId,t.operation,t.requestId,t.idempotencyKey,
+       t.status,t.resultCode,t.createdAt,t.updatedAt,t.payload,t.requestHash,r.requestHash,r.payload
+  FROM life_makeup_fees h LEFT JOIN transactions t ON t.transactionId=h.transactionId
+  LEFT JOIN receipts r ON r.transactionId=h.transactionId
+ WHERE (h.playerUuid=? AND h.missedDay=?) OR h.reservationId=? LIMIT 2
+)SQL");
+    q.text(1,actor.uuid());q.number(2,f.missedDay);q.text(3,f.reservation);
+    if(!q.row()){
+        Statement orphan(db,"SELECT 1 FROM transactions WHERE executorScope=? AND actorUuid=? AND idempotencyKey=?");
+        orphan.text(1,requestScope(meta));orphan.text(2,actor.uuid());orphan.text(3,order);
+        return {orphan.row()?Status::StorageError:Status::NotFound};
+    }
+    if(q.string(0)!=actor.uuid()||q.integer(1)!=f.missedDay||q.string(2)!=f.world||
+       q.string(3)!=f.reservation||q.string(7)!=hash)return {Status::Conflict};
+    const auto tx=q.string(5);
+    const auto entry=q.integer(6),day=q.integer(8),at=q.integer(9),after=q.integer(10);
+    auto receipt=makeupFeeReceipt(tx,order,hash,actor,f,at,after);
+    receipt.pop_back();
+    receipt+=",\"moduleId\":"+quote(makeupFeeModule)+",\"requestId\":"+quote(order)+"}";
+    if(q.string(4)!=order||!std::string_view(tx).starts_with("tx_")||!rewardId(std::string_view(tx).substr(3))||
+       entry<=0||after<0||after>INT64_MAX-makeupFeeMinor||at<f.reservedAt||makeupServiceDay(at)!=day||
+       !makeupFeeEligible(f,day)||q.string(11)!=requestScope(meta)||q.string(12)!=actor.uuid()||
+       q.string(13)!=makeupFeeModule||q.string(14)!=makeupFeeOperation||q.string(15)!=order||q.string(16)!=order||
+       q.string(17)!="committed"||q.integer(18)!=static_cast<std::int64_t>(Status::Ok)||
+       q.integer(19)!=at||q.integer(20)!=at||q.string(21)!=terms||q.string(22)!=hash||
+       q.string(23)!=hash||q.string(24)!=receipt||q.row())return {Status::StorageError};
+    Statement leg(db,"SELECT id,uuid,asset,delta,balanceAfter FROM entries WHERE transactionId=? LIMIT 2");
+    leg.text(1,tx);
+    if(!leg.row()||leg.integer(0)!=entry||leg.string(1)!=actor.uuid()||leg.string(2)!="coin"||
+       leg.integer(3)!=-makeupFeeMinor||leg.integer(4)!=after||leg.row())return {Status::StorageError};
+    return {Status::Ok,std::string(order),tx,day,after,at,true};
+}
+} // namespace
+MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::optional<MakeupFeeAdmission> admission) {
+    if(!validMakeupFeeIntent(f))return {Status::Invalid};
+    const auto order=detail::sha256(fields({makeupFeeOperation,actor.playerId(),std::to_string(f.missedDay)})).substr(0,32);
+    if(!rewardId(order))return {Status::StorageError};
+    const auto terms=makeupFeeTerms(actor,f),hash=detail::sha256(terms);
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try{
+        if(!authenticated(db,actor)||!impl_->permits(actor,Permission::MoneyRead))return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto prior=priorMakeupFee(db,actor,f,order,terms,hash);
+        if(prior.status!=Status::NotFound||!admission)return prior;
+        const auto first=now();
+        const auto fresh=[&](std::int64_t now){
+            return makeupServiceDay(now)==admission->day&&makeupFeeEligible(f,admission->day)&&
+                makeupServiceDay(admission->verifiedAt)==admission->day&&admission->verifiedAt>=f.reservedAt&&
+                now>=admission->verifiedAt&&now-admission->verifiedAt<=5000;
+        };
+        if(!fresh(first))return {Status::PermissionDenied};
+        Transaction tx(db);
+        const auto locked=priorMakeupFee(db,actor,f,order,terms,hash);
+        if(locked.status!=Status::NotFound)return locked;
+        // A fresh service-day check under the write lock: lock contention must
+        // not authorize yesterday's review at today's new day boundary.
+        const auto at=now();
+        if(at<first||!fresh(at))return {Status::PermissionDenied};
+        const auto old=amount(db,actor.uuid(),Asset::Coin);
+        if(old<makeupFeeMinor)return {Status::InsufficientFunds};
+        if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+        const auto after=old-makeupFeeMinor;
+        std::uint64_t permissionRevision{};
+        {
+            Statement revision(db,"SELECT permissionRevision FROM players WHERE uuid=?");
+            revision.text(1,actor.uuid());
+            if(!revision.row()||revision.integer(0)<=0)return {Status::StorageError};
+            permissionRevision=static_cast<std::uint64_t>(revision.integer(0));
+        }
+        const DomainRequestMetadata meta{std::string(makeupFeeModule),std::string(makeupFeeOperation),order,permissionRevision};
+        const auto txId=randomId(db);
+        impl_->record(txId,order,hash,terms,makeupFeeOperation,actor,"Fixed fee for exact historical makeup",at,meta,actor.uuid());
+        writeBalance(db,actor.uuid(),Asset::Coin,after);
+        const auto entry=impl_->entry(txId,actor.uuid(),Asset::Coin,-makeupFeeMinor,after,at);
+        if(entry<=0)return {Status::StorageError};
+        impl_->inject(FaultPoint::AfterDebit);
+        Statement save(db,"INSERT INTO life_makeup_fees(playerUuid,missedDay,worldId,reservationId,orderId,transactionId,"
+                          "entryId,termsHash,chargedDay,committedAt,coinAfter) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+        save.text(1,actor.uuid());save.number(2,f.missedDay);save.text(3,f.world);save.text(4,f.reservation);
+        save.text(5,order);save.text(6,txId);save.number(7,entry);save.text(8,hash);
+        save.number(9,admission->day);save.number(10,at);save.number(11,after);save.done();
+        const auto committed=impl_->complete(tx,txId,hash,makeupFeeReceipt(txId,order,hash,actor,f,at,after),at,Status::Ok,meta);
+        return committed.status==Status::Ok?MakeupFeeProof{Status::Ok,order,txId,admission->day,after,at,false}:
+            MakeupFeeProof{committed.status};
     }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 

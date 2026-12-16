@@ -500,6 +500,84 @@ EcStatus reserveHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,L
         return EC_OK;
     }catch(...){return EC_DENIED;}
 }
+EcStatus fundHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Level& level,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,std::int64_t missed,bool debit,EcMakeupFeeResult& result) noexcept {
+    try{
+        result={};
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!generation||!present(player)||missed<0)return EC_INVALID_ARGUMENT;
+        const auto world=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!world)return EC_DENIED;
+        const auto* life=service<ElMakeupOriginalApi>(host,EL_MAKEUP_ORIGINAL_SERVICE,
+            EL_MAKEUP_ORIGINAL_VERSION,EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR);
+        const auto* core=service<EcMakeupFeeApi>(host,EC_MAKEUP_FEE_SERVICE,
+            EC_MAKEUP_FEE_VERSION,EC_MAKEUP_FEE_MAJOR,EC_MAKEUP_FEE_MINOR);
+        if(!life||!life->read||!core||!core->apply)return EC_UNSUPPORTED;
+        EcMakeupFeeRequest request{};
+        request.struct_size=sizeof(request);request.struct_version=EC_MAKEUP_FEE_VERSION;
+        request.action=EC_MAKEUP_FEE_READ;request.player=identity;request.session_generation=generation;
+        request.original={sizeof(request.original),EL_MAKEUP_ORIGINAL_VERSION};
+        const auto found=life->read(player,*world,missed,&request.original);
+        if(found!=EC_OK)return found;
+        const auto& original=request.original;
+        const auto& stored=original.original_approval;
+        if(original.struct_size!=sizeof(original)||original.struct_version!=EL_MAKEUP_ORIGINAL_VERSION||
+           !same(original.player_id,player)||!same(original.world_instance,*world)||!present(original.reservation_id)||
+           original.missed_day!=missed||original.plan_version!=1||original.ordinary_conflict>1||
+           original.reserved_at_unix_ms<=0||stored.struct_size!=sizeof(stored)||
+           stored.struct_version!=EL_MAKEUP_RESERVATION_VERSION||
+           !same(stored.world_instance,*world)||stored.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS)return EC_CONFLICT;
+        auto apply=[&]()->EcStatus{
+            EcMakeupFeeResult proof{sizeof(proof),EC_MAKEUP_FEE_VERSION};
+            const auto status=core->apply(ingress.bridge_nonce,&request,&proof);
+            if(status!=EC_OK)return status;
+            if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_MAKEUP_FEE_VERSION||proof.reserved||
+               (proof.flags!=EC_MAKEUP_FEE_ORIGINAL&&
+                (request.action!=EC_MAKEUP_FEE_DEBIT||proof.flags!=EC_MAKEUP_FEE_POSTED))||
+               !same(proof.player_id,player)||!same(proof.world_instance,*world)||
+               !same(proof.reservation_id,original.reservation_id)||!present(proof.order_id)||!present(proof.receipt_id)||
+               proof.missed_day!=missed||proof.charged_day<stored.execution_day||
+               proof.charged_day<=missed||proof.charged_day-missed>7||
+               proof.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS||proof.coin_after<0||
+               proof.committed_at_unix_ms<original.reserved_at_unix_ms||
+               cycle(static_cast<uint64_t>(proof.committed_at_unix_ms))!=proof.charged_day||
+               static_cast<uint64_t>(proof.committed_at_unix_ms)>wall())return EC_STORAGE_FAILURE;
+            result=proof;
+            return EC_OK;
+        };
+        // Recovery is never a debit. An old or revoked policy or an ordinary
+        // record later restored to Life must not conceal an actual original ledger.
+        const auto originalFee=apply();
+        if(originalFee!=EC_NOT_FOUND||!debit)return originalFee;
+        if(original.ordinary_conflict)return EC_CONFLICT;
+        const auto now=wall();
+        const auto today=cycle(now);
+        if(today<=missed||today-missed>7||today<stored.execution_day)return EC_DENIED;
+        const auto* commerce=service<EcMakeupApprovalApi>(host,EC_MAKEUP_APPROVAL_SERVICE,
+            EL_MAKEUP_RESERVATION_VERSION,EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR);
+        if(!commerce||!commerce->read)return EC_UNSUPPORTED;
+        const auto currentWorld=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!currentWorld||!same(*currentWorld,*world))return EC_DENIED;
+        auto& approval=request.current_approval;
+        approval={sizeof(approval),EL_MAKEUP_RESERVATION_VERSION};
+        const auto active=commerce->read(*currentWorld,&approval);
+        if(active!=EC_OK)return active;
+        const auto verified=wall();
+        if(verified<now||verified-now>5000||cycle(verified)!=today||approval.execution_day!=today||
+           !same(approval.world_instance,*currentWorld)||approval.review_id!=stored.review_id||
+           approval.approved_at!=stored.approved_at||approval.first_day!=stored.first_day||
+           approval.end_day!=stored.end_day||approval.fee_minor!=stored.fee_minor||
+           approval.expected_upper_numerator!=stored.expected_upper_numerator||
+           !std::equal(std::begin(stored.scope_digest),std::end(stored.scope_digest),std::begin(approval.scope_digest))||
+           !std::equal(std::begin(stored.system_snapshot),std::end(stored.system_snapshot),std::begin(approval.system_snapshot))||
+           !std::equal(std::begin(stored.assessment_hash),std::end(stored.assessment_hash),std::begin(approval.assessment_hash)))
+            return EC_CONFLICT;
+        request.commerce_verified_at_unix_ms=static_cast<int64_t>(verified);
+        request.action=EC_MAKEUP_FEE_DEBIT;
+        return apply();
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
                          const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
                          std::string_view receipt,std::int64_t& day) noexcept {

@@ -122,6 +122,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
                 runtime->disable();return status;
             }
         }
+        if(const auto* fee=runtime->makeupFeeApi()){
+            const EmServiceOffer offerFee{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_MAKEUP_FEE_SERVICE,sizeof(EC_MAKEUP_FEE_SERVICE)-1),
+                EC_MAKEUP_FEE_MAJOR,EC_MAKEUP_FEE_MINOR,0,fee,sizeof(*fee),0};
+            if(const auto status=host.publish_service(host.instance,&offerFee);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if (const auto* rewards=runtime->authorizedRewardLedgerApi()) {
             const EmServiceOffer offerRewards{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_AUTHORIZED_REWARD_LEDGER_SERVICE,sizeof(EC_AUTHORIZED_REWARD_LEDGER_SERVICE)-1),

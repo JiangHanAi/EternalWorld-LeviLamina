@@ -669,4 +669,60 @@ CREATE TRIGGER historical_makeup_request_retained BEFORE DELETE ON historicalMak
 BEGIN SELECT RAISE(ABORT,'historic makeup request must be retained'); END;
 PRAGMA user_version=22;
 )SQL";
+inline constexpr std::string_view commissionWalkingSchema=R"SQL(
+-- The exact native batches are retained, including what was observed vs
+-- the amount credited after capping at the immutable original goal.
+CREATE TABLE commission_walk_batches(
+    batchId TEXT PRIMARY KEY CHECK(length(batchId)=32 AND batchId NOT GLOB '*[^0-9a-f]*'
+        AND batchId<>'00000000000000000000000000000000'),
+    world TEXT NOT NULL,player TEXT NOT NULL,key TEXT NOT NULL,
+    period INTEGER NOT NULL CHECK(period BETWEEN 1 AND 3),
+    startsAt INTEGER NOT NULL,endsAt INTEGER NOT NULL,version INTEGER NOT NULL CHECK(version>0),
+    target INTEGER NOT NULL CHECK(target BETWEEN 1 AND 1000000),
+    firstAt INTEGER NOT NULL CHECK(firstAt>=startsAt),
+    lastAt INTEGER NOT NULL CHECK(lastAt>=firstAt AND lastAt<endsAt AND lastAt-firstAt<=90000),
+    observedMm INTEGER NOT NULL CHECK(observedMm BETWEEN 1 AND 900000),
+    creditedMm INTEGER NOT NULL CHECK(creditedMm BETWEEN 1 AND observedMm),
+    FOREIGN KEY(world,player,key,period,startsAt)
+        REFERENCES commission_runs(world,player,key,period,startsAt)
+) STRICT;
+CREATE INDEX commission_walk_original_run
+    ON commission_walk_batches(world,player,key,period,startsAt,endsAt,target);
+CREATE TRIGGER commission_walk_fixed BEFORE UPDATE ON commission_walk_batches
+BEGIN SELECT RAISE(ABORT,'verified walking evidence is immutable'); END;
+CREATE TRIGGER commission_walk_retained BEFORE DELETE ON commission_walk_batches
+BEGIN SELECT RAISE(ABORT,'verified walking evidence must be retained'); END;
+PRAGMA user_version=23;
+)SQL";
+inline constexpr std::string_view commissionHonoraryTitleSchema=R"SQL(
+-- Preserve original permanent entitlements and equipped choices, expanding
+-- the only accepted IDs by one independently proved commission title.
+CREATE TABLE lifeHonoraryTitleEntitlementsV24(
+    player TEXT NOT NULL REFERENCES profiles(player),
+    title INTEGER NOT NULL CHECK(title IN (1,2,3)),
+    unlockedAt INTEGER NOT NULL CHECK(unlockedAt BETWEEN 259200000 AND 253402271999999),
+    PRIMARY KEY(player,title)
+) STRICT;
+CREATE TABLE lifeHonoraryTitleEquipmentV24(
+    player TEXT PRIMARY KEY,
+    title INTEGER NOT NULL CHECK(title IN (1,2,3)),
+    FOREIGN KEY(player,title) REFERENCES lifeHonoraryTitleEntitlementsV24(player,title)
+) STRICT;
+INSERT INTO lifeHonoraryTitleEntitlementsV24(player,title,unlockedAt)
+ SELECT player,title,unlockedAt FROM lifeHonoraryTitleEntitlements;
+INSERT INTO lifeHonoraryTitleEquipmentV24(player,title)
+ SELECT player,title FROM lifeHonoraryTitleEquipment;
+DROP TABLE lifeHonoraryTitleEquipment;
+DROP TRIGGER life_honorary_title_entitlement_fixed;
+DROP TRIGGER life_honorary_title_entitlement_retained;
+DROP TABLE lifeHonoraryTitleEntitlements;
+ALTER TABLE lifeHonoraryTitleEntitlementsV24 RENAME TO lifeHonoraryTitleEntitlements;
+ALTER TABLE lifeHonoraryTitleEquipmentV24 RENAME TO lifeHonoraryTitleEquipment;
+CREATE TRIGGER life_honorary_title_entitlement_fixed BEFORE UPDATE ON lifeHonoraryTitleEntitlements
+BEGIN SELECT RAISE(ABORT,'Life honorary title entitlement is immutable'); END;
+CREATE TRIGGER life_honorary_title_entitlement_retained BEFORE DELETE ON lifeHonoraryTitleEntitlements
+BEGIN SELECT RAISE(ABORT,'Life honorary title entitlement must be retained'); END;
+CREATE INDEX commission_reward_claims_player_original ON commission_reward_claims(player,claimId);
+PRAGMA user_version=24;
+)SQL";
 }

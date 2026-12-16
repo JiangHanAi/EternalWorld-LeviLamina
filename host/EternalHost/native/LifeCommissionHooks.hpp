@@ -18,6 +18,7 @@ public:
     ~LifeCommissionHooks();
     void enable(const std::filesystem::path& modDirectory) noexcept;
     void onTick(Level& level) noexcept;
+    void resetWalking(const Player* player) noexcept;
     std::optional<ElEncounterCommissionFact> freezeEncounter(Level&,const ElVerifiedHostileDefeat&) noexcept;
     EcStatus commitEncounter(Level&,const ElEncounterCommissionFact&) noexcept;
     std::optional<EcId128> rewardWorld(Level&) noexcept;

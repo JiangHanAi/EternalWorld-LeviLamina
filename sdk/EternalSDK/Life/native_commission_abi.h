@@ -11,6 +11,10 @@ extern "C" {
 #define EL_COMMISSIONS_NATIVE_MINOR UINT32_C(0)
 #define EL_COMMISSIONS_NATIVE_VERSION UINT32_C(1)
 #define EL_MATURE_WHEAT_SERVICE "life.native.mature-wheat.v1"
+#define EL_WALKING_SERVICE "life.native.overworld-walking.v1"
+#define EL_WALK_MAX_STEP_MM UINT32_C(500)
+#define EL_WALK_MAX_SLICE_STEPS UINT32_C(20)
+#define EL_WALK_MAX_SLICES UINT32_C(256)
 #define EL_ENCOUNTER_COMMISSION_SERVICE "life.native.encounter-commission.v1"
 #define EL_MAX_ENCOUNTER_COMMISSION_PINS UINT32_C(26)
 
@@ -46,6 +50,22 @@ typedef struct ElMatureWheatApi {
     ElObserveMatureWheatFn observe;
     ElFlushMatureWheatFn flush;
 } ElMatureWheatApi;
+/* One short, strictly server-observed Overworld ground travel slice for
+ * one real authenticated session. No network position, player command,
+ * generic progress update or asset grant. Distances are 1/1000 of a block. */
+typedef struct ElVerifiedWalkSlice {
+    uint32_t struct_size,struct_version;
+    EcId128 world_instance,player_id;
+    int64_t first_at_unix_ms,last_at_unix_ms;
+    uint32_t milliblocks,steps;
+} ElVerifiedWalkSlice;
+typedef EcStatus (EC_CALL *ElObserveWalkFn)(const ElVerifiedWalkSlice*,uint32_t) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *ElFlushWalkFn)(void) EC_NOEXCEPT;
+typedef struct ElWalkingApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    ElObserveWalkFn observe;
+    ElFlushWalkFn flush;
+} ElWalkingApi;
 typedef EcStatus (EC_CALL *ElBindCommissionWorldFn)(EcId128) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *ElObserveDefeatFn)(const ElVerifiedHostileDefeat*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *ElFlushDefeatsFn)(void) EC_NOEXCEPT;
@@ -78,6 +98,8 @@ typedef struct ElEncounterCommissionApi {
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(ElVerifiedMatureWheat)==64,"Life mature wheat observation");
 EC_STATIC_ASSERT(sizeof(ElMatureWheatApi)==32,"Life mature wheat API");
+EC_STATIC_ASSERT(sizeof(ElVerifiedWalkSlice)==64,"Life Overworld walking slice");
+EC_STATIC_ASSERT(sizeof(ElWalkingApi)==32,"Life Overworld walking API");
 EC_STATIC_ASSERT(sizeof(ElVerifiedHostileDefeat)==56,"Life defeat observation layout");
 EC_STATIC_ASSERT(sizeof(ElCommissionIngress)==40,"Life commission ingress layout");
 EC_STATIC_ASSERT(sizeof(ElEncounterCommissionPin)==104,"Life encounter commission pin");

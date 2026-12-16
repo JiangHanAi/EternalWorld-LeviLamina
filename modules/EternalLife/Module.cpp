@@ -5,6 +5,7 @@
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_orb_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_reservation_abi.h"
+#include "EternalSDK/Life/native_makeup_original_abi.h"
 #include "EternalSDK/Life/makeup_date.hpp"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
@@ -33,6 +34,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -60,6 +62,9 @@ EcId128 commissionWorld{};
 EcId128 orbXpWorld{};
 std::vector<VerifiedCommissionKill> pendingDefeats; // Only the bound Host thread touches this.
 std::vector<VerifiedMatureWheat> pendingWheat;
+std::vector<VerifiedWalkBatch> pendingWalk;
+std::vector<std::int64_t> pendingWalkRemaining;
+bool walkNeedsRetry{};
 
 std::string playerKey(EcPlayerId id) {
     constexpr char hex[]="0123456789abcdef";
@@ -432,6 +437,31 @@ EcStatus EC_CALL reserveHistoricalMakeup(const ElHistoricalMakeupRequest* reques
 }
 const ElMakeupReservationApi historicalMakeupApi{sizeof(historicalMakeupApi),EL_MAKEUP_RESERVATION_VERSION,
     EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,reserveHistoricalMakeup};
+EcStatus EC_CALL readHistoricalMakeupOriginal(EcPlayerId player,EcId128 world,int64_t missed,
+                                                ElHistoricalMakeupOriginal* output) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!output||output->struct_size!=sizeof(*output)||output->struct_version!=EL_MAKEUP_ORIGINAL_VERSION)
+        return EC_INVALID_ARGUMENT;
+    try{
+        const auto original=life->historicalMakeupOriginal(playerKey(player),playerKey(world),missed);
+        const auto& row=original.reservation;
+        if(row.status!=Status::Ok)return ec(row.status);
+        if(row.id.empty())return EC_NOT_FOUND;
+        const auto id=commissionXpId(row.id);
+        const auto& a=original.authority;
+        if(!id||(!id->low&&!id->high)||a.scopeDigest.size()!=64||a.systemSnapshot.size()!=64||a.assessmentHash.size()!=64)
+            return EC_STORAGE_FAILURE;
+        *output={sizeof(*output),EL_MAKEUP_ORIGINAL_VERSION,player,world,*id,row.missedDay,row.reservedAt,1u,
+            original.ordinaryConflict?1u:0u,{sizeof(EcMakeupReservationApproval),EL_MAKEUP_RESERVATION_VERSION,world,
+                a.reviewId,a.approvedAt,row.executionDay,a.firstDay,a.endDay,a.feeMinor,a.expectedUpperNumerator,{},{},{}}};
+        std::copy(a.scopeDigest.begin(),a.scopeDigest.end(),output->original_approval.scope_digest);
+        std::copy(a.systemSnapshot.begin(),a.systemSnapshot.end(),output->original_approval.system_snapshot);
+        std::copy(a.assessmentHash.begin(),a.assessmentHash.end(),output->original_approval.assessment_hash);
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElMakeupOriginalApi historicalMakeupOriginalApi{sizeof(historicalMakeupOriginalApi),EL_MAKEUP_ORIGINAL_VERSION,
+    EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR,readHistoricalMakeupOriginal};
 EcStatus EC_CALL issueCheckinXp(const ElCheckinXpRequest* request,ElCheckinXpLiveApply apply,void* context) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_XP_VERSION||
@@ -542,8 +572,23 @@ EcStatus persistWheat() {
     if (result==EC_OK) pendingWheat.clear();
     return result;
 }
+EcStatus persistWalking() {
+    if (pendingWalk.empty()) return EC_OK;
+    if (!life) return EC_NOT_READY;
+    // Seal the exact original contents before persistence so a retry cannot
+    // amplify or alter an ambiguously committed ID.
+    walkNeedsRetry=true;
+    const auto status=ec(life->applyWalking(pendingWalk));
+    if (status==EC_OK) {
+        pendingWalk.clear();
+        pendingWalkRemaining.clear();
+        walkNeedsRetry=false;
+    }
+    return status;
+}
 bool verifiedCommissionEvent(std::uint32_t event) {
-    return event==ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED || event==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED;
+    return event==ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED || event==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED ||
+           event==ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED;
 }
 EcStatus EC_CALL flushDefeats() noexcept {
     const auto* owner=nativeOwner.load(std::memory_order_acquire);
@@ -623,13 +668,16 @@ EcStatus EC_CALL resolveCommissionReward(const ElCommissionRewardQuery* query,El
                 active.ends_at_unix_ms>static_cast<std::uint64_t>(INT64_MAX) || !active.goal || active.goal>1000000 ||
                 active.period<ETERNAL_COMMISSION_DAILY || active.period>ETERNAL_COMMISSION_EVENT) return EC_NOT_FOUND;
             const bool wheat=pinned.event_kind==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED;
-            if (const auto saved=wheat?persistWheat():persistDefeats();saved!=EC_OK) return saved;
+            const bool walking=pinned.event_kind==ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED;
+            if (const auto saved=walking?persistWalking():(wheat?persistWheat():persistDefeats());saved!=EC_OK)
+                return saved;
             const auto reward=readCommissionAward(*terms,key,version);
             const auto live=active.content.version==version?reward:readCommissionAward(*terms,key,active.content.version);
             if (!reward || !live || *reward!=*live) return EC_NOT_FOUND;
             result=life->prepareCommissionReward(world,player,{std::string(key),query->definition_revision,
                 static_cast<int64_t>(pinned.goal),static_cast<int64_t>(pinned.starts_at_unix_ms),
-                static_cast<int64_t>(pinned.ends_at_unix_ms),static_cast<Period>(pinned.period)},*reward,now,wheat);
+                static_cast<int64_t>(pinned.ends_at_unix_ms),static_cast<Period>(pinned.period)},*reward,now,
+                walking?CommissionProof::OverworldWalking:(wheat?CommissionProof::MatureWheat:CommissionProof::HostileDefeat));
         } else return EC_INVALID_ARGUMENT;
         if (result.status!=Status::Ok) return ec(result.status);
         if (result.claimId.empty()) return EC_NOT_FOUND;
@@ -769,6 +817,84 @@ EcStatus EC_CALL flushMatureWheat() noexcept {
 }
 constexpr ElMatureWheatApi wheatIngress{sizeof(ElMatureWheatApi),EL_COMMISSIONS_NATIVE_VERSION,
     EL_COMMISSIONS_NATIVE_MAJOR, EL_COMMISSIONS_NATIVE_MINOR,observeMatureWheat,flushMatureWheat};
+EcStatus submitWalkingSlice(const ElVerifiedWalkSlice* input,std::span<const CommissionPin> pins,std::int64_t now) {
+    if (walkNeedsRetry||pendingWalk.size()>230||
+        std::any_of(pendingWalk.begin(),pendingWalk.end(),[&](const auto& f) {
+            return now-f.firstAt>=89000||f.milliblocks>890000;
+        })) if (const auto status=persistWalking();status!=EC_OK) return status;
+    const auto player=playerKey(input->player_id),world=playerKey(input->world_instance);
+    bool completed=false;
+    for (const auto& pin:pins) {
+        if (!validCommissionPin(pin,input->last_at_unix_ms)||!validCommissionPin(pin,now)) continue;
+        auto found=std::find_if(pendingWalk.begin(),pendingWalk.end(),[&](const auto& f) {
+            return f.player==player&&f.world==world&&f.pin.key==pin.key&&f.pin.period==pin.period&&
+                   f.pin.startsAt==pin.startsAt&&f.pin.endsAt==pin.endsAt&&f.pin.version==pin.version&&
+                   f.pin.target==pin.target;
+        });
+        if (found==pendingWalk.end()) {
+            const auto remaining=life->commissionWalkRemaining(world,player,pin);
+            if (remaining.status==Status::Conflict) continue;
+            if (remaining.status!=Status::Ok) return ec(remaining.status);
+            if (!remaining.milliblocks) continue;
+            std::random_device entropy;
+            const auto word=[&](){return (static_cast<std::uint64_t>(entropy())<<32)|entropy();};
+            const EcId128 id{word(),word()};
+            if (!id.high&&!id.low) return EC_INTERNAL_ERROR;
+            pendingWalk.reserve(pendingWalk.size()+1);
+            pendingWalkRemaining.reserve(pendingWalkRemaining.size()+1);
+            pendingWalk.push_back({playerKey(id),world,player,pin,input->first_at_unix_ms,input->last_at_unix_ms,
+                                   input->milliblocks});
+            pendingWalkRemaining.push_back(remaining.milliblocks);
+            completed|=input->milliblocks>=remaining.milliblocks;
+        } else {
+            if (input->first_at_unix_ms<=found->lastAt) continue; // No overlap or reverse clocks.
+            const auto index=static_cast<std::size_t>(found-pendingWalk.begin());
+            found->lastAt=input->last_at_unix_ms;
+            found->milliblocks+=input->milliblocks;
+            completed|=found->milliblocks>=pendingWalkRemaining[index];
+        }
+    }
+    return completed?persistWalking():EC_OK;
+}
+// One fresh publication snapshot for the whole game-thread drain, no catalog
+// query per step or stale cache across withdrawal/version changes.
+EcStatus EC_CALL observeWalking(const ElVerifiedWalkSlice* slices,std::uint32_t count) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    if (!slices||!count||count>EL_WALK_MAX_SLICES) return EC_INVALID_ARGUMENT;
+    try {
+        const auto now=wall();
+        std::int64_t cutoff=now;
+        for (std::uint32_t i=0;i<count;++i) {
+            const auto& input=slices[i];
+            if (input.struct_size!=sizeof(input)||input.struct_version!=EL_COMMISSIONS_NATIVE_VERSION||
+                (!input.world_instance.high&&!input.world_instance.low)||(!input.player_id.high&&!input.player_id.low)||
+                input.first_at_unix_ms<3*msPerDay||input.last_at_unix_ms<input.first_at_unix_ms||
+                input.last_at_unix_ms-input.first_at_unix_ms>1000||!input.steps||
+                input.steps>EL_WALK_MAX_SLICE_STEPS||!input.milliblocks||
+                input.milliblocks>input.steps*EL_WALK_MAX_STEP_MM) return EC_INVALID_ARGUMENT;
+            if (!sameClosureId(input.world_instance,commissionWorld)) return EC_DENIED;
+            if (input.last_at_unix_ms<=now&&now-input.last_at_unix_ms<=2000)
+                cutoff=std::min(cutoff,input.first_at_unix_ms);
+            for (std::uint32_t j=0;j<i;++j)
+                if (sameClosureId(input.player_id,slices[j].player_id)) return EC_CONFLICT;
+        }
+        std::vector<CommissionPin> pins;
+        if (const auto status=collectCommissionPins(pins,cutoff,ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED,
+                false);status!=EC_OK) return status;
+        if (pins.empty()) return EC_OK;
+        for (std::uint32_t i=0;i<count;++i) {
+            if (slices[i].last_at_unix_ms>now||now-slices[i].last_at_unix_ms>2000) continue;
+            if (const auto status=submitWalkingSlice(&slices[i],pins,now);status!=EC_OK) return status;
+        }
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL flushWalking() noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    try {return persistWalking();} catch (...) {return EC_INTERNAL_ERROR;}
+}
+constexpr ElWalkingApi walkingIngress{sizeof(ElWalkingApi),EL_COMMISSIONS_NATIVE_VERSION,
+    EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,observeWalking,flushWalking};
 std::string commissionFactKey(const ElVerifiedHostileDefeat& kill) {
     return playerKey(kill.world_instance)+playerKey({kill.victim_id,0}).substr(16);
 }
@@ -1270,11 +1396,11 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             }
             if(args.starts_with("equip ")) {
                 args.remove_prefix(6);
-                for(const auto id:{honorary::Title::Default,honorary::Title::Streak,honorary::Title::Lifetime}) {
+                for(const auto id:honorary::allTitles) {
                     if(args!=honorary::key(id))continue;
                     const auto result=life->equipTitle(player,id,now);
                     if(result==Status::Ok)return replyText(output,"已佩戴 ["+std::string(honorary::name(id))+"]。");
-                    if(result==Status::Conflict)return replyText(output,"尚无满足条件的完整签到结算凭证；未更换称号。",EC_CONFLICT);
+                    if(result==Status::Conflict)return replyText(output,"尚未达到此称号的完整结算条件；未更换称号。",EC_CONFLICT);
                     return ec(result);
                 }
                 return EC_INVALID_ARGUMENT;
@@ -1480,6 +1606,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if (const auto status=host.publish_service(host.instance,&progressOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
+        const EmServiceOffer walkingOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_WALKING_SERVICE),
+            EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,&walkingIngress,sizeof(walkingIngress),0};
+        if (const auto status=host.publish_service(host.instance,&walkingOffer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
         const EmServiceOffer wheatOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_MATURE_WHEAT_SERVICE),
             EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,&wheatIngress,sizeof(wheatIngress),0};
         if (const auto status=host.publish_service(host.instance,&wheatOffer);status!=EM_OK) {
@@ -1550,6 +1681,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if(const auto status=host.publish_service(host.instance,&makeupReservationOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
+        const EmServiceOffer makeupOriginalOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_MAKEUP_ORIGINAL_SERVICE),EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR,0,
+            &historicalMakeupOriginalApi,sizeof(historicalMakeupOriginalApi),0};
+        if(const auto status=host.publish_service(host.instance,&makeupOriginalOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
         const EmServiceOffer orbXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_ORB_XP_SERVICE),
             EL_ORB_XP_MAJOR,EL_ORB_XP_MINOR,0,&orbXpApi,sizeof(orbXpApi),0};
         if(const auto status=host.publish_service(host.instance,&orbXpOffer);status!=EM_OK) {
@@ -1592,6 +1729,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
             if (persistWheat()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life wheat batch not saved"));
         } catch (...) { host.log(host.instance,EM_LOG_WARNING,view("Life wheat batch not saved")); }
     }
+    if (enabled && life) {
+        try {
+            if (persistWalking()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life walking batch not saved"));
+        } catch (...) { host.log(host.instance,EM_LOG_WARNING,view("Life walking batch not saved")); }
+    }
+    pendingWalk.clear();
+    pendingWalkRemaining.clear();
+    walkNeedsRetry=false;
     pendingDefeats.clear();
     pendingWheat.clear();
     commissionWorld={};

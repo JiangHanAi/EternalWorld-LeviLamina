@@ -246,6 +246,18 @@ struct LifeCheckinLedgerProof {
     bool replayed{};
 };
 
+struct MakeupFeeIntent {
+    std::string world,reservation,scopeDigest,systemSnapshot,assessmentHash;
+    std::int64_t missedDay{},reservedAt{},reservedDay{},approvalId{},approvedAt{},firstDay{},endDay{},expectedUpper{};
+    std::uint32_t planVersion{};
+};
+struct MakeupFeeAdmission { std::int64_t day{},verifiedAt{}; };
+struct MakeupFeeProof {
+    Status status{Status::Invalid};
+    std::string order,transaction;
+    std::int64_t chargedDay{},balanceAfter{},committedAt{};
+    bool replayed{};
+};
 struct StarterSilverIntent {
     std::string worldInstance,claimId;
 };
@@ -418,6 +430,9 @@ class Core {
     LifeCheckinLedgerProof settleLifeCheckinLedger(const Actor&,const LifeCheckinLedgerIntent&);
     // Isolated Host only. The domain, not the caller, fixes the award at 300 liang.
     StarterSilverProof readStarterSilver(const Actor&,const StarterSilverIntent&) const;
+    // A day-specific self debit only; admission is present only after the
+    // native Host independently revalidates this exact Commerce approval.
+    MakeupFeeProof makeupFee(const Actor&,const MakeupFeeIntent&,std::optional<MakeupFeeAdmission> admission);
     StarterSilverProof settleStarterSilver(const Actor&,const StarterSilverIntent&);
     // Only Runtime's validated Commerce invocation may call the player operations.
     // No caller-supplied debit target, claim beneficiary, payout or expiry amount.

@@ -7,6 +7,7 @@
 #include "EternalSDK/Core/native_first_join_abi.h"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
+#include "EternalSDK/Core/native_makeup_fee_abi.h"
 #include "EternalSDK/Module/module_abi.h"
 #include <filesystem>
 #include <functional>
@@ -31,6 +32,7 @@ public:
     const EcAcquisitionEarningApi* acquisitionApi()const noexcept;
     const EcFirstJoinApi* firstJoinApi()const noexcept;
     const EcNativeLifeCheckinLedgerApi* lifeCheckinLedgerApi()const noexcept;
+    const EcMakeupFeeApi* makeupFeeApi()const noexcept;
     const EcStarterSilverApi* starterSilverApi()const noexcept;
     const EcAuthorizedRewardLedgerApi* authorizedRewardLedgerApi()const noexcept;
     const EcCommissionXpPermitApi* commissionXpPermitApi()const noexcept;

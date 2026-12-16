@@ -51,7 +51,7 @@ inline std::string command(const Request& request) {
         return request.parameter>=1&&request.parameter<=7 ?
             "invoke life makeup-window "+std::to_string(request.parameter):std::string{};
     if (request.action==Action::TitleEquip) {
-        if (request.parameter<0 || request.parameter>2) return {};
+        if (!life::honorary::validWire(request.parameter)) return {};
         const auto title=static_cast<life::honorary::Title>(request.parameter);
         return "invoke life titles equip "+std::string(life::honorary::key(title));
     }
@@ -385,7 +385,8 @@ inline bool titleWardrobe(Player& player,Invoke invoke) noexcept {
         if(!json.is_object() || json.size()!=3 || !json.contains("v") ||
            !json.contains("active") || !json.contains("unlocked")) return false;
         const auto v=signedNumber(json.at("v")),active=signedNumber(json.at("active")),mask=signedNumber(json.at("unlocked"));
-        if(!v || *v!=1 || !active || *active<0 || *active>2 || !mask || *mask<0 || *mask>3) return false;
+        if(!v || *v!=1 || !active || !life::honorary::validWire(*active) || !mask || *mask<0 ||
+           *mask>life::honorary::allBits) return false;
         const auto selected=static_cast<Title>(*active);
         const auto available=[flags=static_cast<std::uint32_t>(*mask)](Title id) {
             return id==Title::Default || (flags&life::honorary::bit(id));
@@ -399,10 +400,13 @@ inline bool titleWardrobe(Player& player,Invoke invoke) noexcept {
         details+="\n"+label(Title::Lifetime)+"：累计完整结算签到 "+
             std::to_string(life::honorary::lifetimeTarget)+" 个服务日。"+
             (available(Title::Lifetime)?"已达成。":"未达成。");
+        details+="\n"+label(Title::Commission)+"：累计完成并真实结案 "+
+            std::to_string(life::honorary::commissionTarget)+" 笔江湖悬赏。"+
+            (available(Title::Commission)?"已达成。":"未达成。");
         details+="\n佩戴免费，仅在本人江湖档案展示，不会扣除银两或声望。";
         ll::form::SimpleForm form("称号阁",std::move(details));
         std::vector<Title> choices;
-        for(const auto id:{Title::Default,Title::Streak,Title::Lifetime}) {
+        for(const auto id:life::honorary::allTitles) {
             if(id==selected || !available(id))continue;
             choices.push_back(id);
             form.appendButton("佩戴 ["+label(id)+"]");

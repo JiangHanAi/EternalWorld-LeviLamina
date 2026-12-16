@@ -195,7 +195,7 @@ std::uint32_t persistedTitleMask(sqlite3* db,std::string_view player) {
     while(q.row())mask|=honorary::bit(static_cast<honorary::Title>(q.integer(0)));
     return mask;
 }
-std::uint32_t provenTitleMask(sqlite3* db,std::string_view player,I now,std::uint32_t wanted) {
+std::uint32_t provenCheckinTitleMask(sqlite3* db,std::string_view player,I now,std::uint32_t wanted) {
     if(!wanted)return 0;
     Statement rows(db,"SELECT f.day FROM checkinOrdinaryFinalizations f "
         "JOIN checkins c ON c.player=f.player AND c.day=f.day AND c.settledAt=f.finalizedAt "
@@ -215,6 +215,22 @@ std::uint32_t provenTitleMask(sqlite3* db,std::string_view player,I now,std::uin
         if((found&wanted)==wanted)break;
     }
     return found&wanted;
+}
+
+std::uint32_t provenTitleMask(sqlite3* db,std::string_view player,I now,std::uint32_t wanted) {
+    const auto commission=honorary::bit(honorary::Title::Commission);
+    auto found=provenCheckinTitleMask(db,player,now,wanted&~commission);
+    if(wanted&commission) {
+        // A finalization is immutable and unique per original order; the
+        // frozen claim pins the authenticated owner and the original run.
+        // Neither progress, a permit, nor a payout leg counts on its own.
+        Statement q(db,"SELECT count(*) FROM (SELECT 1 FROM commission_reward_claims c "
+            "JOIN commission_reward_finalizations f ON f.claimId=c.claimId "
+            "WHERE c.player=? AND f.finalizedAt BETWEEN c.preparedAt AND ? LIMIT ?)");
+        q.bind(1,player);q.bind(2,now);q.bind(3,honorary::commissionTarget);
+        if(q.row()&&q.integer(0)==honorary::commissionTarget)found|=commission;
+    }
+    return found;
 }
 
 constexpr std::array titleTable{
@@ -252,7 +268,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 22) || owner != appId) {
+            } else if ((version < 1 || version > 24) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -284,6 +300,16 @@ struct Life::Impl {
             }
             if (version < 21) execute(db,detail::honoraryTitleEquipmentSchema.data());
             if (version < 22) execute(db,detail::historicalMakeupSchema.data());
+            if (version < 23) {
+                execute(db,detail::commissionWalkingSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid Overworld walking evidence relationships");
+            }
+            if (version < 24) {
+                execute(db,detail::commissionHonoraryTitleSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid migrated honorary title relationships");
+            }
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -524,8 +550,7 @@ TitleWardrobe Life::titleWardrobe(std::string_view player,I now) const {
     try {
         const auto active=readEquippedTitle(impl_->db,player);
         const auto recorded=persistedTitleMask(impl_->db,player);
-        constexpr auto all=honorary::bit(honorary::Title::Streak)|honorary::bit(honorary::Title::Lifetime);
-        return {Status::Ok,active,recorded|provenTitleMask(impl_->db,player,now,all&~recorded)};
+        return {Status::Ok,active,recorded|provenTitleMask(impl_->db,player,now,honorary::allBits&~recorded)};
     }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 Status Life::equipTitle(std::string_view player,honorary::Title title,I now) {
@@ -1197,6 +1222,22 @@ HistoricalMakeup Life::historicalMakeup(std::string_view player,I missed) const 
         return q.row()?makeupFromRow(q,missed):HistoricalMakeup{Status::Ok};
     }catch(const std::runtime_error&){return {Status::StorageError};}
 }
+HistoricalMakeupOriginal Life::historicalMakeupOriginal(std::string_view player,std::string_view world,I missed) const {
+    if(!hexKey(player)||!hexKey(world)||missed<0||missed>2932896)return {{Status::Invalid}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Statement q(db,"SELECT reservationId,executionDay,calendarMonth,reservedAt,feeMinor,world,commerceReviewId,"
+                       "commerceApprovedAt,approvalFirstDay,approvalEndDay,expectedUpperNumerator,scopeDigest,"
+                       "systemSnapshot,assessmentHash,planVersion FROM historicalMakeupRequests WHERE player=? AND missedDay=?");
+        q.bind(1,player);q.bind(2,missed);
+        if(!q.row())return {{Status::Ok}};
+        if(q.string(5)!=world||q.integer(14)!=1)return {{Status::Conflict}};
+        return {makeupFromRow(q,missed),std::string(world),
+            {q.integer(6),q.integer(7),q.integer(8),q.integer(9),q.integer(4),q.integer(10),
+             q.string(11),q.string(12),q.string(13)},state(db,player,missed)!=CheckinState::Unrequested};
+    }catch(const std::runtime_error&){return {{Status::StorageError}};}
+}
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {
     const auto cycle=shanghaiCycle(now);
     if (!hexKey(player) || daysAgo<1 || daysAgo>7 || cycle.day<static_cast<I>(daysAgo)) return Status::Invalid;
@@ -1308,6 +1349,30 @@ bool sameCommissionPin(const CommissionPin& a,const CommissionPin& b) {
     return a.key==b.key && a.version==b.version && a.period==b.period &&
         a.startsAt==b.startsAt && a.endsAt==b.endsAt && a.target==b.target;
 }
+void bindWalkScope(Statement& q,std::string_view world,std::string_view player,const CommissionPin& pin) {
+    q.bind(1,world);q.bind(2,player);q.bind(3,pin.key);q.bind(4,static_cast<I>(pin.period));
+    q.bind(5,pin.startsAt);q.bind(6,pin.endsAt);q.bind(7,pin.target);
+}
+I walkMilliblocks(sqlite3* db,std::string_view world,std::string_view player,const CommissionPin& pin,
+                  I* lastAt=nullptr) {
+    Statement q(db,"SELECT coalesce(sum(creditedMm),0),coalesce(max(lastAt),0) FROM commission_walk_batches "
+                   "WHERE world=? AND player=? AND key=? AND period=? AND startsAt=? AND endsAt=? AND target=?");
+    bindWalkScope(q,world,player,pin);
+    if (!q.row()) throw std::runtime_error("Missing walking total");
+    if (lastAt) *lastAt=q.integer(1);
+    return q.integer(0);
+}
+WalkRemaining walkRemaining(sqlite3* db,std::string_view world,std::string_view player,const CommissionPin& pin,I mm) {
+    Statement run(db,"SELECT endsAt,target,done FROM commission_runs WHERE world=? AND player=? "
+                     "AND key=? AND period=? AND startsAt=?");
+    run.bind(1,world);run.bind(2,player);run.bind(3,pin.key);run.bind(4,static_cast<I>(pin.period));run.bind(5,pin.startsAt);
+    if (mm<0||mm>pin.target*1000) return {Status::StorageError};
+    if (run.row()) {
+        if (run.integer(0)!=pin.endsAt||run.integer(1)!=pin.target||run.integer(2)!=mm/1000)
+            return {Status::Conflict};
+    } else if (mm) return {Status::StorageError};
+    return {Status::Ok,pin.target*1000-mm};
+}
 bool validAward(const CommissionAward& a) {
     return a.coinMinor>=0 && a.coinMinor<=static_cast<I>(ETERNAL_COMMISSION_REWARD_MAX_COIN_MINOR) &&
         a.reputation>=0 && a.reputation<=static_cast<I>(ETERNAL_COMMISSION_REWARD_MAX_REPUTATION) &&
@@ -1338,20 +1403,24 @@ SELECT c.claimId,c.key,c.version,c.target,c.startsAt,c.endsAt,c.period,c.coinMin
 }
 }
 CommissionRewardClaim Life::prepareCommissionReward(std::string_view world,std::string_view player,
-        const CommissionPin& pin,const CommissionAward& award,I now,bool requireWheatProof) {
+        const CommissionPin& pin,const CommissionAward& award,I now,CommissionProof proof) {
     if (!hexKey(world)||!hexKey(player)||!validCommissionPin(pin,now)||!validAward(award))
         return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;
         Transaction tx(db);
-        if (requireWheatProof) {
+        if (proof==CommissionProof::MatureWheat) {
             // A count inherited from another source is not wheat evidence.
             Statement evidence(db,"SELECT count(*) FROM commission_wheat_facts WHERE world=? AND player=? "
                                   "AND key=? AND period=? AND startsAt=? AND observedAt<?");
             evidence.bind(1,world);evidence.bind(2,player);evidence.bind(3,pin.key);
             evidence.bind(4,static_cast<I>(pin.period));evidence.bind(5,pin.startsAt);evidence.bind(6,pin.endsAt);
             if (!evidence.row()||evidence.integer(0)!=pin.target) return {Status::Ok};
+        }
+        if (proof==CommissionProof::OverworldWalking) {
+            const auto observed=walkMilliblocks(db,world,player,pin);
+            if (observed!=pin.target*1000) return {Status::Ok};
         }
         const auto prior=readCommissionClaim(db,world,player,{},&pin);
         if (prior.status!=Status::Ok) return prior;
@@ -1525,6 +1594,74 @@ SELECT a.attemptId,a.world,a.player,a.version,a.xp,a.startedAt,a.exactLiveAt,
         }
         return {Status::Conflict};
     } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+WalkRemaining Life::commissionWalkRemaining(std::string_view world,std::string_view player,const CommissionPin& pin) {
+    if (!hexKey(world)||!hexKey(player)||!validCommissionPin(pin,pin.startsAt)) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        const auto mm=walkMilliblocks(impl_->db,world,player,pin);
+        return walkRemaining(impl_->db,world,player,pin,mm);
+    } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+Status Life::applyWalking(std::span<const VerifiedWalkBatch> facts) {
+    if (facts.empty()||facts.size()>256) return Status::Invalid;
+    for (const auto& fact:facts) {
+        if (!hexKey(fact.id)||!hexKey(fact.world)||!hexKey(fact.player)||
+            !validCommissionPin(fact.pin,fact.firstAt)||!validCommissionPin(fact.pin,fact.lastAt)||
+            fact.lastAt<fact.firstAt||fact.lastAt-fact.firstAt>90000||
+            fact.milliblocks<1||fact.milliblocks>900000) return Status::Invalid;
+    }
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        for (const auto& fact:facts) {
+            const auto& p=fact.pin;
+            {
+                Statement prior(db,"SELECT world,player,key,period,startsAt,endsAt,target,version,firstAt,lastAt,"
+                                   "observedMm FROM commission_walk_batches WHERE batchId=?");
+                prior.bind(1,fact.id);
+                if (prior.row()) {
+                    if (prior.string(0)!=fact.world||prior.string(1)!=fact.player||prior.string(2)!=p.key||
+                        prior.integer(3)!=static_cast<I>(p.period)||prior.integer(4)!=p.startsAt||
+                        prior.integer(5)!=p.endsAt||prior.integer(6)!=p.target||prior.integer(7)!=p.version||
+                        prior.integer(8)!=fact.firstAt||prior.integer(9)!=fact.lastAt||prior.integer(10)!=fact.milliblocks)
+                        return Status::Conflict;
+                    continue;
+                }
+            }
+            I lastApplied{};
+            const auto before=walkMilliblocks(db,fact.world,fact.player,p,&lastApplied);
+            // An old slice cannot be made new by changing the batch ID or
+            // publishing a cosmetic new version of the same natural window.
+            if (fact.firstAt<=lastApplied) continue;
+            const auto remaining=walkRemaining(db,fact.world,fact.player,p,before);
+            if (remaining.status==Status::Conflict) continue;
+            if (remaining.status!=Status::Ok) return remaining.status;
+            if (!remaining.milliblocks) continue;
+            ensurePlayer(db,fact.player);
+            {
+                Statement create(db,"INSERT INTO commission_runs(world,player,key,period,startsAt,endsAt,target,version,done) "
+                                    "VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(world,player,key,period,startsAt) DO NOTHING");
+                bindWalkScope(create,fact.world,fact.player,p);create.bind(8,p.version);create.done();
+            }
+            const auto credited=std::min(remaining.milliblocks,fact.milliblocks);
+            {
+                Statement witness(db,"INSERT INTO commission_walk_batches(world,player,key,period,startsAt,endsAt,target,"
+                                     "version,batchId,firstAt,lastAt,observedMm,creditedMm) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                bindWalkScope(witness,fact.world,fact.player,p);witness.bind(8,p.version);witness.bind(9,fact.id);
+                witness.bind(10,fact.firstAt);witness.bind(11,fact.lastAt);witness.bind(12,fact.milliblocks);
+                witness.bind(13,credited);witness.done();
+            }
+            Statement advance(db,"UPDATE commission_runs SET done=?8 WHERE world=?1 AND player=?2 AND key=?3 "
+                                  "AND period=?4 AND startsAt=?5 AND endsAt=?6 AND target=?7 AND done=?9");
+            bindWalkScope(advance,fact.world,fact.player,p);advance.bind(8,(before+credited)/1000);
+            advance.bind(9,before/1000);advance.done();
+            if (sqlite3_changes(db)!=1) return Status::Conflict;
+        }
+        tx.commit();
+        return Status::Ok;
+    } catch (const std::runtime_error&) {return Status::StorageError;}
 }
 Status Life::applyMatureWheat(std::span<const VerifiedMatureWheat> facts) {
     constexpr std::int32_t border=30000000;

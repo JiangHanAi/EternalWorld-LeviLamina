@@ -93,6 +93,12 @@ struct HistoricalMakeup {
     std::int64_t missedDay{},executionDay{},calendarMonth{},reservedAt{},feeMinor{};
     bool created{};
 };
+struct HistoricalMakeupOriginal {
+    HistoricalMakeup reservation;
+    std::string world;
+    MakeupReservationAuthority authority;
+    bool ordinaryConflict{};
+};
 struct CheckinProofPlan {
     Status status{Status::StorageError};
     bool found{}, prepared{}, recordedSettled{};
@@ -208,6 +214,16 @@ struct CommissionClosure {
     std::int64_t finalizedAt{};
     CommissionAward award;
 };
+enum class CommissionProof { HostileDefeat, MatureWheat, OverworldWalking };
+struct VerifiedWalkBatch {
+    std::string id,world,player;
+    CommissionPin pin;
+    std::int64_t firstAt{},lastAt{},milliblocks{};
+};
+struct WalkRemaining {
+    Status status{Status::Invalid};
+    std::int64_t milliblocks{};
+};
 struct VerifiedMatureWheat {
     std::string world,player;
     std::int64_t observedAt{};
@@ -287,6 +303,8 @@ public:
     HistoricalMakeup reserveHistoricalMakeup(std::string_view player,std::string_view world,
         std::int64_t missedDay,std::int64_t executionDay,const MakeupReservationAuthority&,std::int64_t now);
     HistoricalMakeup historicalMakeup(std::string_view player,std::int64_t missedDay) const;
+    HistoricalMakeupOriginal historicalMakeupOriginal(std::string_view player,std::string_view world,
+        std::int64_t missedDay) const;
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently
     // derived capacity. Operand never supplies actor identity or reputation.
@@ -299,7 +317,7 @@ public:
     FriendStatus presenceReady(std::string_view actor) const;
     FriendResult presenceMatch(std::string_view subject,std::string_view receiver) const;
     CommissionRewardClaim prepareCommissionReward(std::string_view world,std::string_view player,
-        const CommissionPin&,const CommissionAward&,std::int64_t now,bool requireWheatProof=false);
+        const CommissionPin&,const CommissionAward&,std::int64_t now,CommissionProof proof=CommissionProof::HostileDefeat);
     CommissionRewardClaim commissionRewardClaim(std::string_view world,std::string_view player,std::string_view claim) const;
     Status linkCommissionReward(std::string_view world,std::string_view player,const CommissionCoreOriginal&,std::int64_t now);
     CommissionClosure finalizeCommissionReward(std::string_view world,std::string_view player,std::string_view claim,
@@ -311,6 +329,8 @@ public:
     Status applyVerifiedBatch(std::string_view key, std::span<const VerifiedProgress> progress);
     OrbXpBatch applyOrbXp(std::string_view world,std::span<const VerifiedOrbXp> facts,std::int64_t now);
     Status applyMatureWheat(std::span<const VerifiedMatureWheat>);
+    Status applyWalking(std::span<const VerifiedWalkBatch>);
+    WalkRemaining commissionWalkRemaining(std::string_view world,std::string_view player,const CommissionPin&);
     Status applyCommissionKills(std::span<const VerifiedCommissionKill> facts);
 
 private:

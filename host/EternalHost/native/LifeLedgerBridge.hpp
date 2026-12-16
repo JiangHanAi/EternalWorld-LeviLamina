@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/Host.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Core/native_makeup_fee_abi.h"
 #include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
@@ -20,6 +21,9 @@ EcStatus claimCommissionXp(eternal::host::Host&,const std::filesystem::path&,Lev
                         std::int64_t,ElCommissionXpLiveApply,void*,EcId128& attempt) noexcept;
 EcStatus reserveHistoricalMakeup(eternal::host::Host&,const std::filesystem::path&,Level&,EcPlayerId,
                                 std::int64_t missedDay,EcId128& reservation) noexcept;
+// Internal only until historical reward recovery is wired; do not expose a standalone game charge.
+EcStatus fundHistoricalMakeup(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool debit,EcMakeupFeeResult&) noexcept;
 EcStatus finalizeCheckin(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                          const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t& day) noexcept;
 EcStatus claimCheckinMaterial(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
