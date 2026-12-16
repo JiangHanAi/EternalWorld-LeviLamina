@@ -278,7 +278,7 @@ LL_TYPE_INSTANCE_HOOK(GuardOriginalDeathItemTake,ll::memory::HookPriority::Lowes
 } // namespace
 
 struct WorldRemainsValidation::Impl {
-    std::shared_ptr<Active> armed;
+    std::atomic<std::shared_ptr<Active>> armed;
     bool die{},equipmentCause{},equipmentDirect{},spawn{},touch{},take{};
 };
 WorldRemainsValidation::WorldRemainsValidation():impl_(std::make_unique<Impl>()){}
@@ -293,7 +293,7 @@ void WorldRemainsValidation::enable(eternal::host::Host& host,eternal::host::Log
         instance->claims.reserve(maxTracking);
         auto empty=std::shared_ptr<Active>{};
         if(!active.compare_exchange_strong(empty,instance))return;
-        impl_->armed=std::move(instance);
+        impl_->armed.store(instance,std::memory_order_release);
         const auto require=[](int code,bool& connected){
             if(code!=0)throw std::runtime_error("Missing isolated death-item native endpoint");
             connected=true;
@@ -304,7 +304,7 @@ void WorldRemainsValidation::enable(eternal::host::Host& host,eternal::host::Log
         require(ScopeDeathEquipmentDirect::hook(),impl_->equipmentDirect);
         require(ScopeDeathEquipmentCause::hook(),impl_->equipmentCause);
         require(SampleOriginalPlayerDeath::hook(),impl_->die);
-        impl_->armed->enabled.store(true,std::memory_order_release);
+        instance->enabled.store(true,std::memory_order_release);
         log(EM_LOG_INFO,"Isolated original death item pickup gates enabled; native despawn unchanged");
     }catch(...){
         disable();
@@ -313,12 +313,27 @@ void WorldRemainsValidation::enable(eternal::host::Host& host,eternal::host::Log
 }
 void WorldRemainsValidation::onTick(Level& level) noexcept {
     try{
-        const auto scope=impl_->armed;
+        const auto scope=impl_->armed.load(std::memory_order_acquire);
         if(scope&&scope->onThread()&&scope->bound(level))scope->prune(Clock::now());
     }catch(...){}
 }
+WorldRemainsValidation::CleanupEvidence WorldRemainsValidation::cleanupEvidence(ItemActor& item) const noexcept {
+    using Evidence=CleanupEvidence;
+    try{
+        const auto scope=impl_->armed.load(std::memory_order_acquire);
+        if(!scope||!scope->onThread()||!item.hasRuntimeID())return Evidence::NotTracked;
+        const auto found=scope->claims.find(item.getRuntimeID().rawID);
+        if(found==scope->claims.end())return Evidence::NotTracked;
+        const auto& claim=found->second;
+        if(Clock::now()>=claim.expires||!scope->bound(item.getLevel())||!scope->persistedOriginal(item,claim.original)||
+           static_cast<int>(item.getDimensionId())!=claim.dimension||
+           item.getSourceUniqueID()!=claim.source||serialize(item.item())!=claim.original.bytes)
+            return Evidence::ChangedOrUnresolved;
+        return Evidence::ExactOriginal;
+    }catch(...){return Evidence::ChangedOrUnresolved;}
+}
 void WorldRemainsValidation::disable() noexcept {
-    if(auto scope=std::move(impl_->armed)){
+    if(auto scope=impl_->armed.exchange({},std::memory_order_acq_rel)){
         scope->enabled.store(false,std::memory_order_release);
         auto original=scope;
         active.compare_exchange_strong(original,std::shared_ptr<Active>{});

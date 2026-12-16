@@ -13,6 +13,7 @@
 #include "WorldFireValidation.hpp"
 #include "WorldDeathValidation.hpp"
 #include "WorldRemainsValidation.hpp"
+#include "WorldCleanupPreview.hpp"
 #include "EternalSDK/World/native_death_return_abi.h"
 #include "WorldPublicTerrain.hpp"
 #include "ll/api/command/CommandHandle.h"
@@ -581,6 +582,7 @@ struct WorldValidation::State {
     WorldFireValidation fire;
     WorldDeathValidation deathLog;
     WorldRemainsValidation remains;
+    WorldCleanupPreview cleanupPreview;
     WorldServiceNpc serviceNpc;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
@@ -2512,6 +2514,7 @@ void WorldValidation::disable() noexcept {
     state_->fire.disable();
     state_->deathLog.disable();
     state_->remains.disable();
+    state_->cleanupPreview.disable();
     state_->active.store(false,std::memory_order_release);
 }
 std::optional<EcId128> WorldValidation::fenghuaWorld(Level& level) noexcept {
@@ -2750,6 +2753,7 @@ void WorldValidation::onTravelTick(Level& level) noexcept {
     state.travel.onTick(level);
     state.deathLog.onTick(level);
     state.remains.onTick(level);
+    state.cleanupPreview.onTick(level,state.remains);
     // Always give an off-thread disable an opportunity to restore while a
     // live bound game thread exists, even when the World gate is now closed.
     state.runtimeMotd.tick(level,[&] {
@@ -2993,6 +2997,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                    matchesMarkerFile(enabled,configured->instanceText)&&matchesMarkerFile(saved,configured->instanceText))
                     state.remains.enable(state.host,state.log,*live,state.rawStorage,state.actor);
             }catch(...){state.remains.disable();}
+            state.cleanupPreview.enable(state.host,state.log,modDirectory,storage,*live,state.rawStorage,
+                configured->instanceText,state.actor);
             try {
                 const auto file=modDirectory/"config"/deathLogName;
                 std::error_code error;
@@ -3046,6 +3052,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.fire.disable();
         state.deathLog.disable();
         state.remains.disable();
+        state.cleanupPreview.disable();
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");
         // No matching save is known: do not deny play in an unrelated world.
         // Registration failure for an exact opted-in world fails Host Enable.
