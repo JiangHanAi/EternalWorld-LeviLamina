@@ -1,5 +1,3 @@
 # EternalLife
 
-PLANNED / NOT IMPLEMENTED
-
-此 DLL 只提供模块描述符与安全拒绝加载的骨架。默认关闭，尚未提供玩法、UI、资产或数据库。
+P4 实施中，默认关闭。Life 只拥有自己的玩家引导、登记、经验累计及进度库，不写 Core 或其他模块的数据库，不直接生成银两、声望、物品或原版 XP。开发状态与边界见 [Phase 4 Life](../../docs/PHASE4_LIFE.md)。

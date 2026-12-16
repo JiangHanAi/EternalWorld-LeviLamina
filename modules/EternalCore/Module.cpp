@@ -89,6 +89,193 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         };
         const auto nativeResult = host.publish_service(host.instance, &ingress);
         if (nativeResult != EM_OK) { runtime->disable(); return nativeResult; }
+        if (const auto* firstJoin=runtime->firstJoinApi()) {
+            const EmServiceOffer joinOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_FIRST_JOIN_SERVICE,sizeof(EC_FIRST_JOIN_SERVICE)-1),
+                EC_FIRST_JOIN_MAJOR,EC_FIRST_JOIN_MINOR,0,firstJoin,sizeof(*firstJoin),0};
+            if(const auto status=host.publish_service(host.instance,&joinOffer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if (const auto* home=runtime->worldHomeHoldApi()) {
+            const EmServiceOffer offerHome{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_WORLD_HOME_HOLD_SERVICE,sizeof(EC_WORLD_HOME_HOLD_SERVICE)-1),
+                EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,0,home,sizeof(*home),0};
+            if(const auto status=host.publish_service(host.instance,&offerHome);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if (const auto* deathFare=runtime->worldDeathFareApi()) {
+            const EmServiceOffer offerDeathFare{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_WORLD_DEATH_HOLD_SERVICE,sizeof(EC_WORLD_DEATH_HOLD_SERVICE)-1),
+                EC_WORLD_DEATH_HOLD_MAJOR,EC_WORLD_DEATH_HOLD_MINOR,0,deathFare,sizeof(*deathFare),0};
+            if(const auto status=host.publish_service(host.instance,&offerDeathFare);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if (const auto* roamFare=runtime->worldRoamFareApi()) {
+            const EmServiceOffer offerRoamFare{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_WORLD_ROAM_HOLD_SERVICE,sizeof(EC_WORLD_ROAM_HOLD_SERVICE)-1),
+                EC_WORLD_ROAM_HOLD_MAJOR,EC_WORLD_ROAM_HOLD_MINOR,0,roamFare,sizeof(*roamFare),0};
+            if(const auto status=host.publish_service(host.instance,&offerRoamFare);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if (const auto* landFare=runtime->worldLandFareApi()) {
+            const EmServiceOffer offerLandFare{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_EXPANSION_FARE_SERVICE,sizeof(EC_EXPANSION_FARE_SERVICE)-1),
+                EC_EXPANSION_FARE_MAJOR,EC_EXPANSION_FARE_MINOR,0,landFare,sizeof(*landFare),0};
+            if (const auto status=host.publish_service(host.instance,&offerLandFare);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* remote=runtime->worldRemoteFareApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_WORLD_REMOTE_FARE_SERVICE,sizeof(EC_WORLD_REMOTE_FARE_SERVICE)-1),
+                EC_WORLD_REMOTE_FARE_MAJOR,EC_WORLD_REMOTE_FARE_MINOR,0,remote,sizeof(*remote),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK){
+                runtime->disable();return status;
+            }
+        }
+        if (const auto* pairFare=runtime->worldPairFareApi()) {
+            const EmServiceOffer offerPairFare{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_WORLD_PAIR_HOLD_SERVICE,sizeof(EC_WORLD_PAIR_HOLD_SERVICE)-1),
+                EC_WORLD_PAIR_HOLD_MAJOR,EC_WORLD_PAIR_HOLD_MINOR,0,pairFare,sizeof(*pairFare),0};
+            if(const auto status=host.publish_service(host.instance,&offerPairFare);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* acquisition=runtime->acquisitionApi()){
+            const EmServiceOffer offerAcquisition{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_ACQUISITION_EARNING_SERVICE,sizeof(EC_ACQUISITION_EARNING_SERVICE)-1),
+                EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,0,acquisition,sizeof(*acquisition),0};
+            if(const auto status=host.publish_service(host.instance,&offerAcquisition);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* xp=runtime->commissionXpPermitApi()){
+            const EmServiceOffer offerXp{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_COMMISSION_XP_PERMIT_SERVICE,sizeof(EC_COMMISSION_XP_PERMIT_SERVICE)-1),
+                EC_COMMISSION_XP_PERMIT_MAJOR,EC_COMMISSION_XP_PERMIT_MINOR,0,xp,sizeof(*xp),0};
+            if(const auto status=host.publish_service(host.instance,&offerXp);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* cosmetics=runtime->fenghuaApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_FENGHUA_SERVICE,sizeof(EC_FENGHUA_SERVICE)-1),
+                EC_FENGHUA_MAJOR,EC_FENGHUA_MINOR,0,cosmetics,sizeof(*cosmetics),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* titles=runtime->paidTitleApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_PAID_TITLE_SERVICE,sizeof(EC_PAID_TITLE_SERVICE)-1),
+                EC_PAID_TITLE_MAJOR,EC_PAID_TITLE_MINOR,0,titles,sizeof(*titles),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* xp=runtime->streakPackageXpPermitApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STREAK_PACKAGE_XP_PERMIT_SERVICE,sizeof(EC_STREAK_PACKAGE_XP_PERMIT_SERVICE)-1),
+                EC_STREAK_PACKAGE_MAJOR,EC_STREAK_PACKAGE_MINOR,0,xp,sizeof(*xp),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* ready=runtime->streakPackageXpReadyApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STREAK_PACKAGE_XP_READY_SERVICE,sizeof(EC_STREAK_PACKAGE_XP_READY_SERVICE)-1),
+                EC_STREAK_PACKAGE_MAJOR,EC_STREAK_PACKAGE_MINOR,0,ready,sizeof(*ready),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* ready=runtime->streak15ReadyApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STREAK15_READY_SERVICE,sizeof(EC_STREAK15_READY_SERVICE)-1),
+                EC_STREAK15_MAJOR,EC_STREAK15_MINOR,0,ready,sizeof(*ready),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* xp=runtime->streak15XpPermitApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STREAK15_XP_PERMIT_SERVICE,sizeof(EC_STREAK15_XP_PERMIT_SERVICE)-1),
+                EC_STREAK15_MAJOR,EC_STREAK15_MINOR,0,xp,sizeof(*xp),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* wallet=runtime->streakPackageWalletApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STREAK_PACKAGE_WALLET_SERVICE,sizeof(EC_STREAK_PACKAGE_WALLET_SERVICE)-1),
+                EC_STREAK_PACKAGE_MAJOR,EC_STREAK_PACKAGE_MINOR,0,wallet,sizeof(*wallet),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* wallet=runtime->streak15WalletApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STREAK15_WALLET_SERVICE,sizeof(EC_STREAK15_WALLET_SERVICE)-1),
+                EC_STREAK15_MAJOR,EC_STREAK15_MINOR,0,wallet,sizeof(*wallet),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* wallet=runtime->makeupWalletApi()){
+            const EmServiceOffer offerWallet{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_MAKEUP_WALLET_SERVICE,sizeof(EC_MAKEUP_WALLET_SERVICE)-1),
+                EC_MAKEUP_WALLET_MAJOR,EC_MAKEUP_WALLET_MINOR,0,wallet,sizeof(*wallet),0};
+            if(const auto status=host.publish_service(host.instance,&offerWallet);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* fee=runtime->makeupFeeApi()){
+            const EmServiceOffer offerFee{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_MAKEUP_FEE_SERVICE,sizeof(EC_MAKEUP_FEE_SERVICE)-1),
+                EC_MAKEUP_FEE_MAJOR,EC_MAKEUP_FEE_MINOR,0,fee,sizeof(*fee),0};
+            if(const auto status=host.publish_service(host.instance,&offerFee);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if(const auto* makeupXp=runtime->makeupXpPermitApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_MAKEUP_XP_PERMIT_SERVICE,sizeof(EC_MAKEUP_XP_PERMIT_SERVICE)-1),
+                EC_MAKEUP_XP_PERMIT_MAJOR,EC_MAKEUP_XP_PERMIT_MINOR,0,makeupXp,sizeof(*makeupXp),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK){
+                runtime->disable();return status;
+            }
+        }
+        if (const auto* rewards=runtime->authorizedRewardLedgerApi()) {
+            const EmServiceOffer offerRewards{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_AUTHORIZED_REWARD_LEDGER_SERVICE,sizeof(EC_AUTHORIZED_REWARD_LEDGER_SERVICE)-1),
+                EC_AUTHORIZED_REWARD_LEDGER_MAJOR,EC_AUTHORIZED_REWARD_LEDGER_MINOR,0,rewards,sizeof(*rewards),0};
+            if(const auto status=host.publish_service(host.instance,&offerRewards);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if (const auto* starter=runtime->starterSilverApi()) {
+            const EmServiceOffer offerStarter{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STARTER_SILVER_SERVICE,sizeof(EC_STARTER_SILVER_SERVICE)-1),
+                EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR,0,starter,sizeof(*starter),0};
+            if(const auto status=host.publish_service(host.instance,&offerStarter);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
+        if (const auto* ledger = runtime->lifeCheckinLedgerApi()) {
+            const EmServiceOffer offerLedger{
+                sizeof(EmServiceOffer), EM_STRUCT_VERSION,
+                view(EC_NATIVE_LIFE_CHECKIN_LEDGER_SERVICE_ID,sizeof(EC_NATIVE_LIFE_CHECKIN_LEDGER_SERVICE_ID)-1),
+                EC_NATIVE_LIFE_CHECKIN_LEDGER_MAJOR,EC_NATIVE_LIFE_CHECKIN_LEDGER_MINOR,0,
+                ledger,sizeof(*ledger),0};
+            const auto ledgerResult = host.publish_service(host.instance,&offerLedger);
+            if (ledgerResult != EM_OK) { runtime->disable(); return ledgerResult; }
+        }
+#endif
         eternal::native::setLifecycle(EC_LIFECYCLE_READY);
         enabled = true;
         return EM_OK;

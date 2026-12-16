@@ -1,5 +1,3 @@
 # EternalEncounters
 
-PLANNED / NOT IMPLEMENTED
-
-此 DLL 只提供模块描述符与安全拒绝加载的骨架。默认关闭，尚未提供玩法、UI、资产或数据库。
+P9 实施中，默认关闭。保留版本化首领政策、隔离实例、战斗归因与本人资格。原钱包由独立 Core 私有政策控制；普通原版物品走独立批准的 Commerce 原包裹和实际存盘复核。混合计划核验各自原始回执，不重复入账或投递。仓库未配置正式奖池或开启生产首领。见 [Phase 9 Encounters](../../docs/PHASE9_ENCOUNTERS.md)。

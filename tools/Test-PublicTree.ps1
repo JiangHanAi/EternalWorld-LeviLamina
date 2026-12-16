@@ -17,8 +17,20 @@ $contentRules = [ordered]@{
     'provider-token-candidate' = '(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})'
 }
 $numericIdentity = '(?<![A-Za-z0-9])[1-9][0-9]{14,19}(?![A-Za-z0-9])'
-# Deliberate integer boundary fixtures, not player identities.
-$numericBoundaries = @('18446744073709551615', '18446744073709551616', '99999999999999999999')
+# Deliberate integer/calendar boundary constants, not player identities.
+$numericBoundaries = @('18446744073709551615', '18446744073709551616', '99999999999999999999', '253402271999999')
+
+# Project-owned Fenghua sprites: only these six audited, exact PNG blobs are
+# exempt from the text-only policy. Neither other binaries nor replacement
+# content at the same path inherit the exemption.
+$approvedFenghuaSprites = @{
+    'resources/EternalFenghua/textures/eternal_fenghua/breeze.png' = '9030a55ff30c9e9e051ba211203915ca70265e44'
+    'resources/EternalFenghua/textures/eternal_fenghua/ember.png' = 'cd8c04611ab1a24614feb2880f9d593c13927930'
+    'resources/EternalFenghua/textures/eternal_fenghua/frost.png' = 'ef52cbebe2f36c8b5709454360b0e9b54be2941a'
+    'resources/EternalFenghua/textures/eternal_fenghua/gold.png' = '8933f1a765eb62af7de09475469b83559c8e1fbe'
+    'resources/EternalFenghua/textures/eternal_fenghua/ink.png' = 'c1ab2a6e969e120371bf79d7541998511a6766d7'
+    'resources/EternalFenghua/textures/eternal_fenghua/sakura.png' = '5a9b3792b2038f281e629ee15a2e175df77a6fc9'
+}
 
 function Get-ContentIssues([string]$Text) {
     $issues = @()
@@ -88,6 +100,18 @@ foreach ($file in ($files | Sort-Object -Unique)) {
     $pathIssues = @(Get-PathIssues $file)
     foreach ($rule in $pathIssues) { $findings += [PSCustomObject]@{file=$file;rule=$rule} }
     if ($pathIssues.Count -gt 0) { continue }
+    if ($approvedFenghuaSprites.ContainsKey($file)) {
+        if ($WorkingTree) {
+            $blob = [string](Invoke-Git @('hash-object', '--no-filters', '--', $file))
+        } else {
+            $ref = if ($PSCmdlet.ParameterSetName -eq 'Tree') { $Treeish + ':' + $file } else { ':' + $file }
+            $blob = [string](Invoke-Git @('rev-parse', '--verify', $ref))
+        }
+        if ($blob.Trim() -cne $approvedFenghuaSprites[$file]) {
+            $findings += [PSCustomObject]@{file=$file;rule='unapproved-fenghua-sprite'}
+        }
+        continue
+    }
     if ($WorkingTree) {
         $bytes = [IO.File]::ReadAllBytes((Join-Path $projectRoot $file))
         if ($bytes.Length -gt 5MB) { $findings += [PSCustomObject]@{file=$file;rule='large-file-needs-review'}; continue }

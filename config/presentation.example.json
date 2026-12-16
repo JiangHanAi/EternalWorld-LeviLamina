@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "theme": {
+    "heading": {"colors": ["gold"], "step_ms": 0},
+    "hud": {"colors": ["aqua"], "step_ms": 0},
+    "center": {"colors": ["gold", "yellow", "white"], "step_ms": 600}
+  },
+  "icons": {},
+  "motd": {
+    "lock_id": "",
+    "subtitle_seconds": 6
+  },
+  "particles": {
+    "enabled": true,
+    "per_player_max": 6,
+    "styles": {}
+  }
+}

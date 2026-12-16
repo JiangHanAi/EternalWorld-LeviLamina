@@ -53,7 +53,7 @@ struct Fixture {
     ~Fixture(){runtime.reset();fs::remove_all(root);}
     void writeConfig(bool development){
         const auto caps=Json::array({EC_MODULE_CAP_PLAYER_READ_NAME,EC_MODULE_CAP_PERMISSION_CHECK_NAME,EC_MODULE_CAP_MONEY_NAME,EC_MODULE_CAP_REPUTATION_NAME,EC_MODULE_CAP_AUDIT_NAME,EC_MODULE_CAP_EVENTS_NAME});
-        std::ofstream(root/"config"/"core.json")<<Json{{"ownerXuid","1000"},{"developmentValidation",development},{"validatedAssets",false},{"moduleCapabilities",{{"core",caps},{"test",caps},{"reader",Json::array({EC_MODULE_CAP_PLAYER_READ_NAME})}}}}.dump();
+        std::ofstream(root/"config"/"core.json")<<Json{{"ownerXuid","1000"},{"developmentValidation",development},{"validatedAssets",false},{"moduleCapabilities",{{"core",caps},{"test",caps},{"content",caps},{"reader",Json::array({EC_MODULE_CAP_PLAYER_READ_NAME})}}}}.dump();
     }
     static EcNativePlayerIdentity identity(uint8_t byte,uint64_t xuid,const char* name){auto value=dto<EcNativePlayerIdentity>();for(auto& b:value.trusted_uuid.bytes)b=byte;value.client_uuid=value.trusted_uuid;value.trusted_xuid=xuid;value.display_name={name,static_cast<uint32_t>(std::strlen(name)),0};value.is_fully_authenticated=1;return value;}
     const EcNativeIngressApi* api()const{return runtime->nativeApi();}
@@ -83,7 +83,9 @@ struct RouteHarness {
     std::function<EcStatus(RouteHarness&)> action;
     std::string failure;
     unsigned calls{};
-    explicit RouteHarness(Fixture& f,std::uint64_t operations=EC_P2_PERMISSION_ALL):fixture(f),binding(f.bind("test")){
+    std::string module;
+    explicit RouteHarness(Fixture& f,std::uint64_t operations=EC_P2_PERMISSION_ALL,
+                          std::string id="test"):fixture(f),binding(f.bind(id)),module(std::move(id)){
         auto host=f.host;host.instance=this;host.query_service=[](void* instance,const EmServiceRequest* request,EmServiceReference* out)noexcept->EmStatus{
             auto& h=*static_cast<RouteHarness*>(instance);if(!request->required_capabilities)return EM_INVALID_ARGUMENT;
             *out=dto<EmServiceReference>();out->table=h.binding.scoped_api;out->table_size=h.binding.table_size;out->api_major=1;out->api_minor=EC_PHASE2_API_MINOR;return EM_OK;
@@ -106,7 +108,7 @@ struct RouteHarness {
     }
     EcPhase2MutationRequest mutation(std::int64_t amount=100){EcPhase2MutationRequest request{};request.meta.capability=grant.capability;request.meta.request_id=last.request_id;request.meta.idempotency_key={111,222};request.target=last.subject;request.operation=EC_P2_OP_ASSET_ADD;request.asset=EC_P2_ASSET_MONEY;request.minor_units=amount;request.reason={"sdk-route-test",14,0};return request;}
     EcStatus unregister(){auto request=dto<EcPhase2RouteRemovalRequest>();request.route_id={"check",5,0};return client.unregisterRoute(request);}
-    Reply invoke(const EcNativePlayerIdentity* actor=nullptr,EcRequestId request={}){auto reply=fixture.send("invoke test check arguments",actor?actor:&fixture.owner,request);if(!failure.empty())throw std::runtime_error(failure);return reply;}
+    Reply invoke(const EcNativePlayerIdentity* actor=nullptr,EcRequestId request={}){auto reply=fixture.send("invoke "+module+" check arguments",actor?actor:&fixture.owner,request);if(!failure.empty())throw std::runtime_error(failure);return reply;}
 };
 struct ConsumerHarness {
     Fixture& fixture;
@@ -159,6 +161,29 @@ int main(){try{unsigned groups=0;
         };
         require(h.invoke().status==EC_DENIED,"Foreign module requested withholding");
     },groups);
+    test("Content edit requires trusted module and current management permission",[]{
+        Fixture f(true,false);
+        auto authorize=[](RouteHarness& h, EcPlayerId target){
+            EcPhase2InvocationAuthorization request{};
+            request.invocation=h.last.invocation;
+            request.target=target;
+            request.operation=EC_P2_OP_PERMISSION_CHECK;
+            request.reserved[1]=EC_P2_CONTENT_MANAGE_V1;
+            return h.client.authorize(request,h.grant);
+        };
+        RouteHarness content(f,UINT64_C(1)<<(EC_P2_OP_PERMISSION_CHECK-1),"content");
+        content.action=[&](RouteHarness& h){return authorize(h,h.last.subject);};
+        require(content.invoke().status==EC_OK,"Authenticated Owner could not edit with asset bits closed");
+        require(content.invoke(&f.alice).status==EC_DENIED,"Ordinary player can edit");
+        content.action=[&](RouteHarness& h){return authorize(h,f.aliceJoin.player_id);};
+        require(content.invoke().status==EC_DENIED,"A Content grant is self-only");
+        RouteHarness foreign(f);
+        foreign.action=[&](RouteHarness& h){return authorize(h,h.last.subject);};
+        require(foreign.invoke().status==EC_DENIED,"Wrong module can request Content authorization");
+        EcPhase2FeatureInfo features{};
+        require(content.client.features(features)==EC_OK && !features.enabled &&
+                !features.development_only,"Content changed production or validation feature bits");
+    },groups);
     test("health-only boot and console isolation",[]{Fixture f(false);require(Json::parse(f.send("status",nullptr).text).at("healthOnly")==true,"Health-only");auto output=dto<EcNativeJoinResult>();require(f.api()->authenticated_player(f.api()->bridge_nonce,&f.owner,&output)==EC_UNSUPPORTED,"No identity bootstrap without config");require(f.send("asset self money 100 key reason",nullptr).status==EC_UNSUPPORTED,"No console assets");},groups);
     test("configuration fails closed",[]{Fixture f(true,true,false);std::ofstream(f.root/"config"/"core.json")<<"{\"ownerXuid\":\"1000\",\"validatedAssets\":true}";require(f.runtime->load(),"Validation artifact accepts its explicit configuration");Fixture duplicate(true,true,false);std::ofstream(duplicate.root/"config"/"core.json")<<"{\"ownerXuid\":\"1000\",\"ownerXuid\":\"1001\"}";require(!duplicate.runtime->load(),"Duplicate config field");},groups);
     test("strict trusted identity and spoofed bridge",[]{Fixture f;auto out=dto<EcNativeJoinResult>();require(f.api()->authenticated_player({1,2},&f.owner,&out)==EC_DENIED,"Bridge nonce spoof");auto bad=f.alice;bad.is_fully_authenticated=0;require(f.api()->authenticated_player(f.api()->bridge_nonce,&bad,&out)==EC_DENIED,"Unauthenticated");bad=f.alice;bad.is_simulated=1;require(f.api()->authenticated_player(f.api()->bridge_nonce,&bad,&out)==EC_DENIED,"Simulated");bad=f.alice;bad.client_uuid=f.bob.client_uuid;require(f.api()->authenticated_player(f.api()->bridge_nonce,&bad,&out)==EC_DENIED,"UUID mismatch");require(f.send("identity self",&f.alice).status==EC_OK,"Registered player");},groups);
@@ -189,6 +214,32 @@ int main(){try{unsigned groups=0;
     test("restart retains identity balances and receipts",[]{Fixture f;auto first=f.send("asset Alice money 200 restart-key reason");require(first.status==EC_OK,"Initial credit");auto originalId=f.aliceJoin.player_id;f.runtime.reset();f.runtime=std::make_unique<Runtime>(f.root/"config",f.root/"data",[&]{return f.clock;});require(f.runtime->load()&&f.runtime->enable(f.host)==EM_OK,"Restart");f.joinAll();require(same(originalId,f.aliceJoin.player_id)&&f.balance(f.alice)==200,"Stable identity state");require(f.send("receipt restart-key").text==first.text,"Durable receipt after restart");require(f.send("asset Alice money 200 restart-key reason").status==EC_OK&&f.balance(f.alice)==200,"Retry after restart no double credit");},groups);
     test("game-thread gate while owner remains alive",[]{Fixture f;auto binding=f.bind();auto revoke=dto<EcNativeModuleRevokeRequest>();revoke.caller_context=binding.caller_context;revoke.caller_generation=binding.caller_generation;revoke.reason={"offthread revoke",16,0};EcStatus offthread=EC_OK,offthreadRevoke=EC_OK;std::thread worker([&]{offthread=f.api()->tick(f.api()->bridge_nonce,0);offthreadRevoke=f.api()->revoke_module(f.api()->bridge_nonce,&revoke);});worker.join();require(offthread==EC_WRONG_THREAD&&offthreadRevoke==EC_WRONG_THREAD,"Live owner has no terminal exception");},groups);
     test("terminal revoke requires OS proof of exited owner thread",[]{Fixture f(true,true,false);require(f.runtime->load(),"Terminal fixture load");EcNativeModuleBindingResult binding{};std::thread server([&]{require(f.runtime->enable(f.host)==EM_OK,"Server thread enable");f.joinAll();binding=f.bind();});server.join();auto request=dto<EcNativeModuleRevokeRequest>();request.caller_context=binding.caller_context;request.caller_generation=binding.caller_generation;request.reason={"terminal stop",13,0};require(f.api()->revoke_module(f.api()->bridge_nonce,&request)==EC_OK,"OS proof allows terminal revoke");require(f.api()->tick(f.api()->bridge_nonce,0)==EC_WRONG_THREAD,"Terminal proof never grants asset/event commands");require(f.runtime->disable()==EM_OK,"Terminal memory cleanup");},groups);
+    test("bank reads require live self money grants even for Owner",[]{
+        Fixture f;RouteHarness h(f);
+        h.action=[](RouteHarness& route){
+            require(route.authorize(EC_P2_OP_ASSET_READ,EC_P2_ASSET_MONEY)==EC_OK,"Self money grant");
+            EcPhase2AssetRequest read{};read.asset=EC_P2_ASSET_MONEY;
+            read.meta.capability=route.grant.capability;read.target=route.last.subject;
+            EcPhase2CoinLeaders names{};EcPhase2CoinLedger ledger{};
+            require(route.client.coinLeaders(read,names)==EC_UNSUPPORTED&&
+                    route.client.coinLedger(read,ledger)==EC_UNSUPPORTED,"Production feature gate");
+            route.client.setDevelopmentValidation(true);
+            require(route.client.coinLeaders(read,names)==EC_OK&&names.count==3&&
+                    std::string(names.rows[0].name,names.rows[0].name_length)=="Owner","Only public name projection");
+            require(route.client.coinLedger(read,ledger)==EC_OK&&ledger.count==0,"Fresh personal ledger");
+            read.asset=EC_P2_ASSET_REPUTATION;
+            require(route.client.coinLedger(read,ledger)==EC_INVALID_ARGUMENT,"Only money allowed");
+            read.asset=EC_P2_ASSET_MONEY;
+            read.target=route.fixture.aliceJoin.player_id;
+            require(route.client.coinLedger(read,ledger)==EC_DENIED,"No target substitution");
+            require(route.authorize(EC_P2_OP_ASSET_READ,EC_P2_ASSET_MONEY,0,read.target)==EC_OK,"Owner balance grant");
+            read.meta.capability=route.grant.capability;
+            require(route.client.coinLedger(read,ledger)==EC_DENIED&&route.client.coinLeaders(read,names)==EC_DENIED,
+                    "Even a valid privileged balance grant cannot enumerate another ledger");
+            return EC_OK;
+        };
+        require(h.invoke().status==EC_OK,"Bank invocation");
+    },groups);
     test("public native route closes development capability receipt chain",[]{Fixture f;RouteHarness h(f);h.action=[](RouteHarness& route){
         require(route.authorize(EC_P2_OP_ASSET_ADD,EC_P2_ASSET_MONEY,100)==EC_OK,"Public Core-issued grant");
         require((route.grant.flags&EC_P2_CAPABILITY_DEVELOPMENT_ONLY)&&same(route.grant.subject,route.last.subject),"Actual dev scoped subject");

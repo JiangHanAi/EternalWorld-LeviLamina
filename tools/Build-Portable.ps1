@@ -57,11 +57,20 @@ $domainFlags = $commonFlags + @("/I$sqlite","/I$projectRoot/modules/EternalCore/
 $domainObjects = @((Compile-Cpp 'modules/EternalCore/domain/Core.cpp' $domainFlags),(Compile-Cpp 'modules/EternalCore/domain/Sha256.cpp' $domainFlags),$sqliteObject)
 $commerceDomainFlags = $commonFlags + @("/I$sqlite","/I$projectRoot/modules/EternalCommerce/domain")
 $commerceDomainObjects = @((Compile-Cpp 'modules/EternalCommerce/domain/Commerce.cpp' $commerceDomainFlags),(Compile-Cpp 'modules/EternalCommerce/domain/Sha256.cpp' $commerceDomainFlags),$sqliteObject)
+$contentDomainObjects = @((Compile-Cpp 'modules/EternalContent/domain/Content.cpp' ($commonFlags + @("/I$sqlite"))),$sqliteObject)
 foreach ($name in $moduleNames) {
     $flags = $commonFlags + @('/DETERNAL_MODULE_BUILD')
     $objects = @()
+    if ($name -eq 'EternalManagement') {
+        $flags += @("/I$sqlite")
+        $objects += @((Compile-Cpp 'modules/EternalManagement/domain/Journal.cpp' $flags),$sqliteObject)
+    }
     if ($name -eq 'EternalCore') { $flags += @('/DETERNAL_CORE_BUILD',"/I$projectRoot/modules/EternalCore/api","/I$projectRoot/modules/EternalCore/runtime","/I$projectRoot/modules/EternalCore/domain","/I$sqlite","/I$jsonInclude") }
+    if ($name -eq 'EternalWorld') { $flags += @("/I$sqlite") }
+    if ($name -eq 'EternalPresentation') { $flags += @("/I$sqlite") }
     if ($name -eq 'EternalCommerce') { $flags += @("/I$projectRoot/modules/EternalCommerce/domain","/I$sqlite") }
+    if ($name -eq 'EternalPresentation') { $flags += "/I$jsonInclude" }
+    if ($name -eq 'EternalEncounters') { $flags += @("/I$jsonInclude") }
     $objects += Compile-Cpp ('modules/'+$name+'/Module.cpp') $flags
     if ($name -eq 'EternalCore') {
         $objects += Compile-Cpp 'modules/EternalCore/api/ApiService.cpp' $flags
@@ -71,7 +80,24 @@ foreach ($name in $moduleNames) {
         }
         $objects += $domainObjects
     }
+    if ($name -eq 'EternalWorld') {
+        $objects += Compile-Cpp 'modules/EternalWorld/domain/World.cpp' $flags
+        $objects += $sqliteObject
+    }
     if ($name -eq 'EternalCommerce') { $objects += $commerceDomainObjects }
+    if ($name -eq 'EternalLife') {
+        $objects += Compile-Cpp 'modules/EternalLife/domain/Life.cpp' ($commonFlags + @("/I$sqlite"))
+        $objects += $sqliteObject
+    }
+    if ($name -eq 'EternalContent') { $objects += $contentDomainObjects }
+    if ($name -eq 'EternalPresentation') {
+        $objects += Compile-Cpp 'modules/EternalPresentation/domain/Presentation.cpp' $flags
+        $objects += $sqliteObject
+    }
+    if ($name -eq 'EternalEncounters') {
+        $objects += Compile-Cpp 'modules/EternalEncounters/domain/Encounters.cpp' ($commonFlags + @("/I$sqlite"))
+        $objects += $sqliteObject
+    }
     $moduleLibraries = $runtimeLibraries
     if ($name -eq 'EternalCore') { $moduleLibraries += 'bcrypt.lib' }
     $dll = Join-Path $output ('modules/'+$name+'.dll')
