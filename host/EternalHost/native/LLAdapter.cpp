@@ -1380,45 +1380,109 @@ struct LLAdapter::Impl {
     void historicalMakeupCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try{
             const std::string_view action=params.request.mText;
-            if(!action.starts_with("reserve ")||action.size()!=18) {
-                output.error("用 /ecore life-makeup reserve YYYY-MM-DD 预留本人漏签原日。这一步不扣费。");return;
+            const bool reserve=action.starts_with("reserve ")&&action.size()==18;
+            const bool statusOnly=action.starts_with("status ")&&action.size()==17;
+            const bool close=action.starts_with("close ")&&action.size()==16;
+            if(!reserve&&!statusOnly&&!close) {
+                output.error("用 /ecore life-makeup reserve|status|close YYYY-MM-DD。这里只预留、查验或登记已有凭证，不扣费、不发奖。");return;
             }
-            const auto label=action.substr(8);
+            const auto label=action.substr(reserve?8:statusOnly?7:6);
             const auto missed=eternal::sdk::makeupDate(label);
             if(!missed){output.error("日期无效；请输入真实原日，格式 YYYY-MM-DD。");return;}
             if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
-                output.error("补签预留仅限本人已认证的会话。");return;
+                output.error("补签原单仅限本人已认证的会话。");return;
             }
             auto* entity=origin.getEntity();
             if(!entity||!entity->isPlayer()){output.error("需要真人玩家会话。");return;}
             auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||
+               origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("请从本人客户端核验补签原单。");return;
+            }
             auto dispatch=host.guardTrustedDispatch();
             const auto* api=dispatch?ingress():nullptr;
             const auto session=liveSession(player);
-            if(!api||!api->instance_epoch||!session||!inventoryMode(player)||!player.isPlayerInitialized()||
+            auto identity=authenticated(player);
+            if(!api||!api->instance_epoch||!session||!identity||!inventoryMode(player)||!player.isPlayerInitialized()||
                player.isLoading()||!player.isAlive()) {
                 output.error("当前会话未通过隔离服验证。");return;
             }
-            const auto open=sessions.at(&player);
             const auto epoch=api->instance_epoch;
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-            // A real Core self query ties this reservation to the accepted current session,
-            // never to a player ID, fee, relative day or authority supplied in client text.
-            const auto queried=readCommerceInbox(player,open,epoch,deadline,"invoke life makeup-original "+std::string(label));
-            const auto current=liveSession(player);
-            if(!queried||!current||current->generation!=session->generation||current->id.low!=session->id.low||
-               current->id.high!=session->id.high||std::chrono::steady_clock::now()>=deadline) {
-                output.error("未核验当前本人会话。");return;
+            if(reserve){
+                const auto open=sessions.at(&player);
+                // A real Core self query ties this reservation to the accepted current session,
+                // never to a player ID, fee, relative day or authority supplied in client text.
+                const auto queried=readCommerceInbox(player,open,epoch,deadline,"invoke life makeup-original "+std::string(label));
+                const auto current=liveSession(player);
+                if(!queried||!current||current->generation!=session->generation||current->id.low!=session->id.low||
+                   current->id.high!=session->id.high||std::chrono::steady_clock::now()>=deadline) {
+                    output.error("未核验当前本人会话。");return;
+                }
+                EcId128 reservation{};
+                const auto status=life_ledger::reserveHistoricalMakeup(host,modDirectory,player.getLevel(),current->id,
+                    *missed,reservation);
+                if(status==EC_OK)output.success("已核对该原日的补签预留。此次没有扣费、开奖或登记连签。"
+                    "可用 /ecore life-makeup status "+std::string(label)+" 查验本人原单。");
+                else if(status==EC_DENIED||status==EC_NOT_FOUND)
+                    output.error("当前隔离存档没有可用的精确补签经济批准；未建立预留，此次没有扣费。");
+                else output.error("原日不在此前 7 个服务日、已有签到，或批准/原单发生冲突。此次没有扣费。");
+                return;
             }
-            EcId128 reservation{};
-            const auto status=life_ledger::reserveHistoricalMakeup(host,modDirectory,player.getLevel(),current->id,
-                *missed,reservation);
-            if(status==EC_OK)output.success("已核对该原日的补签预留。未扣除 150 两、未开奖、不计连签。"
-                "可用 /ecore native invoke life makeup-original "+std::string(label)+" 查看本人原单。");
-            else if(status==EC_DENIED||status==EC_NOT_FOUND)
-                output.error("当前隔离存档没有可用的精确补签经济批准；未建立预留，未扣费。");
-            else output.error("原日不在此前 7 个服务日、已有签到，或批准/原单发生冲突。未扣费。");
-        }catch(...){output.error("补签预留未确认；没有扣费。");}
+            identity->bindName();
+            struct Lease {
+                Impl& owner;
+                Player& player;
+                Level& level;
+                WorldTravelSession session;
+                std::uint64_t epoch;
+                std::chrono::steady_clock::time_point deadline;
+            } lease{*this,player,player.getLevel(),*session,epoch,deadline};
+            const auto alive=+[](void* context) noexcept -> bool {
+                try {
+                    const auto& retained=*static_cast<const Lease*>(context);
+                    if(std::chrono::steady_clock::now()>=retained.deadline||
+                       &retained.player.getLevel()!=&retained.level||!retained.player.isPlayerInitialized()||
+                       retained.player.isLoading()||!retained.player.isAlive()||!inventoryMode(retained.player))return false;
+                    const auto live=retained.owner.liveSession(retained.player);
+                    const auto* ingress=retained.owner.ingress();
+                    return ingress&&ingress->instance_epoch==retained.epoch&&live&&
+                        live->generation==retained.session.generation&&live->id.low==retained.session.id.low&&
+                        live->id.high==retained.session.id.high;
+                }catch(...){return false;}
+            };
+            life_ledger::MakeupCloseProgress state{};
+            const auto status=life_ledger::historicalMakeupClose(host,modDirectory,player,*api,identity->value,session->id,
+                session->generation,*missed,close,alive,&lease,state);
+            const auto day="原日 "+std::string(label)+"：";
+            if(status==EC_OK&&state.closed){
+                output.success(day+(state.created?"已核验并登记补签，连签按原服务日计算。":"补签已登记，未重复登记。")+
+                    "此次没有扣费或发奖。");
+                return;
+            }
+            if(status==EC_OK&&state.ready&&!close){
+                output.success(day+"原账、银两与声望、经验及物资凭证齐全，尚未登记。用 /ecore life-makeup close "+
+                    std::string(label)+" 确认；确认不扣费、不发奖。");return;
+            }
+            if(status==EC_NOT_FOUND&&!state.reserved){
+                output.error(day+"没有可核验的本人补签预留；此次没有扣费。");return;
+            }
+            if(status==EC_STORAGE_FAILURE||status==EC_CONFLICT||status==EC_DENIED||status==EC_REVOKED){
+                output.error(day+"原单证据或当前隔离会话未通过核验，未确认补签登记；此次没有扣费或发奖。");return;
+            }
+            std::string message=day;
+            if(!state.reserved)message+="暂不可核验原单。";
+            else if(!state.paid)message+="有预留，尚未核实 150 两原账。";
+            else if(!state.frozen)message+="已核实 150 两原账，尚未核实原奖励方案。";
+            else {
+                message+="原账与方案已核实。银两与声望："+std::string(state.wallet?"已核实":"未核实")+
+                    "；经验："+std::string(state.xp?"已核实存盘":"未核实存盘")+
+                    "；物资："+std::string(state.material?(state.empty?"原单无物资":"已核实存盘"):"未核实存盘")+"。";
+            }
+            message+="此次没有扣费或发奖。";
+            if(close)output.error(message+"未确认登记。");
+            else output.success(message);
+        }catch(...){output.error("补签原单未核验；此次没有扣费或发奖。");}
     }
     void finalizeCheckinCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {

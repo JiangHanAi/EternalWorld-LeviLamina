@@ -1,5 +1,6 @@
 #include "EternalSDK/Life/makeup_material.hpp"
 #include "LifeLedgerBridge.hpp"
+#include "EternalSDK/Life/native_makeup_close_abi.h"
 #include "NativePlayerXp.hpp"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
@@ -19,6 +20,7 @@
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/entity/components/UserEntityIdentifierComponent.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/actor/player/Player.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -994,6 +996,142 @@ EcStatus historicalMakeupXp(eternal::host::Host& host,const fs::path& mod,Player
         if(at>=permit.expires_at_unix_ms)return EC_PENDING;
         HistoricalXpWork work{mod,actor,level,identity,*world,permit.expires_at_unix_ms};
         return life->issue(&q.draw,&permit,applyHistoricalXp,&work);
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+EcStatus historicalMakeupClose(eternal::host::Host& host,const fs::path& mod,Player& actor,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,std::int64_t missed,bool close,MakeupSessionProof lease,void* context,
+        MakeupCloseProgress& state) noexcept {
+    state={};
+    try{
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!lease||!context||!lease(context)||!present(player)||!generation||missed<0)return EC_DENIED;
+        auto& level=actor.getLevel();
+        const auto world=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!world)return EC_DENIED;
+        // Recheck the real engine connection and the exact actual isolated
+        // storage for every proof and again before marking the original day.
+        const auto current=[&] {
+            if(!lease(context)||&actor.getLevel()!=&level)return false;
+            const auto actual=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+            return actual&&same(*actual,*world)&&lease(context);
+        };
+        const auto* originalApi=service<ElMakeupOriginalApi>(host,EL_MAKEUP_ORIGINAL_SERVICE,
+            EL_MAKEUP_ORIGINAL_VERSION,EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR);
+        if(!originalApi||!originalApi->read)return EC_UNSUPPORTED;
+        ElHistoricalMakeupOriginal original{sizeof(original),EL_MAKEUP_ORIGINAL_VERSION};
+        if(!current())return EC_REVOKED;
+        auto status=originalApi->read(player,*world,missed,&original);
+        if(status!=EC_OK)return status;
+        if(original.struct_size!=sizeof(original)||original.struct_version!=EL_MAKEUP_ORIGINAL_VERSION||
+           !same(original.player_id,player)||!same(original.world_instance,*world)||!present(original.reservation_id)||
+           original.missed_day!=missed||original.plan_version!=1||original.ordinary_conflict>1||
+           original.reserved_at_unix_ms<=0)return EC_STORAGE_FAILURE;
+        state.reserved=true;
+        if(!current())return EC_REVOKED;
+        EcMakeupFeeResult fee{};
+        status=fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,false,fee);
+        if(status!=EC_OK)return status==EC_NOT_FOUND?EC_PENDING:status;
+        if(!same(fee.reservation_id,original.reservation_id)||!same(fee.player_id,player)||
+           !same(fee.world_instance,*world)||!present(fee.order_id)||!present(fee.receipt_id)||fee.missed_day!=missed||
+           fee.flags!=EC_MAKEUP_FEE_ORIGINAL||fee.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS||
+           fee.committed_at_unix_ms<original.reserved_at_unix_ms)return EC_STORAGE_FAILURE;
+        state.paid=true;
+        ElHistoricalMakeupCloseRequest request{};
+        request.struct_size=sizeof(request);request.struct_version=EL_MAKEUP_CLOSE_VERSION;
+        request.action=EL_MAKEUP_CLOSE_READ;
+        if(!current())return EC_REVOKED;
+        status=historicalMakeupDraw(host,mod,level,ingress,identity,player,generation,missed,false,request.draw);
+        if(status!=EC_OK)return status==EC_NOT_FOUND?EC_PENDING:status;
+        const auto& draw=request.draw;
+        if(!same(draw.player_id,player)||!same(draw.world_instance,*world)||
+           !same(draw.reservation_id,original.reservation_id)||!same(draw.fee_receipt_id,fee.receipt_id)||
+           !same(draw.fee_order_id,fee.order_id)||draw.flags||draw.plan_version!=original.plan_version||
+           draw.missed_day!=missed||draw.charged_day!=fee.charged_day||
+           draw.fee_committed_at_unix_ms!=fee.committed_at_unix_ms||
+           draw.frozen_at_unix_ms<fee.committed_at_unix_ms)return EC_STORAGE_FAILURE;
+        state.frozen=true;
+        const auto partial=[](EcStatus result){return result==EC_NOT_FOUND||result==EC_PENDING||result==EC_UNSUPPORTED;};
+        if(!current())return EC_REVOKED;
+        auto leg=historicalMakeupWallet(host,mod,level,ingress,identity,player,generation,missed,false,request.wallet);
+        if(leg==EC_OK){
+            const auto& proof=request.wallet;
+            if(proof.flags!=EC_MAKEUP_WALLET_ORIGINAL||!same(proof.player_id,player)||!same(proof.world_instance,*world)||
+               !same(proof.reservation_id,original.reservation_id)||!same(proof.fee_receipt_id,fee.receipt_id)||
+               !same(proof.fee_order_id,fee.order_id)||proof.missed_day!=missed||proof.charged_day!=fee.charged_day||
+               proof.fee_committed_at_unix_ms!=fee.committed_at_unix_ms||!present(proof.order_id)||!present(proof.receipt_id)||
+               proof.coin_minor!=draw.base_coin_minor+draw.extra_coin_minor||proof.reputation!=draw.reputation)
+                return EC_STORAGE_FAILURE;
+            state.wallet=true;
+        }else if(!partial(leg))return leg;
+        if(!current())return EC_REVOKED;
+        leg=historicalMakeupXp(host,mod,actor,ingress,identity,player,generation,missed,false,request.xp);
+        if(leg==EC_OK) {
+            const auto& proof=request.xp;
+            if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EL_MAKEUP_XP_VERSION||proof.created||
+               proof.verified!=1||!present(proof.attempt_id)||proof.xp!=draw.xp||proof.before_xp<0||
+               proof.staged_at_unix_ms<draw.frozen_at_unix_ms||proof.exact_live_at_unix_ms<proof.staged_at_unix_ms||
+               proof.reviewed_at_unix_ms<=proof.exact_live_at_unix_ms||
+               static_cast<std::uint64_t>(proof.reviewed_at_unix_ms)>wall())return EC_STORAGE_FAILURE;
+            state.xp=true;
+        }else if(!partial(leg))return leg;
+        if(!current())return EC_REVOKED;
+        leg=historicalMakeupMaterial(host,mod,level,ingress,identity,player,generation,missed,
+                                     false,{},nullptr,nullptr,nullptr,request.material);
+        if(leg==EC_OK) {
+            const auto& proof=request.material;
+            const auto hex=[](const char (&hash)[64]){
+                const std::string_view value(hash,64);
+                return value.find_first_not_of("0123456789abcdef")==value.npos&&value.find_first_not_of('0')!=value.npos;
+            };
+            const auto absent=[](const char (&hash)[64]){
+                return std::all_of(std::begin(hash),std::end(hash),[](char c){return c==0;});
+            };
+            if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_MAKEUP_MATERIAL_VERSION||
+               !hex(proof.proof_digest))return EC_STORAGE_FAILURE;
+            if(proof.flags==EC_MAKEUP_MATERIAL_EMPTY) {
+                if(draw.item_count||draw.item_key[0]||proof.slot||proof.original_id||proof.attempt||proof.reviewed_at_ms||
+                   present(proof.admission_id)||!absent(proof.before_hash)||!absent(proof.after_hash))return EC_STORAGE_FAILURE;
+                state.empty=true;
+            }else if(proof.flags==EC_MAKEUP_MATERIAL_SAVED) {
+                if(!draw.item_count||!draw.item_key[0]||proof.slot>=36||proof.original_id<=0||proof.attempt!=1||
+                   !present(proof.admission_id)||proof.reviewed_at_ms<draw.frozen_at_unix_ms||
+                   static_cast<std::uint64_t>(proof.reviewed_at_ms)>wall()||!hex(proof.before_hash)||!hex(proof.after_hash)||
+                   std::equal(std::begin(proof.before_hash),std::end(proof.before_hash),std::begin(proof.after_hash)))
+                    return EC_STORAGE_FAILURE;
+            }else return EC_STORAGE_FAILURE;
+            state.material=true;
+        }else if(!partial(leg))return leg;
+        if(!state.wallet||!state.xp||!state.material)return EC_PENDING;
+        const auto* life=service<ElMakeupCloseApi>(host,EL_MAKEUP_CLOSE_SERVICE,
+            EL_MAKEUP_CLOSE_VERSION,EL_MAKEUP_CLOSE_MAJOR,EL_MAKEUP_CLOSE_MINOR);
+        if(!life||!life->apply)return EC_UNSUPPORTED;
+        if(!current())return EC_REVOKED;
+        ElHistoricalMakeupCloseResult reply{sizeof(reply),EL_MAKEUP_CLOSE_VERSION};
+        status=life->apply(&request,&reply);
+        if(status!=EC_OK)return status;
+        const auto checked=[&](bool applied) {
+            if(reply.struct_size!=sizeof(reply)||reply.struct_version!=EL_MAKEUP_CLOSE_VERSION||
+               reply.found>1||reply.created>1||(!applied&&reply.created)||(!reply.found&&reply.created))return false;
+            if(!reply.found)return !applied&&reply.closed_at_unix_ms==0;
+            const auto lastEvidence=std::max({fee.committed_at_unix_ms,request.wallet.committed_at_unix_ms,
+                request.xp.reviewed_at_unix_ms,request.material.reviewed_at_ms});
+            return reply.missed_day==missed&&same(reply.reservation_id,original.reservation_id)&&
+                reply.closed_at_unix_ms>=lastEvidence&&static_cast<std::uint64_t>(reply.closed_at_unix_ms)<=wall();
+        };
+        if(!checked(false))return EC_STORAGE_FAILURE;
+        state.closed=reply.found!=0;
+        state.ready=true;
+        if(state.closed||!close)return EC_OK;
+        if(!current())return EC_REVOKED;
+        request.action=EL_MAKEUP_CLOSE_APPLY;
+        reply={sizeof(reply),EL_MAKEUP_CLOSE_VERSION};
+        status=life->apply(&request,&reply);
+        if(status!=EC_OK)return status;
+        if(!checked(true))return EC_STORAGE_FAILURE;
+        state.closed=true;
+        state.created=reply.created!=0;
+        return EC_OK;
     }catch(...){return EC_STORAGE_FAILURE;}
 }
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,

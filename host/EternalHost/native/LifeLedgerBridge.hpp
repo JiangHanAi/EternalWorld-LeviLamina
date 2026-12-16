@@ -50,6 +50,15 @@ EcStatus historicalMakeupMaterial(eternal::host::Host&,const std::filesystem::pa
     const EcNativeIngressApi&,const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,
     bool advance,EcRequestId admission,EcCommercePrepareClaim,EcCommerceApplyStack,void*,
     EcMakeupMaterialProof&) noexcept;
+struct MakeupCloseProgress {
+    bool reserved{},paid{},frozen{},wallet{},xp{},material{},empty{},ready{},closed{},created{};
+};
+using MakeupSessionProof=bool (*)(void*) noexcept;
+// No debit, draw freeze, native grant, payout or retry. Status is read-only;
+// close can register the original day only after each proven reward leg.
+EcStatus historicalMakeupClose(eternal::host::Host&,const std::filesystem::path&,Player&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool close,
+    MakeupSessionProof,void*,MakeupCloseProgress&) noexcept;
 EcStatus finalizeCheckin(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                          const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t& day) noexcept;
 EcStatus claimCheckinMaterial(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
