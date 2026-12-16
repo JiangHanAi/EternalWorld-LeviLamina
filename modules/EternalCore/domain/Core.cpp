@@ -497,6 +497,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV19))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=20){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=20");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV20))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -508,7 +513,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -645,11 +650,18 @@ struct Core::Impl {
                     makeupWalletMigration.number(2,now());
                     makeupWalletMigration.done();
                 }
-                execute(db,detail::schemaV19.data());
-                Statement makeupXpMigration(db,"INSERT INTO schema_migration VALUES(19,?,?)");
-                makeupXpMigration.text(1,detail::sha256(detail::schemaV19));
-                makeupXpMigration.number(2,now());
-                makeupXpMigration.done();
+                if(version<19){
+                    execute(db,detail::schemaV19.data());
+                    Statement makeupXpMigration(db,"INSERT INTO schema_migration VALUES(19,?,?)");
+                    makeupXpMigration.text(1,detail::sha256(detail::schemaV19));
+                    makeupXpMigration.number(2,now());
+                    makeupXpMigration.done();
+                }
+                execute(db,detail::schemaV20.data());
+                Statement roamFareMigration(db,"INSERT INTO schema_migration VALUES(20,?,?)");
+                roamFareMigration.text(1,detail::sha256(detail::schemaV20));
+                roamFareMigration.number(2,now());
+                roamFareMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1400,6 +1412,21 @@ SELECT 1 FROM world_death_return_holds h WHERE
 LIMIT 1
 )SQL");
         if (deathFareEscrow.row()) value.ledgerConsistent=false;
+        static_assert(worldRoamFareMinor==6000);
+        Statement roamFareEscrow(impl_->db,R"SQL(
+SELECT 1 FROM world_roam_holds h WHERE
+ (SELECT count(*) FROM entries e WHERE e.transactionId=h.holdTx)!=1 OR
+ NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+            WHERE t.transactionId=h.holdTx AND t.actorUuid=h.playerUuid AND t.operation='world_roam_hold'
+            AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=-6000) OR
+ (h.state=4 AND (
+  (SELECT count(*) FROM entries e WHERE e.transactionId=h.releaseTx)!=1 OR
+  NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+             WHERE t.transactionId=h.releaseTx AND t.actorUuid=h.playerUuid AND t.operation='world_roam_release'
+             AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=6000)))
+LIMIT 1
+)SQL");
+        if (roamFareEscrow.row()) value.ledgerConsistent=false;
         Statement receipts(
             impl_->db,
             "SELECT 1 FROM transactions t LEFT JOIN receipts r ON r.transactionId=t.transactionId "
@@ -3997,6 +4024,242 @@ WorldDeathFareProof Core::worldDeathFare(const Actor& actor,WorldDeathFareAction
         impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
         // State 3 consumes the already removed hold and starts the cooldown.
         auto out=proof;out.state=WorldDeathFareState::Captured;out.arrival=f.arrival;out.changedAt=stamp;return out;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+    catch(...){return {Status::StorageError};}
+}
+
+namespace {
+constexpr std::string_view roamFareModule="core.world-roam";
+constexpr std::string_view roamFareDebit="world_roam_hold",roamFareRefund="world_roam_release";
+struct StoredRoamFare {
+    std::string owner,world,draw,epoch;
+    std::int64_t session{},anchorX{},anchorZ{},x{},y{},z{};
+    std::uint64_t openedTick{},changedTick{};
+    WorldRoamFareProof proof;
+};
+std::optional<StoredRoamFare> roamFareRow(sqlite3* db,std::string_view order) {
+    Statement q(db,"SELECT playerUuid,worldId,drawId,epoch,session,anchorX,anchorZ,x,y,z,openedTick,changedTick,"
+                   "state,holdTx,coalesce(releaseTx,''),coalesce(attemptId,''),coalesce(arrivalId,''),openedAt,changedAt "
+                   "FROM world_roam_holds WHERE orderId=?");
+    q.text(1,order);
+    if(!q.row())return {};
+    return StoredRoamFare{q.string(0),q.string(1),q.string(2),q.string(3),
+        q.integer(4),q.integer(5),q.integer(6),q.integer(7),q.integer(8),q.integer(9),
+        static_cast<std::uint64_t>(q.integer(10)),static_cast<std::uint64_t>(q.integer(11)),
+        {Status::Ok,static_cast<WorldRoamFareState>(q.integer(12)),q.string(13),q.string(14),q.string(15),
+         q.string(16),q.integer(17),q.integer(18),false,false}};
+}
+std::string roamFareFingerprint(std::string_view order,const StoredRoamFare& row) {
+    // Keep the exact draw, shared spawn anchor and destination private in the native journal.
+    return detail::sha256(fields({"world-roam-draw-v1",order,row.owner,row.world,row.draw,row.epoch,
+        std::to_string(row.session),std::to_string(row.anchorX),std::to_string(row.anchorZ),std::to_string(row.x),std::to_string(row.y),
+        std::to_string(row.z),std::to_string(row.openedTick)}));
+}
+std::string roamFareTerms(std::string_view action,std::string_view fingerprint,std::string_view original) {
+    return fields({action,fingerprint,original,std::to_string(worldRoamFareMinor)});
+}
+std::string roamFareReceipt(std::string_view tx,std::string_view req,std::string_view hash,
+        std::string_view op,std::string_view fingerprint,std::string_view original,std::int64_t delta) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(req)+
+        ",\"requestHash\":"+quote(hash)+",\"operation\":"+quote(op)+",\"status\":\"committed\","+
+        "\"roamDrawFingerprint\":"+quote(fingerprint)+",\"originalHold\":"+quote(original)+
+        ",\"deltaMinor\":"+std::to_string(delta)+"}";
+}
+bool roamFareLegProof(sqlite3* db,std::string_view tx,std::string_view actor,std::string_view op,
+                      std::string_view req,std::string_view fingerprint,std::string_view hold,std::int64_t delta) {
+    if(!giftIdValid(tx))return false;
+    const auto payload=roamFareTerms(op,fingerprint,op==roamFareRefund?hold:std::string_view{});
+    const auto hash=detail::sha256(payload);
+    Statement q(db,"SELECT r.payload FROM transactions t JOIN receipts r ON r.transactionId=t.transactionId "
+                   "WHERE t.transactionId=? AND t.actorUuid=? AND t.operation=? AND t.executorScope=? AND "
+                   "t.moduleId=? AND t.idempotencyKey=? AND t.requestId=? AND t.payload=? AND t.requestHash=? "
+                   "AND r.requestHash=t.requestHash AND t.status='committed' AND t.resultCode=0");
+    q.text(1,tx);q.text(2,actor);q.text(3,op);q.text(4,requestScope({std::string(roamFareModule)}));
+    q.text(5,roamFareModule);q.text(6,req);q.text(7,req);q.text(8,payload);q.text(9,hash);
+    auto expected=roamFareReceipt(tx,req,hash,op,fingerprint,hold,delta);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(roamFareModule)+",\"requestId\":"+quote(req)+"}";
+    if(!q.row()||q.string(0)!=expected)return false;
+    Statement posting(db,"SELECT uuid,asset,delta FROM entries WHERE transactionId=? LIMIT 2");
+    posting.text(1,tx);
+    return posting.row()&&posting.string(0)==actor&&posting.string(1)=="coin"&&
+        posting.integer(2)==delta&&!posting.row();
+}
+} // namespace
+
+std::pair<Status,WorldRoamFareIntent> Core::worldRoamFareJournal(const Actor& actor,std::string_view world,
+                                                                  std::string_view order) const {
+    if(!rewardId(world)||(!order.empty()&&!rewardId(order)))return {Status::Invalid,{}};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!authenticated(db,actor))return {Status::PermissionDenied,{}};
+        std::string exact(order);
+        if(exact.empty()) {
+            Statement q(db,"SELECT orderId FROM world_roam_holds WHERE playerUuid=? "
+                           "AND state IN (1,2) AND worldId=?");
+            q.text(1,actor.uuid());q.text(2,world);
+            if(!q.row())return {Status::NotFound,{}};
+            exact=q.string(0);
+            if(!rewardId(exact)||q.row())return {Status::StorageError,{}};
+        }
+        const auto r=roamFareRow(db,exact);
+        if(!r||r->owner!=actor.uuid()||r->world!=world)return {Status::NotFound,{}};
+        return {Status::Ok,{exact,r->world,r->draw,r->epoch,{}, {},
+            static_cast<std::uint64_t>(r->session),0,0,static_cast<int32_t>(r->anchorX),static_cast<int32_t>(r->anchorZ),
+            static_cast<int32_t>(r->x),static_cast<int32_t>(r->y),static_cast<int32_t>(r->z)}};
+    }catch(const SqlError& e){return {sqlStatus(e),{}};}
+    catch(...){return {Status::StorageError,{}};}
+}
+
+WorldRoamFareProof Core::worldRoamFare(const Actor& actor,WorldRoamFareAction action,const WorldRoamFareIntent& f) {
+    if(action<WorldRoamFareAction::Read||action>WorldRoamFareAction::Release||
+       !rewardId(f.order)||!rewardId(f.world)||!rewardId(f.draw)||!rewardId(f.epoch)||f.order==f.draw||
+       !f.session||f.session>INT64_MAX||f.tick>INT64_MAX||f.tick<f.epochStart||
+       f.anchorX < -1048573 || f.anchorX>1048573 || f.anchorZ < -1048573 || f.anchorZ>1048573 ||
+       f.x < -1048573 || f.x>1048573 || f.z < -1048573 || f.z>1048573 || f.y < -2048 || f.y>=2048)
+        return {Status::Invalid};
+    const auto dx=static_cast<int64_t>(f.x)-f.anchorX,dz=static_cast<int64_t>(f.z)-f.anchorZ;
+    const auto distance=dx*dx+dz*dz;
+    if(distance<250000||distance>36000000)return {Status::Invalid};
+    if(action==WorldRoamFareAction::Capture) {
+        if(!rewardId(f.attempt)||!rewardId(f.arrival)||f.attempt==f.arrival||f.arrival==f.order||f.arrival==f.draw)
+            return {Status::Invalid};
+    }else if(!f.attempt.empty()||!f.arrival.empty())return {Status::Invalid};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Transaction tx(db);
+        if(!authenticated(db,actor))return {Status::PermissionDenied};
+        const auto wall=now();
+        if(wall<=0)return {Status::StorageError};
+        const auto holdKey="roam-hold:"+f.order,refundKey="roam-release:"+f.order;
+        const auto original=roamFareRow(db,f.order);
+        if(!original) {
+            if(action!=WorldRoamFareAction::Hold)return {Status::NotFound};
+            {
+                Statement active(db,"SELECT 1 FROM world_roam_holds WHERE playerUuid=? AND state IN (1,2)");
+                active.text(1,actor.uuid());
+                if(active.row())return {Status::Conflict};
+                Statement used(db,"SELECT 1 FROM world_roam_holds WHERE drawId=?");
+                used.text(1,f.draw);
+                if(used.row())return {Status::Conflict};
+                Statement last(db,"SELECT epoch,changedTick FROM world_roam_holds "
+                                  "WHERE playerUuid=? AND state=3 ORDER BY id DESC LIMIT 1");
+                last.text(1,actor.uuid());
+                if(last.row()) {
+                    // Same process: trusted steady-clock interval from capture.
+                    // Other process: wait a whole interval since this Core opened,
+                    // ignoring downtime rather than trusting a wall-clock jump.
+                    const auto since=last.string(0)==f.epoch ? static_cast<uint64_t>(last.integer(1)):f.epochStart;
+                    if(f.tick<since || f.tick-since<worldRoamCooldownMs) {
+                        WorldRoamFareProof unavailable{Status::Conflict};unavailable.coolingDown=true;return unavailable;
+                    }
+                }
+            }
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if(before<worldRoamFareMinor)return {Status::InsufficientFunds};
+            if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+            const auto transaction=randomId(db);
+            const StoredRoamFare row{actor.uuid(),f.world,f.draw,f.epoch,static_cast<std::int64_t>(f.session),
+                f.anchorX,f.anchorZ,f.x,f.y,f.z,f.tick,f.tick,{Status::Ok,WorldRoamFareState::Held,transaction,{},{},{},wall,wall}};
+            const auto fingerprint=roamFareFingerprint(f.order,row);
+            const auto payload=roamFareTerms(roamFareDebit,fingerprint,{});
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{std::string(roamFareModule),"world.roam.held",holdKey};
+            impl_->record(transaction,holdKey,hash,payload,roamFareDebit,actor,
+                          "Reserved fixed fare for exact server-drawn roaming",wall,meta,actor.uuid());
+            Statement add(db,"INSERT INTO world_roam_holds(orderId,playerUuid,worldId,drawId,anchorX,anchorZ,x,y,z,"
+                             "epoch,session,state,holdTx,openedAt,changedAt,openedTick,changedTick) "
+                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)");
+            add.text(1,f.order);add.text(2,actor.uuid());add.text(3,f.world);add.text(4,f.draw);add.number(5,f.anchorX);
+            add.number(6,f.anchorZ);add.number(7,f.x);add.number(8,f.y);add.number(9,f.z);
+            add.text(10,f.epoch);add.number(11,row.session);add.text(12,transaction);
+            add.number(13,wall);add.number(14,wall);
+            add.number(15,static_cast<int64_t>(f.tick));add.number(16,static_cast<int64_t>(f.tick));add.done();
+            const auto after=before-worldRoamFareMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->inject(FaultPoint::AfterDebit);
+            impl_->entry(transaction,actor.uuid(),Asset::Coin,-worldRoamFareMinor,after,wall);
+            (void)impl_->complete(tx,transaction,hash,roamFareReceipt(transaction,holdKey,hash,
+                roamFareDebit,fingerprint,transaction,-worldRoamFareMinor),wall,Status::Ok,meta);
+            return row.proof;
+        }
+        const auto& row=*original;
+        if(row.owner!=actor.uuid())return {Status::NotFound};
+        if(row.world!=f.world||row.draw!=f.draw||row.anchorX!=f.anchorX||row.anchorZ!=f.anchorZ||
+           row.x!=f.x||row.y!=f.y||row.z!=f.z)return {Status::Conflict};
+        const auto fingerprint=roamFareFingerprint(f.order,row);
+        const auto& proof=row.proof;
+        if(!roamFareLegProof(db,proof.holdTx,actor.uuid(),roamFareDebit,holdKey,fingerprint,
+                             proof.holdTx,-worldRoamFareMinor)||
+           (proof.state==WorldRoamFareState::Released&&!roamFareLegProof(db,proof.releaseTx,actor.uuid(),
+                roamFareRefund,refundKey,fingerprint,proof.holdTx,worldRoamFareMinor)))return {Status::StorageError};
+        if(action==WorldRoamFareAction::Read){tx.commit();return proof;}
+        const bool sameEpoch=row.epoch==f.epoch;
+        const bool sameSession=sameEpoch&&row.session==static_cast<int64_t>(f.session);
+        const auto stamp=std::max(wall,proof.changedAt);
+        if(action==WorldRoamFareAction::Hold) {
+            if(!sameSession)return {Status::Conflict};
+            tx.commit();return proof;
+        }
+        if(action==WorldRoamFareAction::Release) {
+            if(proof.state==WorldRoamFareState::Released){tx.commit();return proof;}
+            if(proof.state!=WorldRoamFareState::Held)return {Status::Conflict};
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if(before>INT64_MAX-worldRoamFareMinor||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)
+                return {Status::Overflow};
+            const auto refund=randomId(db);
+            const auto payload=roamFareTerms(roamFareRefund,fingerprint,proof.holdTx);
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{std::string(roamFareModule),"world.roam.released",refundKey};
+            impl_->record(refund,refundKey,hash,payload,roamFareRefund,actor,
+                          "Released exact unattempted roaming fare",stamp,meta,actor.uuid());
+            // Cross-epoch release retains the old process's monotonic stamp.
+            Statement update(db,"UPDATE world_roam_holds SET state=4,releaseTx=?,changedAt=?,changedTick=? "
+                                "WHERE orderId=? AND state=1");
+            update.text(1,refund);update.number(2,stamp);
+            update.number(3,static_cast<int64_t>(sameEpoch?std::max(f.tick,row.changedTick):row.changedTick));
+            update.text(4,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            const auto after=before+worldRoamFareMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->entry(refund,actor.uuid(),Asset::Coin,worldRoamFareMinor,after,stamp);
+            (void)impl_->complete(tx,refund,hash,roamFareReceipt(refund,refundKey,hash,
+                roamFareRefund,fingerprint,proof.holdTx,worldRoamFareMinor),stamp,Status::Ok,meta);
+            auto out=proof;out.state=WorldRoamFareState::Released;out.releaseTx=refund;out.changedAt=stamp;return out;
+        }
+        if(!sameSession||f.tick<row.changedTick)return {Status::Conflict};
+        if(action==WorldRoamFareAction::Begin) {
+            if(proof.state==WorldRoamFareState::Begun){tx.commit();return proof;}
+            if(proof.state!=WorldRoamFareState::Held||f.tick-row.openedTick>=worldRoamActionWindowMs)
+                return {Status::Conflict};
+            const auto attempt=randomId(db).substr(3);
+            if(!rewardId(attempt))return {Status::StorageError};
+            Statement update(db,"UPDATE world_roam_holds SET state=2,attemptId=?,changedAt=?,changedTick=? "
+                                "WHERE orderId=? AND state=1");
+            update.text(1,attempt);update.number(2,stamp);update.number(3,static_cast<int64_t>(f.tick));
+            update.text(4,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+            auto out=proof;out.state=WorldRoamFareState::Begun;out.attempt=attempt;out.changedAt=stamp;out.fresh=true;
+            return out;
+        }
+        if(proof.attempt!=f.attempt)return {Status::Conflict};
+        if(proof.state==WorldRoamFareState::Captured) {
+            if(proof.arrival!=f.arrival)return {Status::Conflict};
+            tx.commit();return proof;
+        }
+        if(proof.state!=WorldRoamFareState::Begun||f.tick-row.changedTick>=worldRoamActionWindowMs)
+            return {Status::Conflict};
+        Statement update(db,"UPDATE world_roam_holds SET state=3,arrivalId=?,changedAt=?,changedTick=? "
+                            "WHERE orderId=? AND state=2");
+        update.text(1,f.arrival);update.number(2,stamp);update.number(3,static_cast<int64_t>(f.tick));
+        update.text(4,f.order);update.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+        // State 3 consumes the already removed hold and starts the cooldown.
+        auto out=proof;out.state=WorldRoamFareState::Captured;out.arrival=f.arrival;out.changedAt=stamp;return out;
     }catch(const SqlError& e){return {sqlStatus(e)};}
     catch(...){return {Status::StorageError};}
 }

@@ -243,6 +243,23 @@ struct WorldDeathFareProof {
     bool fresh{},coolingDown{};
 };
 
+inline constexpr std::int64_t worldRoamFareMinor=6000;
+inline constexpr std::uint64_t worldRoamCooldownMs=300000,worldRoamActionWindowMs=15000;
+enum class WorldRoamFareAction : std::uint32_t { Read=1, Hold, Begin, Capture, Release };
+enum class WorldRoamFareState : std::uint32_t { Held=1, Begun, Captured, Released };
+struct WorldRoamFareIntent {
+    std::string order,world,draw,epoch,attempt,arrival;
+    std::uint64_t session{},tick{},epochStart{};
+    std::int32_t anchorX{},anchorZ{},x{},y{},z{};
+};
+struct WorldRoamFareProof {
+    Status status{Status::Invalid};
+    WorldRoamFareState state{};
+    std::string holdTx,releaseTx,attempt,arrival;
+    std::int64_t openedAt{},changedAt{};
+    bool fresh{},coolingDown{};
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -454,6 +471,9 @@ class Core {
     WorldHomeProof worldHomeHold(const Actor&,WorldHomeAction,const WorldHomeIntent&);
     WorldDeathFareProof worldDeathFare(const Actor&,WorldDeathFareAction,const WorldDeathFareIntent&);
     std::pair<Status,WorldDeathFareIntent> worldDeathFareJournal(const Actor&,std::string_view world,
+                                                                std::string_view order) const;
+    WorldRoamFareProof worldRoamFare(const Actor&,WorldRoamFareAction,const WorldRoamFareIntent&);
+    std::pair<Status,WorldRoamFareIntent> worldRoamFareJournal(const Actor&,std::string_view world,
                                                                 std::string_view order) const;
     // Journal lookup by the authenticated owner: one active row, or exact code.
     std::pair<Status,WorldHomeIntent> worldHomeJournal(const Actor&,std::string_view world,std::string_view order) const;

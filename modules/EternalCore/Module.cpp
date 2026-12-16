@@ -114,6 +114,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
                 runtime->disable();return status;
             }
         }
+        if (const auto* roamFare=runtime->worldRoamFareApi()) {
+            const EmServiceOffer offerRoamFare{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_WORLD_ROAM_HOLD_SERVICE,sizeof(EC_WORLD_ROAM_HOLD_SERVICE)-1),
+                EC_WORLD_ROAM_HOLD_MAJOR,EC_WORLD_ROAM_HOLD_MINOR,0,roamFare,sizeof(*roamFare),0};
+            if(const auto status=host.publish_service(host.instance,&offerRoamFare);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if(const auto* acquisition=runtime->acquisitionApi()){
             const EmServiceOffer offerAcquisition{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_ACQUISITION_EARNING_SERVICE,sizeof(EC_ACQUISITION_EARNING_SERVICE)-1),
