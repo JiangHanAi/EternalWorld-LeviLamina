@@ -59,6 +59,12 @@ struct CheckinReceiptPage {
     Status status{Status::StorageError};
     std::vector<CheckinReceipt> rows;
 };
+struct CheckinProofPlan {
+    Status status{Status::StorageError};
+    bool found{}, prepared{}, recordedSettled{};
+    std::int64_t day{}, coinMinor{}, reputation{}, xp{}, itemCount{};
+    std::string item;
+};
 struct PlayerSummary {
     Status status{Status::StorageError};
     bool welcomeAcknowledged{};
@@ -114,6 +120,8 @@ public:
     PlayerSummary summary(std::string_view player, std::int64_t now) const;
     Checkin requestCheckin(std::string_view player, std::int64_t now);
     CheckinReceiptPage recentCheckinReceipts(std::string_view player,std::int64_t now) const;
+    // An exact self-owned plan read; no authority, execution keys or payment evidence leave the domain.
+    CheckinProofPlan checkinProofPlan(std::string_view player,std::string_view receipt) const;
     // Uses days in the server's current UTC+8/04:00 cycle; no deduction or reward.
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently

@@ -31,3 +31,12 @@
 在经过认证的生存/冒险模式玩家本人输入 `/ecore particle-preview` 时，仅向该玩家发送一次固定版本 [SpawnParticleEffectPacket](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SpawnParticleEffectPacketPayload.h)。允许的粒子来自 [Mojang 原版样例的单粒子发射器](https://github.com/Mojang/bedrock-samples/blob/main/resource_pack/particles/basic_portal.json)，不需要添加新资源或定制 Molang。不会生成服务器实体、添加属性或扣减银两。
 
 同一世界观察 20 个真实 tick 间隔；样本过旧或低于 16 TPS 时跳过。仅在主世界白昼、不被遮挡且亮度与区块状态通过核验时允许发送。每次最多一粒，每人五秒、全服一秒限额。没有持续监听玩家位置、循环发包或向其他玩家广播。未构建、启动或在手机端验收，未实际配置或发送。
+
+
+## 首次完成登录：今日诗笺（默认关闭）
+
+只在 Presentation 已启用、维护人员主动配置了完整的 `poems.json`，并且私有 `config/presentation/login-poem.json` 含整数 `schema_version: 1` 及布尔 `enabled: true` 时开放。不存在该文件、标志关闭或没有已配置的诗库时，不开启原生发送；不自动复制/加载 `poems.example.json`。本批次没有创建、修改或启用真实运行配置。
+
+- Host 只接收经 Core 接受且当时未初始化的真实登录候选；已在线玩家的启动扫描不算登录。候选仅在后续服务器 tick 观察到同一活跃、已初始化且不再加载的玩家，并重验 Core 实例与会话代际后处理，只向该连接发送诗句与署名。没有群发、带出账号标识或推送给离线玩家。
+- 来源仍是 Presentation 的 `poem` 模型，按上海 04:00 服务日选取。默认只读预览不占用首登机会。私有持久库用同一玩家最新服务日作为下界：先提交预留，再允许调用游戏私聊接口；跨重启、重复事件和服务日回拨均不重发。最多每游戏 tick 办理一条，也不会把超时离线候选留到后来补发。
+- 接口记录 `didAttempt` 仅表示已尝试调用引擎发送，并不证明客户端收到。若预留后链路失败、退出或崩溃，不自动重发；若私库不可用则不发送，风物预览仍可用。功能尚未在锁定版 BDS 和手机端验收。

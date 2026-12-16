@@ -162,7 +162,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 6) || owner != appId) {
+            } else if ((version < 1 || version > 7) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -170,6 +170,7 @@ struct Life::Impl {
             if (version < 4) execute(db,detail::presenceSchema.data());
             if (version < 5) execute(db,detail::starterClaimSchema.data());
             if (version < 6) execute(db,detail::checkinClaimSchema.data());
+            if (version < 7) execute(db,detail::checkinSettlementSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -317,6 +318,38 @@ CheckinReceiptPage Life::recentCheckinReceipts(std::string_view player,I now) co
         }
         return out;
     } catch (const std::runtime_error&) {return {Status::StorageError,{}};}
+}
+CheckinProofPlan Life::checkinProofPlan(std::string_view player,std::string_view receipt) const {
+    if (!hexKey(player)||!hexKey(receipt)) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto db=impl_->db;
+        Statement q(db,
+            "SELECT c.day,c.coinMinor+c.extraCoinMinor,c.reputation,c.xp,c.item,c.itemCount,s.settledAt IS NOT NULL,"
+            "l.intentKey,l.coinMinor,l.reputation,x.intentKey,x.xp,i.intentKey,i.item,i.itemCount "
+            "FROM checkinClaims c JOIN checkins s ON s.player=c.player AND s.day=c.day "
+            "LEFT JOIN checkinSettlementLegs l ON l.player=c.player AND l.day=c.day AND l.kind=1 "
+            "LEFT JOIN checkinSettlementLegs x ON x.player=c.player AND x.day=c.day AND x.kind=2 "
+            "LEFT JOIN checkinSettlementLegs i ON i.player=c.player AND i.day=c.day AND i.kind=3 "
+            "WHERE c.player=? AND c.receipt=? AND c.planVersion=1");
+        q.bind(1,player); q.bind(2,receipt);
+        if (!q.row()) return {Status::Ok};
+        CheckinProofPlan plan{Status::Ok,true,false,q.integer(6)!=0,q.integer(0),q.integer(1),q.integer(2),
+                              q.integer(3),0,q.string(4)};
+        const auto rule=std::find_if(drops.begin(),drops.end(),[&](const auto& drop){return drop.id==plan.item;});
+        if (rule==drops.end()) return {Status::Conflict};
+        if (!plan.item.empty()) {
+            plan.itemCount=q.integer(5);
+            if (plan.itemCount<rule->min || plan.itemCount>rule->max) return {Status::Conflict};
+        }
+        const std::string key="life.checkin.v1/"+std::string(receipt);
+        const auto itemKey=q.string(12);
+        const bool itemExact=plan.item.empty()?itemKey.empty():
+            itemKey==key+"/item"&&q.string(13)==plan.item&&q.integer(14)==plan.itemCount;
+        plan.prepared=q.string(7)==key+"/ledger"&&q.integer(8)==plan.coinMinor&&q.integer(9)==plan.reputation&&
+            q.string(10)==key+"/xp"&&q.integer(11)==plan.xp&&itemExact;
+        return plan;
+    } catch (const std::runtime_error&) {return {Status::StorageError};}
 }
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {
     const auto cycle=shanghaiCycle(now);

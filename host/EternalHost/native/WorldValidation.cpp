@@ -2,6 +2,7 @@
 #include "ParticlePreview.hpp"
 #include "ContentHandbook.hpp"
 #include "WorldContainerFootprint.hpp"
+#include "WorldFixtureFootprint.hpp"
 #include "WorldHomeSafety.hpp"
 #include "EternalSDK/World/native_home_inspection_abi.h"
 #include "WorldDuelValidation.hpp"
@@ -20,6 +21,7 @@
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/DimensionType.h"
+#include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -45,6 +47,7 @@ constexpr char noticeBoardName[] = "content-notice-board-validation.json";
 constexpr std::string_view lecternType = "minecraft:lectern";
 constexpr auto noticeRepeatWindow = std::chrono::milliseconds(650);
 constexpr char containerName[] = "world-container-validation.id";
+constexpr char fixtureName[] = "world-fixture-validation.id";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
 namespace fs = std::filesystem;
@@ -129,6 +132,17 @@ bool containerOptIn(const fs::path& modDirectory,std::string_view id) {
         (!error || error==std::errc::no_such_file_or_directory)) return false;
     if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
         throw std::runtime_error("Container-validation opt-in does not match configured save");
+    return true;
+}
+
+bool fixtureOptIn(const fs::path& modDirectory,std::string_view id) {
+    const auto file=modDirectory/"config"/fixtureName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return false;
+    if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
+        throw std::runtime_error("Fixture-validation opt-in does not match configured save");
     return true;
 }
 
@@ -320,7 +334,7 @@ struct WorldValidation::State {
     std::optional<ClaimPolicy> claims;
     bool claimCommandRegistered{};
     bool homeMarkEnabled{}, homeMarkRegistered{};
-    bool containerProtection{};
+    bool containerProtection{}, fixtureProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
     ll::event::ListenerPtr destroy;
     ll::event::ListenerPtr place;
@@ -598,7 +612,7 @@ struct WorldValidation::State {
 
     void enforceUse(ll::event::PlayerInteractBlockEvent& event) noexcept {
         if (!active.load(std::memory_order_acquire) || event.isCancelled() ||
-            !host.onBoundThread() || !containerProtection) return;
+            !host.onBoundThread() || (!containerProtection && !fixtureProtection)) return;
         bool matched=false;
         try {
             auto& player=event.self();
@@ -606,6 +620,29 @@ struct WorldValidation::State {
             matched=true;
             auto dispatch=host.guardTrustedDispatch();
             if (!dispatch) { event.cancel(); return; }
+            if (fixtureProtection) {
+                const auto proof=fixtures::inspect(player.getDimensionBlockSourceConst(),
+                    event.blockPos(),event.block().as_ptr());
+                if (proof.evidence!=fixtures::Evidence::NotFixture) {
+                    const auto session=actor(player);
+                    const auto* policy=findPolicy(host);
+                    const auto dimension=static_cast<int>(player.getDimensionId());
+                    const auto action=proof.family==fixtures::Family::Bed ? EW_BED :
+                        proof.family==fixtures::Family::Door ? EW_DOOR : EW_REDSTONE;
+                    // Never authorize the explosive bed-use branch. This is a
+                    // restriction on the click, not a blast-protection claim.
+                    const bool bedAllowed=proof.family!=fixtures::Family::Bed ||
+                        (dimension==0 && player.getDimension().mayRespawnViaBed());
+                    if (proof.evidence!=fixtures::Evidence::Verified || !session || !session->generation ||
+                        !policy || (!instance.low && !instance.high) ||
+                        !player.isInWorld() || player.isSimulatedPlayer() || !bedAllowed ||
+                        std::any_of(proof.cells.begin(),proof.cells.begin()+proof.count,
+                            [&](const BlockPos& at) {return !allowed(*policy,session->id,dimension,action,at);}))
+                        event.cancel();
+                    return;
+                }
+            }
+            if (!containerProtection) return;
             const auto footprint=inspectWorldContainer(player.getDimensionBlockSourceConst(),
                 event.blockPos(),event.block().as_ptr());
             if (footprint.evidence==ContainerEvidence::NotStorage) return;
@@ -641,6 +678,15 @@ struct WorldValidation::State {
             const auto& target=event.pos();
             const auto dimension=static_cast<int>(player.getDimensionId());
             if (!allowed(*api,live->id,dimension,action,target)) { event.cancel(); return; }
+            if (action==EW_BREAK && fixtureProtection) {
+                const auto proof=fixtures::inspect(player.getDimensionBlockSourceConst(),target);
+                if (proof.evidence==fixtures::Evidence::Uncertain ||
+                    (proof.evidence==fixtures::Evidence::Verified && proof.count==2 &&
+                     !allowed(*api,live->id,dimension,EW_BREAK,proof.cells[1]))) {
+                    event.cancel();
+                    return;
+                }
+            }
             if (action==EW_BREAK && containerProtection) {
                 const auto footprint=inspectWorldContainer(player.getDimensionBlockSourceConst(),target);
                 if (footprint.evidence==ContainerEvidence::NotStorage) return;
@@ -770,6 +816,9 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.recentNotices={};
         state.particlePreview.reset();
         state.containerProtection=false;
+        state.fixtureProtection=false;
+        try { state.fixtureProtection=fixtureOptIn(modDirectory,configured->instanceText); }
+        catch (...) { state.log(EM_LOG_WARNING,"Isolated World fixture-validation identifier invalid; extension inactive"); }
         try { state.containerProtection=containerOptIn(modDirectory,configured->instanceText); }
         catch (...) { state.log(EM_LOG_WARNING,"Isolated World container-validation identifier invalid; extension inactive"); }
         try {
@@ -789,11 +838,11 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.place=bus.emplaceListener<ll::event::PlayerPlacingBlockEvent>(
                 [access](auto& event) { if (auto owner=access.lock()) owner->enforce(event,EW_PLACE); },
                 ll::event::EventPriority::Highest);
-        if (state.containerProtection && !state.use)
+        if ((state.containerProtection || state.fixtureProtection) && !state.use)
             state.use=bus.emplaceListener<ll::event::PlayerInteractBlockEvent>(
                 [access](auto& event) { if (auto owner=access.lock()) owner->enforceUse(event); },
                 ll::event::EventPriority::Highest);
-        if (!state.destroy || !state.place || (state.containerProtection && !state.use))
+        if (!state.destroy || !state.place || ((state.containerProtection || state.fixtureProtection) && !state.use))
             throw std::runtime_error("World validation listener registration failed");
         const bool identified=(state.instance.low || state.instance.high);
         if (identified) {

@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 16;
+inline constexpr int schemaVersion = 18;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -241,5 +241,30 @@ CREATE TABLE system_market_recoveries(
     UNIQUE(reviewer,approvalRequestId)
 ) STRICT;
 PRAGMA user_version=16;
+)SQL";
+inline constexpr std::string_view schemaV17 = R"SQL(
+-- A single original-order journal admits either paid recovery or rejected
+-- closure, never both. Preexisting rows continue to mean paid recovery.
+ALTER TABLE system_market_recoveries ADD COLUMN rejectedReason TEXT
+    CHECK(rejectedReason IS NULL OR
+          (rejectedReason IN ('denied','limit','not-found','insufficient-funds')
+           AND recoveredAtMs IS NULL AND parcelId IS NULL));
+ALTER TABLE system_market_recoveries ADD COLUMN rejectedClosedAtMs INTEGER
+    CHECK(rejectedClosedAtMs IS NULL OR
+          (rejectedReason IS NOT NULL AND approvedAtMs IS NOT NULL AND rejectedClosedAtMs>=approvedAtMs));
+PRAGMA user_version=17;
+)SQL";
+inline constexpr std::string_view schemaV18 = R"SQL(
+-- No backfill: a fulfilled historical row alone is not proof of a Core receipt.
+CREATE TABLE acquisition_credit_proofs(
+    acquisitionId INTEGER PRIMARY KEY REFERENCES acquisitions(id),
+    actor TEXT NOT NULL,
+    settlementKey TEXT NOT NULL CHECK(length(settlementKey)=32 AND settlementKey NOT GLOB '*[^0-9a-f]*'),
+    receiptId TEXT NOT NULL UNIQUE CHECK(length(receiptId)=32 AND receiptId NOT GLOB '*[^0-9a-f]*'),
+    originalRequestId TEXT NOT NULL CHECK(length(originalRequestId)=32 AND originalRequestId NOT GLOB '*[^0-9a-f]*'),
+    completedAtMs INTEGER NOT NULL CHECK(completedAtMs>0),
+    FOREIGN KEY(actor,settlementKey) REFERENCES settlements(actor,requestId)
+) STRICT;
+PRAGMA user_version=18;
 )SQL";
 } // namespace eternal::commerce::detail

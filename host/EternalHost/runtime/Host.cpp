@@ -307,7 +307,8 @@ struct Host::Impl {
                view(request->id).starts_with("commerce.native.") ||
                view(request->id).starts_with("life.native.") ||
                view(request->id).starts_with("world.native.") ||
-               view(request->id).starts_with("encounters.native."))return EM_CONFLICT;
+               view(request->id).starts_with("encounters.native.") ||
+               view(request->id).starts_with("presentation.native."))return EM_CONFLICT;
             auto service=n->host->services.find(std::string(view(request->id)));
             if(view(request->id)==EL_WORLD_INVITE_POLICY_SERVICE && n->report.id!="world")
                 return EM_CONFLICT; // Never expose pair privacy to unrelated consumers.

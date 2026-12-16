@@ -221,6 +221,7 @@ using TicketPayload=std::variant<NoticeAuditEvent,WithdrawalProof>;
 struct AuditTicket {
     std::string code;
     TicketPayload proof;
+    editor::Scope scope;
     EcPlayerId viewer;
     uint64_t session, identity, permission, module;
     std::chrono::steady_clock::time_point expiration;
@@ -232,7 +233,7 @@ void expireAuditTickets() {
     std::erase_if(auditTickets,[&](const auto& ticket){ return ticket.expiration<=now; });
 }
 
-std::string issueAuditTicket(TicketPayload proof,const EcPhase2Invocation& call) {
+std::string issueAuditTicket(TicketPayload proof,const editor::Scope& scope,const EcPhase2Invocation& call) {
     constexpr std::size_t cap=128;
     if (auditTickets.size()>=cap) auditTickets.erase(auditTickets.begin());
     for (unsigned attempt=0;attempt<4;++attempt) {
@@ -244,17 +245,19 @@ std::string issueAuditTicket(TicketPayload proof,const EcPhase2Invocation& call)
             [&](const auto& ticket){return ticket.code==code;})) continue;
         const auto lifespan=std::holds_alternative<WithdrawalProof>(proof)?
             std::chrono::seconds(60):std::chrono::seconds(120);
-        auditTickets.push_back({code,std::move(proof),call.subject,call.session_generation,call.identity_revision,
+        auditTickets.push_back({code,std::move(proof),scope,call.subject,call.session_generation,call.identity_revision,
             call.permission_revision,call.module_generation,std::chrono::steady_clock::now()+lifespan});
         return code;
     }
     return {};
 }
 
-const AuditTicket* findAuditTicket(std::string_view code,const EcPhase2Invocation& call) {
+const AuditTicket* findAuditTicket(std::string_view code,const editor::Scope& scope,
+                                   const EcPhase2Invocation& call) {
     expireAuditTickets();
     const auto ticket=std::find_if(auditTickets.begin(),auditTickets.end(),[&](const auto& value) {
-        return value.code==code && value.viewer.low==call.subject.low && value.viewer.high==call.subject.high &&
+        return value.code==code && value.scope==scope &&
+            value.viewer.low==call.subject.low && value.viewer.high==call.subject.high &&
             value.session==call.session_generation && value.identity==call.identity_revision &&
             value.permission==call.permission_revision && value.module==call.module_generation;
     });
@@ -269,12 +272,21 @@ editor::AuditEvent auditSummary(const NoticeAuditEvent& row,std::string_view tic
             std::string(ticket)};
 }
 EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUtf8Buffer& out) {
-    // Caller MUST have completed authorizeEditor; the only target here is the
-    // same canonical notice/current record read by the public handbook.
+    // Caller MUST have completed authorizeEditor. Scoped targets are the same
+    // published Content items as the handbook, never structured commissions.
     const auto input=editor::decode(args);
-    if(!input) return EC_INVALID_ARGUMENT;
+    if (!input) return EC_INVALID_ARGUMENT;
+    if (input->action==editor::Action::Access) return reply(out,"v1 access");
+    const auto& scope=input->scope;
+    const auto kind=kindOf(editor::columnWord(scope.column));
+    const std::string_view key=kind==Kind::Notice?std::string_view{"current"}:std::string_view{scope.key};
+    if (!editor::validScope(scope) || !validKey(kind,key) ||
+        (kind==Kind::Activity && key.starts_with("commission-"))) return EC_INVALID_ARGUMENT;
+    if (kind!=Kind::Notice &&
+        (input->action==editor::Action::ReviewWithdrawal || input->action==editor::Action::Withdraw))
+        return EC_INVALID_ARGUMENT;
     if(input->action==editor::Action::Snapshot) {
-        const auto stored=store->noticeSnapshot();
+        const auto stored=store->editorialSnapshot(kind,key);
         editor::Snapshot snapshot{};
         snapshot.published=stored.published;
         if(stored.latest) {
@@ -288,11 +300,11 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
     }
     if(input->action==editor::Action::History) {
         static_assert(editor::historyPageSize==noticeAuditPageSize);
-        const auto page=store->noticeAuditPage(input->historyBefore);
+        const auto page=store->editorialAuditPage(kind,key,input->historyBefore);
         editor::AuditPage result{page.next,{}};
         expireAuditTickets();
         for (const auto& row:page.events) {
-            const auto issued=issueAuditTicket(row,call);
+            const auto issued=issueAuditTicket(row,scope,call);
             if (issued.empty()) return EC_STORAGE_FAILURE;
             result.events.push_back(auditSummary(row,issued));
         }
@@ -300,13 +312,13 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
         return encoded.empty()?EC_STORAGE_FAILURE:reply(out,encoded);
     }
     if(input->action==editor::Action::AuditDetail) {
-        const auto* ticket=findAuditTicket(input->auditTicket,call);
+        const auto* ticket=findAuditTicket(input->auditTicket,scope,call);
         const auto* reviewed=ticket?std::get_if<NoticeAuditEvent>(&ticket->proof):nullptr;
         if (!reviewed) return reply(out,"审计详情会话已过期，请重新打开历史",EC_EXPIRED);
-        const auto row=store->noticeAuditDetail(reviewed->actor,reviewed->request);
+        const auto row=store->editorialAuditDetail(kind,key,reviewed->actor,reviewed->request);
         if (!row || row->event.version!=reviewed->version || row->event.action!=reviewed->action ||
             row->event.atMs!=reviewed->atMs || row->event.before!=reviewed->before)
-            return reply(out,"未找到此公告审计记录",EC_NOT_FOUND);
+            return reply(out,"未找到此条目的审计记录",EC_NOT_FOUND);
         if(!validText(row->title,maxTitle) || !validText(row->body,maxBody,true) ||
            !validText(row->reason,maxReason)) return EC_STORAGE_FAILURE;
         const auto encoded=editor::encodeAuditDetail({auditSummary(row->event,ticket->code),row->title,row->body,row->reason});
@@ -319,7 +331,7 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
         if (!validText(review->released.title,maxTitle) || !validText(review->released.body,maxBody,true))
             return EC_STORAGE_FAILURE;
         expireAuditTickets();
-        const auto code=issueAuditTicket(WithdrawalProof{review->released.version,review->fence},call);
+        const auto code=issueAuditTicket(WithdrawalProof{review->released.version,review->fence},scope,call);
         if (code.empty()) return EC_STORAGE_FAILURE;
         const auto encoded=editor::encodeWithdrawalReview({review->released.version,code,
             review->released.title,review->released.body});
@@ -327,14 +339,14 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
     }
     const auto actor=hex(call.subject), requestId=hex(call.request_id);
     Write change{};
-    change.kind=Kind::Notice;change.key="current";change.actor=actor;change.request=requestId;
+    change.kind=kind;change.key=key;change.actor=actor;change.request=requestId;
     change.atMs=nowMs();change.reason=input->reason;
     if(input->action==editor::Action::Draft) {
         change.action=Action::Draft;change.expected=input->latest;change.title=input->title;change.body=input->body;
     } else if(input->action==editor::Action::Publish) {
         change.action=Action::Publish;change.expected=input->published;change.version=input->latest;
     } else if (input->action==editor::Action::Withdraw) {
-        const auto* ticket=findAuditTicket(input->auditTicket,call);
+        const auto* ticket=findAuditTicket(input->auditTicket,scope,call);
         const auto* reviewed=ticket?std::get_if<WithdrawalProof>(&ticket->proof):nullptr;
         if (!reviewed || reviewed->version!=input->published)
             return reply(out,"撤回复核已失效，请重新打开编审台",EC_EXPIRED);

@@ -150,6 +150,20 @@ World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的�
 [方块碰撞形状](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/BlockType.h)、
 [区块加载状态](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/chunk/LevelChunk.h)。
 
+## 隔离宅地：床、门与部分玩家手动机关
+
+仅在主隔离设置已匹配存档、并由运营者另备包含同一世界 ID 的普通文件
+`config/world-fixture-validation.id` 时启用。关闭或不配置时不增加行为；仓库不含默认存档或配置。
+
+- 右键原版床、橡木门、铁门、拉杆、石/橡木按钮时，Host 在固定版
+  [原生使用前置事件](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerInteractBlockEvent.cpp)
+  核对实际存档、在线认证和 World 权限。只授权已核实的方块；非主世界或引擎不允许床重生的维度不授权使用床。这不代替全世界爆炸保护。
+- 床或门的使用、直接破坏均校验两格。在原生
+  [BedBlock](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/BedBlock.h)
+  和 [DoorBlock](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/DoorBlock.h)
+  数据中互相确认另一半，相关区块已加载且状态明确才交给权限判断。如果床跨宅地，能在一侧操作的玩家不因此得到另一侧权限。
+- 此切片只保护明确列出的原版组件和实际接入的点击/破坏路径。前置右键可能在原版选择动作之前拦下整个受保护块的点击；不推定跨界放置、其他门变体、支撑连锁破坏、自动红石传播、活塞、火焰或其他爆炸均已覆盖。未运行构建、BDS 或客户端。
+
 ## 隔离比武：直接近战、可核验的射箭与驯服狼（仅源码）
 
 当真正匹配克隆存档的 `world-validation.json` 及同一存档标记后，运营者可另行配置 `world-pvp-validation.json`：版本字段 `schema_version` 必须为 1，`world_instance_id` 必须匹配已核验标记；`safe_bounds` 至少有一条已人工核验的主城等安全界线，按 `[dimension,x0,z0,x1,z1]` 表达半开横向边界，覆盖所有高度。`arena_windows` 可留空；每个显式开放的演武场窗口为 `[dimension,x0,z0,x1,z1,opensUnixMs,closesUnixMs]`（开始含、结束不含）。未提供此文件不新增拦截，已明确启用但无法核验的配置不会当作可用授权。仓库不提供默认坐标、时间或生产设置。

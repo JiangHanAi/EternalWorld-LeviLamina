@@ -366,16 +366,18 @@ std::optional<Record> Content::latest(Kind kind, std::string_view key) const {
     std::lock_guard lock(impl_->mutex);
     return readRecord(impl_->db, kind, key, false);
 }
-NoticeSnapshot Content::noticeSnapshot() const {
+NoticeSnapshot Content::editorialSnapshot(Kind kind,std::string_view key) const {
+    if (!validKey(kind,key) || (kind==Kind::Activity && key.starts_with("commission-")))
+        throw std::invalid_argument("Invalid ordinary editorial item");
     std::lock_guard lock(impl_->mutex);
     // One SQLite snapshot ties the latest immutable revision to the current
     // live pointer even when a separate authorized operation changes it.
     Statement q(impl_->db, "SELECT r.version,r.title,r.body,coalesce(p.version,0) "
                           "FROM revisions r LEFT JOIN published p ON p.kind=r.kind AND p.key=r.key "
                           "WHERE r.kind=? AND r.key=? ORDER BY r.version DESC LIMIT 1");
-    q.number(1,num(Kind::Notice));q.text(2,"current");
+    q.number(1,num(kind));q.text(2,key);
     if(!q.row()) return {};
-    return {Record{Kind::Notice,"current",q.number(0),q.text(1),q.text(2),0},q.number(3)};
+    return {Record{kind,std::string(key),q.number(0),q.text(1),q.text(2),0},q.number(3)};
 }
 std::optional<NoticeWithdrawalReview> Content::noticeWithdrawalReview() const {
     std::lock_guard lock(impl_->mutex);
@@ -393,8 +395,9 @@ std::optional<NoticeWithdrawalReview> Content::noticeWithdrawalReview() const {
         {Kind::Notice,"current",q.number(0),q.text(1),q.text(2),q.number(3)},
         {q.number(4),std::move(actor),std::move(request)}};
 }
-NoticeAuditPage Content::noticeAuditPage(std::int64_t before) const {
-    if (before<0) throw std::invalid_argument("Invalid notice audit cursor");
+NoticeAuditPage Content::editorialAuditPage(Kind kind,std::string_view key,std::int64_t before) const {
+    if (before<0 || !validKey(kind,key) || (kind==Kind::Activity && key.starts_with("commission-")))
+        throw std::invalid_argument("Invalid editorial audit scope or cursor");
     constexpr std::int64_t scanCap=128;
     std::lock_guard lock(impl_->mutex);
     // Use the existing integer row key only for the short-lived exclusive
@@ -413,29 +416,30 @@ NoticeAuditPage Content::noticeAuditPage(std::int64_t before) const {
     while (q.row()) {
         const auto sequence=q.number(0);
         if (sequence<=0) throw std::runtime_error("Invalid Content audit sequence");
-        const bool notice=q.number(1)==num(Kind::Notice) && q.text(2)=="current";
-        if (scanned==scanCap || (notice && page.events.size()==noticeAuditPageSize)) {
+        const bool selected=q.number(1)==num(kind) && q.text(2)==key;
+        if (scanned==scanCap || (selected && page.events.size()==noticeAuditPageSize)) {
             page.next=last;
             break;
         }
         last=sequence;
         ++scanned;
-        if (!notice) continue;
+        if (!selected) continue;
         page.events.push_back({sequence,q.number(3),q.number(4),q.number(5),
             static_cast<Action>(q.number(6)),q.text(7),q.text(8)});
     }
     return page;
 }
 
-std::optional<NoticeAuditDetail> Content::noticeAuditDetail(std::string_view actor,
-                                                           std::string_view request) const {
-    if (!validId(actor) || !validId(request)) return {};
+std::optional<NoticeAuditDetail> Content::editorialAuditDetail(Kind kind,std::string_view key,
+                                                std::string_view actor,std::string_view request) const {
+    if (!validKey(kind,key) || (kind==Kind::Activity && key.starts_with("commission-")) ||
+        !validId(actor) || !validId(request)) return {};
     std::lock_guard lock(impl_->mutex);
     Statement q(impl_->db,
         "SELECT a.rowid,a.version,a.expected,a.atMs,a.action,r.title,r.body,a.reason "
         "FROM publication_audit a JOIN revisions r USING(kind,key,version) "
-        "WHERE a.kind=1 AND a.key='current' AND a.actor=? AND a.request=?");
-    q.text(1,actor); q.text(2,request);
+        "WHERE a.kind=? AND a.key=? AND a.actor=? AND a.request=?");
+    q.number(1,num(kind));q.text(2,key);q.text(3,actor);q.text(4,request);
     if (!q.row()) return {};
     return NoticeAuditDetail{{q.number(0),q.number(1),q.number(2),q.number(3),
         static_cast<Action>(q.number(4)),std::string(actor),std::string(request)},

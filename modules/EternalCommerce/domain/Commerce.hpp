@@ -141,6 +141,12 @@ struct QuotedAcquisition {
     std::string status;
     bool replayed{};
 };
+struct AcquisitionCreditProof {
+    Status status{Status::Invalid};
+    std::string receiptId, originalRequestId;
+    std::int64_t completedAtMs{};
+};
+
 struct QuotedAcquisitionResult {
     Status status{Status::Invalid};
     std::optional<QuotedAcquisition> order;
@@ -155,6 +161,7 @@ struct MarketApproval {
 struct SystemOrder {
     std::int64_t id{}, quantity{}, totalMinor{}, expiresAtMs{}, deliveryId{};
     std::string item;
+    bool rejectedClosed{};
 };
 struct SystemOrderResult {
     Status status{Status::Invalid};
@@ -163,6 +170,12 @@ struct SystemOrderResult {
 struct SystemOrderRecovery {
     Status status{Status::Invalid};
     std::int64_t deliveryId{}; // Zero on success means the verified request awaits Owner approval.
+};
+enum class MarketDisposition { PaidRecovery, RejectedClosure };
+enum class MarketRejection { Denied, Limit, NotFound, InsufficientFunds };
+struct SystemOrderClosure {
+    Status status{Status::Invalid};
+    bool closed{}; // False on success means the verified request awaits Owner approval.
 };
 
 enum class InboxKind { Parcels, MarketOrders, AcquisitionOrders };
@@ -304,6 +317,11 @@ class Commerce {
         std::int64_t nowMs);
     QuotedAcquisitionResult quotedAcquisition(std::int64_t id) const;
     Status fulfillQuotedAcquisition(std::int64_t id, bool requireNativeCustody = false);
+    // Record only an authoritative receipt positively bound to this order's
+    // original same-key, same-actor approval. Must be inside settle().
+    Status recordAcquisitionCredit(std::int64_t id, std::string_view actor, std::string_view key,
+        bool custody, std::string_view receipt, std::string_view originalRequestId, std::int64_t completedAt);
+    AcquisitionCreditProof acquisitionCredit(std::int64_t id, std::string_view actor, std::string_view key) const;
     Status attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
                                     std::string_view reference, std::int64_t at);
     std::int64_t acquisitionCustodyCount(std::int64_t order) const;
@@ -321,9 +339,12 @@ class Commerce {
     // submits money; the original pending settlement and Owner approval must match.
     SystemOrderRecovery recoverPaidSystemOrder(std::string_view buyer,const SystemOrder& original,
                                                std::string_view receiptId,std::int64_t at);
-    // Only from the current Core Owner invocation, with exact receipt ID and explicit confirmation.
-    Status approvePaidSystemOrderRecovery(std::int64_t orderId,std::string_view receiptId,
-                                         std::string_view reviewer,std::string_view requestId,std::int64_t at);
+    // Only after the original buyer's fresh authoritative REJECTED receipt.
+    SystemOrderClosure closeRejectedSystemOrder(std::string_view buyer,const SystemOrder& original,
+                                               std::string_view receiptId,MarketRejection reason,std::int64_t at);
+    // Current Core Owner confirms the exact original order, receipt and outcome.
+    Status approveSystemOrderDisposition(std::int64_t orderId,std::string_view receiptId,MarketDisposition,
+                                        std::string_view reviewer,std::string_view requestId,std::int64_t at);
     DeliveryResult createDelivery(std::string_view playerUuid, std::string_view item,
                                   std::string_view nbt, std::string_view source,
                                   std::int64_t nowMs);

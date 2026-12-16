@@ -411,7 +411,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide、presence。",EC_INVALID_ARGUMENT);
 }
 
-enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, Checkin, CheckinReceipts, Makeup, Progress, Titles, Friends };
+enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, Checkin, CheckinReceipts, CheckinPlan, Makeup, Progress, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
@@ -420,7 +420,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             input->arguments.reserved || (input->arguments.length && !input->arguments.data))
             return EC_INVALID_ARGUMENT;
         if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin &&
-                     action!=Action::StarterView && action!=Action::ClaimStarter)
+                     action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan)
             if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
@@ -495,9 +495,36 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             status=ec(page.status);
             if (status!=EC_OK) return replyText(output,"签到回执暂不可用。",status);
             if (page.rows.empty()) return replyText(output,"暂无签到登记回执。");
-            std::string text="最近的签到登记回执；仅证明登记，不是到账凭证。";
+            std::string text="近期签到登记回执（不是到账凭证）。用 check-in-plan <本人回执> 查询冻结计划。";
             for (const auto& row:page.rows)
                 text+=" ｜ "+checkinDate(row.day)+" · "+(row.settled?"原签到已标记结算":"奖励待结算")+" · "+row.receipt;
+            return replyText(output,text);
+        } else if constexpr(action==Action::CheckinPlan) {
+            if (input->arguments.length!=32) return EC_INVALID_ARGUMENT;
+            const auto plan=life->checkinProofPlan(player,{input->arguments.data,input->arguments.length});
+            if (plan.status!=Status::Ok)
+                return replyText(output,"此回执的计划暂不可核对。",ec(plan.status));
+            if (!plan.found)
+                return replyText(output,"没有找到本人的这张签到回执。",EC_NOT_FOUND);
+            if (!plan.prepared)
+                return replyText(output,plan.recordedSettled?"原签到已标记结算；未保存可核对的分项计划。":
+                                                          "本回执暂没有完整的分项计划；未确认发放。");
+            const auto remainder=plan.coinMinor%100;
+            auto amount=std::to_string(plan.coinMinor/100);
+            if (remainder) {
+                amount+='.';
+                if (remainder<10) amount+='0';
+                amount+=std::to_string(remainder);
+            }
+            std::string text=checkinDate(plan.day)+" 签到冻结计划（不是到账凭证）";
+            text+=plan.recordedSettled?" ｜ 原签到已标记结算；本页不核验到账。":" ｜ 待结算；本页不会执行发放。";
+            text+=" ｜ 账本计划："+amount+" 两与 "+std::to_string(plan.reputation)+" 声望（同一项）";
+            text+=" ｜ 原版经验计划："+std::to_string(plan.xp);
+            if (!plan.item.empty()) {
+                if (plan.item=="healing_potion") text+=" ｜ 金疮药 ×1（正式物品类型未绑定）";
+                else if (plan.item=="night_vision_potion") text+=" ｜ 夜行药 ×1（正式物品类型未绑定）";
+                else text+=" ｜ 物品计划："+plan.item+" ×"+std::to_string(plan.itemCount);
+            } else text+=" ｜ 本次盘缠已计入银两计划，无独立物品。";
             return replyText(output,text);
         } else if constexpr(action==Action::Makeup) {
             if (input->arguments.length!=1 || input->arguments.data[0]<'1' || input->arguments.data[0]>'7')
@@ -576,6 +603,7 @@ constexpr Route routes[]{
     {"welcome",identity,run<Action::Welcome>}, {"starter-status",identity,run<Action::StarterView>},
     {"starter-claim",identity,run<Action::ClaimStarter>},
     {"check-in",identity,run<Action::Checkin>}, {"check-in-receipts",identity,run<Action::CheckinReceipts>},
+    {"check-in-plan",identity,run<Action::CheckinPlan>},
     {"makeup-window",identity,run<Action::Makeup>},
     {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
     {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},

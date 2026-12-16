@@ -101,12 +101,20 @@ class Content {
     // Caller is the authorized Content command service, never an untrusted player.
     Result change(const Write &write);
     std::optional<Record> latest(Kind kind, std::string_view key) const;
-    NoticeSnapshot noticeSnapshot() const;
+    NoticeSnapshot editorialSnapshot(Kind, std::string_view key) const;
+    NoticeSnapshot noticeSnapshot() const {return editorialSnapshot(Kind::Notice,"current");}
     std::optional<NoticeWithdrawalReview> noticeWithdrawalReview() const;
     // Private editorial reads. Caller MUST revalidate ContentManage first.
-    NoticeAuditPage noticeAuditPage(std::int64_t before) const;
+    NoticeAuditPage editorialAuditPage(Kind, std::string_view key, std::int64_t before) const;
+    std::optional<NoticeAuditDetail> editorialAuditDetail(Kind, std::string_view key,
+                                        std::string_view actor, std::string_view request) const;
+    NoticeAuditPage noticeAuditPage(std::int64_t before) const {
+        return editorialAuditPage(Kind::Notice,"current",before);
+    }
     std::optional<NoticeAuditDetail> noticeAuditDetail(std::string_view actor,
-                                                      std::string_view request) const;
+                                                      std::string_view request) const {
+        return editorialAuditDetail(Kind::Notice,"current",actor,request);
+    }
     std::optional<Record> published(Kind kind, std::string_view key) const;
     std::vector<Record> listPublished(Kind kind, std::string_view after, std::size_t count) const;
     std::optional<CommissionRecord> latestCommission(std::string_view key) const;

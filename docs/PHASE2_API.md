@@ -77,6 +77,6 @@ Commerce 负责核验并冻结已审核的商品和定价，加上买家本人�
 
 ## 1.7 原系统商店扣款回执（只读）
 
-在 328 字节 1.6 前缀后追加 `read_market_debit_receipt`，合计 336 字节，最低发现版本仍为 1.3。只认已认证本人在 Commerce 发起的 `market receipt <orderId>` 或隔离验证中的 `market recover <orderId>`，Core 从当前会话取账号和订单号，以原扣款幂等键查持久事务，核对同一商品、数量、金额及原收据完整性。调用无买家选择、无可写 grant、无重放与无余额扣减。
+在 328 字节 1.6 前缀后追加 `read_market_debit_receipt`，合计 336 字节，最低发现版本仍为 1.3。只认已认证本人在 Commerce 发起的 `market receipt <orderId>` 或隔离验证中的 `market recover <orderId>`、`market close-rejected <orderId>`，Core 从当前会话取账号和订单号，以原扣款幂等键查持久事务，核对同一商品、数量、金额及原收据完整性。调用无买家选择、无可写 grant、无重放与无余额扣减。
 
-无事务时返回 `EC_NOT_FOUND`；存在且一致的记录按 `EC_OK` 加 `COMMITTED` / `REJECTED` 返回原回执标识，拒绝状态下扣款额为零。读库失败、缺失回执或原报价不一致与“无事务”不同。仅用现有系统商店隔离门，不增加生产功能位，该 ABI 只读，不负责建取件单或发货。
+无事务时返回 `EC_NOT_FOUND`；存在且一致的记录按 `EC_OK` 加 `COMMITTED` / `REJECTED` 返回原回执标识，拒绝状态下扣款额为零。读库失败、缺失回执或原报价不一致与“无事务”不同。仅用现有系统商店隔离门，不增加生产功能位，该 ABI 只读，不负责关闭订单、建立取件单或发货。

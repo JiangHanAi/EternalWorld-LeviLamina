@@ -353,7 +353,7 @@ struct Commerce::Impl {
                                             detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7,
                                             detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
-                                            detail::schemaV16};
+                                            detail::schemaV16, detail::schemaV17, detail::schemaV18};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1037,6 +1037,8 @@ SELECT o.id,o.item,o.quantity,o.totalMinor,coalesce(d.id,0),
        CASE WHEN d.status='delivered' THEN 'received'
             WHEN d.status='pending' THEN 'available'
             WHEN o.deliveryId IS NOT NULL THEN 'delivery-review'
+            WHEN EXISTS(SELECT 1 FROM system_market_recoveries r
+              WHERE r.orderId=o.id AND r.rejectedClosedAtMs IS NOT NULL) THEN 'rejected-closed'
             WHEN EXISTS(SELECT 1 FROM settlements s WHERE s.actor=o.buyer
               AND s.resource='market:'||o.id AND s.committed=0) THEN 'payment-review'
             WHEN o.expiresAtMs<=?3 THEN 'expired'
@@ -1812,6 +1814,50 @@ Status Commerce::fulfillQuotedAcquisition(std::int64_t id, bool requireNativeCus
 }
 
 namespace {
+bool acquisitionProofId(std::string_view value) {
+    return value.size()==32&&value.find_first_not_of("0123456789abcdef")==value.npos&&
+           value!="00000000000000000000000000000000";
+}
+}
+Status Commerce::recordAcquisitionCredit(std::int64_t id,std::string_view actor,std::string_view key,
+        bool custody,std::string_view receipt,std::string_view originalRequestId,std::int64_t completedAt) {
+    if(id<=0||!acquisitionProofId(actor)||!acquisitionProofId(key)||!acquisitionProofId(receipt)||
+       !acquisitionProofId(originalRequestId)||completedAt<=0)return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(sqlite3_get_autocommit(db))return Status::Conflict;
+        const auto resource="acquisition:"+std::to_string(id);
+        const auto digest=detail::sha256(std::to_string(id)+(custody?" custody":" items-received"));
+        Statement prior(db,"SELECT 1 FROM settlements s JOIN acquisitions a ON a.id=? "
+                           "WHERE s.actor=? AND s.requestId=? AND s.resource=? AND s.payloadHash=? "
+                           "AND s.committed=0 AND a.status='fulfilled'");
+        prior.number(1,id);prior.text(2,actor);prior.text(3,key);prior.text(4,resource);prior.text(5,digest);
+        if(!prior.row())return Status::Conflict;
+        Statement proof(db,"INSERT INTO acquisition_credit_proofs VALUES(?,?,?,?,?,?)");
+        proof.number(1,id);proof.text(2,actor);proof.text(3,key);proof.text(4,receipt);
+        proof.text(5,originalRequestId);proof.number(6,completedAt);proof.done();
+        return sqlite3_changes(db)==1?Status::Ok:Status::Conflict;
+    } catch(const SqlError& e) {return sqlStatus(e);}
+}
+AcquisitionCreditProof Commerce::acquisitionCredit(std::int64_t id,std::string_view actor,std::string_view key) const {
+    if(id<=0||!acquisitionProofId(actor)||!acquisitionProofId(key))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement proof(impl_->db,"SELECT p.receiptId,p.originalRequestId,p.completedAtMs "
+                                  "FROM acquisition_credit_proofs p JOIN acquisitions a ON a.id=p.acquisitionId "
+                                  "JOIN settlements s ON s.actor=p.actor AND s.requestId=p.settlementKey "
+                                  "WHERE p.acquisitionId=? AND p.actor=? AND p.settlementKey=? AND s.resource=? "
+                                  "AND s.committed=1 AND a.status='fulfilled'");
+        proof.number(1,id);proof.text(2,actor);proof.text(3,key);proof.text(4,"acquisition:"+std::to_string(id));
+        if(!proof.row())return {Status::NotFound};
+        auto receipt=proof.string(0),request=proof.string(1);const auto at=proof.integer(2);
+        if(!acquisitionProofId(receipt)||!acquisitionProofId(request)||at<=0)return {Status::StorageError};
+        return {Status::Ok,std::move(receipt),std::move(request),at};
+    } catch(const SqlError& e) {return {sqlStatus(e)};}
+}
+
+namespace {
 bool marketDigest(std::string_view digest) {
     return digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==digest.npos;
 }
@@ -1866,7 +1912,9 @@ SystemOrderResult Commerce::quoteSystemOrder(std::string_view buyer, std::string
         if (approval.status!=Status::Ok)return {approval.status,{}};
         if (!approval.approved||approval.digest!=candidateDigest)return {Status::Conflict,{}};
         Statement q(impl_->db,"SELECT id,item,quantity,totalMinor,expiresAtMs FROM system_market_orders "
-            "WHERE buyer=? AND deliveryId IS NULL AND expiresAtMs>? AND approvalId=? ORDER BY id LIMIT 5");
+            "WHERE buyer=? AND deliveryId IS NULL AND expiresAtMs>? AND approvalId=? "
+            "AND NOT EXISTS(SELECT 1 FROM system_market_recoveries r WHERE r.orderId=system_market_orders.id "
+            "AND r.rejectedClosedAtMs IS NOT NULL) ORDER BY id LIMIT 5");
         q.text(1,buyer);q.number(2,at);q.number(3,approval.revision);
         int count=0;
         while (q.row()) {
@@ -1896,11 +1944,12 @@ SystemOrderResult Commerce::systemOrder(std::string_view buyer, std::int64_t id)
     std::lock_guard lock(impl_->mutex);
     if (!textValid(buyer,64) || id<=0) return {Status::Invalid,{}};
     try {
-        Statement q(impl_->db,"SELECT id,quantity,totalMinor,expiresAtMs,coalesce(deliveryId,0),item "
-            "FROM system_market_orders WHERE buyer=? AND id=?");
+        Statement q(impl_->db,"SELECT o.id,o.quantity,o.totalMinor,o.expiresAtMs,coalesce(o.deliveryId,0),o.item,"
+            "EXISTS(SELECT 1 FROM system_market_recoveries r WHERE r.orderId=o.id AND r.rejectedClosedAtMs IS NOT NULL) "
+            "FROM system_market_orders o WHERE o.buyer=? AND o.id=?");
         q.text(1,buyer); q.number(2,id);
         if (!q.row()) return {Status::NotFound,{}};
-        return {Status::Ok,SystemOrder{q.integer(0),q.integer(1),q.integer(2),q.integer(3),q.integer(4),q.string(5)}};
+        return {Status::Ok,SystemOrder{q.integer(0),q.integer(1),q.integer(2),q.integer(3),q.integer(4),q.string(5),q.integer(6)!=0}};
     } catch (const SqlError& e) { return {sqlStatus(e),{}}; }
 }
 
@@ -1908,6 +1957,32 @@ namespace {
 bool marketReceiptId(std::string_view value) {
     return value.size()==32&&value.find_first_not_of("0123456789abcdef")==value.npos&&
            value.find_first_not_of('0')!=value.npos;
+}
+std::string_view marketRejectionReason(MarketRejection reason) {
+    switch(reason){
+    case MarketRejection::Denied:return "denied";
+    case MarketRejection::Limit:return "limit";
+    case MarketRejection::NotFound:return "not-found";
+    case MarketRejection::InsufficientFunds:return "insufficient-funds";
+    }
+    return {};
+}
+std::string marketSettlementKey(std::int64_t id){return "market:"+std::to_string(id);}
+std::string marketSettlementHash(const SystemOrder& row) {
+    return detail::sha256(row.item+" "+std::to_string(row.quantity)+" "+std::to_string(row.totalMinor));
+}
+std::int64_t originalPendingMarketApproval(sqlite3* db,std::string_view buyer,const SystemOrder& row,
+                                           std::string_view key,std::string_view hash,std::int64_t at) {
+    Statement pending(db,R"SQL(
+SELECT o.approvalId FROM system_market_orders o
+ JOIN system_market_reviews a ON a.reviewId=o.approvalId AND a.decision='approve'
+ JOIN settlements s ON s.actor=o.buyer AND s.requestId=?1 AND s.resource=?1
+ WHERE o.id=?2 AND o.buyer=?3 AND o.deliveryId IS NULL
+ AND s.payloadHash=?4 AND s.committed=0 AND s.createdAtMs>=o.createdAtMs
+ AND s.createdAtMs<o.expiresAtMs AND s.createdAtMs>=a.reviewedAtMs AND s.createdAtMs<=?5
+)SQL");
+    pending.text(1,key);pending.number(2,row.id);pending.text(3,buyer);pending.text(4,hash);pending.number(5,at);
+    return pending.row()?pending.integer(0):0;
 }
 // Caller must already own the write transaction. Both normal checkout and
 // recovery use the same unique source and exact private original quote.
@@ -1933,7 +2008,7 @@ Status Commerce::stageSystemOrder(std::string_view buyer, std::int64_t id, std::
     try {
         const auto row=systemOrder(buyer,id);
         if (!row.order) return row.status;
-        if (row.order->deliveryId) return Status::Conflict;
+        if (row.order->deliveryId||row.order->rejectedClosed) return Status::Conflict;
         if (at<0 || at>=row.order->expiresAtMs) return Status::Expired;
         const auto approval=systemMarketApproval();
         if (approval.status!=Status::Ok)return approval.status;
@@ -1958,9 +2033,9 @@ SystemOrderRecovery Commerce::recoverPaidSystemOrder(std::string_view buyer,cons
         const auto current=systemOrder(buyer,original.id);
         if(!current.order)return {current.status,0};
         const auto& row=*current.order;
-        if(row.item!=original.item||row.quantity!=original.quantity||row.totalMinor!=original.totalMinor)
-            return {Status::Conflict,0};
-        const auto key="market:"+std::to_string(row.id);
+        if(row.item!=original.item||row.quantity!=original.quantity||row.totalMinor!=original.totalMinor||
+           row.rejectedClosed)return {Status::Conflict,0};
+        const auto key=marketSettlementKey(row.id);
         if(row.deliveryId){
             // A normal successful checkout or an earlier recovery already
             // owns this source. Never redeliver, including completed parcels.
@@ -1971,23 +2046,11 @@ SystemOrderRecovery Commerce::recoverPaidSystemOrder(std::string_view buyer,cons
                parcel.source!=key)return {Status::Conflict,0};
             return {Status::Ok,row.deliveryId};
         }
-        const auto hash=detail::sha256(row.item+" "+std::to_string(row.quantity)+" "+std::to_string(row.totalMinor));
-        std::int64_t approval{};
+        const auto hash=marketSettlementHash(row);
+        const auto approval=originalPendingMarketApproval(db,buyer,row,key,hash,at);
+        if(!approval)return {Status::Conflict,0};
         {
-            Statement pending(db,R"SQL(
-SELECT o.approvalId FROM system_market_orders o
- JOIN system_market_reviews a ON a.reviewId=o.approvalId AND a.decision='approve'
- JOIN settlements s ON s.actor=o.buyer AND s.requestId=?1 AND s.resource=?1
- WHERE o.id=?2 AND o.buyer=?3 AND o.deliveryId IS NULL
- AND s.payloadHash=?4 AND s.committed=0 AND s.createdAtMs>=o.createdAtMs
- AND s.createdAtMs<o.expiresAtMs AND s.createdAtMs>=a.reviewedAtMs AND s.createdAtMs<=?5
-)SQL");
-            pending.text(1,key);pending.number(2,row.id);pending.text(3,buyer);pending.text(4,hash);pending.number(5,at);
-            if(!pending.row())return {Status::Conflict,0};
-            approval=pending.integer(0);
-        }
-        {
-            Statement request(db,"SELECT receiptId,coalesce(approvedAtMs,-1) "
+            Statement request(db,"SELECT receiptId,coalesce(approvedAtMs,-1),rejectedReason IS NOT NULL "
                                  "FROM system_market_recoveries WHERE orderId=?");
             request.number(1,row.id);
             if(!request.row()){
@@ -1996,7 +2059,7 @@ SELECT o.approvalId FROM system_market_orders o
                 tx.commit();
                 return {Status::Ok,0};
             }
-            if(request.string(0)!=receiptId)return {Status::Conflict,0};
+            if(request.string(0)!=receiptId||request.integer(2))return {Status::Conflict,0};
             if(request.integer(1)<0)return {Status::Ok,0};
             if(at<request.integer(1))return {Status::Conflict,0};
         }
@@ -2009,7 +2072,8 @@ SELECT o.approvalId FROM system_market_orders o
         settlement.done();
         if(sqlite3_changes(db)!=1)return {Status::Conflict,0};
         Statement finish(db,"UPDATE system_market_recoveries SET parcelId=?,recoveredAtMs=? "
-                            "WHERE orderId=? AND receiptId=? AND approvedAtMs IS NOT NULL AND parcelId IS NULL");
+                            "WHERE orderId=? AND receiptId=? AND approvedAtMs IS NOT NULL "
+                            "AND rejectedReason IS NULL AND parcelId IS NULL");
         finish.number(1,parcel);finish.number(2,at);finish.number(3,row.id);finish.text(4,receiptId);finish.done();
         if(sqlite3_changes(db)!=1)return {Status::Conflict,0};
         tx.commit();
@@ -2017,36 +2081,94 @@ SELECT o.approvalId FROM system_market_orders o
     } catch(const SqlError& e){return {sqlStatus(e),0};}
 }
 
-Status Commerce::approvePaidSystemOrderRecovery(std::int64_t orderId,std::string_view receiptId,
-                                                std::string_view reviewer,std::string_view requestId,
-                                                std::int64_t at) {
-    if(orderId<=0||!marketReceiptId(receiptId)||!textValid(reviewer,64)||!textValid(requestId,64)||at<0)
+SystemOrderClosure Commerce::closeRejectedSystemOrder(std::string_view buyer,const SystemOrder& original,
+                                                      std::string_view receiptId,MarketRejection rejection,
+                                                      std::int64_t at) {
+    const auto reason=marketRejectionReason(rejection);
+    if(!textValid(buyer,64)||original.id<=0||!marketReceiptId(receiptId)||reason.empty()||at<0||
+       original.quantity<1||original.quantity>64||original.totalMinor<=0||
+       original.totalMinor>systemMarketOrderLimitMinor||original.totalMinor%original.quantity)
+        return {Status::Invalid,false};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    if(!sqlite3_get_autocommit(db))return {Status::Busy,false};
+    try {
+        Transaction tx(db);
+        const auto current=systemOrder(buyer,original.id);
+        if(!current.order)return {current.status,false};
+        const auto& row=*current.order;
+        if(row.item!=original.item||row.quantity!=original.quantity||row.totalMinor!=original.totalMinor||
+           row.deliveryId)return {Status::Conflict,false};
+        const auto key=marketSettlementKey(row.id);
+        if(!originalPendingMarketApproval(db,buyer,row,key,marketSettlementHash(row),at))
+            return {Status::Conflict,false};
+        {
+            Statement parcel(db,"SELECT 1 FROM delivery_requests WHERE source=? AND source GLOB 'market:*'");
+            parcel.text(1,key);
+            if(parcel.row())return {Status::Conflict,false}; // Never hide a linked or orphaned parcel.
+        }
+        {
+            Statement request(db,"SELECT receiptId,rejectedReason,coalesce(approvedAtMs,-1),"
+                                 "rejectedClosedAtMs IS NOT NULL FROM system_market_recoveries WHERE orderId=?");
+            request.number(1,row.id);
+            if(!request.row()){
+                Statement add(db,"INSERT INTO system_market_recoveries(orderId,receiptId,requestedAtMs,rejectedReason) "
+                                 "VALUES(?,?,?,?)");
+                add.number(1,row.id);add.text(2,receiptId);add.number(3,at);add.text(4,reason);add.done();
+                tx.commit();
+                return {Status::Ok,false};
+            }
+            if(request.string(0)!=receiptId||request.string(1)!=reason)return {Status::Conflict,false};
+            if(request.integer(3))return {Status::Ok,true};
+            if(request.integer(2)<0)return {Status::Ok,false};
+            if(at<request.integer(2))return {Status::Conflict,false};
+        }
+        // Retain the uncommitted original settlement as a permanent lock and
+        // preserve both parties' exact audit. Do not mark it paid or remove it.
+        Statement close(db,"UPDATE system_market_recoveries SET rejectedClosedAtMs=? "
+                           "WHERE orderId=? AND receiptId=? AND rejectedReason=? AND approvedAtMs IS NOT NULL "
+                           "AND rejectedClosedAtMs IS NULL AND parcelId IS NULL");
+        close.number(1,at);close.number(2,row.id);close.text(3,receiptId);close.text(4,reason);close.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict,false};
+        tx.commit();
+        return {Status::Ok,true};
+    } catch(const SqlError& e){return {sqlStatus(e),false};}
+}
+
+Status Commerce::approveSystemOrderDisposition(std::int64_t orderId,std::string_view receiptId,
+                                               MarketDisposition disposition,std::string_view reviewer,
+                                               std::string_view requestId,std::int64_t at) {
+    if(orderId<=0||!marketReceiptId(receiptId)||!textValid(reviewer,64)||!textValid(requestId,64)||at<0||
+       (disposition!=MarketDisposition::PaidRecovery&&disposition!=MarketDisposition::RejectedClosure))
         return Status::Invalid;
+    const bool rejecting=disposition==MarketDisposition::RejectedClosure;
     std::lock_guard lock(impl_->mutex);
     auto* db=impl_->db;
     if(!sqlite3_get_autocommit(db))return Status::Busy;
     try {
         Transaction tx(db);
         {
-            Statement same(db,"SELECT orderId,receiptId FROM system_market_recoveries "
+            Statement same(db,"SELECT orderId,receiptId,rejectedReason IS NOT NULL FROM system_market_recoveries "
                               "WHERE reviewer=? AND approvalRequestId=?");
             same.text(1,reviewer);same.text(2,requestId);
-            if(same.row())return same.integer(0)==orderId&&same.string(1)==receiptId?Status::Ok:Status::Conflict;
+            if(same.row())return same.integer(0)==orderId&&same.string(1)==receiptId&&
+                                 (same.integer(2)!=0)==rejecting?Status::Ok:Status::Conflict;
         }
         {
             Statement row(db,"SELECT r.receiptId,r.requestedAtMs,coalesce(r.approvedAtMs,-1),"
-                             "coalesce(o.deliveryId,0) FROM system_market_recoveries r "
+                             "coalesce(o.deliveryId,0),r.rejectedReason IS NOT NULL FROM system_market_recoveries r "
                              "JOIN system_market_orders o ON o.id=r.orderId WHERE r.orderId=?");
             row.number(1,orderId);
             if(!row.row())return Status::NotFound;
-            if(row.string(0)!=receiptId||at<row.integer(1))return Status::Conflict;
+            if(row.string(0)!=receiptId||at<row.integer(1)||(row.integer(4)!=0)!=rejecting)return Status::Conflict;
             if(row.integer(2)>=0)return Status::Ok;
             if(row.integer(3))return Status::Conflict; // Checkout finished independently.
         }
         Statement confirm(db,"UPDATE system_market_recoveries SET reviewer=?,approvalRequestId=?,approvedAtMs=? "
-                             "WHERE orderId=? AND receiptId=? AND approvedAtMs IS NULL AND parcelId IS NULL");
+                             "WHERE orderId=? AND receiptId=? AND approvedAtMs IS NULL AND parcelId IS NULL "
+                             "AND (rejectedReason IS NOT NULL)=?");
         confirm.text(1,reviewer);confirm.text(2,requestId);confirm.number(3,at);
-        confirm.number(4,orderId);confirm.text(5,receiptId);confirm.done();
+        confirm.number(4,orderId);confirm.text(5,receiptId);confirm.number(6,rejecting);confirm.done();
         if(sqlite3_changes(db)!=1)return Status::Conflict;
         tx.commit();
         return Status::Ok;

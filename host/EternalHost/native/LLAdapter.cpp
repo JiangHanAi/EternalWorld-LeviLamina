@@ -1,4 +1,5 @@
 #include "LLAdapter.hpp"
+#include "LoginPoem.hpp"
 #include "PersonalHud.hpp"
 #include "ContentEditorPanel.hpp"
 #include "CommerceInbox.hpp"
@@ -194,6 +195,7 @@ struct LLAdapter::Impl {
     LifeCommissionHooks commissionHooks;
     FriendPresencePrompt friendPresence;
     personal_hud::PersonalHud personalHud;
+    presentation::LoginPoem loginPoem;
     struct PanelAccess { std::recursive_mutex mutex; Impl* owner{}; };
     std::shared_ptr<PanelAccess> panelAccess=std::make_shared<PanelAccess>();
     Impl(eternal::host::Host& h, eternal::host::LogSink sink, std::filesystem::path directory)
@@ -206,7 +208,7 @@ struct LLAdapter::Impl {
               const auto session=liveSession(player);
               if (!session) return {};
               return PresenceSession{session->id,session->generation};
-          }), personalHud(host) {
+          }), personalHud(host), loginPoem(host) {
         panelAccess->owner=this;
     }
     void invalidatePanels() noexcept {
@@ -301,7 +303,10 @@ struct LLAdapter::Impl {
                 log(EM_LOG_INFO, "Core authenticated online player accepted");
                 lifeJoin(result);
                 worldJoin(result);
-                if (genuine) friendPresence.candidate({result.player_id,result.session_generation},epoch);
+                if (genuine) {
+                    friendPresence.candidate({result.player_id,result.session_generation},epoch);
+                    loginPoem.candidate({result.player_id,result.session_generation},epoch);
+                }
             }
             else log(EM_LOG_WARNING, "Core refused authenticated identity; no authority was granted");
         } catch (...) { log(EM_LOG_ERROR, "Core identity adapter failed safely"); }
@@ -315,6 +320,7 @@ struct LLAdapter::Impl {
             sessions.erase(found);
             personalHud.remove({confirmed.player,confirmed.generation});
             friendPresence.left({confirmed.player,confirmed.generation});
+            loginPoem.left({confirmed.player,confirmed.generation});
             worldValidation.onTravelDisconnect({confirmed.player,confirmed.generation});
             const auto* api = ingress();
             if (!api) return;
@@ -922,6 +928,12 @@ struct LLAdapter::Impl {
                     api->tick(api->bridge_nonce, static_cast<uint64_t>(millis));
                     commissionHooks.onTick(event.level());
                     friendPresence.tick(event.level(),epoch);
+                    loginPoem.tick(event.level(),epoch,[this](Player& player)
+                            ->std::optional<presentation::LoginPoemSession> {
+                        const auto session=liveSession(player);
+                        if (!session) return {};
+                        return presentation::LoginPoemSession{session->id,session->generation};
+                    });
                     personalHud.tick(event.level(),epoch,[this](Player& player,bool authenticate) {
                         return resolveHudPlayer(player,authenticate);
                     });
@@ -1088,6 +1100,7 @@ struct LLAdapter::Impl {
         commissionHooks.enable(modDirectory);
         friendPresence.enable();
         personalHud.start();
+        loginPoem.start();
         return true;
     }
 };
@@ -1096,6 +1109,7 @@ LLAdapter::LLAdapter(eternal::host::Host& h, eternal::host::LogSink log, std::fi
 LLAdapter::~LLAdapter() { impl_->invalidatePanels(); }
 bool LLAdapter::enable() { return impl_->enable(); }
 void LLAdapter::disable() noexcept {
+    impl_->loginPoem.stop();
     impl_->personalHud.revoke();
     impl_->friendPresence.revoke();
     impl_->encountersValidation.disable();

@@ -127,6 +127,8 @@ for _, name in ipairs(modules) do
         if name == "EternalPresentation" then
             add_packages("nlohmann_json")
             add_files("modules/EternalPresentation/domain/Presentation.cpp")
+            add_includedirs(sqlite)
+            add_deps("EternalSQLite")
         end
         if name == "EternalEncounters" then
             add_files("modules/EternalEncounters/domain/Encounters.cpp")

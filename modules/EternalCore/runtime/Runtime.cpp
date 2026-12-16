@@ -642,13 +642,15 @@ struct Runtime::Impl {
             const auto access=self.checkedCommerceInvocation(request->caller_context,request->invocation,
                 EC_P2_FEATURE_SYSTEM_MARKET_DEBIT,binding,ticket,session,reads);
             if(access!=EC_OK)return access;
-            const std::string_view args=ticket->arguments;
-            if(ticket->route!="market"||(!args.starts_with("receipt ")&&!args.starts_with("recover ")))
-                return EC_DENIED;
+            if(ticket->route!="market")return EC_DENIED;
+            std::string_view args=ticket->arguments;
+            if(args.starts_with("receipt ")||args.starts_with("recover "))args.remove_prefix(8);
+            else if(args.starts_with("close-rejected "))args.remove_prefix(15);
+            else return EC_DENIED;
             int64_t order{};
             const auto quantity=request->expected_quantity,total=request->expected_total_minor;
             const auto item=text(request->expected_item,74);
-            if(!marketPositive(args.substr(8),order)||!item||!marketItem(*item)||
+            if(!marketPositive(args,order)||!item||!marketItem(*item)||
                quantity<1||quantity>64||total<1||total>1000000||total%quantity)return EC_INVALID_ARGUMENT;
             const auto& actor=session->actor;
             const auto expected=marketDebitPayload(actor,order,*item,quantity,total);

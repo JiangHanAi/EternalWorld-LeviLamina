@@ -35,7 +35,7 @@ std::string_view plain(EmUtf8View value, size_t maxBytes, bool optional=false, b
 class Model {
     uint32_t revision_ = 1, poemRevision_ = 0, subtitleSeconds_ = 6;
     uint32_t maxParticles_ = 6;
-    bool particlesEnabled_ = true;
+    bool particlesEnabled_ = true, firstLoginPoem_ = false;
     std::string lockedMotd_;
     std::vector<Motd> motd_;
     std::vector<Poem> poems_;
@@ -49,6 +49,7 @@ public:
     Json theme() const;
     Json motd(const EpFrame& frame) const;
     Json poem(const EpFrame& frame) const;
+    bool firstLoginPoemEnabled() const noexcept {return firstLoginPoem_ && !poems_.empty();}
     Json player(const EpPlayerView& snapshot) const;
     Json notice(const EpNotice& notice) const;
     Json particles(const EpParticleView& request) const;

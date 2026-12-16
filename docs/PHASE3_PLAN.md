@@ -88,7 +88,8 @@ Commerce 未启用或停用时不得写 Core 资产。停服后使用已验收�
 - The operator's audited price snapshot is still required; no examples are silently active. An authenticated 60-second quote freezes item ID, quantity and price and creates a private order. The buyer repeats those exact values to confirm. Core's order-scoped debit consumes only the authenticated buyer's balance and replays the same receipt across native command retries; the private parcel is queued only after payment success. Host reconstructs an allowlisted vanilla stack with the pinned engine and refuses to overflow a full inventory.
 - 查询原单用 `/ecore native invoke commerce market receipt <orderId>`。只认本人冻结报价及该账号的 Core 原支付回执，区分已扣款、已拒绝、未找到与无法核对，不受后续报价过期或库存审批撤回影响。
 - 隔离验证中的已付款原单恢复（迁移 016）：Core 确认已扣款但没有取件单时，买家用 `... commerce market recover <orderId>` 登记原单和真实回执。当前认证 Owner 在核对后用 `... commerce market recover-approve <orderId> <receiptId> confirm` 确认。买家再次执行 `recover` 时重新向 Core 校验同一人、同一原单、冻结明细及同一已扣款回执；仅将原待结算记录与至多一个原取件单原子闭合。不扣款，不自动领物，不重发旧取件单。
-- 普通 `market-buy` 不再重试未决原单的扣款，也不能移除原待结算记录。对没有权威已扣款回执的原单或缺记录/结果冲突的原单，不登记恢复、不发货，保留原单待核对。若崩溃发生在抵达 Core 前，这可能需要另行人工对账；本功能不把“找不到”当作重新扣款的指令。
+- 隔离验证中的拒绝原单关闭（迁移 017）：买家先用 `... commerce market close-rejected <orderId>` 核对并登记同一原单的 Core 明确拒绝、零扣款回执。当前 Core Owner 用 `... commerce market close-rejected-approve <orderId> <receiptId> confirm` 确认精确结论。买家再次使用 `close-rejected`，重新获取同一份明确拒绝回执，记录不可重试的关闭状态。不得已有取件单，也不能同时申请已付款恢复；保留原待结算键与审核记录，不扣款、不退款、不发放。缺失、冲突、未知或已付款回执不能关闭。
+- 普通 `market-buy` 不再重试未决原单的扣款，也不能移除原待结算记录。缺失或未知回执保留原单待核对，不登记已付款恢复或拒绝关闭。若崩溃发生在抵达 Core 前，可能需要另行人工对账；本功能不把“找不到”当作重新扣款的指令。
 - Collection orders can attach privately owned native custody from the same requested item until the exact issued count is covered. An attached stack cannot be repurposed for consignment while the order is open or paid. Cancelling an unpaid order releases the reservation, so the owner can withdraw it. Owner approval remains required for acquisition payout. The old manual physical-receipt approval does not make incomplete attached stacks payable.
 - The authoritative banking surface describes personal balance, transfer, gifts, ranking and ledger. A separate wallet or coin/item deposit and exchange protocol is intentionally not invented.
 - Final acceptance still needs joint regression for all transitions, audited actual server recipes, and isolated real BDS/client verification before enabling the feature.
@@ -98,3 +99,9 @@ Commerce 未启用或停用时不得写 Core 资产。停服后使用已验收�
 ### Save boundary for the pinned engine
 
 In LeviLamina v26.51.6, [LevelStorage](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorage.h) exposes player save and storage flush requests without a correlated per-player transfer acknowledgement. Reading a slot or sending inventory packets is only a live observation. The validator therefore does not treat these as durable evidence and does not attempt a global flush per command. Automated safe completion remains blocked on a verified store/engine acknowledgement and isolated real-server crash/reload acceptance.
+
+### 收货行原入账回执（仅源代码）
+
+收货审批仍沿用原 Owner、批准方式、库存证据、报价和固定订单键，不扩大发放权限。初次审批或已保留的同键回放，均从该次原键、原调用主体、Commerce 作用域的 Core 入账提交取得回执 ID，再通过同一 Core 主体和模块读取正向银两入账回执，校验原回执、实际卖家、确切报价和入账状态。核验成功后，回执链接、收购已结算与 Commerce 原结算提交标记同一事务落盘。缺回执、证明不符、授权失效或其他结果不明，均不把订单改成已结算；保持原锁待核对，绝不新建替代付款键。
+
+`/ecore native invoke commerce acquire-approve proof <订单号>` 供同一 Core 核验的审批 Owner 只读重核已保存的原回执，不能支付、换人、释放旧锁或盖章历史未联证据。迁移 018 不为旧记录编造引用；没有原回执链接不能推断已付或未付。受 Core 现有正式资产/回执开关和原生库存可信保存约束，仍需隔离 BDS 及客户端验收。

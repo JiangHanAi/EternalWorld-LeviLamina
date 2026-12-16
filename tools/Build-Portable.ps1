@@ -67,6 +67,7 @@ foreach ($name in $moduleNames) {
     }
     if ($name -eq 'EternalCore') { $flags += @('/DETERNAL_CORE_BUILD',"/I$projectRoot/modules/EternalCore/api","/I$projectRoot/modules/EternalCore/runtime","/I$projectRoot/modules/EternalCore/domain","/I$sqlite","/I$jsonInclude") }
     if ($name -eq 'EternalWorld') { $flags += @("/I$sqlite") }
+    if ($name -eq 'EternalPresentation') { $flags += @("/I$sqlite") }
     if ($name -eq 'EternalCommerce') { $flags += @("/I$projectRoot/modules/EternalCommerce/domain","/I$sqlite") }
     if ($name -eq 'EternalPresentation') { $flags += "/I$jsonInclude" }
     if ($name -eq 'EternalEncounters') { $flags += @("/I$jsonInclude") }
@@ -91,6 +92,7 @@ foreach ($name in $moduleNames) {
     if ($name -eq 'EternalContent') { $objects += $contentDomainObjects }
     if ($name -eq 'EternalPresentation') {
         $objects += Compile-Cpp 'modules/EternalPresentation/domain/Presentation.cpp' $flags
+        $objects += $sqliteObject
     }
     if ($name -eq 'EternalEncounters') {
         $objects += Compile-Cpp 'modules/EternalEncounters/domain/Encounters.cpp' ($commonFlags + @("/I$sqlite"))

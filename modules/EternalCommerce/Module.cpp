@@ -147,7 +147,8 @@ struct Charge {
 
     Payment submit(uint32_t operation, EcPlayerId recipient, std::int64_t amount,
                    std::string_view reason, std::int64_t tax = 0, EcPlayerId target = {},
-                   EcId128 settlementKey = {}) {
+                   EcId128 settlementKey = {}, EcPhase2Submission* evidence = nullptr) {
+        if(evidence)*evidence={};
         EcPhase2InvocationAuthorization auth{};
         auth.invocation = invocation.invocation;
         auth.target = zero(target) ? invocation.subject : target;
@@ -177,8 +178,18 @@ struct Charge {
         mutation.reason = ecView(reason);
         EcPhase2Submission submission{};
         status = client.submit(mutation, submission);
-        if (status == EC_OK && submission.state == EC_RECEIPT_COMMITTED)
+        if (status == EC_OK && submission.state == EC_RECEIPT_COMMITTED) {
+            // Only the acquisition caller asks for durable provenance. Keep
+            // the result of this exact actor/module/idempotency-key submission.
+            if(evidence) {
+                if(submission.struct_size!=sizeof(submission)||submission.struct_version!=EC_PHASE2_STRUCT_VERSION||
+                   submission.result!=EC_OK||submission.reserved0||submission.reserved1||zero(submission.receipt_id)||
+                   submission.request_id.low!=invocation.request_id.low||submission.request_id.high!=invocation.request_id.high)
+                    return Payment::Unknown;
+                *evidence=submission;
+            }
             return Payment::Committed;
+        }
         if (status == EC_PENDING || status == EC_STORAGE_FAILURE || status == EC_INTERNAL_ERROR ||
             status == EC_OK)
             return Payment::Unknown;
@@ -902,35 +913,54 @@ EcStatus marketReviewCommand(const EcPhase2Invocation &invocation,EcUtf8Buffer *
     return replyText(reply,approving?"集市审批已记录":"集市撤回已记录",EC_OK);
 }
 
+using eternal::commerce::MarketDisposition;
+using eternal::commerce::MarketRejection;
+enum class MarketReceiptUse { Inspect, Recover, CloseRejected };
+
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
-EcStatus marketRecoveryApprove(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,
-                               std::string_view args) {
+std::optional<MarketRejection> terminalMarketRejection(EcStatus result) {
+    switch(result){
+    case EC_DENIED:return MarketRejection::Denied;
+    case EC_LIMIT_EXCEEDED:return MarketRejection::Limit;
+    case EC_NOT_FOUND:return MarketRejection::NotFound;
+    case EC_INSUFFICIENT_COIN:return MarketRejection::InsufficientFunds;
+    default:return {};
+    }
+}
+EcStatus marketDispositionApprove(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,
+                                  std::string_view args,MarketDisposition disposition) {
     const auto owner=requireOwner(invocation);
     if(owner!=EC_OK)return owner;
+    const bool rejecting=disposition==MarketDisposition::RejectedClosure;
     const auto first=args.find(' ');
     const auto second=first==args.npos?args.npos:args.find(' ',first+1);
     std::int64_t order{};
     if(second==args.npos||args.starts_with("0")||!parsePositive(args.substr(0,first),order)||
        args.substr(second+1)!="confirm")
-        return replyText(reply,"用法：market recover-approve <原单> <Core回执> confirm",EC_INVALID_ARGUMENT);
+        return replyText(reply,rejecting?"用法：market close-rejected-approve <原单> <Core回执> confirm":
+                         "用法：market recover-approve <原单> <Core回执> confirm",EC_INVALID_ARGUMENT);
     const auto reference=args.substr(first+1,second-first-1);
-    const auto status=commerce->approvePaidSystemOrderRecovery(order,reference,
+    const auto status=commerce->approveSystemOrderDisposition(order,reference,disposition,
         hex128(invocation.subject),hex128(invocation.request_id),wall());
     if(status!=Status::Ok)
-        return replyText(reply,"没有匹配的待审核原单，或原单已发生变化。",domainStatus(status));
-    return replyText(reply,"已确认原单恢复。买家须再次核对 Core 回执，本指令未扣款或发放物品。",EC_OK);
+        return replyText(reply,"没有匹配的待审核原单、回执或结论，或原单已发生变化。",domainStatus(status));
+    return replyText(reply,rejecting?"已确认关闭拒绝原单。买家仍须重新核对 Core 回执，本指令不改余额或库存。":
+                     "已确认原单恢复。买家须再次核对 Core 回执，本指令未扣款或发放物品。",EC_OK);
 }
 #endif
 
 EcStatus marketReceiptCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer* reply,
-                              std::string_view args,bool recover=false) {
+                              std::string_view args,MarketReceiptUse use=MarketReceiptUse::Inspect) {
 #ifndef ETERNAL_COMMERCE_VALIDATION_BUILD
-    if(recover)return EC_UNSUPPORTED;
+    if(use!=MarketReceiptUse::Inspect)return EC_UNSUPPORTED;
 #endif
+    const bool recover=use==MarketReceiptUse::Recover;
+    const bool close=use==MarketReceiptUse::CloseRejected;
     std::int64_t orderId{};
     if(args.starts_with("0")||!parsePositive(args,orderId))
-        return replyText(reply,recover?"用法：market recover <原报价单编号>":
-                         "用法：market receipt <原报价单编号>",EC_INVALID_ARGUMENT);
+        return replyText(reply,close?"用法：market close-rejected <原报价单编号>":
+                         recover?"用法：market recover <原报价单编号>":"用法：market receipt <原报价单编号>",
+                         EC_INVALID_ARGUMENT);
     const auto buyer=hex128(invocation.subject);
     const auto order=commerce->systemOrder(buyer,orderId);
     if(!order.order){
@@ -950,10 +980,30 @@ EcStatus marketReceiptCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer*
         return replyText(reply,"暂无法核对 Core 回执，不能据此判断是否扣款。",found);
     if(zero(receipt.receipt_id))return EC_STORAGE_FAILURE;
     const auto reference=hex128(receipt.receipt_id);
-    if(receipt.state==EC_RECEIPT_REJECTED)
-        return replyText(reply,"Core 已拒绝该单，本单未扣款。回执："+reference,recover?EC_CONFLICT:EC_OK);
+    if(receipt.state==EC_RECEIPT_REJECTED){
+        if(original.deliveryId||receipt.result==EC_OK||receipt.minor_units!=0)
+            return replyText(reply,"拒绝回执和本地取件记录不一致。停止处理，保留原单。",EC_CONFLICT);
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        if(close){
+            const auto reason=terminalMarketRejection(receipt.result);
+            if(!reason)return replyText(reply,"Core 没有可用于关闭的明确拒绝结论。保留原单。",EC_CONFLICT);
+            const auto result=commerce->closeRejectedSystemOrder(buyer,original,reference,*reason,wall());
+            if(result.status!=Status::Ok)
+                return replyText(reply,"拒绝回执与本地待结算或审核记录无法匹配。保留原单。",
+                                 domainStatus(result.status));
+            if(!result.closed)
+                return replyText(reply,"已登记原单 "+std::to_string(orderId)+" 的拒绝回执 "+reference+
+                    "。请由服主确认；确认后再次执行本指令。没有扣款、退款或发放。",EC_PENDING);
+            return replyText(reply,"原单已按 Core 拒绝结论关闭。没有扣款、退款或发放。回执："+reference,EC_OK);
+        }
+#endif
+        return replyText(reply,(original.rejectedClosed?"Core 拒绝，原单已关闭。回执：":
+                         "Core 已拒绝该单，本单未扣款。回执：")+reference,recover?EC_CONFLICT:EC_OK);
+    }
     if(receipt.state!=EC_RECEIPT_COMMITTED||receipt.result!=EC_OK||receipt.minor_units!=original.totalMinor)
         return EC_STORAGE_FAILURE;
+    if(close||original.rejectedClosed)
+        return replyText(reply,"Core 回执确认已扣款，不能按拒绝单关闭。",EC_CONFLICT);
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
     if(recover){
         const auto result=commerce->recoverPaidSystemOrder(buyer,original,reference,wall());
@@ -988,7 +1038,18 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
             return marketReviewCommand(*invocation,reply,args);
         if(args=="recover-approve"||args.starts_with("recover-approve ")){
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
-            return marketRecoveryApprove(*invocation,reply,args.size()>16?args.substr(16):std::string_view{});
+            return marketDispositionApprove(*invocation,reply,args.size()>16?args.substr(16):std::string_view{},
+                                            MarketDisposition::PaidRecovery);
+#else
+            return EC_UNSUPPORTED;
+#endif
+        }
+        constexpr std::string_view closeApproval="close-rejected-approve";
+        if(args==closeApproval||args.starts_with("close-rejected-approve ")){
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+            return marketDispositionApprove(*invocation,reply,
+                args.size()>closeApproval.size()?args.substr(closeApproval.size()+1):std::string_view{},
+                MarketDisposition::RejectedClosure);
 #else
             return EC_UNSUPPORTED;
 #endif
@@ -1001,7 +1062,11 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
         if(args=="receipt"||args.starts_with("receipt "))
             return marketReceiptCommand(*invocation,reply,args.size()>8?args.substr(8):std::string_view{});
         if(args=="recover"||args.starts_with("recover "))
-            return marketReceiptCommand(*invocation,reply,args.size()>8?args.substr(8):std::string_view{},true);
+            return marketReceiptCommand(*invocation,reply,args.size()>8?args.substr(8):std::string_view{},
+                                        MarketReceiptUse::Recover);
+        if(args=="close-rejected"||args.starts_with("close-rejected "))
+            return marketReceiptCommand(*invocation,reply,args.size()>15?args.substr(15):std::string_view{},
+                                        MarketReceiptUse::CloseRejected);
         const auto active=commerce->systemMarketApproval();
         if(active.status!=Status::Ok&&active.status!=Status::NotFound)return domainStatus(active.status);
         if(marketCandidateDigest.empty()||!active.approved||active.digest!=marketCandidateDigest)
@@ -1067,6 +1132,8 @@ EcStatus EM_CALL onMarketBuy(void*, const EcPhase2Invocation* invocation, EcUtf8
         if (!order.order || order.order->item!=fields[1] ||
             order.order->quantity!=count || order.order->totalMinor!=total)
             return replyText(reply,"报价单不存在或明细不符",EC_NOT_FOUND);
+        if(order.order->rejectedClosed)
+            return replyText(reply,"原单已按拒绝结论关闭，不能再次确认。",EC_CONFLICT);
         if (order.order->deliveryId)
             return replyText(reply,"取件编号："+std::to_string(order.order->deliveryId),EC_OK);
         const auto key="market:"+std::to_string(id);
@@ -1149,6 +1216,59 @@ EcStatus EM_CALL onAcquireCancel(void *,const EcPhase2Invocation *invocation,EcU
         return replyText(reply,status==Status::Ok?"Acquisition cancelled":"Cancellation rejected",domainStatus(status));
     }catch(...){return EC_INTERNAL_ERROR;}
 }
+EcId128 acquisitionSettlementKey(std::int64_t id) noexcept {
+    constexpr uint64_t acquisitionKeyDomain=UINT64_C(0x4557414351563101);
+    return {static_cast<uint64_t>(id),acquisitionKeyDomain};
+}
+bool sameAuditId(EcId128 first,EcId128 second) noexcept {
+    return first.low==second.low&&first.high==second.high;
+}
+EcStatus readAcquisitionCreditReceipt(const EcPhase2Invocation& invocation,EcId128 originalReceipt,
+        EcId128 seller,std::int64_t amount,EcId128 expectedOriginalRequest,EcPhase2Receipt& proof) {
+    if(zero(originalReceipt)||zero(seller)||amount<=0)return EC_INVALID_ARGUMENT;
+    // Core's generic receipt lookup binds to this exact invocation subject
+    // and the Commerce module scope; it must not be an unscoped read.
+    EcPhase2InvocationAuthorization auth{};
+    auth.invocation=invocation.invocation;auth.target=invocation.subject;
+    auth.operation=EC_P2_OP_RECEIPT_READ;
+    EcPhase2InvocationGrant grant{};
+    auto status=client.authorize(auth,grant);
+    if(status!=EC_OK)return status;
+    if(!sameAuditId(grant.subject,invocation.subject))return EC_DENIED;
+    EcPhase2ReceiptRequest request{};
+    request.meta.capability=grant.capability;request.receipt_id=originalReceipt;
+    status=client.receipt(request,proof);
+    if(status!=EC_OK)return status;
+    if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_PHASE2_STRUCT_VERSION||
+       proof.reserved0||proof.reserved1||!sameAuditId(proof.receipt_id,originalReceipt)||
+       proof.state!=EC_RECEIPT_COMMITTED||proof.result!=EC_OK||
+       proof.operation!=EC_P2_OP_ASSET_ADD||proof.asset!=EC_P2_ASSET_MONEY||
+       !sameAuditId(proof.target,seller)||!zero(proof.recipient)||proof.role_mask||
+       proof.minor_units!=amount||zero(proof.request_id)||
+       (!zero(expectedOriginalRequest)&&!sameAuditId(proof.request_id,expectedOriginalRequest))||
+       !proof.completed_at_unix_ms||proof.completed_at_unix_ms>static_cast<uint64_t>(INT64_MAX))
+        return EC_CONFLICT;
+    return EC_OK;
+}
+EcStatus acquisitionProofReply(const EcPhase2Invocation& invocation,std::int64_t id,EcUtf8Buffer* reply) {
+    const auto key=acquisitionSettlementKey(id);
+    const auto provenance=commerce->acquisitionCredit(id,hex128(invocation.subject),hex128(key));
+    if(provenance.status==Status::NotFound)
+        return replyText(reply,"原收购单没有本授权主体可核验的回执引用；不据此推断已付或未付。",EC_NOT_FOUND);
+    if(provenance.status!=Status::Ok)return domainStatus(provenance.status);
+    const auto order=commerce->quotedAcquisition(id);
+    if(order.status!=Status::Ok||!order.order)return EC_CONFLICT;
+    const auto receipt=parse128(provenance.receiptId);
+    const auto originalRequest=parse128(provenance.originalRequestId);
+    if(zero(originalRequest))return EC_STORAGE_FAILURE;
+    EcPhase2Receipt proof{};
+    const auto status=readAcquisitionCreditReceipt(invocation,receipt,parse128(order.order->requesterUuid),
+                                                   order.order->amountMinor,originalRequest,proof);
+    if(status!=EC_OK||proof.completed_at_unix_ms!=static_cast<uint64_t>(provenance.completedAtMs))
+        return replyText(reply,"未能重核原收购入账，不会发起任何新付款。",status==EC_OK?EC_CONFLICT:status);
+    return replyText(reply,"原收购入账已核验，回执 "+provenance.receiptId+"，金额 "+
+        std::to_string(proof.minor_units)+"（最小货币单位）。本次只查证，不重复付款。",EC_OK);
+}
 EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
     try {
         if(!invocation||!reply||!commerce) return EC_NOT_READY;
@@ -1157,10 +1277,15 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         auto access=requireOwner(*invocation);
         if(access!=EC_OK) return access;
         const std::string_view args(invocation->arguments.data,invocation->arguments.length);
-        const auto split=args.find(' ');std::int64_t id{};
+        std::int64_t id{};
+        if(args.starts_with("proof ")) {
+            if(!parsePositive(args.substr(6),id))return EC_INVALID_ARGUMENT;
+            return acquisitionProofReply(*invocation,id,reply);
+        }
+        const auto split=args.find(' ');
         if(split==std::string_view::npos||!parsePositive(args.substr(0,split),id)||
             (args.substr(split+1)!="items-received" && args.substr(split+1)!="custody"))
-            return replyText(reply,"usage: acquire-approve <id> custody|items-received",EC_INVALID_ARGUMENT);
+            return replyText(reply,"usage: acquire-approve <id> custody|items-received; acquire-approve proof <id>",EC_INVALID_ARGUMENT);
         const bool requireCustody=args.substr(split+1)=="custody";
         const auto order=commerce->quotedAcquisition(id);
         if(order.status!=Status::Ok||!order.order) return domainStatus(order.status);
@@ -1171,17 +1296,35 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         // durable order-scoped key for settlement and Core; retain request_id
         // for the current authorization and audit. The actor and approval mode
         // remain bound in Commerce. Existing uncertain legacy rows keep their lock.
-        constexpr uint64_t acquisitionKeyDomain=UINT64_C(0x4557414351563101);
-        const EcId128 settlementKey{static_cast<uint64_t>(id),acquisitionKeyDomain};
-        const auto outcome=commerce->settle(hex128(invocation->subject),hex128(settlementKey),
+        const auto settlementKey=acquisitionSettlementKey(id);
+        const auto actor=hex128(invocation->subject),key=hex128(settlementKey);
+        const auto outcome=commerce->settle(actor,key,
             "acquisition:"+std::to_string(id),
             std::to_string(id)+(requireCustody ? " custody" : " items-received"),
             wall(),[&](std::int64_t) {
                 if(commerce->fulfillQuotedAcquisition(id,requireCustody)!=Status::Ok) return Payment::Rejected;
-                return charge.submit(EC_P2_OP_ASSET_ADD,{},order.order->amountMinor,
-                    "Commerce acquisition approved",0,target,settlementKey);
+                EcPhase2Submission original{};
+                const auto paid=charge.submit(EC_P2_OP_ASSET_ADD,{},order.order->amountMinor,
+                    "Commerce acquisition approved",0,target,settlementKey,&original);
+                if(paid!=Payment::Committed)return paid;
+                // On a crash-window replay Core echoes this invocation's request
+                // ID in its submission, while its receipt keeps the original.
+                const auto expected=(original.flags&EC_P2_SUBMISSION_REPLAYED)?EcId128{}:invocation->request_id;
+                EcPhase2Receipt evidence{};
+                if(readAcquisitionCreditReceipt(*invocation,original.receipt_id,target,
+                       order.order->amountMinor,expected,evidence)!=EC_OK)return Payment::Unknown;
+                if(commerce->recordAcquisitionCredit(id,actor,key,requireCustody,hex128(evidence.receipt_id),
+                       hex128(evidence.request_id),static_cast<std::int64_t>(evidence.completed_at_unix_ms))!=Status::Ok)
+                    return Payment::Unknown;
+                return Payment::Committed;
             });
-        return charge.result(reply,outcome,"Acquisition paid");
+        if(outcome!=Status::Ok)return charge.result(reply,outcome,"Acquisition paid");
+        const auto recorded=commerce->acquisitionCredit(id,actor,key);
+        if(recorded.status==Status::Ok)
+            return replyText(reply,"收购已结算，Core 回执 "+recorded.receiptId+"；不会重复支付。",EC_OK);
+        if(recorded.status==Status::NotFound)
+            return replyText(reply,"原收购单已标记结算，旧记录缺少可核验的 Core 回执链接；不会重复支付。",EC_OK);
+        return replyText(reply,"收购状态已登记，回执记录暂不可核验。",domainStatus(recorded.status));
     }catch(...){return EC_INTERNAL_ERROR;}
 }
 struct RouteSpec { const char *name; uint64_t operations; EcPhase2CommandCallback callback; };
@@ -1206,7 +1349,7 @@ constexpr RouteSpec routes[]{
     {"ledger",op(EC_P2_OP_ASSET_READ),onLedger},
     {"acquire",op(EC_P2_OP_ASSET_READ),onAcquire},
     {"acquire-cancel",op(EC_P2_OP_ASSET_READ),onAcquireCancel},
-    {"acquire-approve",op(EC_P2_OP_ROLE_READ)|op(EC_P2_OP_ASSET_ADD),onAcquireApprove},
+    {"acquire-approve",op(EC_P2_OP_ROLE_READ)|op(EC_P2_OP_ASSET_ADD)|op(EC_P2_OP_RECEIPT_READ),onAcquireApprove},
 };
 void removeRoutes(std::size_t count) noexcept {
     while(count) {

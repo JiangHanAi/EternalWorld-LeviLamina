@@ -234,6 +234,12 @@ Model Model::load(const std::filesystem::path& directory) {
             }
         }
     }
+    if (const Json root=readJson(directory / "login-poem.json"); !root.is_null()) {
+        keys(root,{"schema_version","enabled"});
+        version(root);
+        require(root.at("enabled").is_boolean(),"Invalid login poem opt-in");
+        config.firstLoginPoem_=root.at("enabled").get<bool>();
+    }
     if (const Json root = readJson(directory / "poems.json"); !root.is_null()) {
         keys(root, {"schema_version", "revision", "poems"});
         version(root);

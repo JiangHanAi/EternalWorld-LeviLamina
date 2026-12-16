@@ -68,6 +68,7 @@ inline std::string_view label(Section section,std::string_view state) {
         if(state=="quoted")return "未付款";
         if(state=="expired")return "报价已过期";
         if(state=="quote-unavailable")return "审批已失效，请重新报价";
+        if(state=="rejected-closed")return "扣款被拒 · 原单已关闭";
     }
     if(state=="payment-review")return "款项待核对";
     if(section==Section::Acquisitions) {

@@ -16,7 +16,37 @@ namespace eternal::content::editor_wire {
 inline constexpr std::size_t titleMax=120, bodyMax=1350, reasonMax=180, argsMax=1800;
 inline constexpr std::string_view commandPrefix="invoke content edit ";
 inline constexpr std::size_t historyPageSize=6;
-enum class Action { Snapshot, Draft, Publish, History, AuditDetail, ReviewWithdrawal, Withdraw };
+enum class Column { Notice, Rules, Guide, Updates, Activities };
+struct Scope {
+    Column column{Column::Notice};
+    std::string key;
+    bool operator==(const Scope&) const=default;
+};
+inline constexpr std::string_view columnWord(Column column) noexcept {
+    switch (column) {
+    case Column::Notice: return "notice";
+    case Column::Rules: return "rules";
+    case Column::Guide: return "guide";
+    case Column::Updates: return "updates";
+    case Column::Activities: return "activities";
+    }
+    return {};
+}
+inline bool validScope(const Scope& scope) {
+    if (scope.column==Column::Notice) return scope.key.empty();
+    if (columnWord(scope.column).empty() || scope.key.empty() || scope.key.size()>48 || scope.key=="list" ||
+        (scope.column==Column::Activities && scope.key.starts_with("commission-"))) return false;
+    const auto alnum=[](char c){ return (c>='a'&&c<='z') || (c>='0'&&c<='9'); };
+    if (!alnum(scope.key.front())) return false;
+    for (char c:scope.key) if (!alnum(c) && c!='-' && c!='_') return false;
+    return true;
+}
+inline std::optional<Column> ordinaryColumn(std::string_view word) {
+    for (auto value:{Column::Rules,Column::Guide,Column::Updates,Column::Activities})
+        if (columnWord(value)==word) return value;
+    return {};
+}
+enum class Action { Snapshot, Draft, Publish, History, AuditDetail, ReviewWithdrawal, Withdraw, Access };
 enum class AuditOperation : uint32_t { Draft=1, Publish=2, Withdraw=3 };
 struct Request {
     Action action{};
@@ -24,6 +54,7 @@ struct Request {
     std::string title, body, reason;
     std::int64_t historyBefore{};
     std::string auditTicket;
+    Scope scope{};
 };
 struct Snapshot {
     std::int64_t latest{}, published{};
@@ -103,9 +134,19 @@ template<std::size_t N> bool fields(std::string_view& payload,std::array<std::si
 inline std::optional<Request> decode(std::string_view wire) {
     // This receives arguments after the authenticated operation selected "panel".
     if (wire.size()>argsMax-6 || token(wire)!="v1") return {};
-    if (wire=="snapshot") return Request{Action::Snapshot};
-    const auto action=token(wire);
+    if (wire=="access") return Request{Action::Access};
     Request out;
+    if (wire.starts_with("item ")) {
+        (void)token(wire);
+        const auto column=ordinaryColumn(token(wire));
+        if (!column) return {};
+        out.scope={*column,std::string(token(wire))};
+        if (!validScope(out.scope)) return {};
+        // The notice-only reviewed-withdrawal flow is intentionally distinct.
+        if (wire.starts_with("review-withdrawal ") || wire.starts_with("withdraw ")) return {};
+    }
+    if (wire=="snapshot") {out.action=Action::Snapshot;return out;}
+    const auto action=token(wire);
     if (action=="history") {
         out.action=Action::History;
         if (!number(wire,out.historyBefore)) return {};
@@ -149,7 +190,12 @@ inline std::optional<Request> decode(std::string_view wire) {
     return out;
 }
 inline std::string command(const Request& input) {
+    if (!validScope(input.scope)) return {};
     std::string args="panel v1 ";
+    if (input.scope.column!=Column::Notice) {
+        if (input.action==Action::ReviewWithdrawal || input.action==Action::Withdraw) return {};
+        args+="item ";args+=columnWord(input.scope.column);args+=" "+input.scope.key+" ";
+    }
     // Keep destructive or private review selections separate from the original
     // editor verbs. No render label or client text becomes a verb or key.
     if (input.action==Action::ReviewWithdrawal || input.action==Action::Withdraw) {
@@ -169,9 +215,10 @@ inline std::string command(const Request& input) {
     const bool writing=input.action==Action::Draft || input.action==Action::Publish;
     if (!writing) {
         if (input.latest || input.published || !input.title.empty() || !input.body.empty() || !input.reason.empty()) return {};
-        if (input.action==Action::Snapshot) {
-            if (input.historyBefore || !input.auditTicket.empty()) return {};
-            args+="snapshot";
+        if (input.action==Action::Snapshot || input.action==Action::Access) {
+            if (input.historyBefore || !input.auditTicket.empty() ||
+                (input.action==Action::Access && input.scope.column!=Column::Notice)) return {};
+            args+=input.action==Action::Snapshot?"snapshot":"access";
         } else if (input.action==Action::History) {
             if (input.historyBefore<0 || !input.auditTicket.empty()) return {};
             args+="history "+std::to_string(input.historyBefore);
