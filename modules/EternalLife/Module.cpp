@@ -16,6 +16,8 @@
 #include "EternalSDK/Life/native_friend_presence_abi.h"
 #include "EternalSDK/Life/native_hud_abi.h"
 #include "EternalSDK/Life/native_default_title_abi.h"
+#include "EternalSDK/Life/native_paid_title_equipment_abi.h"
+#include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
 #include "EternalSDK/Life/native_commission_reward_abi.h"
@@ -148,6 +150,25 @@ EcStatus EC_CALL freeDefaultTitle(EcPlayerId viewer,ElDefaultTitle* out) noexcep
     std::memcpy(out->name,base.name.data(),base.name.size());
     return EC_OK;
 }
+EcStatus EC_CALL equipOriginalPaidTitle(const EcPaidTitleOriginal* proof) noexcept {
+    const auto* owner=nativeOwner.load(std::memory_order_acquire);
+    if(!owner)return EC_NOT_READY;
+    if(owner!=&thisThread)return EC_WRONG_THREAD;
+    try {
+        if(!proof||proof->struct_size!=sizeof(*proof)||proof->struct_version!=EC_PAID_TITLE_VERSION||
+           proof->flags!=EC_PAID_TITLE_ORIGINAL||(!proof->order_id.low&&!proof->order_id.high)||
+           proof->committed_at_unix_ms<259200000||proof->committed_at_unix_ms>wall())
+            return EC_INVALID_ARGUMENT;
+        const auto* rank=paid_titles::find(proof->rank);
+        if(!rank||rank->coinMinor!=proof->coin_minor||rank->reputation!=proof->reputation_required)
+            return EC_CONFLICT;
+        return ec(life->equipPaidTitle(playerKey(proof->player_id),proof->rank,
+            playerKey(proof->world_instance),playerKey(proof->receipt_id)));
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElPaidTitleEquipmentApi paidTitleEquipmentApi{sizeof(ElPaidTitleEquipmentApi),
+    EL_PAID_TITLE_EQUIPMENT_VERSION,EL_PAID_TITLE_EQUIPMENT_MAJOR,EL_PAID_TITLE_EQUIPMENT_MINOR,
+    equipOriginalPaidTitle};
 const ElDefaultTitleApi defaultTitleApi{sizeof(ElDefaultTitleApi),EL_DEFAULT_TITLE_VERSION,
     EL_DEFAULT_TITLE_MAJOR,EL_DEFAULT_TITLE_MINOR,freeDefaultTitle};
 const ElNativeApi native{sizeof(ElNativeApi),EL_NATIVE_VERSION,EL_NATIVE_MAJOR,EL_NATIVE_MINOR,onAuthenticatedJoin};
@@ -1458,6 +1479,9 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             auto args=input->arguments.length?
                 std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
             if(args=="active") {
+                const auto paid=life->equippedPaidTitle(player);
+                if(paid.status!=Status::Ok)return ec(paid.status);
+                if(paid.rank)return replyText(output,"p"+std::to_string(paid.rank)+":"+paid.original);
                 honorary::Title active{};
                 const auto result=life->equippedTitle(player,active);
                 return result==Status::Ok?replyText(output,std::to_string(static_cast<unsigned>(active))):ec(result);
@@ -1465,8 +1489,8 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             if(args=="wardrobe") {
                 const auto row=life->titleWardrobe(player,now);
                 if(row.status!=Status::Ok)return ec(row.status);
-                return replyText(output,"{\"v\":1,\"active\":"+std::to_string(static_cast<unsigned>(row.active))+
-                    ",\"unlocked\":"+std::to_string(row.unlocked)+"}");
+                return replyText(output,"{\"v\":2,\"active\":"+std::to_string(static_cast<unsigned>(row.active))+
+                    ",\"unlocked\":"+std::to_string(row.unlocked)+",\"paid\":"+std::to_string(row.paidRank)+"}");
             }
             if(args.starts_with("equip ")) {
                 args.remove_prefix(6);
@@ -1667,6 +1691,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             EL_HUD_NATIVE_MAJOR,EL_HUD_NATIVE_MINOR,0,&hudApi,sizeof(hudApi),0};
         if (const auto status=host.publish_service(host.instance,&hudOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer paidTitleEquipmentOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_PAID_TITLE_EQUIPMENT_SERVICE),EL_PAID_TITLE_EQUIPMENT_MAJOR,EL_PAID_TITLE_EQUIPMENT_MINOR,0,
+            &paidTitleEquipmentApi,sizeof(paidTitleEquipmentApi),0};
+        if(const auto status=host.publish_service(host.instance,&paidTitleEquipmentOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer defaultTitleOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
             view(EL_DEFAULT_TITLE_SERVICE),EL_DEFAULT_TITLE_MAJOR,EL_DEFAULT_TITLE_MINOR,0,

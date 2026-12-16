@@ -332,7 +332,11 @@ struct NativeIronScope {
         if (!inScope(chunk)) return {};
         const bool expectedBreak=oreBreak && &oreBreak->scope==this&&oreBreak->write.chunk==&chunk&&
             oreBreak->write.local==local&&next.isAir();
-        const auto kind=oreFrame && &oreFrame->scope==this ? ironKind(next) : 0u;
+        const auto state=chunk.mLoadState.get().load(std::memory_order_acquire);
+        const bool inGenerator=state==ChunkState::Generating||state==ChunkState::DecorationPostProcessing;
+        // OreFeature run on an already loaded chunk (for example an operator
+        // feature placement) is not natural chunk generation.
+        const auto kind=inGenerator&&oreFrame && &oreFrame->scope==this ? ironKind(next) : 0u;
         const Block* before=expectedBreak||kind?&chunk.getBlock(local):nullptr;
         const auto oldKind=expectedBreak?ironKind(*before):0;
         const bool originalMaterial=kind&&(before->getTypeName()=="minecraft:stone"||
@@ -376,7 +380,8 @@ struct NativeIronScope {
         const auto& region=player.getDimensionBlockSourceConst();
         if (pos.y<region.getMinHeight()||pos.y>=region.getMaxHeight()) return {};
         const auto* chunk=region.getChunkAt(pos);
-        if (!chunk||!inScope(*chunk)) return {};
+        if (!chunk||!inScope(*chunk)||chunk->mLoadState.get().load(std::memory_order_acquire)!=ChunkState::Loaded)
+            return {};
         const auto kind=ironKind(region.getBlock(pos));
         if (!kind) return {};
         const auto eye=player.getEyePos();
@@ -460,7 +465,8 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     const auto scope=activeIron.load(std::memory_order_acquire);
     std::optional<IronWrite> witness;
-    if (scope) try {witness=scope->startWrite(*this,pos,block);} catch (...) {}
+    if (scope) try {witness=scope->startWrite(*this,pos,block);}
+    catch (...) {try {scope->forget(this);} catch (...) {}}
     const auto& result=origin(pos,block,source,std::move(actor),change);
     if (witness) try {
         const auto& after=this->getBlock(pos);
@@ -474,7 +480,8 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     const auto scope=activeIron.load(std::memory_order_acquire);
     std::optional<IronWrite> witness;
-    if (scope) try {witness=scope->startWrite(*this,pos,block);} catch (...) {}
+    if (scope) try {witness=scope->startWrite(*this,pos,block);}
+    catch (...) {try {scope->forget(this);} catch (...) {}}
     origin(pos,block);
     if (witness) try {
         const auto& after=this->getBlock(pos);

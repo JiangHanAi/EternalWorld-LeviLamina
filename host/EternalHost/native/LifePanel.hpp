@@ -2,6 +2,7 @@
 #include "ContactsPanel.hpp"
 #include "EternalSDK/Core/phase2_abi.h"
 #include "EternalSDK/Life/honorary_titles.hpp"
+#include "EternalSDK/Life/paid_titles.hpp"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
 #include <algorithm>
@@ -18,7 +19,7 @@
 #include <vector>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, ActiveTitle, TitleWardrobe, TitleEquip, Lease, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinPanel, FinalizeCheckin, CheckinReceipts, Makeup, Progress, Contacts };
+enum class Action { Status, Profile, ActiveTitle, TitleWardrobe, TitleEquip, PaidShop, PaidView, PaidBuy, PaidEquip, Lease, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinPanel, FinalizeCheckin, CheckinReceipts, Makeup, Progress, Contacts };
 struct Request {
     Action action;
     std::int64_t parameter{};
@@ -222,8 +223,9 @@ inline bool confirm(Player& player,Invoke invoke,Request request,std::string tit
                     return;
                 }
                 const auto reply=invoke(sender,request);
+                const bool paid=request.action==Action::PaidBuy || request.action==Action::PaidEquip;
                 if (!reply || !displayable(reply->text) ||
-                    (reply->result!=EC_OK && !(reply->result==EC_CONFLICT &&
+                    (!paid && reply->result!=EC_OK && !(reply->result==EC_CONFLICT &&
                         (request.action==Action::RegisterCheckin || request.action==Action::ClaimStarter ||
                          request.action==Action::AttachHandbook || request.action==Action::TitleEquip))) ||
                     !show(sender,invoke,title,formatted(reply->text),inn)) unavailable(sender);
@@ -376,24 +378,67 @@ inline bool makeup(Player& player,Invoke invoke) noexcept {
         return true;
     } catch (...) {return false;}
 }
+inline bool paidShop(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto enabled=invoke(player,{Action::PaidShop});
+        if(!enabled||enabled->result!=EC_OK)return false;
+        ll::form::SimpleForm form("声望称号","购买后永久持有，不会自动佩戴。声望只用于门槛，不会扣除。打开单项可核对本人原单。");
+        for(const auto& rank:life::paid_titles::catalog) {
+            form.appendButton(std::string(rank.name)+" · "+std::to_string(rank.reputation)+" 声望 / "+
+                              std::to_string(rank.coinMinor/100)+" 两");
+        }
+        form.appendButton("返回江湖档案");
+        auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),used=std::move(used)](
+                            Player& sender,int choice,ll::form::FormCancelReason reason) {
+            try {
+                if(reason||choice<0||static_cast<std::size_t>(choice)>life::paid_titles::catalog.size()||
+                   used->exchange(true))return;
+                if(static_cast<std::size_t>(choice)==life::paid_titles::catalog.size()) {
+                    if(!open(sender,invoke))unavailable(sender);
+                    return;
+                }
+                const auto& rank=life::paid_titles::catalog[static_cast<std::size_t>(choice)];
+                const auto proof=invoke(sender,{Action::PaidView,rank.id});
+                if(!proof||(proof->result!=EC_OK&&proof->result!=EC_NOT_FOUND)){unavailable(sender);return;}
+                const auto label=std::string(rank.name);
+                if(proof->result==EC_OK) {
+                    if(!confirm(sender,invoke,{Action::PaidEquip,rank.id},label,
+                        "原购买单已核验。现在佩戴会替换当前称号，不会再次扣费。","确认佩戴"))unavailable(sender);
+                    return;
+                }
+                if(!confirm(sender,invoke,{Action::PaidBuy,rank.id},label,
+                    "尚无本人的原购买单。需要至少 "+std::to_string(rank.reputation)+" 声望，确认后扣 "+
+                    std::to_string(rank.coinMinor/100)+" 两。只购买，不自动佩戴。","确认购买"))unavailable(sender);
+            }catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
+}
 inline bool titleWardrobe(Player& player,Invoke invoke) noexcept {
     try {
         using life::honorary::Title;
         const auto reply=invoke(player,{Action::TitleWardrobe});
         if (!reply || reply->result!=EC_OK || reply->text.size()>128) return false;
         const auto json=nlohmann::json::parse(reply->text,nullptr,false);
-        if(!json.is_object() || json.size()!=3 || !json.contains("v") ||
-           !json.contains("active") || !json.contains("unlocked")) return false;
-        const auto v=signedNumber(json.at("v")),active=signedNumber(json.at("active")),mask=signedNumber(json.at("unlocked"));
-        if(!v || *v!=1 || !active || !life::honorary::validWire(*active) || !mask || *mask<0 ||
-           *mask>life::honorary::allBits) return false;
+        if(!json.is_object() || json.size()!=4 || !json.contains("v") || !json.contains("active") ||
+           !json.contains("unlocked") || !json.contains("paid")) return false;
+        const auto v=signedNumber(json.at("v")),active=signedNumber(json.at("active")),
+                   mask=signedNumber(json.at("unlocked")),paid=signedNumber(json.at("paid"));
+        if(!v || *v!=2 || !active || !life::honorary::validWire(*active) || !mask || *mask<0 ||
+           *mask>life::honorary::allBits || !paid || *paid<0 ||
+           *paid>static_cast<std::int64_t>(life::paid_titles::catalog.size()) || (*paid && *active)) return false;
         const auto selected=static_cast<Title>(*active);
         const auto available=[flags=static_cast<std::uint32_t>(*mask)](Title id) {
             return id==Title::Default || (flags&life::honorary::bit(id));
         };
         if(!available(selected))return false;
         const auto label=[](Title id){return std::string(life::honorary::name(id));};
-        std::string details="当前佩戴：["+label(selected)+"]";
+        std::string details;
+        if(*paid) {
+            const auto verified=activeTitle(player,invoke);
+            details=verified?"当前佩戴："+*verified:"已保存付费称号选择，当前无法核验原单或渲染称号。";
+        } else details="当前佩戴：["+label(selected)+"]";
         details+="\n"+label(Title::Streak)+"：曾连续 "+
             std::to_string(life::honorary::streakTarget)+" 个服务日完整结算签到。"+
             (available(Title::Streak)?"已达成。":"未达成。");
@@ -407,17 +452,25 @@ inline bool titleWardrobe(Player& player,Invoke invoke) noexcept {
         ll::form::SimpleForm form("称号阁",std::move(details));
         std::vector<Title> choices;
         for(const auto id:life::honorary::allTitles) {
-            if(id==selected || !available(id))continue;
+            if((!*paid && id==selected) || !available(id))continue;
             choices.push_back(id);
             form.appendButton("佩戴 ["+label(id)+"]");
         }
+        const auto shop=invoke(player,{Action::PaidShop});
+        const bool enabled=shop&&shop->result==EC_OK;
+        if(enabled)form.appendButton("声望称号与原单");
         form.appendButton("返回江湖档案");
         auto used=std::make_shared<std::atomic_bool>(false);
-        form.sendTo(player,[invoke=std::move(invoke),choices=std::move(choices),used=std::move(used)](
+        form.sendTo(player,[invoke=std::move(invoke),choices=std::move(choices),used=std::move(used),enabled](
                                Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
-                if(reason || choice<0 || static_cast<std::size_t>(choice)>choices.size() || used->exchange(true))return;
-                if (static_cast<std::size_t>(choice)==choices.size()) {
+                if(reason || choice<0 || static_cast<std::size_t>(choice)>choices.size()+unsigned(enabled) ||
+                   used->exchange(true))return;
+                if(enabled && static_cast<std::size_t>(choice)==choices.size()) {
+                    if(!paidShop(sender,invoke))unavailable(sender);
+                    return;
+                }
+                if (static_cast<std::size_t>(choice)==choices.size()+unsigned(enabled)) {
                     if(!open(sender,invoke))unavailable(sender);
                     return;
                 }

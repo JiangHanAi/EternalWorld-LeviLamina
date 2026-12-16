@@ -1,5 +1,6 @@
 #include "EternalSDK/Commerce/acquisition_wire.hpp"
 #include "Runtime.hpp"
+#include "EternalSDK/Life/paid_titles.hpp"
 #include "../domain/Core.hpp"
 #include "../domain/Sha256.hpp"
 #include <nlohmann/json.hpp>
@@ -101,6 +102,8 @@ struct Runtime::Impl {
     EcId128 worldDeathFareWorld{};
     std::uint64_t worldDeathEpochStart{};
     EcMakeupFeeApi makeupFeeApi{};
+    EcPaidTitleApi paidTitleApi{};
+    EcId128 paidTitleWorld{};
     EcId128 makeupFeeWorld{};
     std::string makeupFeeScope,makeupFeeSystem;
     std::vector<EcId128> commissionXpWorlds;
@@ -248,6 +251,13 @@ struct Runtime::Impl {
     bool worldHomeHoldAvailable()const noexcept {
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
         return core&&devValidation&&validatedAssets&&!zero(worldHomeHoldWorld);
+#else
+        return false;
+#endif
+    }
+    bool paidTitleAvailable()const noexcept {
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        return core&&devValidation&&validatedAssets&&!zero(paidTitleWorld);
 #else
         return false;
 #endif
@@ -420,17 +430,24 @@ struct Runtime::Impl {
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationGiftFundingSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="validationAcquisitionPayout"&&it.key()!="validationMakeupFee"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationGiftFundingSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="validationAcquisitionPayout"&&it.key()!="validationMakeupFee"&&it.key()!="validationPaidTitleWorld"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationGiftFundingSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp")||config.contains("validationAcquisitionPayout")||config.contains("validationMakeupFee"))
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationGiftFundingSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp")||config.contains("validationAcquisitionPayout")||config.contains("validationMakeupFee")||config.contains("validationPaidTitleWorld"))
                     throw std::runtime_error("Validation settings are prohibited in a production build");
 #else
                 if(config.contains("validationAcquisitionPayout"))
                     loadAcquisitionEarning(config.at("validationAcquisitionPayout"));
                 if(config.contains("validationMakeupFee"))
                     loadMakeupFeePolicy(config.at("validationMakeupFee"));
+                if(config.contains("validationPaidTitleWorld")) {
+                    const auto name=config.at("validationPaidTitleWorld").get<std::string>();
+                    paidTitleWorld=parseId(name);
+                    if(!devValidation||!validatedAssets||zero(paidTitleWorld)||id(paidTitleWorld)!=name)
+                        throw std::runtime_error("Paid title purchases require an isolated Core validation world");
+                }
+
                 if(config.contains("validationCommissionXp"))
                     loadCommissionXpPolicies(config.at("validationCommissionXp"));
                 if(config.contains("validationAuthorizedRewards"))
@@ -514,6 +531,7 @@ struct Runtime::Impl {
         authorizedRewardLedger={};
         commissionXpPermitApi={};
         makeupFeeApi={};
+        paidTitleApi={};
         worldHomeHoldApi={};
         worldDeathFareApi={};
         acquisitionEarningApi={};
@@ -529,6 +547,10 @@ struct Runtime::Impl {
         if(core&&devValidation&&validatedAssets&&!zero(acquisitionWorld)) {
             acquisitionEarningApi={sizeof(acquisitionEarningApi),EC_ACQUISITION_PAYOUT_VERSION,
                 EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,executeAcquisitionEarning};
+        }
+        if(paidTitleAvailable()){
+            paidTitleApi={sizeof(paidTitleApi),EC_PAID_TITLE_VERSION,EC_PAID_TITLE_MAJOR,
+                EC_PAID_TITLE_MINOR,applyPaidTitle};
         }
         if(makeupFeeAvailable()){
             makeupFeeApi={sizeof(makeupFeeApi),EC_MAKEUP_FEE_VERSION,EC_MAKEUP_FEE_MAJOR,EC_MAKEUP_FEE_MINOR,applyMakeupFee};
@@ -559,7 +581,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};makeupFeeApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};makeupFeeApi={};paidTitleApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -1271,6 +1293,45 @@ struct Runtime::Impl {
             answer.expires_at_unix_ms=static_cast<uint64_t>(proof.expiresAt);
             answer.flags=admit?EC_COMMISSION_XP_PERMIT_NEW:EC_COMMISSION_XP_PERMIT_READ_ONLY;
             *out=answer;
+            return EC_OK;
+        });
+    }
+    static EcStatus EC_CALL applyPaidTitle(EcNativeBridgeToken nonce,const EcPaidTitleRequest* request,
+                                          EcPaidTitleOriginal* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bridge=self.bridge(nonce);
+            if(bridge!=EC_OK)return bridge;
+            if(!self.paidTitleAvailable())return EC_UNSUPPORTED;
+            if(!valid(request)||!valid(out)||!valid(&request->player)||!request->session_generation||
+               zero(request->player_id)||zero(request->world_instance)||
+               (request->action!=EC_PAID_TITLE_READ&&request->action!=EC_PAID_TITLE_BUY))
+                return EC_INVALID_ARGUMENT;
+            const auto* rank=eternal::life::paid_titles::find(request->rank);
+            if(!rank)return EC_INVALID_ARGUMENT;
+            if(!equal(self.paidTitleWorld,request->world_instance))return EC_DENIED;
+            Session* session{};
+            const auto authenticated=self.extract(request->player,session);
+            if(authenticated!=EC_OK)return authenticated;
+            if(!session||session->generation!=request->session_generation||
+               !equal(playerId(session->actor.playerId()),request->player_id))return EC_REVOKED;
+            const auto buy=request->action==EC_PAID_TITLE_BUY;
+            const auto proof=self.core->paidTitle(session->actor,id(request->world_instance),rank->id,buy);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(!std::string_view(proof.transaction).starts_with("tx_")||
+               (!buy&&!proof.replayed)||proof.committedAt<259200000||proof.committedAt>253402271999999LL)
+                return EC_STORAGE_FAILURE;
+            auto result=dto<EcPaidTitleOriginal>();
+            result.flags=proof.replayed?EC_PAID_TITLE_ORIGINAL:EC_PAID_TITLE_POSTED;
+            result.rank=rank->id;
+            result.player_id=request->player_id;
+            result.world_instance=request->world_instance;
+            result.order_id=parseId(proof.order);
+            result.receipt_id=parseId(std::string_view(proof.transaction).substr(3));
+            if(zero(result.order_id)||zero(result.receipt_id))return EC_STORAGE_FAILURE;
+            result.reputation_required=rank->reputation;
+            result.coin_minor=rank->coinMinor;
+            result.committed_at_unix_ms=proof.committedAt;
+            *out=result;
             return EC_OK;
         });
     }
@@ -2031,6 +2092,9 @@ const EcCommissionXpPermitApi* Runtime::commissionXpPermitApi()const noexcept {
 }
 const EcAuthorizedRewardLedgerApi* Runtime::authorizedRewardLedgerApi()const noexcept {
     return impl_->authorizedRewardLedger.apply?&impl_->authorizedRewardLedger:nullptr;
+}
+const EcPaidTitleApi* Runtime::paidTitleApi()const noexcept {
+    return impl_->paidTitleApi.apply?&impl_->paidTitleApi:nullptr;
 }
 const EcMakeupFeeApi* Runtime::makeupFeeApi()const noexcept {
     return impl_->makeupFeeApi.apply?&impl_->makeupFeeApi:nullptr;

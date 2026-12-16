@@ -130,6 +130,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
                 runtime->disable();return status;
             }
         }
+        if(const auto* titles=runtime->paidTitleApi()){
+            const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_PAID_TITLE_SERVICE,sizeof(EC_PAID_TITLE_SERVICE)-1),
+                EC_PAID_TITLE_MAJOR,EC_PAID_TITLE_MINOR,0,titles,sizeof(*titles),0};
+            if(const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if(const auto* fee=runtime->makeupFeeApi()){
             const EmServiceOffer offerFee{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_MAKEUP_FEE_SERVICE,sizeof(EC_MAKEUP_FEE_SERVICE)-1),

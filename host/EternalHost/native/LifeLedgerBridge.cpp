@@ -11,6 +11,8 @@
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "EternalSDK/Life/checkin_economy.hpp"
+#include "EternalSDK/Life/native_paid_title_equipment_abi.h"
+#include "EternalSDK/Life/paid_titles.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/world/level/Level.h"
@@ -63,14 +65,15 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward, CommissionXp, MakeupReservation };
+enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward, CommissionXp, MakeupReservation, PaidTitle };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::MakeupReservation?"makeup-reservation.json":
+    const auto configName=scope==LedgerScope::PaidTitle?"paid-titles.json":
+                          scope==LedgerScope::MakeupReservation?"makeup-reservation.json":
                           scope==LedgerScope::CommissionReward?"commission-rewards.json":
                           scope==LedgerScope::CommissionXp?"commission-xp.json":
                           scope==LedgerScope::CheckinMaterial?"checkin-items.json":
@@ -98,7 +101,8 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::MakeupReservation?".eternalworld-makeup-reservation-id":
+    const auto markerName=scope==LedgerScope::PaidTitle?".eternalworld-paid-titles-id":
+                          scope==LedgerScope::MakeupReservation?".eternalworld-makeup-reservation-id":
                           scope==LedgerScope::CommissionReward?".eternalworld-commission-rewards-id":
                           scope==LedgerScope::CommissionXp?".eternalworld-commission-xp-id":
                           scope==LedgerScope::CheckinMaterial?".eternalworld-checkin-items-id":
@@ -199,6 +203,57 @@ const T* service(eternal::host::Host& host,std::string_view name,std::uint32_t v
     return api->struct_size>=sizeof(T)&&api->struct_size<=ref.table_size&&api->struct_version==version&&
            api->api_major==major&&api->api_minor>=minor?api:nullptr;
 }
+}
+bool paidTitleAvailable(eternal::host::Host& host,const fs::path& mod,Level& level) noexcept {
+    try {
+        if(!host.onBoundThread()||!host.isDispatching()||!isolatedWorld(mod,level,LedgerScope::PaidTitle))
+            return false;
+        const auto* core=service<EcPaidTitleApi>(host,EC_PAID_TITLE_SERVICE,EC_PAID_TITLE_VERSION,
+            EC_PAID_TITLE_MAJOR,EC_PAID_TITLE_MINOR);
+        return core&&core->apply;
+    }catch(...){return false;}
+}
+EcStatus paidTitle(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
+    const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,std::uint32_t id,
+    PaidTitleAction action,EcPaidTitleOriginal& out) noexcept {
+    bool sent{};
+    try {
+        const auto* rank=eternal::life::paid_titles::find(id);
+        if(!rank||!host.onBoundThread()||!host.isDispatching()||!present(ingress.bridge_nonce)||
+           !ingress.instance_epoch||!present(player)||!generation)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::PaidTitle);
+        if(!world)return EC_DENIED;
+        const auto* core=service<EcPaidTitleApi>(host,EC_PAID_TITLE_SERVICE,EC_PAID_TITLE_VERSION,
+            EC_PAID_TITLE_MAJOR,EC_PAID_TITLE_MINOR);
+        if(!core||!core->apply)return EC_UNSUPPORTED;
+        EcPaidTitleRequest req{sizeof(req),EC_PAID_TITLE_VERSION};
+        req.action=action==PaidTitleAction::Buy?EC_PAID_TITLE_BUY:EC_PAID_TITLE_READ;
+        req.rank=id;req.player=identity;req.player_id=player;req.world_instance=*world;req.session_generation=generation;
+        const auto current=isolatedWorld(mod,level,LedgerScope::PaidTitle);
+        if(!current||!same(*current,*world))return EC_DENIED;
+        EcPaidTitleOriginal original{sizeof(original),EC_PAID_TITLE_VERSION};
+        sent=true;
+        const auto status=core->apply(ingress.bridge_nonce,&req,&original);
+        if(status!=EC_OK)return status;
+        if(original.struct_size!=sizeof(original)||original.struct_version!=EC_PAID_TITLE_VERSION||
+           (original.flags!=EC_PAID_TITLE_ORIGINAL&&
+            (action!=PaidTitleAction::Buy||original.flags!=EC_PAID_TITLE_POSTED))||
+           original.rank!=id||!same(original.player_id,player)||!same(original.world_instance,*world)||
+           !present(original.order_id)||!present(original.receipt_id)||original.reputation_required!=rank->reputation||
+           original.coin_minor!=rank->coinMinor||original.committed_at_unix_ms<259200000||
+           static_cast<std::uint64_t>(original.committed_at_unix_ms)>wall())return EC_STORAGE_FAILURE;
+        if(action==PaidTitleAction::Equip){
+            const auto* life=service<ElPaidTitleEquipmentApi>(host,EL_PAID_TITLE_EQUIPMENT_SERVICE,
+                EL_PAID_TITLE_EQUIPMENT_VERSION,EL_PAID_TITLE_EQUIPMENT_MAJOR,EL_PAID_TITLE_EQUIPMENT_MINOR);
+            if(!life||!life->equip)return EC_UNSUPPORTED;
+            const auto bound=isolatedWorld(mod,level,LedgerScope::PaidTitle);
+            if(!bound||!same(*bound,*world))return EC_DENIED;
+            const auto selected=life->equip(&original);
+            if(selected!=EC_OK)return selected;
+        }
+        out=original;
+        return EC_OK;
+    }catch(...){return sent?EC_INTERNAL_ERROR:EC_DENIED;}
 }
 CommissionOutcome commissionLedger(eternal::host::Host& host,const fs::path& mod,Level& level,
         const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,

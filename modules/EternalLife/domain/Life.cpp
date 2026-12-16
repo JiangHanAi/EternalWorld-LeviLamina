@@ -1,6 +1,7 @@
 #include "Life.hpp"
 #include "EternalSDK/Life/checkin_economy.hpp"
 #include "EternalSDK/Life/checkin_material.hpp"
+#include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "MakeupDrawV1.hpp"
 #include "Schema.hpp"
@@ -189,6 +190,15 @@ honorary::Title readEquippedTitle(sqlite3* db,std::string_view player) {
     if(!honorary::bit(title))throw std::runtime_error("Invalid equipped Life honorary title");
     return title;
 }
+PaidTitleAppearance readPaidAppearance(sqlite3* db,std::string_view player) {
+    Statement q(db,"SELECT rank,world,original FROM lifePaidTitleEquipment WHERE player=?");
+    q.bind(1,player);
+    if(!q.row())return {Status::Ok};
+    auto world=q.string(1),original=q.string(2);
+    const auto code=q.integer(0);
+    if(code<1||code>6||!hexKey(world)||!hexKey(original))return {Status::StorageError};
+    return {Status::Ok,static_cast<std::uint32_t>(code),std::move(world),std::move(original)};
+}
 std::uint32_t persistedTitleMask(sqlite3* db,std::string_view player) {
     Statement q(db,"SELECT title FROM lifeHonoraryTitleEntitlements WHERE player=?");
     q.bind(1,player);
@@ -234,11 +244,13 @@ std::uint32_t provenTitleMask(sqlite3* db,std::string_view player,I now,std::uin
     return found;
 }
 
-constexpr std::array titleTable{
-    Title{honorary::name(honorary::Title::Default),0,0}, Title{"江湖新秀",100,30000}, Title{"小有名气",300,80000},
-    Title{"一方侠客",800,200000}, Title{"名动江湖",1500,500000},
-    Title{"江湖名宿",3000,1000000}, Title{"名满天下",5000,2000000},
-};
+constexpr auto titleTable=[] {
+    std::array<Title,1+paid_titles::catalog.size()> table{};
+    table[0]={honorary::name(honorary::Title::Default),0,0};
+    for(const auto& rank:paid_titles::catalog)
+        table[rank.id]={rank.name,rank.reputation,rank.coinMinor};
+    return table;
+}();
 } // namespace
 
 Cycle shanghaiCycle(I unixMs) noexcept {
@@ -269,7 +281,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 26) || owner != appId) {
+            } else if ((version < 1 || version > 27) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -316,6 +328,11 @@ struct Life::Impl {
                 execute(db,detail::commissionNaturalIronSchema.data());
                 if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
                     throw std::runtime_error("Invalid natural iron evidence relationships");
+            }
+            if (version < 27) {
+                execute(db,detail::paidTitleEquipmentSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid paid title appearance relationships");
             }
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
@@ -551,13 +568,41 @@ Status Life::equippedTitle(std::string_view player,honorary::Title& out) const {
         return Status::Ok;
     }catch(const std::runtime_error&){return Status::StorageError;}
 }
+PaidTitleAppearance Life::equippedPaidTitle(std::string_view player) const {
+    if(!hexKey(player))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return readPaidAppearance(impl_->db,player);}
+    catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::equipPaidTitle(std::string_view player,std::uint32_t rank,std::string_view world,
+                          std::string_view original) {
+    if(!hexKey(player)||!hexKey(world)||!hexKey(original)||!paid_titles::find(rank))
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        ensurePlayer(db,player);
+        Statement clear(db,"DELETE FROM lifeHonoraryTitleEquipment WHERE player=?");
+        clear.bind(1,player);clear.done();
+        Statement set(db,"INSERT INTO lifePaidTitleEquipment(player,rank,world,original) VALUES(?,?,?,?) "
+                         "ON CONFLICT(player) DO UPDATE SET rank=excluded.rank,world=excluded.world,original=excluded.original "
+                         "WHERE lifePaidTitleEquipment.rank<>excluded.rank OR lifePaidTitleEquipment.world<>excluded.world "
+                         "OR lifePaidTitleEquipment.original<>excluded.original");
+        set.bind(1,player);set.bind(2,rank);set.bind(3,world);set.bind(4,original);set.done();
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
 TitleWardrobe Life::titleWardrobe(std::string_view player,I now) const {
     if(!hexKey(player)||!validTime(now))return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
     try {
         const auto active=readEquippedTitle(impl_->db,player);
         const auto recorded=persistedTitleMask(impl_->db,player);
-        return {Status::Ok,active,recorded|provenTitleMask(impl_->db,player,now,honorary::allBits&~recorded)};
+        const auto paid=readPaidAppearance(impl_->db,player);
+        if(paid.status!=Status::Ok||(paid.rank&&active!=honorary::Title::Default))return {Status::StorageError};
+        return {Status::Ok,active,recorded|provenTitleMask(impl_->db,player,now,honorary::allBits&~recorded),paid.rank};
     }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 Status Life::equipTitle(std::string_view player,honorary::Title title,I now) {
@@ -566,6 +611,10 @@ Status Life::equipTitle(std::string_view player,honorary::Title title,I now) {
     try {
         auto* db=impl_->db;
         Transaction tx(db);
+        {
+            Statement other(db,"DELETE FROM lifePaidTitleEquipment WHERE player=?");
+            other.bind(1,player);other.done();
+        }
         if(title==honorary::Title::Default) {
             Statement clear(db,"DELETE FROM lifeHonoraryTitleEquipment WHERE player=?");
             clear.bind(1,player);clear.done();

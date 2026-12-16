@@ -2,6 +2,7 @@
 #include <array>
 #include "Core.hpp"
 #include "Schema.hpp"
+#include "EternalSDK/Life/paid_titles.hpp"
 #include "Sha256.hpp"
 #include <algorithm>
 #include <charconv>
@@ -480,6 +481,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV16))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=17){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=17");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV17))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -491,7 +497,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -607,11 +613,18 @@ struct Core::Impl {
                     giftScopeMigration.number(2,now());
                     giftScopeMigration.done();
                 }
-                execute(db,detail::schemaV16.data());
-                Statement deathFareMigration(db,"INSERT INTO schema_migration VALUES(16,?,?)");
-                deathFareMigration.text(1,detail::sha256(detail::schemaV16));
-                deathFareMigration.number(2,now());
-                deathFareMigration.done();
+                if(version<16){
+                    execute(db,detail::schemaV16.data());
+                    Statement deathFareMigration(db,"INSERT INTO schema_migration VALUES(16,?,?)");
+                    deathFareMigration.text(1,detail::sha256(detail::schemaV16));
+                    deathFareMigration.number(2,now());
+                    deathFareMigration.done();
+                }
+                execute(db,detail::schemaV17.data());
+                Statement paidTitleMigration(db,"INSERT INTO schema_migration VALUES(17,?,?)");
+                paidTitleMigration.text(1,detail::sha256(detail::schemaV17));
+                paidTitleMigration.number(2,now());
+                paidTitleMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -2762,6 +2775,116 @@ MakeupFeeProof Core::makeupFee(const Actor& actor,const MakeupFeeIntent& f,std::
         return committed.status==Status::Ok?MakeupFeeProof{Status::Ok,order,txId,admission->day,after,at,false}:
             MakeupFeeProof{committed.status};
     }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::string_view paidTitleOperation="life.title.purchase.v1";
+constexpr std::string_view paidTitleModule="core.life-paid-title";
+using eternal::life::paid_titles::Rank;
+
+std::string paidTitleTerms(const Actor& actor,std::string_view world,const Rank& rank) {
+    return fields({paidTitleOperation,actor.uuid(),actor.playerId(),world,std::to_string(rank.id),
+        std::to_string(rank.reputation),std::to_string(rank.coinMinor)});
+}
+std::string paidTitleReceipt(std::string_view tx,std::string_view order,std::string_view hash,
+    const Actor& actor,std::string_view world,const Rank& rank,std::int64_t rep,std::int64_t coinAfter,
+    std::int64_t at) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(order)+
+        ",\"operation\":"+quote(paidTitleOperation)+",\"status\":\"committed\",\"requestHash\":"+quote(hash)+
+        ",\"targetUuid\":"+quote(actor.uuid())+",\"worldInstance\":"+quote(world)+
+        ",\"rank\":"+std::to_string(rank.id)+",\"reputationRequired\":"+std::to_string(rank.reputation)+
+        ",\"reputationAtPurchase\":"+std::to_string(rep)+",\"priceMinor\":"+std::to_string(rank.coinMinor)+
+        ",\"coinAfter\":"+std::to_string(coinAfter)+",\"completedAt\":"+std::to_string(at)+"}";
+}
+PaidTitleProof priorPaidTitle(sqlite3* db,const Actor& actor,std::string_view world,const Rank& rank,
+    std::string_view order,std::string_view terms,std::string_view hash,std::int64_t now) {
+    const DomainRequestMetadata meta{std::string(paidTitleModule)};
+    Statement q(db,R"SQL(
+SELECT h.worldId,h.orderId,h.transactionId,h.entryId,h.termsHash,h.reputationAtPurchase,h.coinAfter,h.committedAt,
+       t.executorScope,t.actorUuid,t.moduleId,t.operation,t.requestId,t.idempotencyKey,t.status,t.resultCode,
+       t.createdAt,t.updatedAt,t.payload,t.requestHash,r.requestHash,r.payload,t.permissionRevision
+  FROM life_paid_titles h LEFT JOIN transactions t ON t.transactionId=h.transactionId
+  LEFT JOIN receipts r ON r.transactionId=h.transactionId WHERE h.playerUuid=? AND h.rank=?
+)SQL");
+    q.text(1,actor.uuid());q.number(2,rank.id);
+    if(!q.row()) {
+        Statement orphan(db,"SELECT 1 FROM transactions WHERE executorScope=? AND actorUuid=? AND idempotencyKey=?");
+        orphan.text(1,requestScope(meta));orphan.text(2,actor.uuid());orphan.text(3,order);
+        return {orphan.row()?Status::StorageError:Status::NotFound};
+    }
+    // Another world bound to this same Core DB does not charge a second time.
+    if(q.string(0)!=world)return {Status::Conflict};
+    const auto tx=q.string(2);
+    const auto entry=q.integer(3),rep=q.integer(5),coin=q.integer(6),at=q.integer(7);
+    auto receipt=paidTitleReceipt(tx,order,hash,actor,world,rank,rep,coin,at);
+    receipt.pop_back();
+    receipt+=",\"moduleId\":"+quote(paidTitleModule)+",\"requestId\":"+quote(order)+"}";
+    if(q.string(1)!=order || !std::string_view(tx).starts_with("tx_") ||
+       !rewardId(std::string_view(tx).substr(3)) || entry<=0 || q.string(4)!=hash ||
+       rep<rank.reputation || coin<0 || coin>INT64_MAX-rank.coinMinor || at<259200000 || at>now ||
+       q.string(8)!=requestScope(meta)||q.string(9)!=actor.uuid()||q.string(10)!=paidTitleModule||
+       q.string(11)!=paidTitleOperation||q.string(12)!=order||q.string(13)!=order||q.string(14)!="committed"||
+       q.integer(15)!=static_cast<std::int64_t>(Status::Ok)||q.integer(16)!=at||q.integer(17)!=at||
+       q.string(18)!=terms||q.string(19)!=hash||q.string(20)!=hash||q.string(21)!=receipt||q.integer(22)<=0||q.row())
+        return {Status::StorageError};
+    Statement leg(db,"SELECT id,uuid,asset,delta,balanceAfter FROM entries WHERE transactionId=? LIMIT 2");
+    leg.text(1,tx);
+    if(!leg.row()||leg.integer(0)!=entry||leg.string(1)!=actor.uuid()||leg.string(2)!="coin"||
+       leg.integer(3)!=-rank.coinMinor||leg.integer(4)!=coin||leg.row())return {Status::StorageError};
+    return {Status::Ok,std::string(order),tx,at,true};
+}
+} // namespace
+
+PaidTitleProof Core::paidTitle(const Actor& actor,std::string_view world,std::uint32_t id,bool buy) {
+    const auto* rank=eternal::life::paid_titles::find(id);
+    if(!rank||!rewardId(world))return {Status::Invalid};
+    const auto order=detail::sha256(fields({paidTitleOperation,actor.playerId(),std::to_string(id)})).substr(0,32);
+    if(!rewardId(order))return {Status::StorageError};
+    const auto terms=paidTitleTerms(actor,world,*rank),hash=detail::sha256(terms);
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        const auto ownsSession=[&]{
+            return authenticated(db,actor)&&impl_->permits(actor,Permission::MoneyRead);
+        };
+        if(!ownsSession())return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto prior=priorPaidTitle(db,actor,world,*rank,order,terms,hash,now());
+        if(prior.status!=Status::NotFound||!buy)return prior;
+        Transaction tx(db);
+        const auto at=now();
+        if(at<259200000||at>rewardDateLimit)return {Status::Invalid};
+        if(!ownsSession()||!impl_->permits(actor,Permission::ReputationRead))return {Status::PermissionDenied};
+        const auto locked=priorPaidTitle(db,actor,world,*rank,order,terms,hash,at);
+        if(locked.status!=Status::NotFound)return locked;
+        const auto rep=amount(db,actor.uuid(),Asset::Reputation);
+        if(rep<rank->reputation)return {Status::PermissionDenied};
+        const auto before=amount(db,actor.uuid(),Asset::Coin);
+        if(before<rank->coinMinor)return {Status::InsufficientFunds};
+        if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+        const auto after=before-rank->coinMinor;
+        std::uint64_t permissionRevision{};
+        {
+            Statement revision(db,"SELECT permissionRevision FROM players WHERE uuid=?");
+            revision.text(1,actor.uuid());
+            if(!revision.row()||revision.integer(0)<=0)return {Status::StorageError};
+            permissionRevision=static_cast<std::uint64_t>(revision.integer(0));
+        }
+        const DomainRequestMetadata meta{std::string(paidTitleModule),std::string(paidTitleOperation),order,permissionRevision};
+        const auto txId=randomId(db);
+        impl_->record(txId,order,hash,terms,paidTitleOperation,actor,"Fixed permanent title purchase",at,meta,actor.uuid());
+        writeBalance(db,actor.uuid(),Asset::Coin,after);
+        const auto entry=impl_->entry(txId,actor.uuid(),Asset::Coin,-rank->coinMinor,after,at);
+        if(entry<=0)return {Status::StorageError};
+        impl_->inject(FaultPoint::AfterDebit);
+        Statement save(db,"INSERT INTO life_paid_titles(playerUuid,rank,worldId,orderId,transactionId,entryId,termsHash,"
+                          "reputationAtPurchase,coinAfter,committedAt) VALUES(?,?,?,?,?,?,?,?,?,?)");
+        save.text(1,actor.uuid());save.number(2,id);save.text(3,world);save.text(4,order);save.text(5,txId);
+        save.number(6,entry);save.text(7,hash);save.number(8,rep);save.number(9,after);save.number(10,at);save.done();
+        const auto done=impl_->complete(tx,txId,hash,paidTitleReceipt(txId,order,hash,actor,world,*rank,rep,after,at),
+                                        at,Status::Ok,meta);
+        return done.status==Status::Ok?PaidTitleProof{Status::Ok,order,txId,at,false}:PaidTitleProof{done.status};
+    } catch(const SqlError& e){return {sqlStatus(e)};}
 }
 
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,

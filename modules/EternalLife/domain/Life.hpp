@@ -61,10 +61,16 @@ struct Title {
     std::int64_t reputation, costMinor;
 };
 std::span<const Title> titles() noexcept;
+struct PaidTitleAppearance {
+    Status status{Status::StorageError};
+    std::uint32_t rank{};
+    std::string world,original;
+};
 struct TitleWardrobe {
     Status status{Status::StorageError};
     honorary::Title active{honorary::Title::Default};
     std::uint32_t unlocked{}; // Verified honorary titles, not price/reputation previews.
+    std::uint32_t paidRank{}; // A selection only; Host rechecks actual ownership.
 };
 unsigned friendCapacity(std::int64_t reputation) noexcept;
 
@@ -280,6 +286,9 @@ public:
     Status todayCheckin(std::string_view player, std::int64_t now, CheckinState& out) const;
     PlayerSummary summary(std::string_view player, std::int64_t now,bool includePendingReceipt=false) const;
     Status equippedTitle(std::string_view player,honorary::Title& out) const;
+    PaidTitleAppearance equippedPaidTitle(std::string_view player) const;
+    Status equipPaidTitle(std::string_view player,std::uint32_t rank,std::string_view world,
+                          std::string_view exactCoreOriginal);
     TitleWardrobe titleWardrobe(std::string_view player,std::int64_t now) const;
     Status equipTitle(std::string_view player,honorary::Title title,std::int64_t now);
     Checkin requestCheckin(std::string_view player, std::int64_t now);

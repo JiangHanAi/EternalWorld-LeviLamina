@@ -1577,6 +1577,40 @@ struct LLAdapter::Impl {
                 if (result==EC_OK && originalDay!=page.parameter) return life_panel::Reply{EC_CONFLICT,{}};
                 return life_panel::Reply{result,result==EC_OK?std::to_string(originalDay):std::string{}};
             }
+            using LifeAction=life_panel::Action;
+            if(page.action==LifeAction::PaidShop || page.action==LifeAction::PaidView ||
+               page.action==LifeAction::PaidBuy || page.action==LifeAction::PaidEquip) {
+                if(inn||!page.receipt.empty()||!sender.isPlayerInitialized()||sender.isLoading()||
+                   !sender.isAlive()||!sender.isInWorld()||!presentation::readApi(self->host))return {};
+                if(page.action==LifeAction::PaidShop) {
+                    if(page.parameter||!life_ledger::paidTitleAvailable(self->host,self->modDirectory,sender.getLevel()))
+                        return {};
+                    return life_panel::Reply{EC_OK,{}};
+                }
+                if(page.parameter<1||page.parameter>static_cast<std::int64_t>(life::paid_titles::catalog.size()))return {};
+                const auto id=static_cast<std::uint32_t>(page.parameter);
+                using Kind=life_ledger::PaidTitleAction;
+                const auto action=page.action==LifeAction::PaidBuy?Kind::Buy:
+                    page.action==LifeAction::PaidEquip?Kind::Equip:Kind::Read;
+                identity->bindName();
+                EcPaidTitleOriginal original{};
+                const auto status=life_ledger::paidTitle(self->host,self->modDirectory,sender.getLevel(),*api,
+                    identity->value,current->second.player,current->second.generation,id,action,original);
+                if(action==Kind::Read) {
+                    if(status==EC_OK||status==EC_NOT_FOUND)return life_panel::Reply{status,{}};
+                    return {};
+                }
+                if(status==EC_OK) {
+                    if(action==Kind::Equip)return life_panel::Reply{EC_OK,"已佩戴。未扣除银两或声望。"};
+                    return life_panel::Reply{EC_OK,original.flags==EC_PAID_TITLE_POSTED?
+                        "购买已记账，称号永久持有。未扣声望；尚未佩戴。":
+                        "已核对该称号的原购买单，仍永久持有。没有重复扣费或换装。"};
+                }
+                if(status==EC_INSUFFICIENT_COIN)return life_panel::Reply{status,"银两不足，未完成购买。"};
+                if(status==EC_DENIED || status==EC_NOT_FOUND)
+                    return life_panel::Reply{status,"声望、真实拥有或当前隔离存档未通过核验，未确认这次操作。"};
+                return life_panel::Reply{status,"未确认结果。返回该称号查看原购买单，不要重复购买。"};
+            }
             if ((page.action==life_panel::Action::ActiveTitle || page.action==life_panel::Action::TitleWardrobe ||
                  page.action==life_panel::Action::TitleEquip) &&
                 (!sender.isPlayerInitialized() || sender.isLoading())) return {};
@@ -1605,6 +1639,21 @@ struct LLAdapter::Impl {
                 std::memchr(storage.data(),0,text.required-1))
                 return {};
             if (page.action==life_panel::Action::ActiveTitle) {
+                if(text.required==36 && storage[0]=='p' && storage[2]==':') {
+                    if(!sender.isAlive()||!sender.isInWorld())return {};
+                    const auto id=static_cast<std::uint32_t>(storage[1]-'0');
+                    const auto* rank=life::paid_titles::find(id);
+                    const std::string_view paidOriginal(storage.data()+3,32);
+                    if(!rank||!life_panel::exactReceipt(paidOriginal))return {};
+                    EcPaidTitleOriginal proven{};
+                    const auto read=life_ledger::paidTitle(self->host,self->modDirectory,sender.getLevel(),*api,
+                        identity->value,current->second.player,current->second.generation,id,
+                        life_ledger::PaidTitleAction::Read,proven);
+                    if(read!=EC_OK||commissionIdText(proven.receipt_id)!=paidOriginal)return {};
+                    auto line=presentation::titleLine(self->host,identity->name,rank->name);
+                    if(!line)return {};
+                    return life_panel::Reply{EC_OK,std::move(*line)};
+                }
                 if (text.required!=2 || !life::honorary::validWire(storage[0]-'0')) return {};
                 const auto title=static_cast<life::honorary::Title>(storage[0]-'0');
                 auto line=title==life::honorary::Title::Default?

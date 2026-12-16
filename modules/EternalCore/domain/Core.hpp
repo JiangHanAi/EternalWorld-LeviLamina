@@ -265,6 +265,13 @@ struct LifeCheckinLedgerProof {
     bool replayed{};
 };
 
+struct PaidTitleProof {
+    Status status{Status::NotFound};
+    std::string order,transaction;
+    std::int64_t committedAt{};
+    bool replayed{};
+};
+
 struct MakeupFeeIntent {
     std::string world,reservation,scopeDigest,systemSnapshot,assessmentHash;
     std::int64_t missedDay{},reservedAt{},reservedDay{},approvalId{},approvedAt{},firstDay{},endDay{},expectedUpper{};
@@ -457,6 +464,7 @@ class Core {
     StarterSilverProof readStarterSilver(const Actor&,const StarterSilverIntent&) const;
     // A day-specific self debit only; admission is present only after the
     // native Host independently revalidates this exact Commerce approval.
+    PaidTitleProof paidTitle(const Actor&,std::string_view world,std::uint32_t rank,bool buy);
     MakeupFeeProof makeupFee(const Actor&,const MakeupFeeIntent&,std::optional<MakeupFeeAdmission> admission);
     StarterSilverProof settleStarterSilver(const Actor&,const StarterSilverIntent&);
     // Only Runtime's validated Commerce invocation may call the player operations.
