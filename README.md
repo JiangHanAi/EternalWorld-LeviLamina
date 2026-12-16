@@ -1,74 +1,58 @@
-[简体中文](README.md) | [English](README_EN.md)
+[简体中文](README.md) · [English](README_EN.md)
 
-# EternalWorld · LeviLamina
+# 永恒世界 · EternalWorld
 
-以 Minecraft Bedrock Dedicated Server 与 LeviLamina 为运行环境的原生 C++ 服务器工程。目标架构是一个薄加载插件 **EternalHost**、八个内部原生模块，以及面向开发者的 EternalSDK C/C++ 接口。Host 接触引擎；模块按业务职责拆分，通过版本化接口协作。
+**山河万里，皆是江湖。**
 
-Phase 1.5 工程化验收已完成，原 [Windows 云 CI](https://github.com/JiangHanl/EternalWorld-LeviLamina/actions/runs/37199429155) 和真实 BDS 记录保留。Phase 2 已标记 **DEVELOPMENT COMPLETE**：身份、权限、Capability、Money/Reputation、拒绝回执、审计与正式消费者接口（独立 Core API 1.3）；范围见 [独立报告](docs/PHASE2_TEST_REPORT.md)。Phase 3（Commerce：钱庄/税/伴礼/收购/寄售/交付）正在实施，五个业务域与 Core 授权写入闭环已落地，见 [计划](docs/PHASE3_PLAN.md) 与 [交接](docs/HANDOFF.md)。正式资产 feature bits 保持 0；[功能整合状态](docs/FUNCTIONAL_INTEGRATION.md) 单独区分新代码与旧验收证据，非 Core 模块仍默认关闭。完整生存玩法尚未交付。日常开发采用 [七类测试](TESTING.md)，人工客户端缺项集中 [开服前验收](PRE_RELEASE_CHECKLIST.md)。
+《永恒世界》是一个面向 **Minecraft 基岩版专用服务端（BDS）** 的古风武侠长期生存项目。以原版探索、建造和生存为基础，加入钱庄、居所、江湖悬赏、知己与首领等玩法，让玩家能在同一个世界里慢慢积累、经商、结伴和远行。
 
-Phase 2 SDK 1.3 的云 CI 已通过：SDK/域/合成集成、真实 DLL 消费者/崩溃重放与生产隔离全部覆盖；两个 Artifact 已下载核验，云正式 DLL 完成两轮真实 BDS 启停回归。真实玩家身份、权限与资产验收单独记录，不能由 CI 替代。
+仓库维护基于 **LeviLamina 的原生 C++20 插件和 SDK**。这里不提供公开服务器地址、世界存档或完整服务端安装包。
 
-| 入口 | 内容 |
-|---|---|
-| [当前状态](CURRENT_STATUS.md) / [测试报告](TEST_REPORT.md) | 已验证范围与未完成项 |
-| [架构](ARCHITECTURE.md) / [路线图](ROADMAP.md) | Host 与八模块边界、实施门槛 |
-| [构建](BUILD.md) / [依赖](DEPENDENCY.md) | 固定工具链、构建和版本回归 |
-| [API](API.md) / [ABI](ABI.md) / [模块开发](MODULE_DEVELOPMENT.md) | C ABI 与 C++ 辅助接口 |
-| [数据](DATABASE.md) / [迁移](MIGRATION.md) | 唯一资产权威、恢复边界 |
-| [贡献](CONTRIBUTING.md) / [安全](SECURITY.md) | 开发约束与问题报告 |
+> **2026-12-16 · 开发分支快照**
+>
+> 以下描述的是 [近期开发源码](https://github.com/JiangHanAi/EternalWorld-LeviLamina/tree/development/phase3-9-functional-20261216)。主分支尚未合入这轮功能，当前源码未完成统一 Windows 构建、真实客户端或开服验收。默认配置只启用 Core；业务入口须按各模块的授权和隔离要求启用，不能通过打开全部开关直接开服。
 
-源码、运行文件和私人运营数据分离。仓库不提供 BDS、LeviLamina 二进制、世界、玩家数据库、运营者身份、密钥或原版资源。依赖版本与来源记录在工具链清单；公开包只包含经审查的自研产物、配置示例和许可证。
+## 玩法和实现范围
 
-自主实现采用 [MIT](LICENSE)。上游依赖不因此变更许可证，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。本项目与 Mojang、Microsoft 和 LeviMC 无隶属关系。
+| 玩法方向 | 目前的开发源码 | 未完成或待验收 |
+|---|---|---|
+| **钱庄与商贸** | 本人余额、账簿和富甲榜；转账确认时重新核对在线收款人和手续费。隔离存档授权后，可核验伴礼本金和原领取、处理指定原托管收购，并将到期未售的合格寄售送回唯一原取件单。 | 正式物料价格、配方审计及迁移；满包、掉线、重启后的实物对账。 |
+| **签到与成长** | 普通签到逐项核对原银两、声望、经验存盘及所需物资。原单全部核实后才结算对应服务日并计入连签。已有按实际经验球拾取累计的隔离路径。 | 补签已有费用核对和冻结奖单的内部源码，尚未开放玩家扣费或发奖；连签里程碑及其他经验来源仍待补齐。 |
+| **宅地与旅行** | 本人主居所和核心地标有免费入口；隔离档普通居所须明确确认 5 两，先托管，核对同一玩家抵达后才结账。隔离世界支持部分公共地形、宅地和交互保护。 | 其他付费旅行、完整遗物保护、活塞等间接交互；死亡返回已能预检本人的原死亡点，尚不扣费或传送。 |
+| **悬赏与首领** | 隔离档已有真实敌对击败、成熟小麦和主世界地面远行凭证。已授权的原悬赏可逐项核验银两、声望与经验，首领可核对原账和获准物品。 | 其他来源的任务进度、正式首领模板与技能；真实双人归因、离线恢复和发奖存盘验收。 |
+| **运营与展示** | 有版本化江湖告示、部分真实主城 NPC、本人 HUD、权威声望榜，以及凭实际签到或悬赏原单认定的荣誉。隔离策略可对原预警之后的新转账或伴礼出资作限时处理。 | 付费称号与风华、正式维护准入及部分管理动作；固定引擎版本的双字段 MOTD 仍无已验证的独立接口。 |
 
-## 运行架构与模块
+完整边界和近期改动请看 [功能整合](docs/FUNCTIONAL_INTEGRATION.md) 与 [发布收尾清单](docs/RELEASE_CLOSURE.md)。
+
+## 工程架构
 
 ```text
-BDS + LeviLamina
-└─ plugins/Eternal/
-   ├─ manifest.json → EternalHost.dll
-   ├─ modules/ → 八个独立 DLL
-   └─ config/ data/ logs/ resources/
+Minecraft BDS + LeviLamina
+└─ EternalHost.dll                 ← 唯一直接加载的 LeviLamina 插件
+   ├─ EternalCore.dll              ← 认证、权限、资产、账本、回执与审计
+   ├─ EternalCommerce.dll          ← 钱庄、伴礼、集市、收购与寄售
+   ├─ EternalLife.dll              ← 签到、经验、成长、知己与悬赏进度
+   ├─ EternalWorld.dll             ← 宅地、居所、旅行、保护与死亡记录
+   ├─ EternalContent.dll           ← 告示、指南、活动与悬赏定义
+   ├─ EternalManagement.dll        ← 职司、案件、审批及运营审计
+   ├─ EternalPresentation.dll      ← 表单、HUD、主题、诗笺与称号展示
+   └─ EternalEncounters.dll        ← 首领、战斗归因与奖励
 ```
 
-Host 只负责发现、依赖解析、ABI/能力检查、生命周期、Service Registry、EventBus 与错误隔离。内部 DLL 不是独立 LeviLamina NativeMod。最终运行不依赖 YEssential、LSE、LegacyMoney、LegacyRemoteCall、iListenAttentively 或 PLand。
+Host 管理生命周期、服务注册和引擎边界。八个内部模块通过 **EternalSDK 的版本化 C ABI** 与事件总线协作，不共享 SQLite 句柄或读取彼此的私有数据库。Core 是身份、权限与钱包的唯一权威；跨模块交付应能核对原单。结果不明时保留待核状态，不自动重扣、重发或重传。
 
-| 模块 | 业务职责 |
-|---|---|
-| EternalCore | 唯一身份、权限、资产、事务、账本、审计、回执与恢复权威 |
-| EternalCommerce | 钱庄、税、交易、商店与寄售 |
-| EternalLife | 签到、成长、任务进度与资格 |
-| EternalWorld | 传送、保护道具、死亡、PVP、NPC 与宅地 |
-| EternalContent | 公告、委托与活动定义 |
-| EternalManagement | 职司、管理面板、审批与处罚 |
-| EternalPresentation | UI、主题、HUD、MOTD、诗笺与粒子 |
-| EternalEncounters | Boss、战斗归因与奖励请求 |
+[架构说明](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [模块开发](MODULE_DEVELOPMENT.md)
 
-Core 当前提供 Phase 2 基础设施及开发验收入口，生产资产 API 尚未开放。`EternalCommerce` 已进入 Phase 3 实施（含转账税、伴礼、寄售、收购与交付域），默认仍关闭；P4–P9 的阶段切片和待接入事项见 [功能整合状态](docs/FUNCTIONAL_INTEGRATION.md)。
+## 构建和隔离验证
 
-## SDK 与开发
+1. 查看 [构建指南](BUILD.md) 和 [工具链锁](tools/build-lock.json)。当前固定目标是 **Windows x64 / BDS 1.26.51.1 / LeviLamina 26.51.6**，用 xmake 和固定 LLVM 工具链编译。
+2. 仅使用与目标提交对应的 [Windows Actions 产物](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)，并核对 SHA-256。旧产物只能验证它对应的历史提交。需要自己编译或修改模块时，从 [构建指南](BUILD.md) 开始。
+3. 准备独立测试世界，用 [模块配置示例](config/modules.example.json) 起步。运营者身份、权限范围和业务策略由验证过的私有配置提供；热替换 DLL、使用正式世界试跑或照搬历史通过结论都不在验收流程内。
 
-跨 DLL 使用 Stable C ABI，开发层提供 Modern C++ EternalSDK。Module ABI 1.0、旧 Core API 1.0 和独立 Core API 1.3 分别版本化；新表保留完整 1.1 / 1.2 前缀，结构携带版本与大小，能力须显式查询。边界不传递 STL 对象、异常或 SQLite 句柄，分配方负责释放。同步通信走 Service Registry，广播走 EventBus；禁止读取其他模块私有源码或数据库。
+验收顺序：**候选提交构建与测试 → 同一产物在隔离 BDS 上核验 → 真实客户端、掉线／重载、背包与原账复核**。证据分级见 [测试策略](TESTING.md)、[开服前清单](PRE_RELEASE_CHECKLIST.md) 和 [隔离服证据表](docs/ISOLATED_RELEASE_EVIDENCE.md)。
 
-新模块从 [标准模板](templates/EternalModule/README.md) 开始，只需阅读 [SDK](sdk/EternalSDK/README.md)、[MODULE_DEVELOPMENT](MODULE_DEVELOPMENT.md) 和 Example Module。优先扩展已有业务域，形成独立业务域才增加 DLL target。
+## 贡献与许可证
 
-## 安装与配置
+提交问题时请注明分支、提交 SHA、运行环境和能复现的原始现象。不要上传真实玩家资料、存档、凭据或生产配置。参见 [贡献指南](CONTRIBUTING.md) 和 [安全报告](SECURITY.md)。
 
-1. 单独准备合法取得的 BDS **1.26.51.1** 与 LeviLamina **26.51.6**；本仓库不分发它们。
-2. 从通过的 [Windows Actions 构建](https://github.com/JiangHanl/EternalWorld-LeviLamina/actions/workflows/build.yml) 下载 `EternalWorld-windows-x64` Artifact，校验 ZIP 对应的 `.sha256`，将 `Eternal/` 放入服务端 `plugins/`。
-3. 将 `config/modules.example.json` 复制为 `config/modules.json`。Core 必须启用，其余业务骨架保持关闭（含 Commerce，除非明确进入 Phase 3 验收）。只有掌握经认证的服主稳定身份后才填写私人 `config/core/core.json`；空 Owner 示例不能用作活动配置。缺少 Core 配置时仅健康诊断，不自动选择首位玩家。开发验证和生产资产默认关闭。
-4. 启动后检查 `ecore status`、`ecore selfcheck`、`eternal status`、`ll list`；后者应只列出 Eternal。替换 DLL 前正常 `stop`，更新保留配置与数据。
-
-[部署工具](tools/Deploy-Host.ps1) 可复制本地构建，并仅在缺失时创建活动配置；[配置示例](config/modules.example.json) 不含运营者身份。
-
-## 编译、Artifact 与 Release
-
-主要环境是 GitHub Actions Windows x64 / Server / Release，固定 LLVM **22.1.0**、XMake **3.1.1**、C++20 与 **MD** runtime，来源与摘要见 [构建锁](tools/build-lock.json)。Host 和每个模块拥有独立 target；CI 构建九个 DLL，运行 SDK、Core、Host、配置和实际 DLL 测试，再生成 `EternalWorld-<commit>-windows-x64.zip` 与 SHA256。
-
-本地复现与保留的便携工具见 [BUILD](BUILD.md)。云 CI 不运行 BDS；实服验收独立记录。Artifact 只含 Eternal、自研 DLL、示例配置、构建信息和许可证，不含服务端、世界、数据库或日志。
-
-已通过的云构建源码为 `93dbe05eba4410b73c5c9ce27e16888949e49d58`，Artifact 为 `11302132760`，运行包含 39 条 allowlist 文件和九个 DLL。其实际下载产物已在 BDS **1.26.51.1** / LL **26.51.6** 复验，无玩家参与；这不代表玩家资产或客户端玩法验收。
-
-[Release 工作流](.github/workflows/release.yml) 对已有 `v0.x.y-alpha.N` tag 重新 Build / Test / Pack / SHA256，然后建立草稿预发布。版本记录 Eternal、API、ABI、LL 与 BDS 兼容组合。当前未宣称稳定 1.0 或已经发布 Release。
-
-贡献请阅读 [CONTRIBUTING](CONTRIBUTING.md) 并附复现与测试；安全报告遵循 [SECURITY](SECURITY.md)，不要公开玩家资料或凭据。Phase 1 回滚标签只保留在本地私人历史中。
+自研源码按 [MIT](LICENSE) 授权，上游组件各自遵守原许可证，见 [第三方声明](THIRD_PARTY_NOTICES.md)。仓库不分发 BDS、LeviLamina 二进制、微软工具链或原版游戏资产。项目与 Mojang、Microsoft 和 LeviLamina 上游无隶属关系。
