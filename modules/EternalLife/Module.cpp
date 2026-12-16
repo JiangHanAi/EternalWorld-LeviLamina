@@ -6,6 +6,7 @@
 #include "EternalSDK/Life/native_orb_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_reservation_abi.h"
 #include "EternalSDK/Life/native_makeup_original_abi.h"
+#include "EternalSDK/Life/native_makeup_draw_abi.h"
 #include "EternalSDK/Life/makeup_date.hpp"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
@@ -462,6 +463,41 @@ EcStatus EC_CALL readHistoricalMakeupOriginal(EcPlayerId player,EcId128 world,in
 }
 const ElMakeupOriginalApi historicalMakeupOriginalApi{sizeof(historicalMakeupOriginalApi),EL_MAKEUP_ORIGINAL_VERSION,
     EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR,readHistoricalMakeupOriginal};
+EcStatus EC_CALL applyHistoricalMakeupDraw(const ElHistoricalMakeupDrawRequest* input,
+                                           ElHistoricalMakeupDrawResult* output) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!input||!output||input->struct_size!=sizeof(*input)||input->struct_version!=EL_MAKEUP_DRAW_VERSION||
+       input->reserved||input->action>EL_MAKEUP_DRAW_FREEZE||
+       output->struct_size!=sizeof(*output)||output->struct_version!=EL_MAKEUP_DRAW_VERSION)
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto& f=input->fee;
+        if(f.struct_size!=sizeof(f)||f.struct_version!=EC_MAKEUP_FEE_VERSION||f.reserved||
+           f.flags!=EC_MAKEUP_FEE_ORIGINAL||f.coin_after<0)return EC_INVALID_ARGUMENT;
+        const auto world=playerKey(f.world_instance),reservation=playerKey(f.reservation_id),
+            order=playerKey(f.order_id),receipt=playerKey(f.receipt_id);
+        const auto draw=life->historicalMakeupDraw(playerKey(f.player_id),
+            {world,reservation,order,receipt,f.missed_day,f.charged_day,f.fee_minor,f.committed_at_unix_ms},
+            wall(),input->action==EL_MAKEUP_DRAW_FREEZE);
+        if(draw.status!=Status::Ok)return ec(draw.status);
+        if(!draw.found)return EC_NOT_FOUND;
+        ElHistoricalMakeupDrawResult result{sizeof(result),EL_MAKEUP_DRAW_VERSION};
+        if(draw.item.size()>=sizeof(result.item_key)||draw.itemCount<0||draw.itemCount>16)
+            return EC_STORAGE_FAILURE;
+        result.flags=draw.created?EL_MAKEUP_DRAW_CREATED:0u;result.plan_version=1;result.player_id=f.player_id;
+        result.world_instance=f.world_instance;result.reservation_id=f.reservation_id;
+        result.fee_order_id=f.order_id;result.fee_receipt_id=f.receipt_id;result.missed_day=f.missed_day;
+        result.charged_day=f.charged_day;result.fee_committed_at_unix_ms=f.committed_at_unix_ms;
+        result.frozen_at_unix_ms=draw.frozenAt;result.base_coin_minor=draw.baseCoinMinor;
+        result.xp=draw.xp;result.reputation=draw.reputation;result.extra_coin_minor=draw.extraCoinMinor;
+        result.item_count=static_cast<std::uint32_t>(draw.itemCount);
+        std::copy(draw.item.begin(),draw.item.end(),result.item_key);
+        *output=result;
+        return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+const ElMakeupDrawApi historicalMakeupDrawApi{sizeof(historicalMakeupDrawApi),EL_MAKEUP_DRAW_VERSION,
+    EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR,applyHistoricalMakeupDraw};
 EcStatus EC_CALL issueCheckinXp(const ElCheckinXpRequest* request,ElCheckinXpLiveApply apply,void* context) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_XP_VERSION||
@@ -1685,6 +1721,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EL_MAKEUP_ORIGINAL_SERVICE),EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR,0,
             &historicalMakeupOriginalApi,sizeof(historicalMakeupOriginalApi),0};
         if(const auto status=host.publish_service(host.instance,&makeupOriginalOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
+        }
+        const EmServiceOffer makeupDrawOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EL_MAKEUP_DRAW_SERVICE),EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR,0,
+            &historicalMakeupDrawApi,sizeof(historicalMakeupDrawApi),0};
+        if(const auto status=host.publish_service(host.instance,&makeupDrawOffer);status!=EM_OK) {
             removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer orbXpOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_ORB_XP_SERVICE),

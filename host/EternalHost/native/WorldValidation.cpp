@@ -11,6 +11,7 @@
 #include "WorldExplosionValidation.hpp"
 #include "WorldFireValidation.hpp"
 #include "WorldDeathValidation.hpp"
+#include "EternalSDK/World/native_death_return_abi.h"
 #include "WorldPublicTerrain.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
@@ -62,6 +63,7 @@ constexpr char fixtureName[] = "world-fixture-validation.id";
 constexpr char blastName[] = "world-explosion-validation.id";
 constexpr char fireName[] = "world-fire-validation.id";
 constexpr char deathLogName[] = "world-death-validation.id";
+constexpr char deathReturnName[] = "world-death-return-validation.id";
 constexpr char publicTerrainName[] = "world-public-terrain-validation.json";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
@@ -510,7 +512,7 @@ struct WorldValidation::State {
     // the final LL stop callback can run before the server thread exits.
     Level* level{};
     std::string rawStorage;
-    fs::path acquisitionStorage,acquisitionOptIn;
+    fs::path acquisitionStorage,acquisitionOptIn,consignmentExpiryOptIn;
     std::string acquisitionInstance;
 
     EcId128 instance{};
@@ -523,7 +525,9 @@ struct WorldValidation::State {
     struct VerifiedSave { fs::path storage; std::string marker; };
     std::optional<VerifiedSave> primaryHomeSave, publicHomeSave;
     fs::path publicHomeOptIn,ordinaryHomeOptIn;
-    std::optional<VerifiedSave> ordinaryHomeSave;
+    std::optional<VerifiedSave> ordinaryHomeSave,deathReturnSave;
+    fs::path deathLogOptIn,deathReturnOptIn;
+    bool deathReturnCommandRegistered{};
     bool publicHomeRegistered{};
     bool containerProtection{}, fixtureProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
@@ -535,7 +539,7 @@ struct WorldValidation::State {
         WorldTravelSession session{};
         std::chrono::steady_clock::time_point until{};
     };
-    std::array<RecentSessionAction,64> recentNotices{}, recentFreeTravel{}, recentPublicHomes{};
+    std::array<RecentSessionAction,64> recentNotices{}, recentFreeTravel{}, recentPublicHomes{}, recentDeathChecks{};
     personal_particle::Preview particlePreview;
     presentation::RuntimeMotd runtimeMotd;
     fs::path motdOptIn, motdMarker;
@@ -1097,6 +1101,108 @@ struct WorldValidation::State {
         }
     }
 
+    bool deathReturnGate(Player& player) {
+        if (!active.load(std::memory_order_acquire) || !host.onBoundThread() || !deathReturnSave ||
+            !readyForFreeTravel(player) ||
+            !hasVerifiedTravelSave(player,deathReturnSave->storage,deathReturnSave->marker)) return false;
+        const auto markerValid=[&](const fs::path& f) {
+            return fs::symlink_status(f).type()==fs::file_type::regular &&
+                matchesMarkerFile(f,deathReturnSave->marker);
+        };
+        return markerValid(deathLogOptIn) && markerValid(deathReturnOptIn);
+    }
+
+    struct DeathLanding { EwDeathReturnCandidate value; std::uint64_t generation; };
+    std::optional<DeathLanding> inspectDeathLanding(Player& player,const WorldTravelSession& who,
+                                                     EcRequestId expected={}) {
+        if (!deathReturnGate(player)) return {};
+        const auto current=actor(player);
+        if (!current || !sameTravelSession(*current,who)) return {};
+        const EmServiceRequest lookup{sizeof(lookup),EM_STRUCT_VERSION,
+            {EW_DEATH_RETURN_SERVICE,sizeof(EW_DEATH_RETURN_SERVICE)-1,0},
+            EW_DEATH_RETURN_MAJOR,EW_DEATH_RETURN_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(lookup,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.table_size<sizeof(EwDeathReturnApi)) return {};
+        const auto* api=static_cast<const EwDeathReturnApi*>(ref.table);
+        if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
+            api->struct_version!=EW_DEATH_RETURN_VERSION || api->api_major!=EW_DEATH_RETURN_MAJOR ||
+            api->api_minor<EW_DEATH_RETURN_MINOR || !api->resolve) return {};
+        const EwDeathReturnQuery query{sizeof(query),EW_DEATH_RETURN_VERSION,who.id,instance,expected,0};
+        EwDeathReturnCandidate candidate{};
+        candidate.struct_size=sizeof(candidate);
+        candidate.struct_version=EW_DEATH_RETURN_VERSION;
+        if (api->resolve(&query,&candidate)!=EC_OK || candidate.struct_size!=sizeof(candidate) ||
+            candidate.struct_version!=EW_DEATH_RETURN_VERSION || candidate.reserved ||
+            !equalId(candidate.at.world_instance,instance) || !equalId(candidate.actor,who.id) ||
+            !presentId(candidate.original_death) ||
+            (presentId(expected) && !equalId(expected,candidate.original_death)) ||
+            candidate.observed_at_unix_ms<=0 || candidate.at.dimension!=0 ||
+            !inspectLoadedOverworldLanding(player,BlockPos{candidate.at.x,candidate.at.y,candidate.at.z}))
+            return {};
+        return DeathLanding{candidate,ref.generation};
+    }
+
+    void checkDeathReturn(CommandOrigin const& origin,CommandOutput& output) {
+        constexpr std::string_view unavailable="重返故地落点暂不能核实。未传送或扣费。";
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || origin.getOriginType()!=CommandOriginType::Player || !deathReturnSave) {
+                output.error(unavailable);return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error(unavailable);return;}
+            auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId() || !deathReturnGate(player)) {
+                output.error(unavailable);return;
+            }
+            const auto who=actor(player);
+            if (!who || !who->generation) {output.error(unavailable);return;}
+            const auto now=std::chrono::steady_clock::now();
+            auto free=std::min_element(recentDeathChecks.begin(),recentDeathChecks.end(),
+                [](const RecentSessionAction& a,const RecentSessionAction& b){return a.until<b.until;});
+            if (free->until>now ||
+                std::any_of(recentDeathChecks.begin(),recentDeathChecks.end(),[&](const auto& earlier) {
+                    return earlier.until>now && sameTravelSession(earlier.session,*who);
+                })) {output.error("复查过于频繁，未传送或扣费。");return;}
+            // This bounds SQL/terrain reads only; never starts a gameplay cooldown.
+            *free={*who,now+std::chrono::seconds(2)};
+            const auto first=inspectDeathLanding(player,*who);
+            if (!first) {output.error(unavailable);return;}
+            const auto& a=first->value;
+            const auto again=inspectDeathLanding(player,*who,a.original_death);
+            if (!again || first->generation!=again->generation ||
+                a.observed_at_unix_ms!=again->value.observed_at_unix_ms ||
+                a.at.x!=again->value.at.x || a.at.y!=again->value.at.y || a.at.z!=again->value.at.z) {
+                output.error(unavailable);return;
+            }
+            output.success("本人最新死亡记录的原位置已通过即时复查。复查免费，未传送；结果不是传送凭证。");
+        } catch (...) {output.error(unavailable);}
+    }
+
+    void configureDeathReturn(const fs::path& modDirectory,const fs::path& storage,std::string_view id,
+                              const std::weak_ptr<State>& access) {
+        try {
+            if (!homeOptIn(modDirectory,id,deathReturnName)) return;
+            if (!deathReturnCommandRegistered) {
+                ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                    "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                    .overload().text("death-return-check")
+                    .execute([access](CommandOrigin const& origin,CommandOutput& output) {
+                        if (auto owner=access.lock()) owner->checkDeathReturn(origin,output);
+                        else output.error("重返故地落点暂不能核实。未传送或扣费。");
+                    });
+                deathReturnCommandRegistered=true;
+            }
+            deathLogOptIn=modDirectory/"config"/deathLogName;
+            deathReturnOptIn=modDirectory/"config"/deathReturnName;
+            deathReturnSave=VerifiedSave{storage,std::string(id)};
+        } catch (...) {
+            log(EM_LOG_WARNING,"Isolated death-return inspection inactive: identifier or command unavailable");
+        }
+    }
+
     void configurePrimaryHome(const fs::path& modDirectory,const fs::path& storage,std::string_view id,
                               const std::weak_ptr<State>& access) {
         try {
@@ -1545,6 +1651,21 @@ void WorldValidation::disable() noexcept {
     state_->deathLog.disable();
     state_->active.store(false,std::memory_order_release);
 }
+std::optional<EcId128> WorldValidation::consignmentExpiryWorld(Level& level) noexcept {
+    try {
+        auto& s=*state_;
+        if(!s.active.load(std::memory_order_acquire)||!s.host.onBoundThread()||s.level!=&level||
+           (s.instance.low==0&&s.instance.high==0)||s.acquisitionStorage.empty())return {};
+        const auto live=ll::service::getLevel();
+        const auto current=level.getLevelStorage().getFullPath().value;
+        if(!live||&*live!=&level||current!=s.rawStorage||
+           !fs::equivalent(s.acquisitionStorage,fs::canonical(fs::u8path(current))))return {};
+        if(fs::symlink_status(s.consignmentExpiryOptIn).type()!=fs::file_type::regular||
+           !matchesMarkerFile(s.consignmentExpiryOptIn,s.acquisitionInstance)||
+           !matchesMarker(s.acquisitionStorage,s.acquisitionInstance))return {};
+        return s.instance;
+    }catch(...){return {};}
+}
 std::optional<EcId128> WorldValidation::acquisitionWorld(Player& player) noexcept {
     try {
         auto& s=*state_;
@@ -1717,6 +1838,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.acquisitionStorage=storage;
         state.acquisitionInstance=configured->instanceText;
         state.acquisitionOptIn=modDirectory/"config"/"acquisition-validation-id.txt";
+        state.consignmentExpiryOptIn=modDirectory/"config"/"consignment-expiry-validation-id.txt";
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
@@ -1727,6 +1849,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.primaryHomeSave.reset();
         state.publicHomeSave.reset();
         state.ordinaryHomeSave.reset();
+        state.deathReturnSave.reset();
+        state.recentDeathChecks={};
         state.recentPublicHomes={};
         state.noticeBoard.reset();
         state.recentNotices={};
@@ -1872,6 +1996,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                         !matchesMarkerFile(file,configured->instanceText))
                         throw std::runtime_error("Invalid isolated death-log identifier");
                     state.deathLog.enable(state.host,*live,state.rawStorage,state.instance,state.actor,state.issue);
+                    state.configureDeathReturn(modDirectory,storage,configured->instanceText,access);
                 }
             } catch (...) {
                 state.deathLog.disable();

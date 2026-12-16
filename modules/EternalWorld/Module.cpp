@@ -122,6 +122,23 @@ const EwHomeInspectionApiV13 homeInspection{
     inspectHome<true>
 };
 
+EcStatus EC_CALL resolveDeathReturn(const EwDeathReturnQuery* in,EwDeathReturnCandidate* out) noexcept {
+    if (const auto active=gate();active!=EC_OK) return active;
+    if (!in || !out || in->struct_size!=sizeof(*in) || in->struct_version!=EW_DEATH_RETURN_VERSION ||
+        in->reserved || out->struct_size!=sizeof(*out) || out->struct_version!=EW_DEATH_RETURN_VERSION ||
+        out->reserved) return EC_ABI_MISMATCH;
+    try {
+        EwDeathReturnCandidate result{};
+        result.struct_size=sizeof(result);
+        result.struct_version=EW_DEATH_RETURN_VERSION;
+        const auto status=world->resolveDeathReturn(*in,result,wall());
+        if (status==EC_OK) *out=result;
+        return status;
+    } catch (...) {return EC_STORAGE_FAILURE;}
+}
+const EwDeathReturnApi deathReturn{sizeof(deathReturn),EW_DEATH_RETURN_VERSION,
+    EW_DEATH_RETURN_MAJOR,EW_DEATH_RETURN_MINOR,resolveDeathReturn};
+
 enum class Route { Land, Homes, Deaths, Duel };
 template<Route action>
 EcStatus EC_CALL invoke(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
@@ -216,6 +233,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EW_HOME_INSPECTION_SERVICE),EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_ORDINARY_MINOR,
             0,&homeInspection,sizeof(homeInspection),0};
         if (const auto status=host.publish_service(host.instance,&inspectionOffer);status!=EM_OK) {
+            release(count); return status;
+        }
+        const EmServiceOffer deathReturnOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EW_DEATH_RETURN_SERVICE),EW_DEATH_RETURN_MAJOR,EW_DEATH_RETURN_MINOR,
+            0,&deathReturn,sizeof(deathReturn),0};
+        if (const auto status=host.publish_service(host.instance,&deathReturnOffer);status!=EM_OK) {
             release(count); return status;
         }
         activeThread.store(&threadCookie,std::memory_order_release);

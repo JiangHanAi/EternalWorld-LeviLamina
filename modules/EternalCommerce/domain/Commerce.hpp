@@ -186,6 +186,11 @@ struct AcquisitionPayout {
     std::int64_t stagedAt{}, completedAt{};
 };
 
+// Ephemeral bounded cursor. Durability belongs to the original order and its one parcel.
+struct ConsignmentExpiryCursor {
+    std::int64_t expiresAt{},listingId{};
+};
+
 struct QuotedAcquisitionResult {
     Status status{Status::Invalid};
     std::optional<QuotedAcquisition> order;
@@ -384,6 +389,7 @@ class Commerce {
                                         std::int64_t nowMs) const;
     Status buyConsignment(std::int64_t id, std::string_view buyerUuid, std::int64_t nowMs);
     Status returnDueConsignments(std::int64_t nowMs, std::size_t limit = 100);
+    Status returnVerifiedNativeConsignments(std::int64_t nowMs,std::string_view verifiedWorld,ConsignmentExpiryCursor&);
     // View only exact verified native custody which can be bought by this player.
     // ownPendingKey is private to the current write transaction's confirmation.
     ConsignmentCheckoutPage consignmentCheckout(std::string_view buyer,std::int64_t nowMs,

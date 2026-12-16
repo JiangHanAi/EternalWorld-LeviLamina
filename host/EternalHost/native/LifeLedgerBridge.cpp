@@ -10,6 +10,7 @@
 #include "EternalSDK/Life/native_commission_finalize_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include "EternalSDK/Life/checkin_material.hpp"
+#include "EternalSDK/Life/checkin_economy.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/world/level/Level.h"
@@ -576,6 +577,55 @@ EcStatus fundHistoricalMakeup(eternal::host::Host& host,const fs::path& mod,Leve
         request.commerce_verified_at_unix_ms=static_cast<int64_t>(verified);
         request.action=EC_MAKEUP_FEE_DEBIT;
         return apply();
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
+EcStatus historicalMakeupDraw(eternal::host::Host& host,const fs::path& mod,Level& level,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,std::int64_t missed,bool freeze,ElHistoricalMakeupDrawResult& output) noexcept {
+    output={};
+    try {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch)return EC_DENIED;
+        const auto* life=service<ElMakeupDrawApi>(host,EL_MAKEUP_DRAW_SERVICE,
+            EL_MAKEUP_DRAW_VERSION,EL_MAKEUP_DRAW_MAJOR,EL_MAKEUP_DRAW_MINOR);
+        if(!life||!life->apply)return EC_UNSUPPORTED;
+        ElHistoricalMakeupDrawRequest query{};
+        query.struct_size=sizeof(query);query.struct_version=EL_MAKEUP_DRAW_VERSION;
+        query.action=freeze?EL_MAKEUP_DRAW_FREEZE:EL_MAKEUP_DRAW_READ;
+        const auto fee=fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,false,query.fee);
+        if(fee!=EC_OK)return fee;
+        const auto& f=query.fee;
+        if(f.flags!=EC_MAKEUP_FEE_ORIGINAL)return EC_CONFLICT;
+        const auto current=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!current||!same(*current,f.world_instance))return EC_DENIED;
+        ElHistoricalMakeupDrawResult result{sizeof(result),EL_MAKEUP_DRAW_VERSION};
+        const auto status=life->apply(&query,&result);
+        if(status!=EC_OK)return status;
+        using namespace eternal::sdk;
+        if(result.struct_size!=sizeof(result)||result.struct_version!=EL_MAKEUP_DRAW_VERSION||result.reserved||
+           (result.flags!=0&&(!freeze||result.flags!=EL_MAKEUP_DRAW_CREATED))||result.plan_version!=1||
+           !same(result.player_id,player)||!same(result.world_instance,*current)||
+           !same(result.reservation_id,f.reservation_id)||!same(result.fee_order_id,f.order_id)||
+           !same(result.fee_receipt_id,f.receipt_id)||result.missed_day!=missed||
+           result.charged_day!=f.charged_day||result.fee_committed_at_unix_ms!=f.committed_at_unix_ms||
+           result.frozen_at_unix_ms<f.committed_at_unix_ms||static_cast<uint64_t>(result.frozen_at_unix_ms)>wall()||
+           result.base_coin_minor%100||result.base_coin_minor<100*checkinV1BaseMin||
+           result.base_coin_minor>100*checkinV1BaseMax||result.xp<checkinV1XpMin||result.xp>checkinV1XpMax||
+           result.reputation!=checkinV1Reputation)return EC_STORAGE_FAILURE;
+        const auto end=std::end(result.item_key);
+        const auto nul=std::find(std::begin(result.item_key),end,'\0');
+        if(nul==end||!std::all_of(nul,end,[](char c){return c=='\0';}))return EC_STORAGE_FAILURE;
+        const std::string_view item(result.item_key,static_cast<std::size_t>(nul-std::begin(result.item_key)));
+        const auto branch=std::find_if(checkinV1Drops.begin(),checkinV1Drops.end(),
+                                           [&](const auto& drop){return drop.id==item;});
+        if(branch==checkinV1Drops.end())return EC_STORAGE_FAILURE;
+        if(item.empty()) {
+            if(result.item_count||result.extra_coin_minor%100||result.extra_coin_minor<100*branch->min||
+               result.extra_coin_minor>100*branch->max)return EC_STORAGE_FAILURE;
+        }else if(result.extra_coin_minor||result.item_count<static_cast<uint32_t>(branch->min)||
+                 result.item_count>static_cast<uint32_t>(branch->max))return EC_STORAGE_FAILURE;
+        output=result;
+        return EC_OK;
     }catch(...){return EC_STORAGE_FAILURE;}
 }
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,

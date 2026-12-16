@@ -99,6 +99,16 @@ struct HistoricalMakeupOriginal {
     MakeupReservationAuthority authority;
     bool ordinaryConflict{};
 };
+struct HistoricalMakeupFeeProof {
+    std::string_view world,reservation,order,receipt;
+    std::int64_t missedDay{},chargedDay{},feeMinor{},committedAt{};
+};
+struct HistoricalMakeupDraw {
+    Status status{Status::StorageError};
+    bool found{},created{};
+    std::int64_t frozenAt{},baseCoinMinor{},xp{},reputation{},itemCount{},extraCoinMinor{};
+    std::string item;
+};
 struct CheckinProofPlan {
     Status status{Status::StorageError};
     bool found{}, prepared{}, recordedSettled{};
@@ -305,6 +315,10 @@ public:
     HistoricalMakeup historicalMakeup(std::string_view player,std::int64_t missedDay) const;
     HistoricalMakeupOriginal historicalMakeupOriginal(std::string_view player,std::string_view world,
         std::int64_t missedDay) const;
+    // Trusted Host presents a fresh exact Core original READ for either
+    // operation. A lookup never creates even when the fee already exists.
+    HistoricalMakeupDraw historicalMakeupDraw(std::string_view player,const HistoricalMakeupFeeProof&,
+        std::int64_t now,bool freeze);
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently
     // derived capacity. Operand never supplies actor identity or reputation.

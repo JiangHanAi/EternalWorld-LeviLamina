@@ -1,3 +1,4 @@
+#include "EternalSDK/Commerce/native_consignment_expiry_abi.h"
 #include "EternalSDK/Commerce/acquisition_wire.hpp"
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
@@ -302,6 +303,36 @@ bool checkoutPositive(std::string_view text,std::int64_t& value) {
     const auto end=std::from_chars(text.data(),text.data()+text.size(),value);
     return end.ec==std::errc{}&&end.ptr==text.data()+text.size()&&value>0;
 }
+
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcId128 consignmentExpiryWorld{};
+eternal::commerce::ConsignmentExpiryCursor consignmentExpiryCursor{};
+EcStatus EM_CALL nativeConsignmentExpiry(EcId128 verifiedWorld) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        if(!acquisitionId(verifiedWorld))return EC_DENIED;
+        if(!acquisitionIdEqual(verifiedWorld,consignmentExpiryWorld)) {
+            consignmentExpiryWorld=verifiedWorld;consignmentExpiryCursor={};
+        }
+        return domainStatus(commerce->returnVerifiedNativeConsignments(wall(),hex128(verifiedWorld),
+                                                                      consignmentExpiryCursor));
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const EcNativeConsignmentExpiryApi consignmentExpiryApi{sizeof(consignmentExpiryApi),
+    EC_NATIVE_CONSIGNMENT_EXPIRY_VERSION,EC_NATIVE_CONSIGNMENT_EXPIRY_MAJOR,EC_NATIVE_CONSIGNMENT_EXPIRY_MINOR,
+    nativeConsignmentExpiry};
+#endif
+// A validation route may not bypass Host's isolated world proof by opening a menu.
+Status legacyConsignmentSweep(std::int64_t at) {
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+    (void)at;
+    return Status::Ok;
+#else
+    return commerce->returnDueConsignments(at);
+#endif
+}
+
+
 std::optional<ConsignmentTerms> parseConsignmentConfirmation(std::string_view fields) {
     std::array<std::string_view,5> parts{};
     for(std::size_t i=0;i<parts.size();++i) {
@@ -698,7 +729,7 @@ EcStatus EM_CALL onList(void *, const EcPhase2Invocation *invocation, EcUtf8Buff
         if (space == std::string_view::npos || !space || !parsePositive(args.substr(space + 1), value))
             return replyText(reply, "usage: list <custodyRef> <priceMinor> | list cancel <id> | list withdraw <custodyRef>",
                              EC_INVALID_ARGUMENT);
-        const auto sweep = commerce->returnDueConsignments(time);
+        const auto sweep = legacyConsignmentSweep(time);
         if (sweep != Status::Ok)
             return domainStatus(sweep);
         const auto reference = args.substr(0, space);
@@ -833,7 +864,7 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
                              "Intake review not recorded",domainStatus(result));
         }
         if (args == "queue") {
-            const auto sweep = commerce->returnDueConsignments(wall());
+            const auto sweep = legacyConsignmentSweep(wall());
             if (sweep != Status::Ok)
                 return domainStatus(sweep);
             std::string summary;
@@ -1285,7 +1316,7 @@ EcStatus EM_CALL onParcels(void*,const EcPhase2Invocation* invocation,EcUtf8Buff
         const auto auth=readBalance(*invocation,own);
         if (auth!=EC_OK) return auth;
         if(!args.empty())return inboxPage(*invocation,reply,args);
-        const auto sweep=commerce->returnDueConsignments(wall());
+        const auto sweep=legacyConsignmentSweep(wall());
         if (sweep!=Status::Ok) return domainStatus(sweep);
         std::string result;
         for (const auto& row:commerce->listNativeParcels(hex128(invocation->subject),10)) {
@@ -2179,7 +2210,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             std::string(reinterpret_cast<const char *>(u8path.data()), u8path.size()));
         const auto startupTime = wall();
         if (commerce->recoverInterruptedDeliveries(startupTime) != Status::Ok ||
-            commerce->returnDueConsignments(startupTime) != Status::Ok) {
+            legacyConsignmentSweep(startupTime) != Status::Ok) {
             commerce.reset();
             client.reset();
             return EM_INTERNAL_ERROR;
@@ -2249,6 +2280,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if(host.publish_service(host.instance,&makeupOffer)!=EM_OK) {
             removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
+        const EmServiceOffer expiryOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_NATIVE_CONSIGNMENT_EXPIRY_SERVICE),EC_NATIVE_CONSIGNMENT_EXPIRY_MAJOR,
+            EC_NATIVE_CONSIGNMENT_EXPIRY_MINOR,0,&consignmentExpiryApi,sizeof(consignmentExpiryApi),0};
+        if(host.publish_service(host.instance,&expiryOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
         const EmServiceOffer acquisitionIntakeOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
             view(EC_ACQUISITION_INTAKE_SERVICE),EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,
             0,&acquisitionIntakeApi,sizeof(acquisitionIntakeApi),0};
@@ -2286,6 +2323,9 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
 }
 extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
     if(enabled) removeRoutes(std::size(routes));
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+    consignmentExpiryWorld={};consignmentExpiryCursor={};
+#endif
     deliveryConsumer = {};
     enabled = false;
     commerce.reset();

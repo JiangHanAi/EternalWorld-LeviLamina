@@ -1,5 +1,6 @@
 #pragma once
 #include "EternalSDK/World/native_world_abi.h"
+#include "EternalSDK/World/native_death_return_abi.h"
 #include "EternalSDK/World/native_home_inspection_abi.h"
 #include <cstdint>
 #include <memory>
@@ -40,6 +41,7 @@ public:
     EcStatus resolvePrivateHome(const EwPrivateHomeQuery&,EwBlock& candidate,bool ordinaryOnly=false);
     EcStatus resolvePrimaryHome(const EwPrimaryHomeQuery&,EwPrimaryHomeLocation&);
     EcStatus listPublicHomes(const EwPublicHomeQuery&,EwPublicHomeList&);
+    EcStatus resolveDeathReturn(const EwDeathReturnQuery&,EwDeathReturnCandidate&,Time now);
     Result deaths(EcPlayerId player);
 };
 } // namespace eternal::world

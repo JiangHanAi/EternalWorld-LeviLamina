@@ -407,6 +407,12 @@ bool settlementPending(sqlite3 *db, std::string_view resource) {
     pending.text(1, resource);
     return pending.row();
 }
+bool consignmentSettlementExists(sqlite3* db,std::int64_t id) {
+    Statement q(db,"SELECT 1 FROM settlements WHERE resource=? LIMIT 1");
+    q.text(1,"buy:"+std::to_string(id));
+    return q.row();
+}
+
 bool hasFunding(sqlite3 *db, std::int64_t id) {
     Statement q(db, "SELECT 1 FROM gift_receipts WHERE giftId=? AND kind='fund'");
     q.number(1, id);
@@ -507,7 +513,7 @@ struct Commerce::Impl {
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
                                             detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23, detail::schemaV24, detail::schemaV25,
-                                            detail::schemaV26, detail::schemaV27, detail::schemaV28, detail::schemaV29};
+                                            detail::schemaV26, detail::schemaV27, detail::schemaV28, detail::schemaV29, detail::schemaV30};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1044,7 +1050,7 @@ Status Commerce::prepareNativeCustody(std::string_view reference, std::string_vi
         !textValid(displayName, 256) || slot < 0 || slot > 8 || stackCount < 1 || stackCount > 64 || at < 0)
         return Status::Invalid;
     if(!sourceWorld.empty()&&(!acquisitionProofId(sourceWorld)||!acquisitionProofId(seller)||
-       !eternal::sdk::recyclePrice(item)||nbt.size()>16384))return Status::Invalid;
+       nbt.size()>1048576))return Status::Invalid;
     try {
         // Native inventory must never be touched on the strength of an
         // uncommitted outer settlement which could subsequently roll back.
@@ -1804,7 +1810,7 @@ Status Commerce::returnDueConsignments(std::int64_t nowMs, std::size_t limit) {
             "WHERE c.status='listed' AND c.expiresAtMs<=? AND (k.reference NOT GLOB 'native:*' "
             "OR EXISTS(SELECT 1 FROM native_custody_save_reviews v WHERE v.reference=k.reference AND v.decision='taken')) "
             "AND NOT EXISTS "
-            "(SELECT 1 FROM settlements WHERE resource='buy:'||c.id AND committed=0) "
+            "(SELECT 1 FROM settlements WHERE resource='buy:'||c.id) "
             "ORDER BY c.expiresAtMs,c.id LIMIT ?");
         q.number(1, nowMs);
         q.number(2, static_cast<std::int64_t>(limit));
@@ -1820,6 +1826,92 @@ Status Commerce::returnDueConsignments(std::int64_t nowMs, std::size_t limit) {
     } catch (const SqlError &e) {
         return sqlStatus(e);
     }
+}
+
+Status Commerce::returnVerifiedNativeConsignments(std::int64_t now,std::string_view exactWorld,ConsignmentExpiryCursor& cursor) {
+    if(!acquisitionProofId(exactWorld)||now<=0||now>253402271999999LL||cursor.expiresAt<0||cursor.listingId<0)
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return Status::Busy;
+        constexpr std::size_t limit=4, byteBudget=1048576;
+        std::array<ConsignmentExpiryCursor,limit> candidates{};
+        std::size_t n=0, bytes=0;
+        {
+            // status/expiresAtMs + implicit rowid order: bound the oldest-page
+            // work even if valid fresh listings coexist with many broken rows.
+            Statement page(db,"SELECT expiresAtMs,id FROM consignments WHERE status='listed' "
+                "AND expiresAtMs<=?1 AND (expiresAtMs,id)>(?2,?3) ORDER BY expiresAtMs,id LIMIT 4");
+            page.number(1,now);page.number(2,cursor.expiresAt);page.number(3,cursor.listingId);
+            while(n<limit&&page.row())candidates[n++]={page.integer(0),page.integer(1)};
+        }
+        if(!n){cursor={};return Status::Ok;}
+        bool exhaustedBudget=false;
+        for(std::size_t i=0;i<n;++i) {
+            const auto c=candidates[i];
+            Transaction tx(db);
+            // Existence of an original sale intent always wins over the wall
+            // clock, including one for which no external debit proof is available.
+            if(consignmentSettlementExists(db,c.listingId)){cursor=c;continue;}
+            Statement item(db,R"SQL(
+SELECT c.sellerUuid,c.item,c.listedAtMs,c.expiresAtMs,n.reference,n.slot,n.stackCount,n.startedAtMs,n.finishedAtMs,
+       n.saveObservation,n.beforeHash,n.afterHash,length(CAST(n.nbt AS BLOB)),v.reviewedAtMs,
+       v.reviewer,v.requestId,v.evidenceRef,b.attemptHash,coalesce(w.world,'')
+ FROM consignments c
+ JOIN consignment_custody k ON k.consignmentId=c.id AND k.sellerUuid=c.sellerUuid
+       AND k.item=c.item AND k.nbt=c.nbt
+ JOIN native_custody_attempts n ON n.reference=k.reference AND n.sellerUuid=k.sellerUuid
+       AND n.item=k.item AND n.nbt=k.nbt AND n.state='held'
+ JOIN native_custody_save_reviews v ON v.reference=n.reference AND v.decision='taken'
+ JOIN native_save_proof_bindings b ON b.intakeReference=n.reference AND b.evidenceRef=v.evidenceRef
+ JOIN acquisition_payout_intake_worlds w ON w.reference=n.reference AND w.world=?2
+ WHERE c.id=? AND c.status='listed' AND c.buyerUuid IS NULL AND c.soldAtMs IS NULL
+   AND NOT EXISTS(SELECT 1 FROM delivery_requests d WHERE d.source='consignment:'||c.id)
+   AND NOT EXISTS(SELECT 1 FROM acquisition_custody a JOIN acquisitions r ON r.id=a.acquisitionId
+       WHERE a.reference=n.reference AND r.status IN ('open','fulfilled'))
+)SQL");
+            item.number(1,c.listingId);item.text(2,exactWorld);
+            if(!item.row()){cursor=c;continue;}
+            const auto seller=item.string(0),reference=item.string(4),world=item.string(18),observed=item.string(9);
+            const auto listed=item.integer(2),end=item.integer(3),start=item.integer(7),
+                       reviewed=item.integer(13),length=item.integer(12);
+            if(!acquisitionProofId(seller)||!nativeAuditReference(reference)||!acquisitionProofId(item.string(14))||
+               !acquisitionProofId(item.string(15))||!saveEvidenceValid(item.string(16))||
+               world!=exactWorld||start<=0||reviewed<start||
+               reviewed!=item.integer(8)||listed<reviewed||listed>INT64_MAX-consignmentLifetimeMs||
+               listed+consignmentLifetimeMs!=end||end!=c.expiresAt||end>now||
+               item.integer(5)<0||item.integer(5)>8||item.integer(6)<1||item.integer(6)>64||
+               length<=0||length>static_cast<std::int64_t>(byteBudget)||
+               (observed!="memory-applied"&&observed!="unknown")){
+                cursor=c;continue;
+            }
+            const auto size=static_cast<std::size_t>(length);
+            if(size>byteBudget-bytes){exhaustedBudget=true;break;} // resume from previous cursor, not skip this row
+            bytes+=size;
+            Statement payload(db,"SELECT nbt FROM native_custody_attempts WHERE reference=?");
+            payload.text(1,reference);
+            if(!payload.row()){cursor=c;continue;}
+            const auto contents=payload.string(0);
+            if(contents.size()!=size||!canonicalStack(contents)){cursor=c;continue;}
+            CustodyAuditDetail proof{Status::Ok,reference,item.string(1),
+                observed=="memory-applied"?"memory":"uncertain",detail::sha256(contents),0,
+                item.integer(5),item.integer(6),start};
+            proof.beforeHash=item.string(10);proof.afterHash=item.string(11);proof.sourceWorld=world;
+            if(proof.beforeHash!=proof.payloadHash||proof.afterHash!=detail::sha256(parcelEmptySlotCanonical)||
+               item.string(17)!=auditAttemptHash(CustodyAuditKind::Intake,proof,seller,{},start)){
+                cursor=c;continue;
+            }
+            const auto returned=returnExpiredConsignment(c.listingId,now);
+            if(returned==Status::Busy||returned==Status::StorageError)return returned;
+            // Damaged or occupied original rows are not allowed to starve the
+            // next due listing; wrap later, never manipulate the bad row.
+            if(returned==Status::Ok)tx.commit();
+            cursor=c;
+        }
+        if(n<limit&&!exhaustedBudget)cursor={};
+        return Status::Ok;
+    }catch(const SqlError& e){return sqlStatus(e);}
 }
 
 MarketListingsResult Commerce::marketListings(std::string_view filter,
@@ -2051,7 +2143,7 @@ Status Commerce::cancelConsignment(std::int64_t id, std::string_view sellerUuid,
         if (id <= 0 || !textValid(sellerUuid, 64) || nowMs < 0)
             return Status::Invalid;
         Transaction tx(impl_->db);
-        if (settlementPending(impl_->db, "buy:" + std::to_string(id)))
+        if (consignmentSettlementExists(impl_->db,id))
             return Status::Busy;
         Statement q(impl_->db,
                     "SELECT sellerUuid,status,expiresAtMs FROM consignments WHERE id=?");
@@ -2082,7 +2174,7 @@ Status Commerce::returnExpiredConsignment(std::int64_t id, std::int64_t nowMs) {
         if (id <= 0 || nowMs < 0)
             return Status::Invalid;
         Transaction tx(impl_->db);
-        if (settlementPending(impl_->db, "buy:" + std::to_string(id)))
+        if (consignmentSettlementExists(impl_->db,id))
             return Status::Busy;
         Statement q(impl_->db, "SELECT status,expiresAtMs FROM consignments WHERE id=?");
         q.number(1, id);

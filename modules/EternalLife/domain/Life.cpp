@@ -2,6 +2,7 @@
 #include "EternalSDK/Life/checkin_economy.hpp"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "EternalSDK/Content/commission_rewards_abi.h"
+#include "MakeupDrawV1.hpp"
 #include "Schema.hpp"
 #include <algorithm>
 #include <array>
@@ -268,7 +269,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 24) || owner != appId) {
+            } else if ((version < 1 || version > 25) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -310,6 +311,7 @@ struct Life::Impl {
                 if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
                     throw std::runtime_error("Invalid migrated honorary title relationships");
             }
+            if (version < 25) execute(db,detail::historicalMakeupDrawSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -1237,6 +1239,65 @@ HistoricalMakeupOriginal Life::historicalMakeupOriginal(std::string_view player,
             {q.integer(6),q.integer(7),q.integer(8),q.integer(9),q.integer(4),q.integer(10),
              q.string(11),q.string(12),q.string(13)},state(db,player,missed)!=CheckinState::Unrequested};
     }catch(const std::runtime_error&){return {{Status::StorageError}};}
+}
+HistoricalMakeupDraw Life::historicalMakeupDraw(std::string_view player,const HistoricalMakeupFeeProof& fee,
+                                              I now,bool freeze) {
+    if(!hexKey(player)||!hexKey(fee.world)||!hexKey(fee.reservation)||!hexKey(fee.order)||!hexKey(fee.receipt)||
+       fee.order==fee.receipt||!validTime(now)||!validTime(fee.committedAt)||fee.committedAt>now||fee.missedDay<0||
+       fee.chargedDay!=shanghaiCycle(fee.committedAt).day||fee.chargedDay<=fee.missedDay||
+       fee.chargedDay-fee.missedDay>7||fee.feeMinor!=15000)return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        std::optional<Transaction> transaction;
+        if(freeze)transaction.emplace(db);
+        Statement original(db,R"SQL(
+SELECT world,reservationId,reservedAt,executionDay,approvalFirstDay,approvalEndDay,feeMinor,planVersion
+  FROM historicalMakeupRequests WHERE player=? AND missedDay=?
+)SQL");
+        original.bind(1,player);original.bind(2,fee.missedDay);
+        if(!original.row()||original.string(0)!=fee.world||original.string(1)!=fee.reservation||
+           original.integer(2)>fee.committedAt||original.integer(3)>fee.chargedDay||
+           original.integer(4)>fee.chargedDay||original.integer(5)<=fee.chargedDay||
+           original.integer(6)!=fee.feeMinor||original.integer(7)!=1||
+           state(db,player,fee.missedDay)!=CheckinState::Unrequested)return {Status::Conflict};
+        Statement existing(db,R"SQL(
+SELECT world,reservationId,feeOrder,feeReceipt,chargedDay,feeCommittedAt,frozenAt,planVersion,
+       baseCoinMinor,xp,reputation,itemCount,extraCoinMinor,item
+ FROM historicalMakeupDraws WHERE player=? AND missedDay=?
+)SQL");
+        existing.bind(1,player);existing.bind(2,fee.missedDay);
+        const auto found=existing.row();
+        if(!found&&!freeze)return {Status::Ok};
+        if(found&&(existing.string(0)!=fee.world||existing.string(1)!=fee.reservation||
+                   existing.string(2)!=fee.order||existing.string(3)!=fee.receipt||
+                   existing.integer(4)!=fee.chargedDay||existing.integer(5)!=fee.committedAt||
+                   existing.integer(6)<fee.committedAt||existing.integer(6)>now||existing.integer(7)!=1))
+            return {Status::Conflict};
+        const auto pool=detail::decodeOriginalMakeupV1(fee.receipt);
+        if(!pool)return {Status::StorageError};
+        if(found) {
+            if(existing.integer(8)!=pool->baseCoinMinor||existing.integer(9)!=pool->xp||
+               existing.integer(10)!=pool->reputation||existing.integer(11)!=pool->itemCount||
+               existing.integer(12)!=pool->extraCoinMinor||existing.string(13)!=pool->item)
+                return {Status::StorageError};
+            return {Status::Ok,true,false,existing.integer(6),pool->baseCoinMinor,pool->xp,
+                pool->reputation,pool->itemCount,pool->extraCoinMinor,std::string(pool->item)};
+        }
+        Statement insert(db,R"SQL(
+INSERT INTO historicalMakeupDraws(player,missedDay,world,reservationId,feeOrder,feeReceipt,chargedDay,feeCommittedAt,
+    frozenAt,planVersion,baseCoinMinor,xp,reputation,itemCount,extraCoinMinor,item)
+ VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)
+)SQL");
+        insert.bind(1,player);insert.bind(2,fee.missedDay);insert.bind(3,fee.world);insert.bind(4,fee.reservation);
+        insert.bind(5,fee.order);insert.bind(6,fee.receipt);insert.bind(7,fee.chargedDay);
+        insert.bind(8,fee.committedAt);insert.bind(9,now);insert.bind(10,pool->baseCoinMinor);insert.bind(11,pool->xp);
+        insert.bind(12,pool->reputation);insert.bind(13,pool->itemCount);insert.bind(14,pool->extraCoinMinor);
+        insert.bind(15,pool->item);insert.done();
+        transaction->commit();
+        return {Status::Ok,true,true,now,pool->baseCoinMinor,pool->xp,pool->reputation,
+            pool->itemCount,pool->extraCoinMinor,std::string(pool->item)};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {
     const auto cycle=shanghaiCycle(now);

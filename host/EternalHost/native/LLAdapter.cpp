@@ -1,3 +1,4 @@
+#include "EternalSDK/Commerce/native_consignment_expiry_abi.h"
 #include "EternalSDK/Commerce/acquisition_wire.hpp"
 #include "LLAdapter.hpp"
 #include "LoginPoem.hpp"
@@ -345,6 +346,7 @@ struct LLAdapter::Impl {
     std::atomic_bool active{false};
     bool registered{};
     bool mobileMenuScanned{}; // bound game thread only
+    std::chrono::steady_clock::time_point nextConsignmentExpiry{}; // Active Host game thread only.
     uint64_t sequence{};
     struct Session { EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid; };
     // Associate the accepted generation with this actual engine connection.
@@ -632,6 +634,29 @@ struct LLAdapter::Impl {
             } else output.success(payload);
         } catch (...) { output.error("Core native adapter failed safely"); }
     }
+    void sweepConsignmentExpiry(Level& level) noexcept {
+        try {
+            if(!active||!host.onBoundThread())return;
+            const auto now=std::chrono::steady_clock::now();
+            if(now<nextConsignmentExpiry)return;
+            nextConsignmentExpiry=now+std::chrono::seconds(12);
+            auto dispatch=host.guardTrustedDispatch();
+            if(!dispatch)return;
+            const auto world=worldValidation.consignmentExpiryWorld(level);
+            if(!world)return;
+            const EmServiceRequest q{sizeof(q),EM_STRUCT_VERSION,
+                {EC_NATIVE_CONSIGNMENT_EXPIRY_SERVICE,sizeof(EC_NATIVE_CONSIGNMENT_EXPIRY_SERVICE)-1,0},
+                EC_NATIVE_CONSIGNMENT_EXPIRY_MAJOR,EC_NATIVE_CONSIGNMENT_EXPIRY_MINOR,0,0};
+            EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+            if(host.queryService(q,ref)!=EM_OK||!ref.generation||ref.reserved||
+               ref.table_size<sizeof(EcNativeConsignmentExpiryApi)||!ref.table)return;
+            const auto* api=static_cast<const EcNativeConsignmentExpiryApi*>(ref.table);
+            if(api->struct_size!=sizeof(*api)||api->struct_version!=EC_NATIVE_CONSIGNMENT_EXPIRY_VERSION||
+               api->api_major!=EC_NATIVE_CONSIGNMENT_EXPIRY_MAJOR||api->api_minor!=EC_NATIVE_CONSIGNMENT_EXPIRY_MINOR||
+               !api->sweep)return;
+            (void)api->sweep(*world); // Database-only; no player or engine stacks are touched.
+        }catch(...){}
+    }
     static bool inventoryMode(Player& player) {
         return player.getPlayerGameType()==GameType::Survival||
                player.getPlayerGameType()==GameType::Adventure;
@@ -800,28 +825,30 @@ struct LLAdapter::Impl {
             const auto* api=inventoryService();
             if(!api){output.error("Commerce inventory is not enabled");return;}
             const std::string_view args(params.request.mText);
-            if (args=="deposit"||args=="deposit-acquisition") {
-                const bool earning=args=="deposit-acquisition";
+            if (args=="deposit"||args=="deposit-acquisition"||args=="deposit-consignment") {
+                const bool earning=args=="deposit-acquisition",consignment=args=="deposit-consignment";
+                const bool isolate=earning||consignment;
                 std::optional<EcId128> world;
                 const EcAcquisitionIntakeApi* intake=nullptr;
-                if(earning) {
+                if(isolate) {
                     if(!(origin.getSourceId()==player->getNetworkIdentifier())||
                        origin.getSourceSubId()!=player->getClientSubId()||!player->isPlayerInitialized()||player->isLoading()) {
                         output.error("请从本人客户端进入隔离存档后提交。");return;
                     }
-                    world=worldValidation.acquisitionWorld(*player);
+                    world=earning?worldValidation.acquisitionWorld(*player):
+                        worldValidation.consignmentExpiryWorld(player->getLevel());
                     const EmServiceRequest q{sizeof(q),EM_STRUCT_VERSION,
                         {EC_ACQUISITION_INTAKE_SERVICE,sizeof(EC_ACQUISITION_INTAKE_SERVICE)-1,0},
                         EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,0,0};
                     EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
                     if(!world||host.queryService(q,ref)!=EM_OK||!ref.generation||ref.reserved||
                        ref.table_size<sizeof(EcAcquisitionIntakeApi)||!ref.table) {
-                        output.error("当前未绑定专用隔离收购存档，不扣物品。");return;
+                        output.error("当前未绑定专用隔离商贸存档，不扣物品。");return;
                     }
                     intake=static_cast<const EcAcquisitionIntakeApi*>(ref.table);
                     if(intake->struct_size!=sizeof(*intake)||intake->struct_version!=EC_ACQUISITION_PAYOUT_VERSION||
                        intake->api_major!=EC_ACQUISITION_PAYOUT_MAJOR||intake->api_minor!=EC_ACQUISITION_PAYOUT_MINOR||
-                       !intake->take) {output.error("隔离收购托管版本不符，不扣物品。");return;}
+                       !intake->take) {output.error("隔离商贸托管版本不符，不扣物品。");return;}
                 }
                 InventoryWork work{player,player->getSelectedItemSlot(),true};
                 const auto& stack=player->getSelectedItem();
@@ -839,7 +866,10 @@ struct LLAdapter::Impl {
                 EcUtf8Buffer reply{storage.data(),static_cast<uint32_t>(storage.size()),0};
                 const auto submit=requestId();
                 const auto slot=static_cast<uint32_t>(work.slot),count=static_cast<uint32_t>(work.sourceCount);
-                const auto result=earning?
+                if(earning&&!eternal::sdk::recyclePrice(item)) {
+                    output.error("此物品不在收购报价目录内；未扣取。");return;
+                }
+                const auto result=isolate?
                     intake->take(*world,*actor,submit,slot,count,view(item),view(encoded),view(display),applyStack,&work,&reply):
                     api->take(*actor,submit,slot,count,view(item),view(encoded),view(display),applyStack,&work,&reply);
                 if (result==EC_PENDING && reply.required>1 && reply.required<=storage.size()) {
@@ -2109,6 +2139,7 @@ struct LLAdapter::Impl {
 
     bool enable() {
         mobileMenuScanned=false;
+        nextConsignmentExpiry={};
         active = true;
         if (!registered) {
             auto& bus = ll::event::EventBus::getInstance();
@@ -2141,6 +2172,7 @@ struct LLAdapter::Impl {
                 }
                 scanMobileMenu();
                 worldValidation.onTravelTick(event.level());
+                sweepConsignmentExpiry(event.level());
                 if(active) {
                     encountersValidation.pollConsoleSpawn();
                     encountersValidation.pollConsoleRecovery();

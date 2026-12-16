@@ -39,6 +39,12 @@ std::string key(EcId128 value) {
     }
     return out;
 }
+std::string nativeEventFingerprint(EcPlayerId actor,uint32_t operation,const EwBlock& point,
+                                   uint32_t slot,EcRequestId revision) {
+    return key(actor)+":"+std::to_string(operation)+":"+key(point.world_instance)+":"+
+        std::to_string(point.dimension)+":"+std::to_string(point.x)+":"+std::to_string(point.y)+":"+
+        std::to_string(point.z)+":"+std::to_string(slot)+":"+key(revision);
+}
 bool playerKey(Text value) {
     return value.size()==32 && value.find_first_not_of("0123456789abcdef")==Text::npos &&
            value.find_first_not_of('0')!=Text::npos;
@@ -279,9 +285,7 @@ EcStatus World::observe(const EwObservation& e) {
         return EC_INVALID_ARGUMENT;
     const auto& p=e.position;
     const auto token=key(e.event_id);
-    const auto fingerprint=who+":"+std::to_string(e.operation)+":"+key(p.world_instance)+":"+
-        std::to_string(p.dimension)+":"+std::to_string(p.x)+":"+std::to_string(p.y)+":"+
-        std::to_string(p.z)+":"+std::to_string(e.home_slot)+":"+key(e.home_revision);
+    const auto fingerprint=nativeEventFingerprint(e.actor,e.operation,p,e.home_slot,e.home_revision);
     Tx tx(db);
     Query replay(db,"SELECT fingerprint,seenAt FROM native_events WHERE event=?");
     replay.put(1,token);
@@ -714,6 +718,55 @@ EcStatus World::listPublicHomes(const EwPublicHomeQuery& input,EwPublicHomeList&
         }
     }
     read.commit();
+    return EC_OK;
+}
+
+EcStatus World::resolveDeathReturn(const EwDeathReturnQuery& request,EwDeathReturnCandidate& output,Time now) {
+    if (request.reserved || !nonzero(request.actor) || !nonzero(request.world_instance) || !validTime(now))
+        return EC_INVALID_ARGUMENT;
+    auto* db=state->db;
+    const auto player=key(request.actor);
+    Tx read(db,false);
+    if (!hasPlayer(db,player)) return EC_DENIED;
+    std::string event;
+    Time died{};
+    EwBlock point{};
+    {
+        // Select latest first, before looking up provenance or scope. Never
+        // fall back to an older death just because the newest is elsewhere or unsafe.
+        Query newest(db,"SELECT event,world,dimension,x,y,z,diedAt FROM deaths "
+                        "WHERE player=? ORDER BY diedAt DESC,event LIMIT 2");
+        newest.put(1,player);
+        if (!newest.row()) return EC_NOT_FOUND;
+        event=newest.str(0);
+        const auto x=newest.num(3),y=newest.num(4),z=newest.num(5);
+        died=newest.num(6);
+        if (!playerKey(event) || died<=0 || !validTime(died) || died>now ||
+            newest.str(1)!=key(request.world_instance) || newest.num(2)!=0 ||
+            x<=-blockLimit || x>=blockLimit-1 || z<=-blockLimit || z>=blockLimit-1 ||
+            y < -2048 || y>=2048) return EC_DENIED;
+        if (newest.row() && newest.num(6)==died) return EC_CONFLICT;
+        point={request.world_instance,0,static_cast<int32_t>(x),static_cast<int32_t>(y),static_cast<int32_t>(z)};
+    }
+    if (nonzero(request.expected_death) && key(request.expected_death)!=event) return EC_CONFLICT;
+    EcRequestId original{};
+    const auto begin=event.data(),mid=begin+16,end=mid+16;
+    const auto hi=std::from_chars(begin,mid,original.high,16),lo=std::from_chars(mid,end,original.low,16);
+    if (hi.ec!=std::errc{} || lo.ec!=std::errc{} || hi.ptr!=mid || lo.ptr!=end || !nonzero(original))
+        return EC_STORAGE_FAILURE;
+    {
+        Query fact(db,"SELECT fingerprint,seenAt FROM native_events WHERE event=?");
+        fact.put(1,event);
+        if (!fact.row() || fact.num(1)!=died ||
+            fact.str(0)!=nativeEventFingerprint(request.actor,EW_OBS_DEATH,point,0,{}))
+            return EC_DENIED;
+    }
+    if (!permittedHomeFootprint(db,point,player)) return EC_DENIED;
+    read.commit();
+    output.at=point;
+    output.actor=request.actor;
+    output.original_death=original;
+    output.observed_at_unix_ms=died;
     return EC_OK;
 }
 

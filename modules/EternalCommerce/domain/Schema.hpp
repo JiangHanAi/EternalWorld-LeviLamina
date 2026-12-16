@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 29;
+inline constexpr int schemaVersion = 30;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -544,5 +544,10 @@ BEGIN SELECT RAISE(ABORT,'acquisition receipt is fixed'); END;
 CREATE TRIGGER acquisition_payout_receipt_retained BEFORE DELETE ON acquisition_payout_receipts
 BEGIN SELECT RAISE(ABORT,'acquisition receipt is retained'); END;
 PRAGMA user_version=29;
+)SQL";
+inline constexpr std::string_view schemaV30 = R"SQL(
+-- Any original buyer-side settlement takes precedence over an expiry return.
+CREATE INDEX settlements_resource_history ON settlements(resource,committed);
+PRAGMA user_version=30;
 )SQL";
 } // namespace eternal::commerce::detail

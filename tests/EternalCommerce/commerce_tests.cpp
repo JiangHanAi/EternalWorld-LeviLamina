@@ -57,6 +57,7 @@ ConsignmentResult listFixture(Commerce &commerce, std::string_view seller, std::
 
 // Synthetic fixtures reconstruct pre-custody schemas from the latest fresh DB.
 constexpr char downgradeBeforeCustody[] =
+    "DROP INDEX settlements_resource_history;"
     "DROP TRIGGER acquisition_payout_receipt_retained;DROP TABLE acquisition_payout_receipts;"
     "DROP TRIGGER acquisition_payout_attempt_retained;DROP TABLE acquisition_payout_attempts;"
     "DROP TRIGGER acquisition_payout_approval_retained;DROP TABLE acquisition_payout_approvals;"
@@ -771,6 +772,38 @@ int main() {
         equal(commerce.returnDueConsignments(12 + consignmentLifetimeMs), Status::Ok);
         equal(commerce.returnDueConsignments(12 + consignmentLifetimeMs), Status::Ok);
         require(commerce.pendingDeliveries().size() == 2, "Sweep lost or duplicated a return");
+    });
+
+    test("timed verified consignments keep the original seller package and leave sale holds", [&] {
+        const std::string world(32,'1'),other(32,'2'),seller(32,'3'),owner(32,'4');
+        Commerce commerce((root/"isolated-consignment-expiry.sqlite").string());
+        const auto list=[&](char tag,std::string_view source) {
+            const auto id=std::string(32,tag),reference="native:"+id;
+            equal(commerce.prepareNativeCustody(reference,seller,"minecraft:diamond","bds-le1:ab",
+                "Diamond",2,4,10,source),Status::Ok);
+            const auto plan=commerce.intakeAuditDetail(reference);
+            equal(plan.status,Status::Ok);
+            require(plan.sourceWorld==source,"Stored source world does not match");
+            equal(commerce.reviewNativeCustody(reference,true,owner,id,11,"world-review-"+id,plan.attemptHash),
+                  Status::Ok);
+            const auto lot=commerce.listCustody(seller,reference,1500,id,12);
+            equal(lot.status,Status::Ok);
+            return lot.consignment->id;
+        };
+        const auto held=list('5',world),ready=list('6',world),foreign=list('7',other),old=list('8',"");
+        equal(commerce.settle("buyer","original","buy:"+std::to_string(held),"original terms",13,
+            [](std::int64_t){return Payment::Unknown;}),Status::Busy);
+        const auto due=12+consignmentLifetimeMs;
+        ConsignmentExpiryCursor cursor{};
+        equal(commerce.returnVerifiedNativeConsignments(due-1,world,cursor),Status::Ok);
+        require(commerce.pendingDeliveries().empty(),"Returned early");
+        equal(commerce.returnVerifiedNativeConsignments(due,world,cursor),Status::Ok);
+        equal(commerce.returnVerifiedNativeConsignments(due+1,world,cursor),Status::Ok);
+        const auto parcels=commerce.pendingDeliveries();
+        require(parcels.size()==1&&parcels[0].playerUuid==seller&&parcels[0].nbt=="bds-le1:ab"&&
+                parcels[0].source=="consignment:"+std::to_string(ready),"Wrong or duplicate original parcel");
+        for(const auto id:{held,foreign,old})
+            require(commerce.consignment(id).consignment->status=="listed","Unsafe return");
     });
 
     test("consignment shelf shows verified available items and mine isolates history", [&] {
