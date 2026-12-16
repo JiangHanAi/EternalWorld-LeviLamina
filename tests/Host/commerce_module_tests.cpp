@@ -311,10 +311,20 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
     const auto credit = "invoke commerce gift-claim " + sent.substr(label.size());
     const auto prior = scalar(accounts, "SELECT sum(balance) FROM accounts WHERE asset='coin'");
     const EcId128 payout{104, 904};
-    require(run.command(run.owner, credit, true, payout).starts_with("Gift credited 1000 "),
+    constexpr std::string_view claimPrefix="伴礼入账：1000（最小货币单位），回执 ";
+    const auto credited=run.command(run.owner, credit, true, payout);
+    require(credited.starts_with(claimPrefix) && credited.size()==claimPrefix.size()+32,
             "Gift credit receipt unavailable");
-    run.command(run.owner, credit, true, payout);
-    run.command(run.owner, credit, false);
+    const auto receipt=credited.substr(claimPrefix.size());
+    require(receipt.find_first_not_of("0123456789abcdef")==std::string::npos,
+            "Gift credit receipt is not a canonical ID");
+    require(run.command(run.owner,credit,true,payout)==credited,
+            "Gift claim replay returned a different receipt");
+    run.command(run.owner,credit,false);
+    const auto recover="invoke commerce gift-claim recover "+sent.substr(label.size());
+    require(run.command(run.owner,recover)=="已核验原伴礼入账：1000（最小货币单位），回执 "+receipt+"。未再次入账。",
+            "Gift recovery did not return the exact original receipt");
+    run.command(run.recipient,recover,false);
     require(scalar(accounts, "SELECT sum(balance) FROM accounts WHERE asset='coin'") == prior + 1000 &&
             scalar(accounts, "SELECT count(*) FROM coin_gift_escrow WHERE remaining=2") == 1 &&
             scalar(accounts, "SELECT count(*) FROM coin_gift_claims") == 1,
