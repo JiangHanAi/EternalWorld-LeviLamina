@@ -44,7 +44,11 @@ int main(int argc, char** argv) {
             if (descriptor) {
                 const bool planned = (descriptor->flags & EM_MODULE_PLANNED) != 0;
                 const bool expectedPlanned =
-                    std::string_view(id) != "core" && std::string_view(id) != "commerce";
+                    std::string_view(id) != "core" && std::string_view(id) != "commerce" &&
+                    std::string_view(id) != "life" && std::string_view(id) != "world" &&
+                    std::string_view(id) != "content" && std::string_view(id) != "management" &&
+                    std::string_view(id) != "presentation" &&
+                    std::string_view(id) != "encounters";
                 valid = valid && planned == expectedPlanned;
             }
             // Independent internal modules must not advertise LL NativeMod entry points.

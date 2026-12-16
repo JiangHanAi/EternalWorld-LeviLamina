@@ -1,0 +1,29 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "EternalWorld · 风华",
+    "description": "六种原创风华粒子。仅包含视觉资源。",
+    "uuid": "7e611846-c2aa-4efc-97b0-bceee5112a71",
+    "version": [
+      1,
+      0,
+      0
+    ],
+    "min_engine_version": [
+      1,
+      21,
+      0
+    ]
+  },
+  "modules": [
+    {
+      "type": "resources",
+      "uuid": "c6283903-e470-4503-a3fc-823f32aacb82",
+      "version": [
+        1,
+        0,
+        0
+      ]
+    }
+  ]
+}

@@ -57,7 +57,17 @@ foreach ($license in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'third_p
 foreach ($name in @('EternalCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')) {
     $files += @{source=('bin/Eternal/modules/'+$name+'.dll');entry=('Eternal/modules/'+$name+'.dll')}
 }
-if (@($files | Where-Object { $_.entry.EndsWith('.dll') }).Count -ne 9 -or $files.Count -ne 40) { throw 'Production package must remain exactly 9 DLLs / 40 files' }
+# Ship original optional Fenghua resources as data only. No default server
+# installation or required-pack setting is added; no broad directory copy.
+$packRoot = 'resources/EternalFenghua'
+$files += @{source=($packRoot+'/manifest.json');entry=('Eternal/'+$packRoot+'/manifest.json')}
+foreach ($style in @('breeze','ember','frost','gold','ink','sakura')) {
+    foreach ($relative in @(('particles/eternal_fenghua_'+$style+'.json'),('textures/eternal_fenghua/'+$style+'.png'))) {
+        $path = $packRoot+'/'+$relative
+        $files += @{source=$path;entry=('Eternal/'+$path)}
+    }
+}
+if (@($files | Where-Object { $_.entry.EndsWith('.dll') }).Count -ne 9 -or $files.Count -ne 53) { throw 'Production package must contain exactly 9 DLLs / 53 allowlisted files' }
 foreach ($file in $files) {
     $path = Join-Path $projectRoot $file.source
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Release input missing: $($file.source)" }
@@ -92,4 +102,4 @@ $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerI
 ($hash+'  '+[IO.Path]::GetFileName($archivePath)) | Set-Content -LiteralPath ($archivePath+'.sha256') -Encoding ascii
 Write-Output ('Package: '+$archivePath)
 Write-Output ('SHA256: '+$hash)
-Write-Output 'PASS production ZIP allowlist: 40 files / 9 DLLs; no validation binaries, private data or logs'
+Write-Output 'PASS production ZIP allowlist: 53 files / 9 DLLs, including optional Fenghua sources; no validation binaries, private data or logs'

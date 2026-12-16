@@ -18,6 +18,8 @@ private:
     eternal::host::Host host_;
     std::unique_ptr<LLAdapter> native_;
     bool firstEnableThreadBound_ = false;
+    bool handbookCommandRegistered_ = false;
+    bool presentationCommandRegistered_ = false;
     std::atomic_bool stopDeferred_ = false;
 };
 }

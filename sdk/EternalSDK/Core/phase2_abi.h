@@ -3,7 +3,7 @@
 
 #include "core_abi.h"
 
-/* Independent 1.3 service; the complete 1.1/1.2 prefixes are unchanged. Never replace or extend the stored 1.0 table in
+/* Independent 1.8 service; the complete 1.1 through 1.7 prefixes are unchanged. Never replace or extend the stored 1.0 table in
  * place. Its complete 96-byte prefix and all original DTO layouts remain fixed.
  * Caller/context/capability values are Core-issued opaque, unpredictable IDs.
  * No public function issues trusted player identity, module scope or Owner.
@@ -14,11 +14,18 @@
  */
 #define EC_PHASE2_SERVICE_ID "EternalCore.Phase2Api"
 #define EC_PHASE2_API_MAJOR UINT32_C(1)
-#define EC_PHASE2_API_MINOR UINT32_C(3)
+#define EC_PHASE2_API_MINOR UINT32_C(8)
+#define EC_PHASE2_CLIENT_MIN_MINOR UINT32_C(3)
 #define EC_PHASE2_STRUCT_VERSION UINT32_C(1)
 #define EC_PHASE2_API_V1_1_SIZE UINT32_C(240)
 #define EC_PHASE2_API_V1_2_SIZE UINT32_C(264)
 #define EC_PHASE2_API_V1_3_SIZE UINT32_C(296)
+#define EC_PHASE2_API_V1_4_SIZE UINT32_C(312)
+#define EC_PHASE2_API_V1_5_SIZE UINT32_C(320)
+#define EC_PHASE2_API_V1_6_SIZE UINT32_C(328)
+#define EC_PHASE2_API_V1_7_SIZE UINT32_C(336)
+#define EC_PHASE2_API_V1_8_SIZE UINT32_C(344)
+#define EC_PHASE2_BANK_PAGE_SIZE UINT32_C(10)
 #define EC_PHASE2_PRODUCTION_FEATURES UINT64_C(0)
 #define EC_PHASE2_OUTBOX_TOPIC "core.outbox.changed"
 /* Optional Commerce money transfer withholding. Both invocation authorization and
@@ -26,6 +33,11 @@
  * the gross debit. Zero both words for ordinary transfers. Older Core rejects
  * nonzero reserved words; never fall back to an untaxed submission. */
 #define EC_P2_TRANSFER_WITHHOLD_V1 UINT64_C(0x4557544158000001)
+/* Synchronous Content command authorization only. Use permission-check operation,
+ * own subject as target, zero asset/role/amount and reserved[0]. Core checks
+ * ContentManage against the current authenticated subject. No feature-bit
+ * change, mutation permission or scoped role disclosure. Older Core rejects. */
+#define EC_P2_CONTENT_MANAGE_V1 UINT64_C(0x4557434e00000001)
 #define EC_PHASE2_MAX_NAME_UTF8_BYTES UINT32_C(128)
 #define EC_PHASE2_MAX_OUTBOX_PAGE UINT32_C(100)
 
@@ -37,7 +49,9 @@
 #define EC_P2_FEATURE_RECEIPTS (UINT64_C(1)<<5)
 #define EC_P2_FEATURE_OUTBOX (UINT64_C(1)<<6)
 #define EC_P2_FEATURE_OUTBOX_CONSUMERS (UINT64_C(1)<<7)
-#define EC_P2_FEATURE_ALL UINT64_C(255)
+#define EC_P2_FEATURE_COIN_GIFT_ESCROW (UINT64_C(1)<<8)
+#define EC_P2_FEATURE_SYSTEM_MARKET_DEBIT (UINT64_C(1)<<9)
+#define EC_P2_FEATURE_ALL UINT64_C(1023)
 
 #define EC_P2_ROLE_BUILD (UINT64_C(1)<<0)
 #define EC_P2_ROLE_ECONOMY (UINT64_C(1)<<1)
@@ -239,6 +253,11 @@ typedef struct EcPhase2Submission {
     uint64_t reserved1;
 } EcPhase2Submission;
 
+/* Isolated, Commerce-only receipt profile: receipt_id is the original
+ * Commerce purchase REQUEST/key. Successful results omit balances and are
+ * based on the original committed receipt and both coin ledger entries.
+ * Unknown tagged requests fail closed on older providers. */
+#define EC_P2_RECEIPT_CONSIGNMENT_BUY_V1 UINT64_C(0x4557434f4e535601)
 typedef struct EcPhase2ReceiptRequest {
     EcPhase2RequestMeta meta;
     EcReceiptId receipt_id;
@@ -497,6 +516,142 @@ typedef struct EternalCorePhase2ApiV1_2 {
     EcAuthorizeInvocationFn authorize_invocation;
 } EternalCorePhase2ApiV1_2;
 
+typedef struct EternalCorePhase2ApiV1_3 {
+    EternalCoreApi v1_0; /* Unmodified 96-byte legacy table, including features=0. */
+    uint32_t struct_size;
+    uint32_t struct_version;
+    uint32_t api_major;
+    uint32_t api_minor;
+    EcCallerContext caller_context; /* Zero on unbound discovery/diagnostic table. */
+    uint64_t caller_generation;
+    uint64_t instance_epoch;
+    EcGetPhase2FeaturesFn get_phase2_features;
+    EcReadPhase2IdentityFn read_identity_v2;
+    EcReadPhase2RolesFn read_roles;
+    EcCheckPhase2PermissionFn check_permission;
+    EcReadPhase2AssetFn read_asset;
+    EcSubmitPhase2MutationFn submit_mutation;
+    EcPollPhase2ReceiptFn poll_receipt_v2;
+    EcReadPhase2OutboxFn read_outbox;
+    uint64_t reserved[4];
+    EcRegisterCommandRouteFn register_command_route;
+    EcUnregisterCommandRouteFn unregister_command_route;
+    EcAuthorizeInvocationFn authorize_invocation;
+    EcRegisterConsumerFn register_consumer;
+    EcQueryConsumerFn query_consumer;
+    EcAckConsumerEventFn ack_consumer_event;
+    EcRetryConsumerEventFn retry_consumer_event;
+} EternalCorePhase2ApiV1_3;
+
+/* 1.4 read-only bank projections. Both use an ASSET_READ grant for the
+ * authenticated subject's own MONEY account. No arbitrary account lookup,
+ * balances of other players, UUIDs, peer data, transaction IDs or reasons.
+ * Leader names require player-read scope as well. Count is at most 10.
+ * Caller owns the complete fixed-size output, including the UTF-8 bytes. */
+typedef struct EcPhase2CoinLeader {
+    uint32_t name_length; /* 1..128 bytes, not NUL terminated. */
+    char name[EC_PHASE2_MAX_NAME_UTF8_BYTES];
+} EcPhase2CoinLeader;
+typedef struct EcPhase2CoinLeaders {
+    uint32_t struct_size,struct_version,count,reserved;
+    EcPhase2CoinLeader rows[EC_PHASE2_BANK_PAGE_SIZE]; /* Coin DESC; names can repeat. */
+} EcPhase2CoinLeaders;
+typedef struct EcPhase2CoinEntry {
+    int64_t created_at_unix_ms,delta,balance_after; /* Signed minor units. */
+} EcPhase2CoinEntry;
+typedef struct EcPhase2CoinLedger {
+    uint32_t struct_size,struct_version,count,reserved;
+    EcPhase2CoinEntry rows[EC_PHASE2_BANK_PAGE_SIZE]; /* Most recent committed entries first. */
+} EcPhase2CoinLedger;
+typedef EcStatus (EC_CALL *EcReadPhase2CoinLeadersFn)(const EcPhase2AssetRequest*,EcPhase2CoinLeaders*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EcReadPhase2CoinLedgerFn)(const EcPhase2AssetRequest*,EcPhase2CoinLedger*) EC_NOEXCEPT;
+/* 1.5: executes the exact Commerce gift/gift-claim arguments captured by
+ * Core from the authenticated live invocation. No generic debit, credit,
+ * wallet recipient, amount, synthetic invocation or forced expiry input. */
+typedef struct EcPhase2CoinGiftRequest {
+    uint32_t struct_size,struct_version;
+    EcCallerContext caller_context;
+    EcInvocationToken invocation;
+    uint64_t reserved;
+} EcPhase2CoinGiftRequest;
+typedef struct EcPhase2CoinGiftResult {
+    uint32_t struct_size,struct_version;
+    EcId128 gift_id;
+    EcId128 receipt_id;
+    int64_t principal_minor,fee_minor;
+    uint64_t expires_at_unix_ms;
+    uint32_t flags,reserved;
+} EcPhase2CoinGiftResult;
+typedef EcStatus (EC_CALL *EcSubmitCoinGiftFn)(const EcPhase2CoinGiftRequest*,EcPhase2CoinGiftResult*) EC_NOEXCEPT;
+/* 1.6 validates a particular native Commerce market-buy invocation. Core
+ * reads the confirmed SKU, quantity and positive total from its own ticket.
+ * This only debits the current authenticated buyer; there is no recipient,
+ * price override or manual debit capability in this interface. Commerce
+ * must first verify and persist its operator-reviewed offer. */
+typedef struct EcPhase2MarketDebitRequest {
+    uint32_t struct_size,struct_version;
+    EcCallerContext caller_context;
+    EcInvocationToken invocation;
+    uint64_t reserved;
+} EcPhase2MarketDebitRequest;
+typedef struct EcPhase2MarketDebitResult {
+    uint32_t struct_size,struct_version;
+    EcId128 receipt_id;
+    int64_t minor_units;
+    uint32_t flags,reserved;
+} EcPhase2MarketDebitResult;
+typedef EcStatus (EC_CALL *EcSubmitMarketDebitFn)(const EcPhase2MarketDebitRequest*,EcPhase2MarketDebitResult*) EC_NOEXCEPT;
+/* 1.7 reads only the original transaction for a live Commerce "market receipt
+ * <orderId>", "market recover <orderId>" or "market close-rejected <orderId>"
+ * invocation. The Core ticket supplies the account and order. This function
+ * does not perform recovery or record any closure.
+ * The expected quote data are checked against that exact stored request; they
+ * cannot authorize a mutation. EC_NOT_FOUND means no transaction on that key;
+ * EC_OK returns a durable COMMITTED or REJECTED result, never a queued receipt. */
+typedef struct EcPhase2MarketReceiptRequest {
+    uint32_t struct_size,struct_version;
+    EcCallerContext caller_context;
+    EcInvocationToken invocation;
+    EcUtf8View expected_item;
+    int64_t expected_quantity,expected_total_minor;
+    uint64_t reserved;
+} EcPhase2MarketReceiptRequest;
+typedef struct EcPhase2MarketReceiptResult {
+    uint32_t struct_size,struct_version;
+    EcReceiptId receipt_id;
+    int64_t minor_units; /* Actual deduction magnitude; zero for REJECTED. */
+    uint32_t state;
+    EcStatus result; /* EC_OK for committed, original Core rejection otherwise. */
+} EcPhase2MarketReceiptResult;
+typedef EcStatus (EC_CALL *EcReadMarketDebitReceiptFn)(const EcPhase2MarketReceiptRequest*,EcPhase2MarketReceiptResult*) EC_NOEXCEPT;
+/* Existing durable acquisition key namespace: high word tag, low word order ID.
+ * This value predates the 1.8 reader; never substitute it for legacy order keys. */
+#define EC_PHASE2_ACQUISITION_KEY_DOMAIN UINT64_C(0x4557414351563101)
+/* 1.8: limited proof of an existing positive Commerce acquisition credit.
+ * Explicit close-rejected invocations in newer providers may instead verify
+ * the original overflow refusal; only that command uses minor_units=0.
+ * The authenticated Owner's current Commerce invocation supplies the order and
+ * original actor scope. Expected seller and amount only compare against the stored
+ * request and ledger; no exposed target balance, replay or money authorization.
+ * The Commerce approval mode is retained in Commerce, not in the historical credit.
+ * A missing, rejected, legacy, or inconsistent record is not committed proof. */
+typedef struct EcPhase2AcquisitionReceiptRequest {
+    uint32_t struct_size,struct_version;
+    EcCallerContext caller_context;
+    EcInvocationToken invocation;
+    EcPlayerId expected_seller;
+    int64_t expected_minor_units;
+    uint64_t reserved;
+} EcPhase2AcquisitionReceiptRequest;
+typedef struct EcPhase2AcquisitionReceiptResult {
+    uint32_t struct_size,struct_version;
+    EcReceiptId receipt_id;
+    EcId128 original_request_id;
+    uint64_t completed_at_unix_ms;
+    int64_t minor_units;
+} EcPhase2AcquisitionReceiptResult;
+typedef EcStatus (EC_CALL *EcReadAcquisitionCreditFn)(const EcPhase2AcquisitionReceiptRequest*,
+    EcPhase2AcquisitionReceiptResult*) EC_NOEXCEPT;
 typedef struct EternalCorePhase2Api {
     EternalCoreApi v1_0; /* Unmodified 96-byte legacy table, including features=0. */
     uint32_t struct_size;
@@ -522,6 +677,12 @@ typedef struct EternalCorePhase2Api {
     EcQueryConsumerFn query_consumer;
     EcAckConsumerEventFn ack_consumer_event;
     EcRetryConsumerEventFn retry_consumer_event;
+    EcReadPhase2CoinLeadersFn read_coin_leaders;
+    EcReadPhase2CoinLedgerFn read_coin_ledger;
+    EcSubmitCoinGiftFn submit_coin_gift;
+    EcSubmitMarketDebitFn submit_market_debit;
+    EcReadMarketDebitReceiptFn read_market_debit_receipt;
+    EcReadAcquisitionCreditFn read_acquisition_credit;
 } EternalCorePhase2Api;
 
 /* Core owns a scoped table until that module binding is revoked/disabled or Core
@@ -550,7 +711,23 @@ EC_STATIC_ASSERT(sizeof(EcPhase2OutboxBuffer)==48, "Phase2 outbox buffer layout"
 EC_STATIC_ASSERT(sizeof(EcPhase2OutboxNotice)==32, "Phase2 outbox notice layout");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_1)==240, "Phase2 1.1 prefix layout");
 EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_2)==264, "Phase2 1.2 prefix layout");
-EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==296, "Phase2 1.3 independent table layout");
+EC_STATIC_ASSERT(sizeof(EternalCorePhase2ApiV1_3)==296, "Phase2 1.3 prefix layout");
+EC_STATIC_ASSERT(sizeof(EternalCorePhase2Api)==EC_PHASE2_API_V1_8_SIZE, "Phase2 1.8 independent table layout");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_acquisition_credit)==EC_PHASE2_API_V1_7_SIZE, "Phase2 1.7 prefix unchanged");
+EC_STATIC_ASSERT(sizeof(EcPhase2AcquisitionReceiptRequest)==72, "Acquisition receipt request");
+EC_STATIC_ASSERT(sizeof(EcPhase2AcquisitionReceiptResult)==56, "Acquisition receipt result");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_market_debit_receipt)==EC_PHASE2_API_V1_6_SIZE, "Phase2 1.7 appends after full 1.6 prefix");
+EC_STATIC_ASSERT(sizeof(EcPhase2MarketReceiptRequest)==80, "System market receipt request");
+EC_STATIC_ASSERT(sizeof(EcPhase2MarketReceiptResult)==40, "System market receipt result");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,submit_coin_gift)==312, "Phase2 1.5 appends after full 1.4 prefix");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,submit_market_debit)==320, "Phase2 1.6 appends after full 1.5 prefix");
+EC_STATIC_ASSERT(sizeof(EcPhase2MarketDebitRequest)==48, "System market debit request");
+EC_STATIC_ASSERT(sizeof(EcPhase2MarketDebitResult)==40, "System market debit result");
+EC_STATIC_ASSERT(sizeof(EcPhase2CoinGiftRequest)==48, "Coin gift request");
+EC_STATIC_ASSERT(sizeof(EcPhase2CoinGiftResult)==72, "Coin gift result");
+EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,read_coin_leaders)==296, "Phase2 1.4 appends after full 1.3 prefix");
+EC_STATIC_ASSERT(sizeof(EcPhase2CoinLeaders)==1336, "Bank leader names layout");
+EC_STATIC_ASSERT(sizeof(EcPhase2CoinLedger)==256, "Bank self ledger layout");
 EC_STATIC_ASSERT(offsetof(EternalCorePhase2Api,register_consumer)==264, "Phase2 1.3 appends after full 1.2 prefix");
 EC_STATIC_ASSERT(sizeof(EcPhase2ConsumerRegistrationRequest)==48, "Consumer registration request");
 EC_STATIC_ASSERT(sizeof(EcPhase2ConsumerRegistration)==56, "Consumer registration result");

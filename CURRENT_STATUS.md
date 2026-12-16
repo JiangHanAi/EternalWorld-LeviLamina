@@ -1,13 +1,14 @@
 # 当前状态与历史验收
 
-> **2026-12-16**：新版 [项目介绍](README.md) 已发布到主分支。正在开发的玩法与发布门槛请参见开发分支的 [功能整合](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/development/phase3-9-functional-20261216/docs/FUNCTIONAL_INTEGRATION.md) 和 [发布收尾清单](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/development/phase3-9-functional-20261216/docs/RELEASE_CLOSURE.md)。这次只更新文档；以下历史验收只适用于各自标注的提交和产物。
+> **当前批次**：见 [项目介绍](README.md)、[功能整合](docs/FUNCTIONAL_INTEGRATION.md) 和 [发布收尾清单](docs/RELEASE_CLOSURE.md)。以下旧版记录只证明其注明的提交、产物与运行范围；本批次另以同一提交的 Windows Actions 记录与隔离实测为准。
 
 ## 历史记录
+
 2026-12-14 · Phase 3 结算修复。转账按总额扣款、净额入账，差额在 Core 回执中单列为税款，未新增收税账户。寄售、伴礼和转账仅在确认付款后提交业务状态。Commerce 迁移 006 保存结算请求，结果不明时保留原请求等待同键重试或对账。升级前应备份数据库，历史异常单据需另行核对。合成身份的[验证版 DLL 测试](tests/Host/commerce_module_tests.cpp)覆盖四项回归，未进行本版实服或真实客户端验收。正式资产写入仍关闭。
 
 更新：2026-10-06。Phase 2 自动化收尾完成并标记 DEVELOPMENT COMPLETE：SDK 1.3 后台消费者、八身份 harness、真实 DLL 消费者/崩溃重放与生产隔离的完整构建、测试、云 CI 与云 Artifact 真实 BDS 两轮回归全部通过。生产仍为 PENDING REAL CLIENT，未执行的真实客户端项统一 DEFERRED_REAL_CLIENT，集中在 [开服前清单](PRE_RELEASE_CHECKLIST.md)。正式资产 feature bits 仍为 0，七业务模块仍 PLANNED / disabled。详细结果见 [报告](docs/PHASE2_TEST_REPORT.md)、[策略](TESTING.md) 与 [云证据](docs/phase2-sdk13-cloud-evidence.json)。
 
-Phase 3（Commerce）已实现五业务域（伴礼/转账税/寄售/收购/交付）+ 真实模块 ABI + Core 授权写入闭环（transfer/gift/list/buy 路由 + 交付消费者），约 60% 完成。当前状态、工作流与剩余工作见 [交接文档](docs/HANDOFF.md)。
+P3–P9 工作源码状态、未完成项与验收边界见 [功能整合状态](docs/FUNCTIONAL_INTEGRATION.md)。旧验收记录与新源码严格分开，不使用估算完成率。
 
 SDK 1.2 历史证据保留：12 套测试、152 组计数测试与云产物回归通过，单个真实服主身份、资产、幂等、Builder 授予、SDK 调用和过期页面通过；内部重启保持及正式两轮 BDS 启停通过。不能把这些旧结果移用到新 DLL，或把服务端读取写成真实玩家重连。
 

@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "poems": [
+    {"id":"poem_001", "line":"莫愁前路无知己，天下谁人不识君。","author":"高适","title":"别董大","tags":["友情","远行"]}
+  ]
+}

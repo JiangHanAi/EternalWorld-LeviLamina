@@ -1,5 +1,6 @@
 #include "Host.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
+#include "EternalSDK/Life/world_invite_policy_abi.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -219,7 +220,12 @@ struct Host::Impl {
         if(service==services.end() || service->second.owner->report.id!=EM_CORE_MODULE_ID ||
            provider.api_major!=EC_PHASE2_API_MAJOR || provider.api_minor<1 ||
            provider.api_minor<request->minimum_minor)return EM_ABI_MISMATCH;
-        const auto minimumSize=request->minimum_minor>=3?EC_PHASE2_API_V1_3_SIZE:
+        const auto minimumSize=request->minimum_minor>=8?EC_PHASE2_API_V1_8_SIZE:
+            request->minimum_minor>=7?EC_PHASE2_API_V1_7_SIZE:
+            request->minimum_minor>=6?EC_PHASE2_API_V1_6_SIZE:
+            request->minimum_minor>=5?EC_PHASE2_API_V1_5_SIZE:
+            request->minimum_minor>=4?EC_PHASE2_API_V1_4_SIZE:
+            request->minimum_minor>=3?EC_PHASE2_API_V1_3_SIZE:
             request->minimum_minor>=2?EC_PHASE2_API_V1_2_SIZE:EC_PHASE2_API_V1_1_SIZE;
         const auto requested=request->required_capabilities&declared->caps;
         if(n.binding && n.binding->provider_generation==provider.generation &&
@@ -261,6 +267,12 @@ struct Host::Impl {
                 api->register_command_route && api->unregister_command_route && api->authorize_invocation;
             if(good && api->api_minor>=3)good=api->struct_size>=EC_PHASE2_API_V1_3_SIZE &&
                 api->register_consumer && api->query_consumer && api->ack_consumer_event && api->retry_consumer_event;
+            if(good && api->api_minor>=4)good=api->struct_size>=EC_PHASE2_API_V1_4_SIZE &&
+                api->read_coin_leaders && api->read_coin_ledger;
+            if(good && api->api_minor>=5)good=api->struct_size>=EC_PHASE2_API_V1_5_SIZE && api->submit_coin_gift;
+            if(good && api->api_minor>=6)good=api->struct_size>=EC_PHASE2_API_V1_6_SIZE && api->submit_market_debit;
+            if(good && api->api_minor>=7)good=api->struct_size>=EC_PHASE2_API_V1_7_SIZE && api->read_market_debit_receipt;
+            if(good && api->api_minor>=8)good=api->struct_size>=EC_PHASE2_API_V1_8_SIZE && api->read_acquisition_credit;
             if(!good) {
                 if(nonzero(result.caller_context) && result.caller_generation) {
                     constexpr char reason[]="Host refused malformed scoped API";
@@ -279,6 +291,11 @@ struct Host::Impl {
            !api->unregister_command_route || !api->authorize_invocation))return EM_ABI_MISMATCH;
         if(request->minimum_minor>=3 && (!api->register_consumer || !api->query_consumer ||
            !api->ack_consumer_event || !api->retry_consumer_event))return EM_ABI_MISMATCH;
+        if(request->minimum_minor>=4 && (!api->read_coin_leaders || !api->read_coin_ledger))return EM_ABI_MISMATCH;
+        if(request->minimum_minor>=5 && !api->submit_coin_gift)return EM_ABI_MISMATCH;
+        if(request->minimum_minor>=6 && !api->submit_market_debit)return EM_ABI_MISMATCH;
+        if(request->minimum_minor>=7 && !api->read_market_debit_receipt)return EM_ABI_MISMATCH;
+        if(request->minimum_minor>=8 && !api->read_acquisition_credit)return EM_ABI_MISMATCH;
         *out={sizeof(*out),EM_STRUCT_VERSION,cached.result.scoped_api,cached.result.table_size,
               api->api_major,api->api_minor,0,cached.capabilities,provider.generation};
         return EM_OK;
@@ -289,8 +306,16 @@ struct Host::Impl {
             if(!header(request)||!valid(request->id,128))return EM_INVALID_ARGUMENT;
             // The native bridge nonce is never a module-origin discovery service,
             // including for Core's own EmHostContext. Trusted Host C++ query remains.
-            if(view(request->id).starts_with("core.native."))return EM_CONFLICT;
+            if(view(request->id).starts_with("core.native.") ||
+               view(request->id).starts_with("commerce.native.") ||
+               view(request->id).starts_with("life.native.") ||
+               view(request->id).starts_with("world.native.") ||
+               view(request->id).starts_with("encounters.native.") ||
+               view(request->id).starts_with("presentation.native."))return EM_CONFLICT;
             auto service=n->host->services.find(std::string(view(request->id)));
+            if(view(request->id)==EL_WORLD_INVITE_POLICY_SERVICE && n->report.id!="world")
+                return EM_CONFLICT; // Never expose pair privacy to unrelated consumers.
+
             if(service!=n->host->services.end() && service->second.owner!=n &&
                std::none_of(n->dependencies.begin(),n->dependencies.end(),[&](const auto& d){return d.id==service->second.owner->report.id;}))return EM_CONFLICT;
             if(view(request->id)==EC_PHASE2_SERVICE_ID)return n->host->scopedQuery(*n,request,out);
