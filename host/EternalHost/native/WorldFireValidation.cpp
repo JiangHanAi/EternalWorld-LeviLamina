@@ -63,10 +63,9 @@ struct Scope {
 namespace {
 std::atomic<std::shared_ptr<fire::Scope>> activeFire{};
 using Burn=void (FireBlock::*)(BlockSource&,const BlockPos&,int,IRandom&,int,const BlockPos&) const;
-constexpr Burn nativeBurn=&FireBlock::checkBurn;
 
 LL_TYPE_INSTANCE_HOOK(
-    IsolatedWorldFireBoundary,ll::memory::HookPriority::Normal,FireBlock,nativeBurn,void,
+    IsolatedWorldFireBoundary,ll::memory::HookPriority::Normal,FireBlock,static_cast<Burn>(&FireBlock::checkBurn),void,
     BlockSource& region,const BlockPos& target,int chance,IRandom& random,int age,const BlockPos& igniter
 ) {
     const auto scope=activeFire.load(std::memory_order_acquire);

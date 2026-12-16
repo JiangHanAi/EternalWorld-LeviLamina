@@ -217,15 +217,15 @@ LL_TYPE_INSTANCE_HOOK(SampleOriginalPlayerDeath,ll::memory::HookPriority::Lowest
     }catch(...){}
 }
 
-constexpr auto dropWithCause=static_cast<void(Player::*)(const ActorDamageSource&)>(&Player::$dropEquipmentOnDeath);
-constexpr auto dropWithoutCause=static_cast<void(Player::*)()>(&Player::$dropEquipmentOnDeath);
+using DropWithCause=void(Player::*)(const ActorDamageSource&);
+using DropWithoutCause=void(Player::*)();
 LL_TYPE_INSTANCE_HOOK(ScopeDeathEquipmentCause,ll::memory::HookPriority::Lowest,
-    Player,dropWithCause,void,const ActorDamageSource& cause) {
+    Player,static_cast<DropWithCause>(&Player::$dropEquipmentOnDeath),void,const ActorDamageSource& cause) {
     EquipmentScope bound(*this);
     return origin(cause);
 }
 LL_TYPE_INSTANCE_HOOK(ScopeDeathEquipmentDirect,ll::memory::HookPriority::Lowest,
-    Player,dropWithoutCause,void) {
+    Player,static_cast<DropWithoutCause>(&Player::$dropEquipmentOnDeath),void) {
     EquipmentScope bound(*this);
     return origin();
 }

@@ -87,12 +87,12 @@ bool allowsTerrain(const blast::Scope& scope,const ExplosionStartedEvent& event)
 
 using MutableBlockRef=EventRef<MutableBlockGameplayEvent<CoordinatorResult>>;
 using SendMutable=CoordinatorResult (BlockEventCoordinator::*)(MutableBlockRef);
-constexpr SendMutable coordinatorMutableSend=static_cast<SendMutable>(&BlockEventCoordinator::sendEvent);
 std::atomic<std::shared_ptr<blast::Scope>> activeBlast{};
 
 LL_TYPE_INSTANCE_HOOK(
     IsolatedWorldBlastBoundary, ll::memory::HookPriority::Normal,
-    BlockEventCoordinator, coordinatorMutableSend, CoordinatorResult, MutableBlockRef event
+    BlockEventCoordinator, static_cast<SendMutable>(&BlockEventCoordinator::sendEvent), CoordinatorResult,
+    MutableBlockRef event
 ) {
     const auto scope=activeBlast.load(std::memory_order_acquire);
     if (!scope || !scope->host.onBoundThread() || &scope->coordinator!=this) return origin(event);
