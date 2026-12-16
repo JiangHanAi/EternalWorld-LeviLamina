@@ -2126,7 +2126,7 @@ Outcome applyStarterSilver(eternal::host::Host& host,const fs::path& mod,Level& 
         const auto world=isolatedWorld(mod,level,LedgerScope::StarterSilver);
         if(!world)return Outcome::Disabled;
         EcStarterSilverQuery query{sizeof(query),EC_STARTER_SILVER_VERSION,player,*world,*claim,1,
-            confirm?EL_STARTER_SILVER_INSPECT:EL_STARTER_SILVER_FIND_BOUND,0};
+            static_cast<uint32_t>(confirm?EL_STARTER_SILVER_INSPECT:EL_STARTER_SILVER_FIND_BOUND),0};
         uint32_t linked{};
         const auto eligible=life->verify(&query,nullptr,&linked);
         if(eligible==EC_NOT_FOUND||eligible==EC_CONFLICT)return Outcome::NoMatch;

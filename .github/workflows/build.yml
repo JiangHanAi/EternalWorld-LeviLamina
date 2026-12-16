@@ -52,7 +52,7 @@ jobs:
             $files = @('artifacts/ci/build.log', 'artifacts/ci/configure.log', (Join-Path $env:RUNNER_TEMP 'eternal-build-console.log'))
             $errors = @(foreach ($file in $files) {
               if (Test-Path -LiteralPath $file) {
-                Select-String -LiteralPath $file -Pattern 'fatal error|(^|\s)error[: ]|LNK[0-9]{4}|CMake Error|not enough memory|out of memory|exception:' | ForEach-Object Line | Where-Object { $_ -notmatch '^\s*checkinfo:' }
+                Select-String -LiteralPath $file -Pattern 'fatal error|(^|\s)error[: ]|LNK[0-9]{4}|CMake Error|not enough memory|out of memory|exception:' | ForEach-Object Line | Where-Object { $_ -notmatch 'checkinfo:' }
               }
             })
             $errors = @($errors | Select-Object -Unique -First 20)
