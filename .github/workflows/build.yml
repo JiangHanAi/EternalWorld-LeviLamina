@@ -65,6 +65,16 @@ jobs:
               if ($safe.Length -gt 600) { $safe = $safe.Substring(0, 600) }
               if ($safe) { Write-Host ("::error::" + $safe.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')) }
             }
+            # Template diagnostics are often emitted as notes after the primary error.
+            if (Test-Path -LiteralPath $files[0]) {
+              $notes = @(Select-String -LiteralPath $files[0] -Pattern '\bnote:|requested here|required from|In file included from' |
+                ForEach-Object Line | Select-Object -Unique -First 50)
+              foreach ($line in $notes) {
+                $safe = ($line -replace '\x1b\[[0-9;]*[A-Za-z]', '').Trim()
+                if ($safe.Length -gt 600) { $safe = $safe.Substring(0, 600) }
+                if ($safe) { Write-Host $safe }
+              }
+            }
             throw $failure
           }
       - name: Run classified SDK, domain, synthetic, actual DLL and production-isolation checks

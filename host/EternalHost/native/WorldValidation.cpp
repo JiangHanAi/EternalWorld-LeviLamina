@@ -2670,7 +2670,7 @@ std::optional<world_expansion::Approved> WorldValidation::landExpansionOffer(Pla
         const auto who=s.actor(player);
         if(!who||!s.paidLandScope(player,*who))return {};
         const auto order=s.issue();
-        if(!presentId(order))return {};
+        if(!world_expansion::present(order))return {};
         return s.paidLandBridge(player,*who,nullptr,nullptr,false).newQuote({who->id,s.instance,order});
     } catch (...) {return {};}
 }
@@ -2702,7 +2702,7 @@ std::string WorldValidation::landExpansionOrder(Player& player,const EcNativePla
         auto& s=*state_;
         auto guard=s.host.guardTrustedDispatch();
         const auto who=s.actor(player);
-        if(!guard||!who||!s.paidLandScope(player,*who)||action>2||(action&&!presentId(order)))return {};
+        if(!guard||!who||!s.paidLandScope(player,*who)||action>2||(action&&!present(order)))return {};
         const auto native=s.paidLandBridge(player,*who,&identity,&ingress,action==1);
         const auto callbacks=native.callbacks();
         const Recovery workflow(callbacks);
