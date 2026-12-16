@@ -421,6 +421,12 @@ struct LLAdapter::Impl {
                           },
                           [this](Player& player,std::function<bool(Player&)> lease) {
                               return openCommerceMarketFor(player,true,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openReputationFor(player,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openFenghuaFor(player,std::move(lease));
                           }),
           encountersValidation(host,log,[this](Player& player)->std::optional<EncountersValidation::Session> {
               const auto session=liveSession(player);
@@ -2590,11 +2596,13 @@ struct LLAdapter::Impl {
             handbook::button(form,"悬赏堂",theme.button);
             handbook::button(form,"江湖集市",theme.button);
             handbook::button(form,"大侠商铺",theme.button);
+            handbook::button(form,"江湖名望堂",theme.button);
+            handbook::button(form,"风华阁",theme.button);
             handbook::button(form,"关闭",theme.back);
             const auto used=std::make_shared<std::atomic_bool>(false);
             form.sendTo(player,[weak,mine,used](Player& sender,int choice,ll::form::FormCancelReason reason) {
                 try {
-                    if (reason || choice<0 || choice>5 || used->exchange(true) || !mine(sender)) return;
+                    if (reason || choice<0 || choice>7 || used->exchange(true) || !mine(sender)) return;
                     const auto lease=weak.lock();
                     if (!lease) return;
                     const std::lock_guard lock(lease->mutex);
@@ -2610,6 +2618,8 @@ struct LLAdapter::Impl {
                     else if (choice==2) shown=self->openCommerceBankFor(sender,mine);
                     else if (choice==3) shown=self->openServiceNpcCommissions(sender,mine);
                     else if (choice==4 || choice==5) shown=self->openCommerceMarketFor(sender,choice==5,mine);
+                    else if (choice==6) shown=self->openReputationFor(sender,mine);
+                    else if (choice==7) shown=self->openFenghuaFor(sender,mine);
                     if (!shown) sender.sendMessage("该入口暂不可用，请稍后重新打开快捷菜单。");
                 } catch (...) {}
             });
@@ -2752,34 +2762,43 @@ struct LLAdapter::Impl {
             fenghuaCursor=serviced?fenghuaCursor+1:0;
         } catch (...) {fenghuaCadence.reset();}
     }
-    void openFenghua(CommandOrigin const& origin,CommandOutput& output) {
+    bool openReputationFor(Player& player,std::function<bool(Player&)> npc={}) {
         try {
-            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
-                output.error("风华阁仅对本人认证客户端开放。");return;
-            }
-            auto* entity=origin.getEntity();
-            if(!entity||!entity->isPlayer()){output.error("需要真实玩家身份。");return;}
-            auto& player=*static_cast<Player*>(entity);
-            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
-                output.error("请从本人客户端打开风华阁。");return;
-            }
+            auto guard=host.guardTrustedDispatch();
+            const auto* api=guard?ingress():nullptr;
+            if(!active||!api||!api->instance_epoch||!liveSession(player)||
+               !player.isPlayerInitialized()||player.isLoading()||!player.isInWorld()||
+               (npc&&!npc(player)))return false;
+            const auto opened=sessions.at(&player);
+            const auto reply=dispatchCommerceCommand(player,opened,api->instance_epoch,
+                std::chrono::steady_clock::now()+std::chrono::minutes(2),"reputation-board");
+            if(!reply||reply->status!=EC_OK)return false;
+            const auto theme=presentation::formTheme(host);
+            ll::form::SimpleForm form(presentation::styled("江湖名望堂",theme.heading),
+                handbook::colored(reply->body,theme.body));
+            handbook::button(form,"关闭",theme.back);
+            form.sendTo(player,[](Player&,int,ll::form::FormCancelReason){});
+            return true;
+        }catch(...){return false;}
+    }
+    bool openFenghuaFor(Player& player,std::function<bool(Player&)> npc={}) {
+        try {
+            if(!active||!host.onBoundThread()||!player.isPlayerInitialized()||player.isLoading()||!player.isInWorld())return false;
             const auto session=liveSession(player);
             const auto* api=ingress();
             const auto world=worldValidation.fenghuaWorld(player.getLevel());
-            if(!session||!api||!api->instance_epoch||!world){
-                output.error("当前存档未开放隔离风华阁。");return;
-            }
+            if(!session||!api||!api->instance_epoch||!world||(npc&&!npc(player)))return false;
             const auto epoch=api->instance_epoch;
             const auto expires=fenghua::Clock::now()+std::chrono::minutes(2);
             const auto opened=sessions.at(&player);
             const std::weak_ptr<PanelAccess> weak=panelAccess;
-            auto invoke=[weak,opened,epoch,world=*world,expires](Player& sender,fenghua_panel::Request request)
+            auto invoke=[weak,opened,epoch,world=*world,expires,npc](Player& sender,fenghua_panel::Request request)
                 ->std::optional<fenghua_panel::Reply>{
                 const auto lease=weak.lock();
                 if(!lease)return {};
                 std::lock_guard lock(lease->mutex);
                 auto* self=lease->owner;
-                if(!self||!self->active||fenghua::Clock::now()>=expires)return {};
+                if(!self||!self->active||fenghua::Clock::now()>=expires||(npc&&!npc(sender)))return {};
                 auto guard=self->host.guardTrustedDispatch();
                 auto identity=authenticated(sender);
                 const auto session=self->liveSession(sender);
@@ -2806,7 +2825,21 @@ struct LLAdapter::Impl {
                     request.action,request.style,request.tier,result);
                 return fenghua_panel::Reply{status,result};
             };
-            if(fenghua_panel::open(player,std::move(invoke)))output.success("已请求打开风华阁。");
+            return fenghua_panel::open(player,std::move(invoke));
+        }catch(...){return false;}
+    }
+    void openFenghua(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
+                output.error("风华阁仅对本人认证客户端开放。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("需要真实玩家身份。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请从本人客户端打开风华阁。");return;
+            }
+            if(openFenghuaFor(player))output.success("已请求打开风华阁。");
             else output.error("风华阁未启用或暂不可用。");
         }catch(...){output.error("风华阁暂不可用。");}
     }

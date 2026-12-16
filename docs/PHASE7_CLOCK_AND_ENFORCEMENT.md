@@ -29,3 +29,10 @@
 | 发布与容错 | 先指定隔离存档、数据边界及有权投入正式服的角色；审批不能自动触发历史案。执行记录必须独立关联确切案号、执行键、执行时权限、尝试状态和权威结果引用。未确认结果只能进入对账，不能按新键重发；没有权威回执不能写成「已执行」。 |
 
 没有启用自动处罚或旧审批回放。未运行构建、服务器或客户端测试。
+
+
+## 隔离维护准入（候选原生接线）
+
+私有 `config/world-maintenance-validation.json` 默认不存在。仅在 World 已核验隔离存档时读入：`mode=isolated-maintenance`、`world_instance_id`、`until_unix_ms`、`reason`、`approved_xuids` 五个字段；最后一项为运营者当次明确核准的完整认证账号列表，不包含任何默认身份。此列表仅是维护准入白名单，不授予管理员角色或改变 Core 权限。运营者必须在每次启用前核对实际服主/管理员身份，撤权后需重新载入；现阶段不声称已实现动态 Core 角色联动。最多七天，期满自动恢复原判定；重新启用才读取新配置，不修改在线玩家或正式世界。
+
+固定接口为 [ServerNetworkHandler::_handleFinalVerdict](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/network/ServerNetworkHandler.h#L668-L677)。仅将原生成功裁决、非允许账号或非 Full 认证改为拒绝，原生拒绝永不转为允许。传回原生函数执行清理，不以加入世界之后踢出替代准入。当前未编译或实机验证其真实调用阶段与断线行为，必须在隔离 BDS 核验后才启用。

@@ -35,7 +35,7 @@ constexpr auto configName="world-service-npcs-validation.json";
 constexpr auto repeatWindow=std::chrono::milliseconds(800);
 constexpr std::int32_t coordLimit=30000000;
 
-enum class Service { Handbook, Bank, Inn, Station, Commissions, Market, Stalls };
+enum class Service { Handbook, Bank, Inn, Station, Commissions, Market, Stalls, Reputation, Fenghua };
 struct Binding {
     ActorUniqueID actor{};
     std::string tag;
@@ -120,6 +120,8 @@ std::vector<Binding> settings(const fs::path& directory,std::string_view marker)
         else if (service=="commissions") binding.service=Service::Commissions;
         else if (service=="market") binding.service=Service::Market;
         else if (service=="stalls") binding.service=Service::Stalls;
+        else if (service=="reputation") binding.service=Service::Reputation;
+        else if (service=="fenghua") binding.service=Service::Fenghua;
         else throw std::runtime_error("Unknown isolated NPC service");
         for (const auto& other:result) {
             if (other.actor==binding.actor || other.tag==binding.tag ||
@@ -146,7 +148,7 @@ struct WorldServiceNpc::Scope {
     std::string storage;
     TravelValidation::Resolve resolve;
     OpenPanel bank;
-    OpenPanel inn,station,commissions,market,stalls;
+    OpenPanel inn,station,commissions,market,stalls,reputation,fenghua;
     std::vector<Binding> bindings;
     fs::path markerFile;
     std::string marker;
@@ -238,7 +240,8 @@ struct WorldServiceNpc::Scope {
         else {
             const auto& open=service==Service::Bank?bank:service==Service::Inn?inn:
                 service==Service::Station?station:service==Service::Commissions?commissions:
-                service==Service::Market?market:stalls;
+                service==Service::Market?market:service==Service::Stalls?stalls:
+                service==Service::Reputation?reputation:fenghua;
             if (open) opened=open(player,std::move(lease));
         }
         oldest->handled=opened;
@@ -266,9 +269,10 @@ LL_TYPE_INSTANCE_HOOK(
 
 WorldServiceNpc::WorldServiceNpc(eternal::host::Host& host,TravelValidation::Resolve resolve,
                                  OpenPanel bank,OpenPanel inn,OpenPanel commissions,
-                                 OpenPanel market,OpenPanel stalls)
+                                 OpenPanel market,OpenPanel stalls,OpenPanel reputation,OpenPanel fenghua)
     :host_(host),resolve_(std::move(resolve)),bank_(std::move(bank)),inn_(std::move(inn)),
-     commissions_(std::move(commissions)),market_(std::move(market)),stalls_(std::move(stalls)) {}
+     commissions_(std::move(commissions)),market_(std::move(market)),stalls_(std::move(stalls)),
+     reputation_(std::move(reputation)),fenghua_(std::move(fenghua)) {}
 WorldServiceNpc::~WorldServiceNpc(){disable();}
 void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world,std::string_view marker,
                              const fs::path& modDirectory,OpenPanel station) {
@@ -279,7 +283,7 @@ void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world
     if (bindings.empty()) return;
     const auto markerFile=fs::canonical(fs::u8path(storage))/".eternalworld-validation-id";
     auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,inn_,
-        std::move(station),commissions_,market_,stalls_,std::move(bindings),markerFile,std::string(marker)});
+        std::move(station),commissions_,market_,stalls_,reputation_,fenghua_,std::move(bindings),markerFile,std::string(marker)});
     if (!proposed->markerValid()) throw std::runtime_error("NPC save marker no longer matches");
     std::shared_ptr<Scope> expected;
     if (!activeNpc.compare_exchange_strong(expected,proposed,std::memory_order_acq_rel))

@@ -39,7 +39,7 @@ public:
     using OpenNpcPanel = std::function<bool(Player&,std::function<bool(Player&)>)>;
     WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor, IssueRequest,
                     OpenNpcPanel bank, OpenNpcPanel inn, OpenNpcPanel commissions,
-                    OpenNpcPanel market, OpenNpcPanel stalls);
+                    OpenNpcPanel market, OpenNpcPanel stalls, OpenNpcPanel reputation, OpenNpcPanel fenghua);
     ~WorldValidation();
     WorldValidation(const WorldValidation&) = delete;
     WorldValidation& operator=(const WorldValidation&) = delete;
