@@ -508,6 +508,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV21))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=22){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=22");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV22))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -519,7 +524,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -670,11 +675,18 @@ struct Core::Impl {
                     roamFareMigration.number(2,now());
                     roamFareMigration.done();
                 }
-                execute(db,detail::schemaV21.data());
-                Statement fenghuaMigration(db,"INSERT INTO schema_migration VALUES(21,?,?)");
-                fenghuaMigration.text(1,detail::sha256(detail::schemaV21));
-                fenghuaMigration.number(2,now());
-                fenghuaMigration.done();
+                if(version<21){
+                    execute(db,detail::schemaV21.data());
+                    Statement fenghuaMigration(db,"INSERT INTO schema_migration VALUES(21,?,?)");
+                    fenghuaMigration.text(1,detail::sha256(detail::schemaV21));
+                    fenghuaMigration.number(2,now());
+                    fenghuaMigration.done();
+                }
+                execute(db,detail::schemaV22.data());
+                Statement pairFareMigration(db,"INSERT INTO schema_migration VALUES(22,?,?)");
+                pairFareMigration.text(1,detail::sha256(detail::schemaV22));
+                pairFareMigration.number(2,now());
+                pairFareMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1440,6 +1452,21 @@ SELECT 1 FROM world_roam_holds h WHERE
 LIMIT 1
 )SQL");
         if (roamFareEscrow.row()) value.ledgerConsistent=false;
+        static_assert(worldPairFareMinor==500);
+        Statement pairFareEscrow(impl_->db,R"SQL(
+SELECT 1 FROM world_pair_holds h WHERE
+ (SELECT count(*) FROM entries e WHERE e.transactionId=h.holdTx)!=1 OR
+ NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+            WHERE t.transactionId=h.holdTx AND t.actorUuid=h.playerUuid AND t.operation='world_pair_hold'
+            AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=-500) OR
+ (h.state=4 AND (
+  (SELECT count(*) FROM entries e WHERE e.transactionId=h.releaseTx)!=1 OR
+  NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+             WHERE t.transactionId=h.releaseTx AND t.actorUuid=h.playerUuid AND t.operation='world_pair_release'
+             AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=500)))
+LIMIT 1
+)SQL");
+        if (pairFareEscrow.row()) value.ledgerConsistent=false;
         Statement receipts(
             impl_->db,
             "SELECT 1 FROM transactions t LEFT JOIN receipts r ON r.transactionId=t.transactionId "
@@ -4437,6 +4464,227 @@ WorldRoamFareProof Core::worldRoamFare(const Actor& actor,WorldRoamFareAction ac
         impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
         // State 3 consumes the already removed hold and starts the cooldown.
         auto out=proof;out.state=WorldRoamFareState::Captured;out.arrival=f.arrival;out.changedAt=stamp;return out;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+    catch(...){return {Status::StorageError};}
+}
+
+namespace {
+constexpr std::string_view pairFareModule="core.world-pair";
+constexpr std::string_view pairFareDebit="world_pair_hold",pairFareRefund="world_pair_release";
+struct StoredPairFare {
+    std::string owner,world,invite,epoch,peer;
+    std::int64_t session{},peerSession{},x{},y{},z{};
+    std::uint64_t openedTick{},changedTick{};
+    WorldPairFareProof proof;
+};
+std::optional<StoredPairFare> pairFareRow(sqlite3* db,std::string_view order) {
+    Statement q(db,"SELECT playerUuid,worldId,invitationId,epoch,session,peerId,peerSession,x,y,z,openedTick,changedTick,"
+                   "state,holdTx,coalesce(releaseTx,''),coalesce(attemptId,''),coalesce(arrivalId,''),openedAt,changedAt "
+                   "FROM world_pair_holds WHERE orderId=?");
+    q.text(1,order);
+    if(!q.row())return {};
+    return StoredPairFare{q.string(0),q.string(1),q.string(2),q.string(3),q.string(5),
+        q.integer(4),q.integer(6),q.integer(7),q.integer(8),q.integer(9),
+        static_cast<std::uint64_t>(q.integer(10)),static_cast<std::uint64_t>(q.integer(11)),
+        {Status::Ok,static_cast<WorldPairFareState>(q.integer(12)),q.string(13),q.string(14),q.string(15),
+         q.string(16),q.integer(17),q.integer(18),false}};
+}
+std::string pairFareFingerprint(std::string_view order,const StoredPairFare& row) {
+    // Keep the exact invitation, peer and location private in the native journal.
+    return detail::sha256(fields({"world-pair-invitation-v1",order,row.owner,row.world,row.invite,row.epoch,
+        std::to_string(row.session),row.peer,std::to_string(row.peerSession),std::to_string(row.x),std::to_string(row.y),
+        std::to_string(row.z),std::to_string(row.openedTick)}));
+}
+std::string pairFareTerms(std::string_view action,std::string_view fingerprint,std::string_view original) {
+    return fields({action,fingerprint,original,std::to_string(worldPairFareMinor)});
+}
+std::string pairFareReceipt(std::string_view tx,std::string_view req,std::string_view hash,
+        std::string_view op,std::string_view fingerprint,std::string_view original,std::int64_t delta) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(req)+
+        ",\"requestHash\":"+quote(hash)+",\"operation\":"+quote(op)+",\"status\":\"committed\","+
+        "\"pairInvitationFingerprint\":"+quote(fingerprint)+",\"originalHold\":"+quote(original)+
+        ",\"deltaMinor\":"+std::to_string(delta)+"}";
+}
+bool pairFareLegProof(sqlite3* db,std::string_view tx,std::string_view actor,std::string_view op,
+                      std::string_view req,std::string_view fingerprint,std::string_view hold,std::int64_t delta) {
+    if(!giftIdValid(tx))return false;
+    const auto payload=pairFareTerms(op,fingerprint,op==pairFareRefund?hold:std::string_view{});
+    const auto hash=detail::sha256(payload);
+    Statement q(db,"SELECT r.payload FROM transactions t JOIN receipts r ON r.transactionId=t.transactionId "
+                   "WHERE t.transactionId=? AND t.actorUuid=? AND t.operation=? AND t.executorScope=? AND "
+                   "t.moduleId=? AND t.idempotencyKey=? AND t.requestId=? AND t.payload=? AND t.requestHash=? "
+                   "AND r.requestHash=t.requestHash AND t.status='committed' AND t.resultCode=0");
+    q.text(1,tx);q.text(2,actor);q.text(3,op);q.text(4,requestScope({std::string(pairFareModule)}));
+    q.text(5,pairFareModule);q.text(6,req);q.text(7,req);q.text(8,payload);q.text(9,hash);
+    auto expected=pairFareReceipt(tx,req,hash,op,fingerprint,hold,delta);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(pairFareModule)+",\"requestId\":"+quote(req)+"}";
+    if(!q.row()||q.string(0)!=expected)return false;
+    Statement posting(db,"SELECT uuid,asset,delta FROM entries WHERE transactionId=? LIMIT 2");
+    posting.text(1,tx);
+    return posting.row()&&posting.string(0)==actor&&posting.string(1)=="coin"&&
+        posting.integer(2)==delta&&!posting.row();
+}
+} // namespace
+
+std::pair<Status,WorldPairFareIntent> Core::worldPairFareJournal(const Actor& actor,std::string_view world,
+                                                                  std::string_view order) const {
+    if(!rewardId(world)||(!order.empty()&&!rewardId(order)))return {Status::Invalid,{}};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!authenticated(db,actor))return {Status::PermissionDenied,{}};
+        std::string exact(order);
+        if(exact.empty()) {
+            Statement q(db,"SELECT orderId FROM world_pair_holds WHERE playerUuid=? "
+                           "AND state IN (1,2) AND worldId=?");
+            q.text(1,actor.uuid());q.text(2,world);
+            if(!q.row())return {Status::NotFound,{}};
+            exact=q.string(0);
+            if(!rewardId(exact)||q.row())return {Status::StorageError,{}};
+        }
+        const auto r=pairFareRow(db,exact);
+        if(!r||r->owner!=actor.uuid()||r->world!=world)return {Status::NotFound,{}};
+        return {Status::Ok,{exact,r->world,r->invite,r->peer,r->epoch,{}, {},
+            static_cast<std::uint64_t>(r->session),static_cast<std::uint64_t>(r->peerSession),0,
+            static_cast<int32_t>(r->x),static_cast<int32_t>(r->y),static_cast<int32_t>(r->z)}};
+    }catch(const SqlError& e){return {sqlStatus(e),{}};}
+    catch(...){return {Status::StorageError,{}};}
+}
+
+WorldPairFareProof Core::worldPairFare(const Actor& actor,WorldPairFareAction action,const WorldPairFareIntent& f) {
+    if(action<WorldPairFareAction::Read||action>WorldPairFareAction::Release||
+       !rewardId(f.order)||!rewardId(f.world)||!rewardId(f.invite)||!rewardId(f.epoch)||f.order==f.invite||
+       !f.session||f.session>INT64_MAX||!f.peerSession||f.peerSession>INT64_MAX||f.tick>INT64_MAX||
+       !rewardId(f.peer)||"player_"+f.peer==actor.playerId()||
+       f.x < -1048573 || f.x>1048573 || f.z < -1048573 || f.z>1048573 || f.y < -2048 || f.y>=2048)
+        return {Status::Invalid};
+    if(action==WorldPairFareAction::Capture) {
+        if(!rewardId(f.attempt)||!rewardId(f.arrival)||f.attempt==f.arrival||f.arrival==f.order||f.arrival==f.invite)
+            return {Status::Invalid};
+    }else if(!f.attempt.empty()||!f.arrival.empty())return {Status::Invalid};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Transaction tx(db);
+        if(!authenticated(db,actor))return {Status::PermissionDenied};
+        const auto wall=now();
+        if(wall<=0)return {Status::StorageError};
+        const auto holdKey="pair-hold:"+f.order,refundKey="pair-release:"+f.order;
+        const auto original=pairFareRow(db,f.order);
+        if(!original) {
+            if(action!=WorldPairFareAction::Hold)return {Status::NotFound};
+            {
+                Statement active(db,"SELECT 1 FROM world_pair_holds WHERE playerUuid=? AND state IN (1,2)");
+                active.text(1,actor.uuid());
+                if(active.row())return {Status::Conflict};
+                Statement used(db,"SELECT 1 FROM world_pair_holds WHERE invitationId=?");
+                used.text(1,f.invite);
+                if(used.row())return {Status::Conflict};
+            }
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if(before<worldPairFareMinor)return {Status::InsufficientFunds};
+            if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+            const auto transaction=randomId(db);
+            const StoredPairFare row{actor.uuid(),f.world,f.invite,f.epoch,f.peer,static_cast<std::int64_t>(f.session),
+                static_cast<std::int64_t>(f.peerSession),f.x,f.y,f.z,f.tick,f.tick,{Status::Ok,WorldPairFareState::Held,transaction,{},{},{},wall,wall}};
+            const auto fingerprint=pairFareFingerprint(f.order,row);
+            const auto payload=pairFareTerms(pairFareDebit,fingerprint,{});
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{std::string(pairFareModule),"world.pair.held",holdKey};
+            impl_->record(transaction,holdKey,hash,payload,pairFareDebit,actor,
+                          "Reserved fixed fare for the exact accepted player-pair invitation",wall,meta,actor.uuid());
+            Statement add(db,"INSERT INTO world_pair_holds(orderId,playerUuid,worldId,invitationId,peerId,peerSession,x,y,z,"
+                             "epoch,session,state,holdTx,openedAt,changedAt,openedTick,changedTick) "
+                             "VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)");
+            add.text(1,f.order);add.text(2,actor.uuid());add.text(3,f.world);add.text(4,f.invite);add.text(5,f.peer);
+            add.number(6,static_cast<int64_t>(f.peerSession));add.number(7,f.x);add.number(8,f.y);add.number(9,f.z);
+            add.text(10,f.epoch);add.number(11,row.session);add.text(12,transaction);
+            add.number(13,wall);add.number(14,wall);
+            add.number(15,static_cast<int64_t>(f.tick));add.number(16,static_cast<int64_t>(f.tick));add.done();
+            const auto after=before-worldPairFareMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->inject(FaultPoint::AfterDebit);
+            impl_->entry(transaction,actor.uuid(),Asset::Coin,-worldPairFareMinor,after,wall);
+            (void)impl_->complete(tx,transaction,hash,pairFareReceipt(transaction,holdKey,hash,
+                pairFareDebit,fingerprint,transaction,-worldPairFareMinor),wall,Status::Ok,meta);
+            return row.proof;
+        }
+        const auto& row=*original;
+        if(row.owner!=actor.uuid())return {Status::NotFound};
+        if(row.world!=f.world||row.invite!=f.invite||row.peer!=f.peer||row.peerSession!=static_cast<int64_t>(f.peerSession)||
+           row.x!=f.x||row.y!=f.y||row.z!=f.z)return {Status::Conflict};
+        const auto fingerprint=pairFareFingerprint(f.order,row);
+        const auto& proof=row.proof;
+        if(!pairFareLegProof(db,proof.holdTx,actor.uuid(),pairFareDebit,holdKey,fingerprint,
+                             proof.holdTx,-worldPairFareMinor)||
+           (proof.state==WorldPairFareState::Released&&!pairFareLegProof(db,proof.releaseTx,actor.uuid(),
+                pairFareRefund,refundKey,fingerprint,proof.holdTx,worldPairFareMinor)))return {Status::StorageError};
+        if(action==WorldPairFareAction::Read){tx.commit();return proof;}
+        const bool sameEpoch=row.epoch==f.epoch;
+        const bool sameSession=sameEpoch&&row.session==static_cast<int64_t>(f.session);
+        const auto stamp=std::max(wall,proof.changedAt);
+        if(action==WorldPairFareAction::Hold) {
+            if(!sameSession)return {Status::Conflict};
+            tx.commit();return proof;
+        }
+        if(action==WorldPairFareAction::Release) {
+            if(proof.state==WorldPairFareState::Released){tx.commit();return proof;}
+            if(proof.state!=WorldPairFareState::Held)return {Status::Conflict};
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if(before>INT64_MAX-worldPairFareMinor||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)
+                return {Status::Overflow};
+            const auto refund=randomId(db);
+            const auto payload=pairFareTerms(pairFareRefund,fingerprint,proof.holdTx);
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{std::string(pairFareModule),"world.pair.released",refundKey};
+            impl_->record(refund,refundKey,hash,payload,pairFareRefund,actor,
+                          "Released exact unattempted player-pair fare",stamp,meta,actor.uuid());
+            // Cross-epoch release retains the old process's monotonic stamp.
+            Statement update(db,"UPDATE world_pair_holds SET state=4,releaseTx=?,changedAt=?,changedTick=? "
+                                "WHERE orderId=? AND state=1");
+            update.text(1,refund);update.number(2,stamp);
+            update.number(3,static_cast<int64_t>(sameEpoch?std::max(f.tick,row.changedTick):row.changedTick));
+            update.text(4,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            const auto after=before+worldPairFareMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->entry(refund,actor.uuid(),Asset::Coin,worldPairFareMinor,after,stamp);
+            (void)impl_->complete(tx,refund,hash,pairFareReceipt(refund,refundKey,hash,
+                pairFareRefund,fingerprint,proof.holdTx,worldPairFareMinor),stamp,Status::Ok,meta);
+            auto out=proof;out.state=WorldPairFareState::Released;out.releaseTx=refund;out.changedAt=stamp;return out;
+        }
+        if(!sameSession||f.tick<row.changedTick)return {Status::Conflict};
+        if(action==WorldPairFareAction::Begin) {
+            if(proof.state==WorldPairFareState::Begun){tx.commit();return proof;}
+            if(proof.state!=WorldPairFareState::Held||f.tick-row.openedTick>=worldPairActionWindowMs)
+                return {Status::Conflict};
+            const auto attempt=randomId(db).substr(3);
+            if(!rewardId(attempt))return {Status::StorageError};
+            Statement update(db,"UPDATE world_pair_holds SET state=2,attemptId=?,changedAt=?,changedTick=? "
+                                "WHERE orderId=? AND state=1");
+            update.text(1,attempt);update.number(2,stamp);update.number(3,static_cast<int64_t>(f.tick));
+            update.text(4,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+            auto out=proof;out.state=WorldPairFareState::Begun;out.attempt=attempt;out.changedAt=stamp;out.fresh=true;
+            return out;
+        }
+        if(proof.attempt!=f.attempt)return {Status::Conflict};
+        if(proof.state==WorldPairFareState::Captured) {
+            if(proof.arrival!=f.arrival)return {Status::Conflict};
+            tx.commit();return proof;
+        }
+        if(proof.state!=WorldPairFareState::Begun||f.tick-row.changedTick>=worldPairActionWindowMs)
+            return {Status::Conflict};
+        Statement update(db,"UPDATE world_pair_holds SET state=3,arrivalId=?,changedAt=?,changedTick=? "
+                            "WHERE orderId=? AND state=2");
+        update.text(1,f.arrival);update.number(2,stamp);update.number(3,static_cast<int64_t>(f.tick));
+        update.text(4,f.order);update.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+        // State 3 consumes the already removed hold. Only the sender pays.
+        auto out=proof;out.state=WorldPairFareState::Captured;out.arrival=f.arrival;out.changedAt=stamp;return out;
     }catch(const SqlError& e){return {sqlStatus(e)};}
     catch(...){return {Status::StorageError};}
 }

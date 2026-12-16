@@ -421,6 +421,14 @@ struct LLAdapter::Impl {
               return PresenceSession{session->id,session->generation};
           }), personalHud(host), loginPoem(host) {
         panelAccess->owner=this;
+        worldValidation.configurePaidTravel([this](Player& inviter,Player& receiver,const WorldValidation::PairAction& execute) {
+            if (!active || !host.onBoundThread() || !execute) return;
+            auto a=authenticated(inviter),b=authenticated(receiver);
+            const auto* api=ingress();
+            if (!a || !b || !api || !liveSession(inviter) || !liveSession(receiver)) return;
+            a->bindName();b->bindName();
+            execute(a->value,b->value,*api);
+        });
     }
     void invalidatePanels() noexcept {
         std::lock_guard lock(panelAccess->mutex);
@@ -1370,6 +1378,33 @@ struct LLAdapter::Impl {
             if (!auth || !api || !liveSession(player)) {output.error("原单暂不可查询。");return;}
             auth->bindName();
             const auto message=worldValidation.roamFareOrder(player,auth->value,*api,order.value_or(EcId128{}),release);
+            if (message.empty()) output.error("原单暂不可核验，未确认退款或结算。");
+            else output.success(message);
+        } catch (...) {output.error("原单暂不可核验。");}
+    }
+
+    void pairOrderCommand(CommandOrigin const& origin,CommandOutput& output,std::string_view raw) {
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !active || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("邀约同行原单仅供本人认证会话查询。");return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("原单需要本人直接连接。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {output.error("原单需要本人直接连接。");return;}
+            const bool release=raw.starts_with("release ");
+            if (release) raw.remove_prefix(8);
+            const auto order=home_panel::decodeRevision(raw);
+            if ((!raw.empty() || release) && !order) {
+                output.error("用法：/ecore pair-order [原单号] 或 /ecore pair-order release <原单号>。");return;
+            }
+            auto auth=authenticated(player);
+            const auto* api=ingress();
+            if (!auth || !api || !liveSession(player)) {output.error("原单暂不可查询。");return;}
+            auth->bindName();
+            const auto message=worldValidation.pairFareOrder(player,auth->value,*api,order.value_or(EcId128{}),release);
             if (message.empty()) output.error("原单暂不可核验，未确认退款或结算。");
             else output.success(message);
         } catch (...) {output.error("原单暂不可核验。");}
@@ -3051,6 +3086,22 @@ struct LLAdapter::Impl {
                     const std::lock_guard lock(lease->mutex);
                     if (lease->owner) lease->owner->roamOrderCommand(origin,output,params.request.mText);
                     else output.error("游历江湖原单暂不可查询。");
+                });
+            homeOrder.overload().text("pair-order")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("邀约同行原单暂不可查询。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->pairOrderCommand(origin,output,{});
+                    else output.error("邀约同行原单暂不可查询。");
+                });
+            homeOrder.overload<NativeParams>().text("pair-order").required("request")
+                .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    const auto lease=weakHomes.lock();
+                    if (!lease) {output.error("邀约同行原单暂不可查询。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->pairOrderCommand(origin,output,params.request.mText);
+                    else output.error("邀约同行原单暂不可查询。");
                 });
             const std::weak_ptr<PanelAccess> weakEditor=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

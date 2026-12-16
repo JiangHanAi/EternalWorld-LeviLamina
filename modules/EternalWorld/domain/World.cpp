@@ -428,7 +428,7 @@ EcStatus World::travel(const EwTravelAction& a,Time now,SocialCheck mayInvite) {
         pending.erase(it);
         return EC_OK;
     }
-    if (a.action==EW_TRAVEL_READY) {
+    if (a.action==EW_TRAVEL_READY || a.action==EW_TRAVEL_RECHECK) {
         if (!it->accepted || !same(it->sender,a.actor) || it->senderSession!=a.actor_session ||
             !same(it->recipient,a.peer) || it->recipientSession!=a.peer_session) return EC_DENIED;
         if (!mayInvite || !mayInvite(it->sender,it->recipient)) {
@@ -436,7 +436,7 @@ EcStatus World::travel(const EwTravelAction& a,Time now,SocialCheck mayInvite) {
             return EC_DENIED;
         }
         if (now<it->readyAt) return EC_PENDING;
-        pending.erase(it);
+        if (a.action==EW_TRAVEL_READY) pending.erase(it);
         return EC_OK;
     }
     if (it->accepted || !same(it->recipient,a.actor) || it->recipientSession!=a.actor_session ||

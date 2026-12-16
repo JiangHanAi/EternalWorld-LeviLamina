@@ -72,7 +72,7 @@ typedef struct EwPolicyQuery {
 
 enum {
     EW_TRAVEL_INVITE = 1, EW_TRAVEL_ACCEPT, EW_TRAVEL_DECLINE, EW_TRAVEL_MOVED,
-    EW_TRAVEL_DISCONNECT, EW_TRAVEL_READY, EW_TRAVEL_CANCEL
+    EW_TRAVEL_DISCONNECT, EW_TRAVEL_READY, EW_TRAVEL_CANCEL, EW_TRAVEL_RECHECK
 };
 /* Legacy 1.0 bit accepted for wire compatibility; never considered proof.
  * New callers pass zero. World checks Life directly in v1.1. */
@@ -89,7 +89,10 @@ typedef struct EwTravelAction {
  * Host provides the authenticated live IDs and session generations and must
  * call READY on the game thread immediately before the eventual action.
  * v1.2 CANCEL removes one exact ticket with both session generations, in
- * either order, without pretending that an actor moved or disconnected. */
+ * either order, without pretending that an actor moved or disconnected.
+ * v1.4 RECHECK tests the same current accepted pair, delay and Life rules
+ * without consuming the original. It is not permission to debit or move. */
+#define EW_NATIVE_PAIR_RECHECK_MINOR UINT32_C(4)
 typedef EcStatus (EC_CALL *EwObserveFn)(const EwObservation*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwCheckFn)(const EwPolicyQuery*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwTravelFn)(const EwTravelAction*) EC_NOEXCEPT;

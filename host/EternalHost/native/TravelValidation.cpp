@@ -4,6 +4,17 @@
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/player/PlayerDieEvent.h"
+#include "ll/api/memory/Hook.h"
+#include "mc/common/Globals.h"
+#include "mc/entity/components/ActorOwnerComponent.h"
+#include "mc/entity/components/MoveInputComponent.h"
+#include "mc/entity/components/MobHurtTimeComponent.h"
+#include "mc/entity/components/PlayerPreMobTravelComponent.h"
+#include "mc/server/commands/standard/TeleportCommand.h"
+#include "mc/server/commands/standard/TeleportTarget.h"
+#include "mc/world/actor/player/PlayerMovementSettings.h"
+#include "mc/world/actor/provider/PlayerMovement.h"
+#include "mc/world/level/Tick.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/server/commands/CommandOrigin.h"
@@ -32,6 +43,8 @@ using Clock=std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr std::size_t maxTickets=64, maxBursts=128;
 constexpr auto answerWindow=60s, warmupWindow=5s, invitationInterval=10s;
+constexpr auto maximumCycleGap=200ms;
+constexpr auto acceptedBudget=7s;
 constexpr std::string_view unavailable="邀约暂不可用或已结束。";
 struct Params { CommandRawText request; };
 bool present(EcId128 id) {return id.high || id.low;}
@@ -101,12 +114,71 @@ std::optional<Pose> pose(Player& p) {
     if (!std::isfinite(at.x) || !std::isfinite(at.y) || !std::isfinite(at.z)) return {};
     return Pose{static_cast<int>(p.getDimensionId()),at.x,at.y,at.z};
 }
+struct ObservedStillness {
+    std::uint64_t tick{};
+    Clock::time_point first{},last{};
+    unsigned samples{};
+    bool observe(std::uint64_t current,Clock::time_point now) noexcept {
+        if (samples && current==tick) return now-last<maximumCycleGap; // repeated same tick does not forward the window
+        if (samples && (current!=tick+1 || now-last>=maximumCycleGap)) return false;
+        if (!samples) first=now;
+        tick=current;last=now;++samples;
+        return true;
+    }
+    bool settled(Clock::time_point accepted,Clock::time_point now) const noexcept {
+        return samples>=20 && first>=accepted && first-accepted<maximumCycleGap &&
+            last-first>=warmupWindow && now-last<maximumCycleGap;
+    }
+};
 struct Ticket {
     EcRequestId id;
     WorldTravelSession sender, recipient;
     Clock::time_point end;
     std::optional<Pose> senderStart, recipientStart; // Only set after both consent.
+    Clock::time_point accepted{};
+    ObservedStillness senderStill{},recipientStill{};
+    bool pay{},broken{};
 };
+bool groundedStrict(Player& player) {
+    if (player.isClientSide() || static_cast<int>(player.getDimensionId())!=0 || player.isLoading() ||
+        !player.isOnGround() || player.isSleeping() || player.getVehicle() || player.hasPassenger() ||
+        player.isSwimming() || player.isGliding() || player.isCrawling() || player.isSneaking() ||
+        player.isFlying() || player.isJumping() || player.onClimbableBlock() || player.isInWater()) return false;
+    const auto mode=player.getPlayerGameType();
+    if (mode!=GameType::Survival && mode!=GameType::Adventure) return false;
+    const auto& settings=player.getMovementSettings();
+    const auto& context=player.getEntityContext();
+    const auto hurt=context.tryGetComponent<MobHurtTimeComponent>();
+    return settings.mPlayerTickConfig.get().mIsStrictMovement.get() &&
+        settings.mReplay.get().mMode.get()!=ReplayStateMode::Off &&
+        PlayerMovement::getPositionMode(context)==PlayerPositionModeComponent::PositionMode::Normal &&
+        (!hurt || hurt->mValue.get()<=0);
+}
+using ObserveCycle = std::function<void(Player&,const Vec3*)>;
+std::atomic<std::shared_ptr<const ObserveCycle>> activeCycle{};
+LL_STATIC_HOOK(ObserveTravelNativeCycle,ll::memory::HookPriority::Normal,
+    &doPlayerMovementStatsEventSystem,void,StrictEntityContext& context,ActorOwnerComponent& owner,
+    PlayerPreMobTravelComponent const& pre,StateVectorComponent const& state) {
+    if (const auto fn=activeCycle.load(std::memory_order_acquire)) {
+        try {
+            auto* who=owner.mActor.get().get();
+            // Same active server actor state pointer as the pinned Life
+            // move observer. A detached simulation/replay cannot sign a cycle.
+            if (who && !who->isClientSide() && who->isPlayer() && &state.mPos.get()==&who->getPosition())
+                (*fn)(static_cast<Player&>(*who),&pre.mPos.get());
+        } catch (...) {}
+    }
+    origin(context,owner,pre,state);
+}
+LL_STATIC_HOOK(InvalidateTravelNativeTeleport,ll::memory::HookPriority::Normal,&TeleportCommand::applyTarget,void,
+    Actor& who,TeleportTarget target,int commandVersion,bool keepVelocity) {
+    if (const auto fn=activeCycle.load(std::memory_order_acquire)) {
+        try {
+            if (!who.isClientSide() && who.isPlayer()) (*fn)(static_cast<Player&>(who),nullptr);
+        } catch (...) {}
+    }
+    origin(who,std::move(target),commandVersion,keepVelocity);
+}
 EcStatus route(const EwNativeApi* api,std::uint32_t operation,const WorldTravelSession& actor,
                const WorldTravelSession& peer={},EcRequestId invitation={}) noexcept {
     if (!api) return EC_NOT_READY;
@@ -129,7 +201,12 @@ struct TravelValidation::Impl {
     std::uint64_t policyGeneration{};
     struct Rate {EcPlayerId sender,recipient;Clock::time_point until;};
     std::vector<Ticket> tickets;
+    Ticket* executing{}; // bound-thread stack only; never owns an engine object
     std::vector<Rate> rate;
+    PaidAvailable paidAvailable;
+    PaidPreflight paidPreflight;
+    PaidExecute paidExecute;
+    std::atomic_bool movementHooks{false};
 
     Impl(eternal::host::Host& h,eternal::host::LogSink l,Resolve r,Issue i)
         : host(h),log(std::move(l)),resolve(std::move(r)),issue(std::move(i)) {}
@@ -180,8 +257,14 @@ struct TravelValidation::Impl {
         });
         return ambiguous ? std::optional<Peer>{} : out;
     }
+    bool canPay(const EwNativeApi* api) const {
+        return movementHooks.load(std::memory_order_acquire) && paidAvailable && paidPreflight && paidExecute &&
+            api && api->api_minor>=EW_NATIVE_PAIR_RECHECK_MINOR && paidAvailable();
+    }
     void invite(Player& player,WorldTravelSession sender,std::string_view target,
-                const EwNativeApi* api,CommandOutput& output,Clock::time_point now) {
+                const EwNativeApi* api,CommandOutput& output,Clock::time_point now,bool pay) {
+        if (pay && (!canPay(api) || !groundedStrict(player))) {output.error(unavailable);return;}
+
         if (!permittedName(target) || tickets.size()>=maxTickets || rate.size()>=maxBursts ||
             std::any_of(rate.begin(),rate.end(),[&](const Rate& e){return same(e.sender,sender.id);})) {
             output.error(unavailable); return;
@@ -189,7 +272,12 @@ struct TravelValidation::Impl {
         const auto recipient=findPeer(player.getLevel(),[&](Player& candidate,const WorldTravelSession&) {
             return candidate.getRealName()==target;
         });
-        if (!recipient || same(recipient->session.id,sender.id) ||
+        if (!recipient || (pay && (!groundedStrict(*recipient->player) || !paidPreflight(player,*recipient->player))) ||
+            same(recipient->session.id,sender.id) ||
+            std::any_of(tickets.begin(),tickets.end(),[&](const Ticket& t) {
+                return sameSession(t.sender,sender) || sameSession(t.recipient,sender) ||
+                    sameSession(t.sender,recipient->session) || sameSession(t.recipient,recipient->session);
+            }) ||
             std::any_of(rate.begin(),rate.end(),[&](const Rate& e){return same(e.recipient,recipient->session.id);})) {
             output.error(unavailable); return;
         }
@@ -199,12 +287,15 @@ struct TravelValidation::Impl {
         if (!present(token) || route(api,EW_TRAVEL_INVITE,sender,recipient->session,token)!=EC_OK) {
             output.error(unavailable); return;
         }
-        tickets.push_back({token,sender,recipient->session,now+answerWindow,{},{}});
+        Ticket created{token,sender,recipient->session,now+answerWindow};
+        created.pay=pay;
+        tickets.push_back(created);
         rate.push_back({sender.id,recipient->session.id,now+invitationInterval});
         try {
             const auto key=code(token);
             recipient->player->sendMessage(senderName+" 递来同行书帖。六十秒内使用 /ecore travel accept "+key+
-                " 接受，或 /ecore travel decline "+key+" 婉拒。验证模式不会传送或扣费。");
+                " 接受，或 /ecore travel decline "+key+" 婉拒。"+
+                (pay ? "双方需站稳不移，最终仅发起者支付 5 银两。" : "验证模式不会传送或扣费。"));
         } catch (...) {
             (void)route(api,EW_TRAVEL_CANCEL,sender,recipient->session,token);
             std::erase_if(tickets,[&](const Ticket& entry){return same(entry.id,token);});
@@ -239,19 +330,24 @@ struct TravelValidation::Impl {
         }
         const auto from=pose(*sender->player);
         const auto to=pose(player);
-        if (!from || !to || route(api,EW_TRAVEL_ACCEPT,recipient,ticket.sender,ticket.id)!=EC_OK) {
+        if (!from || !to || (ticket.pay && (!canPay(api) || !groundedStrict(player) ||
+            !groundedStrict(*sender->player) || !paidPreflight(*sender->player,player))) || route(api,EW_TRAVEL_ACCEPT,recipient,ticket.sender,ticket.id)!=EC_OK) {
             (void)route(api,EW_TRAVEL_CANCEL,recipient,ticket.sender,ticket.id);
             tickets.erase(it);
             output.error(unavailable); return;
         }
-        // Do not expose READY in this adapter. Server samples can show motion,
-        // but never prove there was no motion between two game ticks.
         it->senderStart=from;
         it->recipientStart=to;
-        it->end=Clock::now()+warmupWindow;
-        output.success("已接受，开始五秒预备观察。可用 /ecore travel cancel <书帖码> 退出。验证模式不会传送或扣费。");
-        try { sender->player->sendMessage("对方已接受同行书帖。观察到移动即取消；你也可以用 /ecore travel cancel 撤回。验证模式不会传送。"); }
-        catch (...) {}
+        it->accepted=Clock::now();
+        it->end=it->accepted+(it->pay?acceptedBudget:warmupWindow);
+        if (it->pay) {
+            const std::string caution="正在准备同行，山路崎岖，请勿移步。";
+            output.success(caution);
+            try {sender->player->sendMessage(caution);} catch (...) {}
+        } else {
+            output.success("已接受，开始五秒预备观察。可用 /ecore travel cancel <书帖码> 退出。验证模式不会传送或扣费。");
+            try {sender->player->sendMessage("对方已接受同行书帖。观察到移动即取消。验证模式不会传送。");} catch (...) {}
+        }
     }
 
     void cancel(Player& player,const WorldTravelSession& who,std::optional<EcRequestId> token,
@@ -307,7 +403,9 @@ struct TravelValidation::Impl {
                 output.error("操作：invite <在线角色名>、accept / decline <书帖码>、cancel [书帖码]。"); return;
             }
             const auto action=input.substr(0,separator), args=input.substr(separator+1);
-            if (action=="invite") invite(player,*session,args,api,output,now);
+            if (action=="invite" && permittedName(args) && canPay(api))
+                output.success("邀约同行：抵达后发起者结算 5 银两。确认请执行 /ecore travel invite-paid "+std::string(args));
+            else if (action=="invite" || action=="invite-paid") invite(player,*session,args,api,output,now,action=="invite-paid");
             else if (action=="accept" || action=="decline") reply(player,*session,args,action=="accept",api,output);
             else if (action=="cancel") {
                 const auto token=decode(args);
@@ -317,6 +415,8 @@ struct TravelValidation::Impl {
         } catch (...) { output.error(unavailable); }
     }
     void invalidate(WorldTravelSession session,bool acceptedOnly) {
+        if (executing && (sameSession(executing->sender,session) || sameSession(executing->recipient,session)))
+            executing->broken=true;
         if (tickets.empty()) return;
         auto dispatch=host.guardTrustedDispatch();
         const auto* api=dispatch ? currentPolicy() : nullptr;
@@ -330,7 +430,7 @@ struct TravelValidation::Impl {
     }
     void beforeDeath(Player& player) noexcept {
         try {
-            if (!enabled() || tickets.empty() || player.isSimulated() || !inScope(player.getLevel())) return;
+            if (!enabled() || (tickets.empty() && !executing) || player.isSimulated() || !inScope(player.getLevel())) return;
             // Pinned PlayerDieEvent is emitted by Player::die itself, before
             // the original. Death revokes even not-yet-accepted invitations.
             // Do not route this through validPlayer's alive-state gate.
@@ -339,6 +439,8 @@ struct TravelValidation::Impl {
         } catch (...) {}
     }
     void disconnect(WorldTravelSession session) {
+        if (executing && (sameSession(executing->sender,session) || sameSession(executing->recipient,session)))
+            executing->broken=true;
         auto dispatch=host.guardTrustedDispatch();
         const auto* api=dispatch ? currentPolicy() : nullptr;
         if (std::any_of(tickets.begin(),tickets.end(),[&](const Ticket& t){
@@ -355,8 +457,32 @@ struct TravelValidation::Impl {
             (void)route(api,EW_TRAVEL_CANCEL,ticket.sender,ticket.recipient,ticket.id);
         tickets.clear();
     }
+    void onCycle(Player& player,const Vec3* before) {
+        if (!enabled() || (tickets.empty() && !executing) || !inScope(player.getLevel())) return;
+        const auto who=resolve(player);
+        if (!who || !who->generation) return;
+        const auto now=Clock::now();
+        auto record=[&](Ticket& ticket) {
+            if (!ticket.pay || !ticket.senderStart || !ticket.recipientStart || ticket.broken) return;
+            const bool source=sameSession(ticket.sender,*who);
+            if (!source && !sameSession(ticket.recipient,*who)) return;
+            if (!before || !groundedStrict(player)) {ticket.broken=true;return;}
+            const auto& start=source?*ticket.senderStart:*ticket.recipientStart;
+            const auto after=pose(player);
+            const auto input=player.getEntityContext().tryGetComponent<MoveInputComponent>();
+            if (!after || *after!=start || before->x!=start.x || before->y!=start.y || before->z!=start.z ||
+                !input || input->mMove.get().x!=0 || input->mMove.get().y!=0) {
+                ticket.broken=true;return;
+            }
+            auto& proof=source?ticket.senderStill:ticket.recipientStill;
+            if (!proof.observe(player.getLevel().getCurrentTick().tickID.get(),now)) ticket.broken=true;
+        };
+        for (auto& ticket:tickets) record(ticket);
+        if (executing) record(*executing);
+    }
+
     void tick(Level& level) {
-        if (tickets.empty()) return;
+        if (tickets.empty() || executing) return;
         if (!inScope(level)) {
             const auto live=ll::service::getLevel();
             if (!live || !inScope(*live)) cancelAll();
@@ -391,7 +517,7 @@ struct TravelValidation::Impl {
             if (!ticket.senderStart) return false;
             const auto* sender=sample(ticket.sender);
             const auto* recipient=sample(ticket.recipient);
-            if (!sender || !recipient || !ticket.recipientStart || *recipient!=*ticket.recipientStart) {
+            if (ticket.broken || !sender || !recipient || !ticket.recipientStart || *recipient!=*ticket.recipientStart) {
                 (void)route(api,EW_TRAVEL_CANCEL,ticket.sender,ticket.recipient,ticket.id);
                 return true;
             }
@@ -401,12 +527,55 @@ struct TravelValidation::Impl {
             }
             return false;
         });
+        // Detach the local ticket before any external call or engine move.
+        // The World copy remains tied to both exact native session keys.
+        if (!canPay(api)) return;
+        for (auto it=tickets.begin();it!=tickets.end();++it) {
+            const auto instant=Clock::now();
+            if (!it->pay || !it->senderStart || !it->recipientStart || it->broken ||
+                !it->senderStill.settled(it->accepted,instant) || !it->recipientStill.settled(it->accepted,instant)) continue;
+            auto ready=*it;
+            struct ClearActive {Ticket*& active; ~ClearActive(){active=nullptr;}} clear{executing};
+            executing=&ready;
+            auto a=findPeer(level,[&](Player&,const WorldTravelSession& s){return sameSession(s,ready.sender);});
+            auto b=findPeer(level,[&](Player&,const WorldTravelSession& s){return sameSession(s,ready.recipient);});
+            tickets.erase(it);
+            const auto generation=policyGeneration;
+            bool consumed=false;
+            const PaidHandoff handoff{ready.id,ready.sender,ready.recipient,[&](bool consume) {
+                const auto* fresh=currentPolicy();
+                const auto at=Clock::now();
+                if (consumed || ready.broken || !fresh || policyGeneration!=generation || !canPay(fresh) ||
+                    at>=ready.end || !ready.senderStill.settled(ready.accepted,at) ||
+                    !ready.recipientStill.settled(ready.accepted,at) || !a || !b) return false;
+                const auto source=findPeer(level,[&](Player& p,const WorldTravelSession& k) {
+                    return &p==a->player && sameSession(k,ready.sender);
+                });
+                const auto target=findPeer(level,[&](Player& p,const WorldTravelSession& k) {
+                    return &p==b->player && sameSession(k,ready.recipient);
+                });
+                if (!source || !target || !groundedStrict(*source->player) || !groundedStrict(*target->player) ||
+                    pose(*source->player)!=ready.senderStart || pose(*target->player)!=ready.recipientStart) return false;
+                const auto status=route(fresh,consume?EW_TRAVEL_READY:EW_TRAVEL_RECHECK,source->session,target->session,ready.id);
+                if (consume && status==EC_OK) consumed=true;
+                return status==EC_OK;
+            }};
+            if (a && b && handoff.prepare(false)) paidExecute(*a->player,*b->player,handoff);
+            if (!consumed && policyGeneration==generation)
+                (void)route(currentPolicy(),EW_TRAVEL_CANCEL,ready.sender,ready.recipient,ready.id);
+            return; // at most one handoff per game tick
+        }
     }
 };
 
 TravelValidation::TravelValidation(eternal::host::Host& host,eternal::host::LogSink log,Resolve resolve,Issue issue)
     : impl_(std::make_shared<Impl>(host,std::move(log),std::move(resolve),std::move(issue))) {}
 TravelValidation::~TravelValidation() { disable(); }
+void TravelValidation::configurePaid(PaidAvailable available,PaidPreflight preflight,PaidExecute execute) {
+    impl_->paidAvailable=std::move(available);
+    impl_->paidPreflight=std::move(preflight);
+    impl_->paidExecute=std::move(execute);
+}
 void TravelValidation::enable(const std::filesystem::path& modDirectory,std::string_view instance,
                               Level& level,std::string_view rawPath) noexcept {
     disable();
@@ -435,14 +604,32 @@ void TravelValidation::enable(const std::filesystem::path& modDirectory,std::str
                 ll::event::EventPriority::Highest);
         }
         if (!impl_->playerDeath) throw std::runtime_error("Travel lifecycle listener unavailable");
-        impl_->log(EM_LOG_INFO,"Isolated travel validation: invitations only; no movement or payments");
+        if (impl_->paidAvailable && impl_->paidPreflight && impl_->paidExecute && impl_->paidAvailable()) {
+            const std::weak_ptr<Impl> access=impl_;
+            auto watch=std::make_shared<const ObserveCycle>([access](Player& p,const Vec3* before) {
+                if (const auto live=access.lock()) live->onCycle(p,before);
+            });
+            if (ObserveTravelNativeCycle::hook()==0) {
+                if (InvalidateTravelNativeTeleport::hook()==0) {
+                    activeCycle.store(std::move(watch),std::memory_order_release);
+                    impl_->movementHooks.store(true,std::memory_order_release);
+                } else (void)ObserveTravelNativeCycle::unhook();
+            }
+        }
+        impl_->log(EM_LOG_INFO,"Isolated travel validation: paid handoff requires all native observers and a scoped wallet");
         impl_->active.store(true,std::memory_order_release);
     } catch (...) {
         try { impl_->log(EM_LOG_WARNING,"Isolated travel validation inactive"); } catch (...) {}
     }
 }
 void TravelValidation::disable() noexcept {
-    if (!impl_->active.exchange(false,std::memory_order_acq_rel) || !impl_->host.onBoundThread()) return;
+    const bool active=impl_->active.exchange(false,std::memory_order_acq_rel);
+    if (impl_->movementHooks.exchange(false,std::memory_order_acq_rel)) {
+        activeCycle.store({},std::memory_order_release);
+        (void)InvalidateTravelNativeTeleport::unhook();
+        (void)ObserveTravelNativeCycle::unhook();
+    }
+    if (!active || !impl_->host.onBoundThread()) return;
     // Ordinary disable occurs on the bound thread with the registry still
     // available. Terminal off-thread stop only revokes the gate; World owns
     // and destroys its own pending rows at module shutdown.

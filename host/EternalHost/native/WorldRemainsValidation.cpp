@@ -1,0 +1,333 @@
+#include "WorldRemainsValidation.hpp"
+#include "ll/api/memory/Hook.h"
+#include "ll/api/service/Bedrock.h"
+#include "mc/deps/core/file/PathBuffer.h"
+#include "mc/deps/nbt/CompoundTag.h"
+#include "mc/entity/components/ActorUniqueIDComponent.h"
+#include "mc/world/actor/item/ItemActor.h"
+#include "mc/world/actor/player/Inventory.h"
+#include "mc/world/actor/player/Player.h"
+#include "mc/world/item/SaveContext.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/Spawner.h"
+#include "mc/world/level/storage/LevelStorage.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace eternal::adapter {
+namespace {
+using Clock=std::chrono::steady_clock;
+constexpr auto protection=std::chrono::seconds(600);
+constexpr auto maxTracking=512u, maxPerDeath=48u, maxNbt=4096u;
+
+bool same(EcPlayerId a,EcPlayerId b){return a.low==b.low&&a.high==b.high;}
+std::optional<ActorUniqueID> sourceId(Actor& actor) {
+    const auto* component=actor.getEntityContext().tryGetComponent<ActorUniqueIDComponent>();
+    if(!component)return {};
+    const auto id=component->mActorUniqueID.get(); // Read existing saved identity; do not allocate.
+    if(!id.rawID||id==ActorUniqueID::INVALID_ID()||id.rawID==-1)return {};
+    return id;
+}
+std::string serialize(const ItemStack& item) {
+    if(item.isNull()||!item.mCount||item.mCount>item.getMaxStackSize())return {};
+    const auto data=item.save(SaveContext{SaveContext::SaveUseCase::SaveToDisk});
+    if(!data)return {};
+    auto bytes=data->toBinaryNbt();
+    return bytes.size()<=maxNbt?std::move(bytes):std::string{};
+}
+struct NativeObject {
+    ActorUniqueID id;
+    std::uint64_t runtime{};
+    std::uintptr_t originalAddress{}; // Never dereferenced.
+    std::string bytes;
+};
+struct Claim {
+    NativeObject original;
+    ActorUniqueID source;
+    EcPlayerId owner{};
+    int dimension{};
+    Clock::time_point expires;
+};
+struct Active {
+    eternal::host::Host& host;
+    eternal::host::LogSink log;
+    Level& level;
+    std::string raw;
+    TravelValidation::Resolve resolve;
+    std::atomic_bool enabled{false};
+    std::unordered_map<std::uint64_t,Claim> claims;
+    Clock::time_point nextPrune{};
+    bool bound(Level& other) const {
+        const auto live=ll::service::getLevel();
+        return live && &other==&level && &*live==&level&&level.getLevelStorage().getFullPath().value==raw;
+    }
+    bool onThread() const {return enabled.load(std::memory_order_acquire)&&host.onBoundThread();}
+    void prune(Clock::time_point now) {
+        if(now<nextPrune)return;
+        nextPrune=now+std::chrono::seconds(1);
+        std::erase_if(claims,[&](const auto& entry){return entry.second.expires<=now;});
+    }
+    std::optional<ActorUniqueID> persistedOriginal(ItemActor& item,const NativeObject& expected) const {
+        if(&item.getLevel()!=&level||!item.isInWorld()||!item.hasRuntimeID()||
+           item.getRuntimeID().rawID!=expected.runtime||
+           reinterpret_cast<std::uintptr_t>(&item)!=expected.originalAddress)return {};
+        const auto unique=sourceId(item);
+        if(!unique||*unique!=expected.id||level.fetchEntity(*unique,false)!=&item)return {};
+        return unique;
+    }
+    bool reject(ItemActor& item,Player& picker) {
+        if(!onThread()||claims.empty()||!item.hasRuntimeID())return false;
+        const auto runtime=item.getRuntimeID().rawID;
+        const auto found=claims.find(runtime);
+        if(found==claims.end())return false;
+        const auto& claim=found->second;
+        if(Clock::now()>=claim.expires){claims.erase(found);return false;}
+        // Unrelated/reused/reloaded or changed stack: nothing proves it is the
+        // original units, so leave it to vanilla. Never infer from location.
+        if(!bound(item.getLevel())||!persistedOriginal(item,claim.original)||
+           static_cast<int>(item.getDimensionId())!=claim.dimension||
+           item.getSourceUniqueID()!=claim.source||serialize(item.item())!=claim.original.bytes){
+            claims.erase(found);return false;
+        }
+        if(&picker.getLevel()!=&level||!picker.isInWorld()||!picker.isAlive()||picker.isSimulated())return true;
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            const auto live=dispatch?resolve(picker):std::nullopt;
+            return !live||!live->generation||!same(live->id,claim.owner);
+        }catch(...){return true;} // Proven physical original, unproven requester.
+    }
+};
+std::atomic<std::shared_ptr<Active>> active;
+
+struct Frame {
+    Active& owner;
+    Player& player;
+    WorldTravelSession session;
+    ActorUniqueID originalPlayer;
+    int dimension{};
+    Clock::time_point begins;
+    bool equipment{},adding{},disputed{};
+    std::vector<std::string> available;
+    std::vector<NativeObject> seen;
+    void readInventory() {
+        available.clear();
+        std::vector<const ItemStack*> read;
+        read.reserve(maxPerDeath);
+        const auto remember=[&](const ItemStack* stack) {
+            if(!stack||read.size()>=maxPerDeath||std::find(read.begin(),read.end(),stack)!=read.end())return;
+            read.push_back(stack);
+            auto bytes=serialize(*stack);
+            if(!bytes.empty())available.push_back(std::move(bytes));
+        };
+        const auto& inventory=player.getInventory();
+        const auto size=inventory.getContainerSize();
+        if(size<9||size>36){disputed=true;return;}
+        for(int i=0;i<size;++i)remember(&inventory.getItem(i));
+        for(const auto* stack:player.getAllEquipment())remember(stack);
+        remember(&player.getOffhandSlot());
+        // Nesting of the two overloads must not give another source quantity.
+        for(const auto& earlier:seen){
+            const auto also=std::find(available.begin(),available.end(),earlier.bytes);
+            if(also!=available.end())available.erase(also);
+        }
+    }
+};
+thread_local Frame* death=nullptr;
+struct SwapFrame {
+    Frame* previous;
+    explicit SwapFrame(Frame* value):previous(std::exchange(death,value)){}
+    ~SwapFrame(){death=previous;}
+};
+struct EquipmentScope {
+    Frame* frame{};
+    explicit EquipmentScope(Player& actor) noexcept {
+        if(!death||death->disputed||death->equipment||&death->player!=&actor)return;
+        frame=death;
+        try{frame->readInventory();frame->equipment=!frame->disputed;}
+        catch(...){frame->disputed=true;}
+    }
+    ~EquipmentScope(){if(frame)frame->equipment=false;}
+};
+
+LL_TYPE_INSTANCE_HOOK(SampleOriginalPlayerDeath,ll::memory::HookPriority::Lowest,
+    Player,&Player::$die,void,const ActorDamageSource& cause) {
+    const auto scope=active.load(std::memory_order_acquire);
+    if(!scope||!scope->onThread())return origin(cause);
+    if(death){
+        // Even a re-entrant same-player death is not an attribution continuation.
+        death->disputed=true;
+        SwapFrame disarm(nullptr);
+        return origin(cause);
+    }
+    std::optional<Frame> observed;
+    try{
+        scope->prune(Clock::now());
+        const auto mode=getPlayerGameType();
+        if(!isSimulated()&&isPlayerInitialized()&&!isLoading()&&isInWorld()&&
+           (mode==GameType::Survival||mode==GameType::Adventure)&&scope->bound(getLevel())&&
+           scope->claims.size()<maxTracking){
+            auto guarded=scope->host.guardTrustedDispatch();
+            const auto session=guarded?scope->resolve(*this):std::nullopt;
+            const auto unique=sourceId(*this);
+            const int dimension=static_cast<int>(getDimensionId());
+            if(session&&session->generation&&(session->id.low||session->id.high)&&unique&&
+               scope->level.fetchEntity(*unique,false)==this&&dimension>=0&&dimension<=2){
+                observed.emplace(Frame{*scope,*this,*session,*unique,dimension,Clock::now(),false,false,false,{},{}});
+                observed->seen.reserve(maxPerDeath);
+                observed->available.reserve(maxPerDeath);
+            }
+        }
+    }catch(...){observed.reset();}
+    if(!observed)return origin(cause);
+    {
+        SwapFrame bind(&*observed);
+        origin(cause); // Never cancel or repeat native death/equipment drops.
+    }
+    try{
+        const auto& frame=*observed;
+        if(frame.disputed||frame.seen.empty()||!scope->onThread()||active.load()!=scope||
+           !scope->bound(scope->level)||scope->claims.size()+frame.seen.size()>maxTracking)return;
+        // Re-resolve the player, not the old engine pointer after origin().
+        auto* actor=scope->level.fetchEntity(frame.originalPlayer,false);
+        if(actor!=this||!actor->isPlayer()||!actor->isDead()||actor->isAlive()||actor->getHealth()!=0||
+           static_cast<int>(actor->getDimensionId())!=frame.dimension)return;
+        auto guarded=scope->host.guardTrustedDispatch();
+        const auto online=guarded?scope->resolve(static_cast<Player&>(*actor)):std::nullopt;
+        if(!online||online->generation!=frame.session.generation||!same(online->id,frame.session.id))return;
+        const auto expires=frame.begins+protection;
+        if(Clock::now()>=expires)return;
+        for(auto& spawned:observed->seen) {
+            auto* native=scope->level.fetchEntity(spawned.id,false);
+            if(!native||reinterpret_cast<std::uintptr_t>(native)!=spawned.originalAddress)continue;
+            auto* item=ItemActor::tryGetFromEntity(native->getEntityContext(),false);
+            if(!item||!scope->persistedOriginal(*item,spawned)||item->getSourceUniqueID()!=frame.originalPlayer||
+               static_cast<int>(item->getDimensionId())!=frame.dimension||serialize(item->item())!=spawned.bytes)continue;
+            const auto id=spawned.runtime;
+            // Recording is bounded and never evicts another active original.
+            scope->claims.try_emplace(id,Claim{std::move(spawned),frame.originalPlayer,frame.session.id,frame.dimension,expires});
+        }
+    }catch(...){}
+}
+
+constexpr auto dropWithCause=static_cast<void(Player::*)(const ActorDamageSource&)>(&Player::$dropEquipmentOnDeath);
+constexpr auto dropWithoutCause=static_cast<void(Player::*)()>(&Player::$dropEquipmentOnDeath);
+LL_TYPE_INSTANCE_HOOK(ScopeDeathEquipmentCause,ll::memory::HookPriority::Lowest,
+    Player,dropWithCause,void,const ActorDamageSource& cause) {
+    EquipmentScope bound(*this);
+    return origin(cause);
+}
+LL_TYPE_INSTANCE_HOOK(ScopeDeathEquipmentDirect,ll::memory::HookPriority::Lowest,
+    Player,dropWithoutCause,void) {
+    EquipmentScope bound(*this);
+    return origin();
+}
+LL_TYPE_INSTANCE_HOOK(ObserveOwnedDeathItemSpawn,ll::memory::HookPriority::Lowest,
+    Spawner,&Spawner::$spawnItem,ItemActor*,BlockSource& region,const ItemStack& input,Actor* spawner,
+    const Vec3& pos,int throwTime) {
+    auto* frame=death;
+    if(!frame||frame->disputed||!frame->equipment||frame->adding||spawner!=static_cast<Actor*>(&frame->player)||
+       frame->seen.size()>=maxPerDeath)return origin(region,input,spawner,pos,throwTime);
+    std::string bytes;
+    try{bytes=serialize(input);}catch(...){return origin(region,input,spawner,pos,throwTime);}
+    auto used=std::find(frame->available.begin(),frame->available.end(),bytes);
+    if(bytes.empty()||used==frame->available.end())return origin(region,input,spawner,pos,throwTime);
+    struct Pending {Frame& frame;~Pending(){frame.adding=false;}} pending{*frame};
+    frame->adding=true;
+    auto* result=origin(region,input,spawner,pos,throwTime); // Return exactly what vanilla spawned.
+    try{
+        if(!result||frame->disputed||!result->hasRuntimeID()||!result->isInWorld()||
+           &result->getLevel()!=&frame->owner.level||serialize(result->item())!=bytes)return result;
+        const auto id=sourceId(*result);
+        const auto runtime=static_cast<std::uint64_t>(result->getRuntimeID().rawID);
+        if(!id||!runtime||frame->owner.level.fetchEntity(*id,false)!=result)return result;
+        if(std::any_of(frame->seen.begin(),frame->seen.end(),[&](const NativeObject& item){
+            return item.id==*id||item.runtime==runtime;
+        })){frame->disputed=true;return result;}
+        frame->seen.push_back({*id,runtime,reinterpret_cast<std::uintptr_t>(result),std::move(bytes)});
+        frame->available.erase(used);
+    }catch(...){frame->disputed=true;}
+    return result;
+}
+LL_TYPE_INSTANCE_HOOK(GuardOriginalDeathItemTouch,ll::memory::HookPriority::Lowest,
+    ItemActor,&ItemActor::$playerTouch,void,Player& picker) {
+    try {
+        const auto scope=active.load(std::memory_order_acquire);
+        if(scope&&scope->reject(*this,picker))return;
+    }catch(...){}
+    return origin(picker);
+}
+LL_TYPE_INSTANCE_HOOK(GuardOriginalDeathItemTake,ll::memory::HookPriority::Lowest,
+    Player,&Player::take,bool,Actor& candidate,int amount,int slot) {
+    try{
+        const auto scope=active.load(std::memory_order_acquire);
+        if(scope&&scope->onThread()&&!scope->claims.empty()&&
+           candidate.hasRuntimeID()&&scope->claims.contains(candidate.getRuntimeID().rawID)) {
+            auto* physical=ItemActor::tryGetFromEntity(candidate.getEntityContext(),false);
+            if(physical&&scope->reject(*physical,*this))return false;
+        }
+    }catch(...){}
+    return origin(candidate,amount,slot);
+}
+} // namespace
+
+struct WorldRemainsValidation::Impl {
+    std::shared_ptr<Active> armed;
+    bool die{},equipmentCause{},equipmentDirect{},spawn{},touch{},take{};
+};
+WorldRemainsValidation::WorldRemainsValidation():impl_(std::make_unique<Impl>()){}
+WorldRemainsValidation::~WorldRemainsValidation(){disable();}
+void WorldRemainsValidation::enable(eternal::host::Host& host,eternal::host::LogSink log,Level& level,
+        std::string_view rawStorage,TravelValidation::Resolve resolve) noexcept {
+    disable();
+    try{
+        if(!host.onBoundThread()||rawStorage.empty()||!resolve)return;
+        auto instance=std::shared_ptr<Active>(new Active{host,log,level,std::string(rawStorage),std::move(resolve),false,{},{}});
+        if(!instance->bound(level))return;
+        instance->claims.reserve(maxTracking);
+        auto empty=std::shared_ptr<Active>{};
+        if(!active.compare_exchange_strong(empty,instance))return;
+        impl_->armed=std::move(instance);
+        const auto require=[](int code,bool& connected){
+            if(code!=0)throw std::runtime_error("Missing isolated death-item native endpoint");
+            connected=true;
+        };
+        require(GuardOriginalDeathItemTake::hook(),impl_->take);
+        require(GuardOriginalDeathItemTouch::hook(),impl_->touch);
+        require(ObserveOwnedDeathItemSpawn::hook(),impl_->spawn);
+        require(ScopeDeathEquipmentDirect::hook(),impl_->equipmentDirect);
+        require(ScopeDeathEquipmentCause::hook(),impl_->equipmentCause);
+        require(SampleOriginalPlayerDeath::hook(),impl_->die);
+        impl_->armed->enabled.store(true,std::memory_order_release);
+        log(EM_LOG_INFO,"Isolated original death item pickup gates enabled; native despawn unchanged");
+    }catch(...){
+        disable();
+        try{log(EM_LOG_WARNING,"Isolated original death item pickup not enabled: native endpoint unavailable");}catch(...){}
+    }
+}
+void WorldRemainsValidation::onTick(Level& level) noexcept {
+    try{
+        const auto scope=impl_->armed;
+        if(scope&&scope->onThread()&&scope->bound(level))scope->prune(Clock::now());
+    }catch(...){}
+}
+void WorldRemainsValidation::disable() noexcept {
+    if(auto scope=std::move(impl_->armed)){
+        scope->enabled.store(false,std::memory_order_release);
+        auto original=scope;
+        active.compare_exchange_strong(original,std::shared_ptr<Active>{});
+    }
+    if(impl_->die){SampleOriginalPlayerDeath::unhook();impl_->die=false;}
+    if(impl_->equipmentCause){ScopeDeathEquipmentCause::unhook();impl_->equipmentCause=false;}
+    if(impl_->equipmentDirect){ScopeDeathEquipmentDirect::unhook();impl_->equipmentDirect=false;}
+    if(impl_->spawn){ObserveOwnedDeathItemSpawn::unhook();impl_->spawn=false;}
+    if(impl_->touch){GuardOriginalDeathItemTouch::unhook();impl_->touch=false;}
+    if(impl_->take){GuardOriginalDeathItemTake::unhook();impl_->take=false;}
+}
+}

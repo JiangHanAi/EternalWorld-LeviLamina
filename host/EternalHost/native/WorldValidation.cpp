@@ -11,6 +11,7 @@
 #include "WorldExplosionValidation.hpp"
 #include "WorldFireValidation.hpp"
 #include "WorldDeathValidation.hpp"
+#include "WorldRemainsValidation.hpp"
 #include "EternalSDK/World/native_death_return_abi.h"
 #include "WorldPublicTerrain.hpp"
 #include "ll/api/command/CommandHandle.h"
@@ -67,6 +68,7 @@ constexpr char deathLogName[] = "world-death-validation.id";
 constexpr char deathReturnName[] = "world-death-return-validation.id";
 constexpr char deathFareRouteName[] = "world-death-fare-route-validation.id";
 constexpr char roamName[] = "world-roam-validation.json";
+constexpr char pairTravelName[] = "world-invite-paid-route-validation.id";
 constexpr int roamLimit=1048573;
 constexpr int roamChecks=96;
 constexpr char publicTerrainName[] = "world-public-terrain-validation.json";
@@ -576,6 +578,7 @@ struct WorldValidation::State {
     WorldExplosionValidation explosions;
     WorldFireValidation fire;
     WorldDeathValidation deathLog;
+    WorldRemainsValidation remains;
     WorldServiceNpc serviceNpc;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
@@ -600,7 +603,9 @@ struct WorldValidation::State {
     fs::path deathLogOptIn,deathReturnOptIn,deathFareOptIn;
     bool deathReturnCommandRegistered{};
     std::optional<RoamSettings> roam;
-    std::optional<VerifiedSave> roamJournalSave;
+    std::optional<VerifiedSave> travelJournalSave;
+    fs::path paidPairOptIn;
+    PairAuthenticate pairAuthenticate;
     std::chrono::steady_clock::time_point nextRoamDraw{};
     bool publicHomeRegistered{};
     bool containerProtection{}, fixtureProtection{};
@@ -1404,16 +1409,16 @@ struct WorldValidation::State {
     }
 
     bool roamJournalScope(Player& player) {
-        return active.load(std::memory_order_acquire) && host.onBoundThread() && roamJournalSave &&
+        return active.load(std::memory_order_acquire) && host.onBoundThread() && travelJournalSave &&
             !player.isSimulated() && player.isPlayerInitialized() && player.isInWorld() &&
-            hasVerifiedTravelSave(player,roamJournalSave->storage,roamJournalSave->marker);
+            hasVerifiedTravelSave(player,travelJournalSave->storage,travelJournalSave->marker);
     }
     bool roamScope(Player& player) {
         return roam && roamJournalScope(player) && readBounded(roam->file)==roam->original;
     }
 
     struct RoamLanding { BlockPos at; int anchorX,anchorZ; std::uint64_t policyGeneration; };
-    bool roamPermission(const EwNativeApi& policy,const WorldTravelSession& who,const BlockPos& at) const {
+    bool unclaimedTravelFootprint(const EwNativeApi& policy,const WorldTravelSession& who,const BlockPos& at) const {
         if (publicTerrain && publicTerrain->intersects({0,at.x-1,at.z-1,at.x+2,at.z+2})) return false;
         if (claims && std::any_of(claims->reserved.begin(),claims->reserved.end(),[&](const Reserved& r) {
             return r.dimension==0 && r.x0<at.x+2 && r.x1>at.x-1 && r.z0<at.z+2 && r.z1>at.z-1;
@@ -1455,7 +1460,7 @@ struct WorldValidation::State {
                 const int x=q.x0+1+column%width,z=q.z0+1+column/width;
                 if (inRoamAnnulus(x,z,anchor.x,anchor.z)) {
                     const auto point=inspectNaturalRoamingColumn(player,x,z);
-                    if (point && roamPermission(*policy,who,*point) && !atFreeTravelLanding(player,centered(*point)))
+                    if (point && unclaimedTravelFootprint(*policy,who,*point) && !atFreeTravelLanding(player,centered(*point)))
                         return RoamLanding{*point,anchor.x,anchor.z,generation};
                 }
                 break;
@@ -1476,7 +1481,7 @@ struct WorldValidation::State {
             })) return false;
         std::uint64_t gen{};
         const auto* policy=findPolicy(host,&gen);
-        if (!policy || gen!=original.policyGeneration || !roamPermission(*policy,who,original.at)) return false;
+        if (!policy || gen!=original.policyGeneration || !unclaimedTravelFootprint(*policy,who,original.at)) return false;
         const auto again=inspectNaturalRoamingColumn(player,original.at.x,original.at.z);
         return again && again->x==original.at.x && again->y==original.at.y && again->z==original.at.z &&
             !atFreeTravelLanding(player,centered(original.at));
@@ -1644,6 +1649,227 @@ struct WorldValidation::State {
         case EC_WORLD_ROAM_BEGUN:return "原单 "+code+"：一次尝试已锁定，抵达未获账本确认。保持托管，不重发、不自动退款。";
         case EC_WORLD_ROAM_CAPTURED:return "原单 "+code+"：已确认抵达并结算 60 两。";
         case EC_WORLD_ROAM_RELEASED:return "原单 "+code+"：未开始传送，60 两已退回。";
+        default:return {};
+        }
+    }
+
+    const EcWorldPairFareApi* pairWallet() noexcept {
+        const EmServiceRequest req{sizeof(req),EM_STRUCT_VERSION,
+            {EC_WORLD_PAIR_HOLD_SERVICE,sizeof(EC_WORLD_PAIR_HOLD_SERVICE)-1,0},
+            EC_WORLD_PAIR_HOLD_MAJOR,EC_WORLD_PAIR_HOLD_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(req,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.table_size<sizeof(EcWorldPairFareApi)) return nullptr;
+        const auto* api=static_cast<const EcWorldPairFareApi*>(ref.table);
+        if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
+            api->struct_version!=EC_WORLD_PAIR_HOLD_VERSION ||
+            api->api_major!=EC_WORLD_PAIR_HOLD_MAJOR || api->api_minor<EC_WORLD_PAIR_HOLD_MINOR ||
+            !api->apply || !api->lookup) return nullptr;
+        return api;
+    }
+
+    static bool samePairFareReceipt(const EcWorldPairFareRequest& q,const EcWorldPairFareResult& r) noexcept {
+        constexpr int64_t fare=500;
+        if (r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_PAIR_HOLD_VERSION ||
+            !equalId(r.player_id,q.player_id) || !equalId(r.world_instance,q.world_instance) ||
+            !equalId(r.order_id,q.order_id) || !equalId(r.invitation_id,q.invitation_id) ||
+            !equalId(r.peer_id,q.peer_id) || r.peer_session!=q.peer_session ||
+            !presentId(r.hold_receipt) || !r.opened_at_unix_ms ||
+            r.changed_at_unix_ms<r.opened_at_unix_ms || (r.flags&~EC_WORLD_PAIR_FRESH_ATTEMPT)) return false;
+        switch (r.state) {
+        case EC_WORLD_PAIR_HELD:return !r.flags && r.held_minor==fare && !r.captured_minor &&
+            !presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_PAIR_BEGUN:return r.held_minor==fare && !r.captured_minor &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_PAIR_CAPTURED:return !r.flags && !r.held_minor && r.captured_minor==fare &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && presentId(r.arrival_observation);
+        case EC_WORLD_PAIR_RELEASED:return !r.flags && !r.held_minor && !r.captured_minor &&
+            presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        default:return false;
+        }
+    }
+    EcWorldPairFareRequest pairOrder(const EcNativePlayerIdentity& identity,const WorldTravelSession& who,
+            EcId128 order,EcRequestId invitation,WorldTravelSession peer,const EwBlock& at) const noexcept {
+        EcWorldPairFareRequest q{};
+        q.struct_size=sizeof(q);q.struct_version=EC_WORLD_PAIR_HOLD_VERSION;
+        q.player=identity;q.session_generation=who.generation;q.player_id=who.id;q.world_instance=instance;
+        q.order_id=order;q.invitation_id=invitation;q.peer_id=peer.id;q.peer_session=peer.generation;
+        q.dimension=at.dimension;q.x=at.x;q.y=at.y;q.z=at.z;
+        return q;
+    }
+
+    bool pairJournalScope(Player& player) {return roamJournalScope(player);}
+    bool pairRouteScope(Player& player) {
+        return pairJournalScope(player) && !paidPairOptIn.empty() &&
+            fs::symlink_status(paidPairOptIn).type()==fs::file_type::regular &&
+            matchesMarkerFile(paidPairOptIn,travelJournalSave->marker);
+    }
+    struct PairLanding {
+        BlockPos tile;
+        Vec3 peerFeet;
+        std::uint64_t generation;
+    };
+    static bool exactFeet(const Vec3& a,const Vec3& b) noexcept {
+        return a.x==b.x && a.y==b.y && a.z==b.z;
+    }
+    bool pairPlatform(Player& sender,Player& target,const WorldTravelSession& a,const WorldTravelSession& b,
+                      const PairLanding& place) {
+        if (!pairRouteScope(sender) || !isBoundSave(target) ||
+            !readyForFreeTravel(sender) || !readyForFreeTravel(target) ||
+            !exactFeet(target.getFeetPos(),place.peerFeet) || atFreeTravelLanding(sender,centered(place.tile)))
+            return false;
+        const auto who=actor(sender),other=actor(target);
+        if (!who || !other || !sameTravelSession(a,*who) || !sameTravelSession(b,*other)) return false;
+        std::uint64_t generation{};
+        const auto* policy=findPolicy(host,&generation);
+        if (!policy || generation!=place.generation) return false;
+        const int x=static_cast<int>(std::floor(place.peerFeet.x));
+        const int z=static_cast<int>(std::floor(place.peerFeet.z));
+        const BlockPos receiver{x,place.tile.y,z};
+        // Consent does not grant any land rights. Both the receiver's actual
+        // footing and the proposed visitor footprint must allow public entry.
+        return unclaimedTravelFootprint(*policy,b,receiver) &&
+            unclaimedTravelFootprint(*policy,a,place.tile) &&
+            inspectLoadedOverworldLanding(target,receiver) && inspectLoadedOverworldLanding(sender,place.tile);
+    }
+    std::optional<PairLanding> inspectPairLanding(Player& sender,Player& target,
+            const WorldTravelSession& a,const WorldTravelSession& b) {
+        if (!readyForFreeTravel(sender) || !readyForFreeTravel(target) ||
+            !pairRouteScope(sender) || !isBoundSave(target)) return {};
+        const auto feet=target.getFeetPos();
+        if (!std::isfinite(feet.x) || !std::isfinite(feet.y) || !std::isfinite(feet.z) ||
+            std::abs(feet.x)>roamLimit-5 || std::abs(feet.z)>roamLimit-5 || std::abs(feet.y)>2046 ||
+            std::abs(feet.y-std::round(feet.y))>0.015f) return {};
+        std::uint64_t gen{};
+        if (!findPolicy(host,&gen) || !gen) return {};
+        const int bx=static_cast<int>(std::floor(feet.x)), bz=static_cast<int>(std::floor(feet.z));
+        const int y=static_cast<int>(std::round(feet.y));
+        constexpr std::array<std::pair<int,int>,8> nearby{{{3,0},{0,3},{-3,0},{0,-3},
+                                                             {3,3},{-3,3},{-3,-3},{3,-3}}};
+        for (const auto& [dx,dz]:nearby) {
+            PairLanding place{{bx+dx,y,bz+dz},feet,gen};
+            if (pairPlatform(sender,target,a,b,place)) return place;
+        }
+        return {};
+    }
+    void goWithPair(Player& sender,Player& target,const TravelValidation::PaidHandoff& handoff,
+                    const EcNativePlayerIdentity& senderIdentity,const EcNativePlayerIdentity& targetIdentity,
+                    const EcNativeIngressApi& ingress) noexcept {
+        EcId128 order{};
+        try {
+            const auto say=[&](const std::string& text){notifyTravelSession(handoff.sender,text);};
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !handoff.prepare || !handoff.prepare(false) || !presentId(handoff.invite)) {
+                say("邀约同行核验失效，没有扣费。");return;
+            }
+            const auto* wallet=pairWallet();
+            auto* lane=freeTravelSlot(handoff.sender);
+            const auto place=inspectPairLanding(sender,target,handoff.sender,handoff.recipient);
+            if (!wallet || !lane || !place) {say("同行附近没有已核验落脚点，或传送正在限流。没有扣费。");return;}
+            order=issue();
+            if (!presentId(order) || equalId(order,handoff.invite)) {say("未能创建同行原单，没有扣费。");return;}
+            const auto key=orderText(order);
+            const auto& tile=place->tile;
+            const auto point=centered(tile);
+            auto q=pairOrder(senderIdentity,handoff.sender,order,handoff.invite,handoff.recipient,
+                             {instance,0,tile.x,tile.y,tile.z});
+            q.peer=targetIdentity;
+            const auto send=[&](uint32_t action,uint32_t proof,EcWorldPairFareResult& out) {
+                out={};out.struct_size=sizeof(out);out.struct_version=EC_WORLD_PAIR_HOLD_VERSION;
+                q.action=action;q.proof_flags=proof;
+                return wallet->apply(ingress.bridge_nonce,&q,&out);
+            };
+            const auto pending=[&]{say("邀约同行原单待核对："+key+
+                "。用 /ecore pair-order "+key+" 查询，不会自动重传或退款。");};
+            EcWorldPairFareResult held{};
+            const auto hold=send(EC_WORLD_PAIR_HOLD,EC_WORLD_PAIR_EXACT_INVITATION,held);
+            if (hold==EC_INSUFFICIENT_COIN) {say("银两不足 5 两，没有传送。");return;}
+            if (hold==EC_CONFLICT) {say("可能已有待核对的同行原单。用 /ecore pair-order 查询。");return;}
+            if (hold!=EC_OK || !samePairFareReceipt(q,held) || held.state!=EC_WORLD_PAIR_HELD) {pending();return;}
+            if (!handoff.prepare(false) || !pairPlatform(sender,target,handoff.sender,handoff.recipient,*place)) {
+                EcWorldPairFareResult returned{};
+                if (send(EC_WORLD_PAIR_RELEASE,0,returned)==EC_OK && samePairFareReceipt(q,returned) &&
+                    returned.state==EC_WORLD_PAIR_RELEASED && equalId(returned.hold_receipt,held.hold_receipt))
+                    say("同行核验失效，没有发出传送；原单 5 两已退回："+key);
+                else pending();
+                return;
+            }
+            EcWorldPairFareResult started{};
+            if (send(EC_WORLD_PAIR_BEGIN,EC_WORLD_PAIR_EXACT_INVITATION,started)!=EC_OK ||
+                !samePairFareReceipt(q,started) || started.state!=EC_WORLD_PAIR_BEGUN ||
+                started.flags!=EC_WORLD_PAIR_FRESH_ATTEMPT || !equalId(started.hold_receipt,held.hold_receipt)) {
+                pending();return;
+            }
+            if (!handoff.prepare(false) ||
+                !pairPlatform(sender,target,handoff.sender,handoff.recipient,*place) || !handoff.prepare(true)) {
+                pending();return; // No re-target or after-BEGIN release.
+            }
+            bool attempted=false;
+            if (!performFreeMove(sender,point,handoff.sender,*lane,attempted)) {pending();return;}
+            bool verifiedOther=false;
+            if (auto current=ll::service::getLevel();current && &*current==level) {
+                current->forEachPlayer([&](Player& p) {
+                    const auto who=actor(p);
+                    if (!who || !sameTravelSession(*who,handoff.recipient)) return true;
+                    verifiedOther=readyForFreeTravel(p) && isBoundSave(p) && exactFeet(place->peerFeet,p.getFeetPos());
+                    return false;
+                });
+            }
+            if (!verifiedOther) {pending();return;}
+            q.attempt_id=started.attempt_id;q.arrival_observation=issue();
+            EcWorldPairFareResult charged{};
+            if (!presentId(q.arrival_observation) ||
+                send(EC_WORLD_PAIR_CAPTURE,EC_WORLD_PAIR_EXACT_INVITATION|EC_WORLD_PAIR_OBSERVED_ARRIVAL,charged)!=EC_OK ||
+                !samePairFareReceipt(q,charged) || charged.state!=EC_WORLD_PAIR_CAPTURED ||
+                !equalId(charged.hold_receipt,held.hold_receipt) || !equalId(charged.attempt_id,q.attempt_id) ||
+                !equalId(charged.arrival_observation,q.arrival_observation)) {pending();return;}
+            say("已抵达同行者附近，发起者结算 5 银两。同行原单："+key);
+            notifyTravelSession(handoff.recipient,"同行者已到达附近。没有扣除你的银两。");
+        } catch (...) {
+            notifyTravelSession(handoff.sender,presentId(order) ?
+                "邀约同行原单未确认，请用 /ecore pair-order 核验。" :
+                "邀约同行核验失败，没有创建费用原单。");
+        }
+    }
+
+    std::string checkPairOrder(Player& player,const EcNativePlayerIdentity& identity,const EcNativeIngressApi& ingress,
+                                EcId128 order,bool release) {
+        auto dispatch=host.guardTrustedDispatch();
+        if (!dispatch || !pairJournalScope(player) || (release && !presentId(order))) return {};
+        const auto who=actor(player);
+        const auto* wallet=pairWallet();
+        if (!who || !wallet) return {};
+        const EcWorldPairFareJournalQuery q{sizeof(q),EC_WORLD_PAIR_HOLD_VERSION,identity,who->generation,who->id,instance,order};
+        EcWorldPairFareJournalResult r{};
+        r.struct_size=sizeof(r);r.struct_version=EC_WORLD_PAIR_HOLD_VERSION;
+        const auto status=wallet->lookup(ingress.bridge_nonce,&q,&r);
+        if (status==EC_NOT_FOUND)
+            return presentId(order)?"未查到本人的该笔邀约同行原单。":"当前没有待核对的邀约同行原单；可用原单号查询已办记录。";
+        if (status!=EC_OK || r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_PAIR_HOLD_VERSION ||
+            r.reserved || r.reserved2 || r.dimension!=0 ||
+            !presentId(r.receipt.order_id) || !presentId(r.receipt.invitation_id) ||
+            !presentId(r.receipt.peer_id) || !r.receipt.peer_session ||
+            equalId(r.receipt.peer_id,who->id) || r.x < -roamLimit || r.x>roamLimit ||
+            r.z < -roamLimit || r.z>roamLimit || r.y < -2048 || r.y>2047 ||
+            (presentId(order) && !equalId(order,r.receipt.order_id))) return {};
+        auto exact=pairOrder(identity,*who,r.receipt.order_id,r.receipt.invitation_id,{r.receipt.peer_id,r.receipt.peer_session},
+                              {instance,0,r.x,r.y,r.z});
+        if (!samePairFareReceipt(exact,r.receipt) || r.receipt.flags) return {};
+        const auto code=orderText(r.receipt.order_id);
+        if (release && r.receipt.state==EC_WORLD_PAIR_HELD) {
+            exact.action=EC_WORLD_PAIR_RELEASE;
+            EcWorldPairFareResult out{};
+            out.struct_size=sizeof(out);out.struct_version=EC_WORLD_PAIR_HOLD_VERSION;
+            if(wallet->apply(ingress.bridge_nonce,&exact,&out)!=EC_OK||!samePairFareReceipt(exact,out)||
+               out.state!=EC_WORLD_PAIR_RELEASED||!equalId(out.hold_receipt,r.receipt.hold_receipt))
+                return "退回结果待核验，请按同一原单号查询："+code;
+            r.receipt=out;
+        }
+        switch(r.receipt.state) {
+        case EC_WORLD_PAIR_HELD:return "原单 "+code+"：托管 5 两，未开始尝试；可用 /ecore pair-order release "+code+" 退回。";
+        case EC_WORLD_PAIR_BEGUN:return "原单 "+code+"：一次尝试已锁定，抵达未获账本确认。保持托管，不重发、不自动退款。";
+        case EC_WORLD_PAIR_CAPTURED:return "原单 "+code+"：已确认抵达并结算 5 两。";
+        case EC_WORLD_PAIR_RELEASED:return "原单 "+code+"：未开始传送，5 两已退回。";
         default:return {};
         }
     }
@@ -2157,6 +2383,7 @@ void WorldValidation::disable() noexcept {
     state_->explosions.disable();
     state_->fire.disable();
     state_->deathLog.disable();
+    state_->remains.disable();
     state_->active.store(false,std::memory_order_release);
 }
 std::optional<EcId128> WorldValidation::fenghuaWorld(Level& level) noexcept {
@@ -2228,6 +2455,42 @@ std::string WorldValidation::ordinaryHomeOrder(Player& player,const EcNativePlay
     try {return state_->checkHomeOrder(player,identity,ingress,order,release);}
     catch (...) {return {};}
 }
+void WorldValidation::configurePaidTravel(PairAuthenticate authenticate) {
+    auto& s=*state_;
+    s.pairAuthenticate=std::move(authenticate);
+    const auto access=std::weak_ptr<State>(state_);
+    s.travel.configurePaid(
+        [access] {
+            try {
+                const auto current=access.lock();
+                return current && current->pairAuthenticate && current->travelJournalSave &&
+                    !current->paidPairOptIn.empty() && current->pairWallet() &&
+                    matchesMarkerFile(current->paidPairOptIn,current->travelJournalSave->marker);
+            } catch (...) {return false;}
+        },
+        [access](Player& a,Player& b) {
+            try {
+                const auto state=access.lock();
+                if (!state) return false;
+                const auto from=state->actor(a),to=state->actor(b);
+                return from && to && state->inspectPairLanding(a,b,*from,*to).has_value();
+            } catch (...) {return false;}
+        },
+        [access](Player& a,Player& b,const TravelValidation::PaidHandoff& handoff) {
+            if (const auto state=access.lock();state && state->pairAuthenticate) {
+                state->pairAuthenticate(a,b,[&](const EcNativePlayerIdentity& from,const EcNativePlayerIdentity& to,
+                                               const EcNativeIngressApi& ingress) {
+                    state->goWithPair(a,b,handoff,from,to,ingress);
+                });
+            }
+        });
+}
+std::string WorldValidation::pairFareOrder(Player& player,const EcNativePlayerIdentity& identity,
+        const EcNativeIngressApi& ingress,EcId128 order,bool release) noexcept {
+    try {return state_->checkPairOrder(player,identity,ingress,order,release);}
+    catch (...) {return {};}
+}
+
 std::optional<EcId128> WorldValidation::roamFareOffer(Player& player) noexcept {
     try {
         auto& s=*state_;
@@ -2354,6 +2617,7 @@ void WorldValidation::onTravelTick(Level& level) noexcept {
     auto& state=*state_;
     state.travel.onTick(level);
     state.deathLog.onTick(level);
+    state.remains.onTick(level);
     // Always give an off-thread disable an opportunity to restore while a
     // live bound game thread exists, even when the World gate is now closed.
     state.runtimeMotd.tick(level,[&] {
@@ -2413,7 +2677,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.ordinaryHomeSave.reset();
         state.deathReturnSave.reset();
         state.roam.reset();
-        state.roamJournalSave.reset();
+        state.travelJournalSave.reset();
+        state.paidPairOptIn.clear();
         state.nextRoamDraw={};
         state.recentRoamDraws={};
         state.deathFareOptIn.clear();
@@ -2552,10 +2817,24 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.log(EM_LOG_WARNING,"Isolated World validation: block edits denied until identity and policy are ready");
         state.active.store(true,std::memory_order_release);
         if (identified) {
-            state.roamJournalSave=State::VerifiedSave{storage,configured->instanceText};
+            state.travelJournalSave=State::VerifiedSave{storage,configured->instanceText};
             try {state.roam=roamSettings(modDirectory,configured->instanceText);}
             catch (...) {state.log(EM_LOG_WARNING,"Isolated roam inactive: invalid region configuration");}
+            try {
+                if (homeOptIn(modDirectory,configured->instanceText,pairTravelName))
+                    state.paidPairOptIn=modDirectory/"config"/pairTravelName;
+            } catch (...) {
+                state.log(EM_LOG_WARNING,"Isolated paid player-pair route inactive: invalid identifier");
+            }
             state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
+            try {
+                const auto enabled=modDirectory/"config"/"world-remains-validation.id";
+                const auto saved=storage/".eternalworld-remains-validation-id";
+                if(fs::symlink_status(enabled).type()==fs::file_type::regular&&
+                   fs::symlink_status(saved).type()==fs::file_type::regular&&
+                   matchesMarkerFile(enabled,configured->instanceText)&&matchesMarkerFile(saved,configured->instanceText))
+                    state.remains.enable(state.host,state.log,*live,state.rawStorage,state.actor);
+            }catch(...){state.remains.disable();}
             try {
                 const auto file=modDirectory/"config"/deathLogName;
                 std::error_code error;
@@ -2608,6 +2887,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.explosions.disable();
         state.fire.disable();
         state.deathLog.disable();
+        state.remains.disable();
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");
         // No matching save is known: do not deny play in an unrelated world.
         // Registration failure for an exact opted-in world fails Host Enable.

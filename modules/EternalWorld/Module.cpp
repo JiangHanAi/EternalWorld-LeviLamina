@@ -73,7 +73,7 @@ EcStatus EC_CALL travel(const EwTravelAction* value) noexcept {
     return native(value,[](const EwTravelAction& a) { return world->travel(a,steady(),mayInvite); });
 }
 const EwNativeApi service{
-    sizeof(EwNativeApi),EW_NATIVE_STRUCT_VERSION,EW_NATIVE_MAJOR,EW_NATIVE_FIRE_PLACEMENT_MINOR,observe,checkPolicy,travel
+    sizeof(EwNativeApi),EW_NATIVE_STRUCT_VERSION,EW_NATIVE_MAJOR,EW_NATIVE_PAIR_RECHECK_MINOR,observe,checkPolicy,travel
 };
 
 template<bool ordinary>
@@ -225,7 +225,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             ++count;
         }
         const EmServiceOffer offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EW_NATIVE_SERVICE),
-            EW_NATIVE_MAJOR,EW_NATIVE_FIRE_PLACEMENT_MINOR,0,&service,sizeof(service),0};
+            EW_NATIVE_MAJOR,EW_NATIVE_PAIR_RECHECK_MINOR,0,&service,sizeof(service),0};
         if (const auto status=host.publish_service(host.instance,&offer);status!=EM_OK) {
             release(count); return status;
         }

@@ -21,6 +21,17 @@ class TravelValidation final {
 public:
     using Resolve = std::function<std::optional<WorldTravelSession>(Player&)>;
     using Issue = std::function<EcRequestId()>;
+    struct PaidHandoff {
+        EcRequestId invite;
+        WorldTravelSession sender,recipient;
+        // Non-consuming check or final consume on the same synchronous
+        // game-thread stack. No callback may retain this lease.
+        std::function<bool(bool consume)> prepare;
+    };
+    using PaidAvailable = std::function<bool()>;
+    using PaidPreflight = std::function<bool(Player&,Player&)>;
+    using PaidExecute = std::function<void(Player&,Player&,const PaidHandoff&)>;
+    void configurePaid(PaidAvailable,PaidPreflight,PaidExecute);
     TravelValidation(eternal::host::Host&, eternal::host::LogSink, Resolve, Issue);
     ~TravelValidation();
     TravelValidation(const TravelValidation&) = delete;

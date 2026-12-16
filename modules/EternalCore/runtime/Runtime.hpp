@@ -4,6 +4,7 @@
 #include "EternalSDK/Core/native_world_home_hold_abi.h"
 #include "EternalSDK/Core/native_world_death_fare_abi.h"
 #include "EternalSDK/Core/native_world_roam_fare_abi.h"
+#include "EternalSDK/Core/native_world_pair_fare_abi.h"
 #include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
 #include "EternalSDK/Core/native_commission_xp_permit_abi.h"
 #include "EternalSDK/Core/native_first_join_abi.h"
@@ -49,6 +50,7 @@ public:
     const EcWorldHomeHoldApi* worldHomeHoldApi()const noexcept;
     const EcWorldDeathFareApi* worldDeathFareApi()const noexcept;
     const EcWorldRoamFareApi* worldRoamFareApi()const noexcept;
+    const EcWorldPairFareApi* worldPairFareApi()const noexcept;
     std::string diagnostics()const;
     const std::string& error()const noexcept;
 #ifdef ETERNAL_CORE_RUNTIME_TESTING
