@@ -1,11 +1,12 @@
 #pragma once
 #include "WorldHomeHoldSchema.hpp"
+#include "WorldDeathFareSchema.hpp"
 #include "MakeupFeeSchema.hpp"
 #include "TransferGiftFundingHoldSchema.hpp"
 #include <string_view>
 
 namespace eternal::core::detail {
-inline constexpr int schemaVersion = 15;
+inline constexpr int schemaVersion = 16;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;

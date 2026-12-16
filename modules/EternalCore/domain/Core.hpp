@@ -225,6 +225,24 @@ struct WorldHomeProof {
     bool fresh{}; // Only a fresh durable Begin allows the one native call.
 };
 
+inline constexpr std::int64_t worldDeathFareMinor=15000;
+inline constexpr std::uint64_t worldDeathCooldownMs=300000,worldDeathActionWindowMs=15000;
+enum class WorldDeathFareAction : std::uint32_t { Read=1, Hold, Begin, Capture, Release };
+enum class WorldDeathFareState : std::uint32_t { Held=1, Begun, Captured, Released };
+struct WorldDeathFareIntent {
+    std::string order,world,death,epoch,attempt,arrival;
+    std::uint64_t session{},tick{},epochStart{};
+    std::int64_t diedAt{};
+    std::int32_t x{},y{},z{};
+};
+struct WorldDeathFareProof {
+    Status status{Status::Invalid};
+    WorldDeathFareState state{};
+    std::string holdTx,releaseTx,attempt,arrival;
+    std::int64_t openedAt{},changedAt{};
+    bool fresh{},coolingDown{};
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -404,6 +422,9 @@ class Core {
     // Exact native isolated private non-primary home path only. No role,
     // amount, arbitrary credit target, or generic wallet action is accepted.
     WorldHomeProof worldHomeHold(const Actor&,WorldHomeAction,const WorldHomeIntent&);
+    WorldDeathFareProof worldDeathFare(const Actor&,WorldDeathFareAction,const WorldDeathFareIntent&);
+    std::pair<Status,WorldDeathFareIntent> worldDeathFareJournal(const Actor&,std::string_view world,
+                                                                std::string_view order) const;
     // Journal lookup by the authenticated owner: one active row, or exact code.
     std::pair<Status,WorldHomeIntent> worldHomeJournal(const Actor&,std::string_view world,std::string_view order) const;
     Result marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,

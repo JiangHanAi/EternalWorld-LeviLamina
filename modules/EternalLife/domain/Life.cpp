@@ -269,7 +269,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 25) || owner != appId) {
+            } else if ((version < 1 || version > 26) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -312,6 +312,11 @@ struct Life::Impl {
                     throw std::runtime_error("Invalid migrated honorary title relationships");
             }
             if (version < 25) execute(db,detail::historicalMakeupDrawSchema.data());
+            if (version < 26) {
+                execute(db,detail::commissionNaturalIronSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid natural iron evidence relationships");
+            }
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -1479,6 +1484,15 @@ CommissionRewardClaim Life::prepareCommissionReward(std::string_view world,std::
             evidence.bind(4,static_cast<I>(pin.period));evidence.bind(5,pin.startsAt);evidence.bind(6,pin.endsAt);
             if (!evidence.row()||evidence.integer(0)!=pin.target) return {Status::Ok};
         }
+        if (proof==CommissionProof::NaturalIron) {
+            Statement evidence(db,"SELECT count(*) FROM commission_iron_proofs AS p "
+                                  "JOIN commission_iron_originals AS o USING(world,x,y,z,player) "
+                                  "WHERE p.world=? AND p.player=? AND p.key=? AND p.period=? AND p.startsAt=? "
+                                  "AND o.observedAt>=p.startsAt AND o.observedAt<?");
+            evidence.bind(1,world);evidence.bind(2,player);evidence.bind(3,pin.key);
+            evidence.bind(4,static_cast<I>(pin.period));evidence.bind(5,pin.startsAt);evidence.bind(6,pin.endsAt);
+            if (!evidence.row()||evidence.integer(0)!=pin.target) return {Status::Ok};
+        }
         if (proof==CommissionProof::OverworldWalking) {
             const auto observed=walkMilliblocks(db,world,player,pin);
             if (observed!=pin.target*1000) return {Status::Ok};
@@ -1719,6 +1733,50 @@ Status Life::applyWalking(std::span<const VerifiedWalkBatch> facts) {
             bindWalkScope(advance,fact.world,fact.player,p);advance.bind(8,(before+credited)/1000);
             advance.bind(9,before/1000);advance.done();
             if (sqlite3_changes(db)!=1) return Status::Conflict;
+        }
+        tx.commit();
+        return Status::Ok;
+    } catch (const std::runtime_error&) {return Status::StorageError;}
+}
+Status Life::applyNaturalIron(std::span<const VerifiedNaturalIron> facts) {
+    constexpr int border=30000000;
+    if (facts.empty()||facts.size()>128) return Status::Invalid;
+    for (const auto& f:facts) {
+        if (!hexKey(f.world)||!hexKey(f.player)||!validTime(f.observedAt)||f.kind<1||f.kind>2||
+            f.x < -border||f.x>border||f.z < -border||f.z>border||f.y < -2048||f.y>2047||
+            f.definitions.empty()||f.definitions.size()>26) return Status::Invalid;
+        for (const auto& pin:f.definitions) if (!validCommissionPin(pin,f.observedAt)) return Status::Invalid;
+    }
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        for (const auto& f:facts) {
+            ensurePlayer(db,f.player);
+            Statement original(db,"INSERT INTO commission_iron_originals(world,x,y,z,player,observedAt,oreKind) "
+                                  "VALUES(?,?,?,?,?,?,?) ON CONFLICT(world,x,y,z) DO NOTHING");
+            original.bind(1,f.world);original.bind(2,f.x);original.bind(3,f.y);original.bind(4,f.z);
+            original.bind(5,f.player);original.bind(6,f.observedAt);original.bind(7,static_cast<I>(f.kind));original.done();
+            if (!sqlite3_changes(db)) continue;
+            for (std::size_t i=0;i<f.definitions.size();++i) {
+                const auto& pin=f.definitions[i];
+                if (std::any_of(f.definitions.begin(),f.definitions.begin()+i,
+                    [&](const auto& earlier){return earlier.key==pin.key;})) continue;
+                Statement progress(db,"INSERT INTO commission_runs(world,player,key,period,startsAt,endsAt,target,version,done)"
+                                      " VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(world,player,key,period,startsAt) DO UPDATE SET "
+                                      "done=commission_runs.done+1 WHERE commission_runs.done<commission_runs.target "
+                                      "AND commission_runs.target=excluded.target AND commission_runs.endsAt=excluded.endsAt "
+                                      "AND commission_runs.done=(SELECT count(*) FROM commission_iron_proofs p WHERE "
+                                      "p.world=excluded.world AND p.player=excluded.player AND p.key=excluded.key "
+                                      "AND p.period=excluded.period AND p.startsAt=excluded.startsAt)");
+                bindWalkScope(progress,f.world,f.player,pin);progress.bind(8,pin.version);progress.done();
+                if (!sqlite3_changes(db)) continue;
+                Statement evidence(db,"INSERT INTO commission_iron_proofs(world,player,key,period,startsAt,x,y,z)"
+                                      " VALUES(?,?,?,?,?,?,?,?)");
+                evidence.bind(1,f.world);evidence.bind(2,f.player);evidence.bind(3,pin.key);
+                evidence.bind(4,static_cast<I>(pin.period));evidence.bind(5,pin.startsAt);
+                evidence.bind(6,f.x);evidence.bind(7,f.y);evidence.bind(8,f.z);evidence.done();
+            }
         }
         tx.commit();
         return Status::Ok;

@@ -13,6 +13,10 @@
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/world/gamemode/SurvivalMode.h"
 #include "mc/world/level/BlockPos.h"
+#include "mc/world/level/ChunkBlockPos.h"
+#include "mc/world/level/chunk/LevelChunk.h"
+#include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/levelgen/feature/OreFeature.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/ShapeType.h"
 #include "mc/world/level/block/Block.h"
@@ -24,6 +28,7 @@
 #include "mc/world/level/Tick.h"
 #include "mc/world/level/dimension/DimensionType.h"
 #include "mc/world/level/storage/LevelStorage.h"
+#include "mc/world/phys/HitResult.h"
 #include <nlohmann/json.hpp>
 #include <array>
 #include <atomic>
@@ -31,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <cstdint>
 #include <string_view>
@@ -235,6 +241,293 @@ LL_TYPE_INSTANCE_HOOK(
     }
     return applied;
 }
+const ElNaturalIronApi* ironApi(eternal::host::Host& host) {
+    const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+        {EL_NATURAL_IRON_SERVICE,sizeof(EL_NATURAL_IRON_SERVICE)-1,0},
+        EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if (host.queryService(request,ref)!=EM_OK||!ref.table||!ref.generation||
+        ref.table_size<sizeof(ElNaturalIronApi)||ref.api_major!=EL_COMMISSIONS_NATIVE_MAJOR) return nullptr;
+    const auto* api=static_cast<const ElNaturalIronApi*>(ref.table);
+    return api->struct_size>=sizeof(*api)&&api->struct_size<=ref.table_size&&
+        api->struct_version==EL_COMMISSIONS_NATIVE_VERSION&&api->api_major==EL_COMMISSIONS_NATIVE_MAJOR&&
+        api->observe&&api->flush?api:nullptr;
+}
+unsigned ironKind(const Block& block) {
+    const auto& name=block.getTypeName();
+    if (name=="minecraft:iron_ore") return 1;
+    if (name=="minecraft:deepslate_iron_ore") return 2;
+    return 0;
+}
+struct NativeIronScope;
+struct IronWrite {
+    const LevelChunk* chunk;
+    ChunkBlockPos local;
+    std::uint64_t sequence;
+};
+struct GenerationFrame {
+    NativeIronScope& scope;
+    GenerationFrame* parent;
+    std::vector<IronWrite> writes;
+};
+struct IronBreak {
+    NativeIronScope& scope;
+    IronBreak* parent;
+    IronWrite write;
+    BlockPos pos;
+    Player* player;
+    EcPlayerId id;
+    unsigned kind;
+};
+thread_local GenerationFrame* oreFrame{};
+thread_local IronBreak* oreBreak{};
+struct NativeIronScope {
+    eternal::host::Host& host;
+    Level& level;
+    std::string raw,marker;
+    fs::path path;
+    EcId128 world;
+    LifeCommissionHooks::LiveActor liveActor;
+    enum class Stage { Pending, Generated, Ready, Reserved, Breaking, Broken };
+    struct Site {std::uint64_t sequence;unsigned kind;Stage stage;};
+    std::mutex mutex;
+    std::unordered_map<const LevelChunk*,std::unordered_map<ChunkBlockPos,Site>> chunks;
+    std::size_t tracked{};
+    std::uint64_t serial{};
+    NativeIronScope(eternal::host::Host& h,Level& l,std::string r,std::string m,fs::path p,EcId128 w,
+                    LifeCommissionHooks::LiveActor a)
+        : host(h),level(l),raw(std::move(r)),marker(std::move(m)),path(std::move(p)),world(w),liveActor(std::move(a)) {}
+    bool inScope(const LevelChunk& chunk) const {
+        return &chunk.mLevel.get()==static_cast<const ILevel*>(&level)&&
+            static_cast<int>(chunk.mDimension.get().getDimensionId())==0;
+    }
+    bool inSave(Player& player) const {
+        const auto live=ll::service::getLevel();
+        if (!live||&*live!=&level||player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||
+            !player.isInWorld()||!player.isAlive()||&player.getLevel()!=&level||
+            static_cast<int>(player.getDimensionId())!=0||level.getLevelStorage().getFullPath().value!=raw)
+            return false;
+        const auto mode=player.getPlayerGameType();
+        return mode==GameType::Survival||mode==GameType::Adventure;
+    }
+    Site* find(const LevelChunk* chunk,const ChunkBlockPos& local) {
+        const auto group=chunks.find(chunk);
+        if (group==chunks.end()) return nullptr;
+        const auto site=group->second.find(local);
+        return site==group->second.end()?nullptr:&site->second;
+    }
+    void erase(const LevelChunk* chunk,const ChunkBlockPos& local) {
+        if (const auto group=chunks.find(chunk);group!=chunks.end()) {
+            tracked-=group->second.erase(local);
+            if (group->second.empty()) chunks.erase(group);
+        }
+    }
+    void forget(const LevelChunk* chunk) {
+        std::lock_guard lock(mutex);
+        if (const auto found=chunks.find(chunk);found!=chunks.end()) {
+            tracked-=found->second.size();chunks.erase(found);
+        }
+    }
+    std::optional<IronWrite> startWrite(LevelChunk& chunk,const ChunkBlockPos& local,const Block& next) {
+        if (!inScope(chunk)) return {};
+        const bool expectedBreak=oreBreak && &oreBreak->scope==this&&oreBreak->write.chunk==&chunk&&
+            oreBreak->write.local==local&&next.isAir();
+        const auto kind=oreFrame && &oreFrame->scope==this ? ironKind(next) : 0u;
+        const Block* before=expectedBreak||kind?&chunk.getBlock(local):nullptr;
+        const auto oldKind=expectedBreak?ironKind(*before):0;
+        const bool originalMaterial=kind&&(before->getTypeName()=="minecraft:stone"||
+                                          before->getTypeName()=="minecraft:deepslate");
+        std::lock_guard lock(mutex);
+        auto* existing=find(&chunk,local);
+        if (existing&&expectedBreak&&existing->sequence==oreBreak->write.sequence&&
+            (existing->stage==Stage::Reserved||existing->stage==Stage::Breaking)&&oldKind==existing->kind) {
+            existing->stage=Stage::Breaking;
+            return oreBreak->write;
+        }
+        erase(&chunk,local);
+        if (!originalMaterial||tracked>=32768||oreFrame->writes.size()>=128) return {};
+        if (++serial==0) return {};
+        const IronWrite write{&chunk,local,serial};
+        oreFrame->writes.push_back(write);
+        chunks[&chunk].emplace(local,Site{serial,kind,Stage::Pending});
+        ++tracked;
+        return write;
+    }
+    void finishWrite(const IronWrite& write,bool air,unsigned kind) {
+        std::lock_guard lock(mutex);
+        auto* stored=find(write.chunk,write.local);
+        if (!stored||stored->sequence!=write.sequence) return;
+        if (stored->stage==Stage::Breaking&&air) {stored->stage=Stage::Broken;return;}
+        if (stored->stage==Stage::Pending&&kind==stored->kind) {stored->stage=Stage::Generated;return;}
+        if (stored->stage==Stage::Broken&&air) return;
+        erase(write.chunk,write.local);
+    }
+    void finishVein(const GenerationFrame& frame,bool succeeded) {
+        std::lock_guard lock(mutex);
+        for (const auto& write:frame.writes) {
+            auto* stored=find(write.chunk,write.local);
+            if (!stored||stored->sequence!=write.sequence) continue;
+            if (succeeded&&stored->stage==Stage::Generated) stored->stage=Stage::Ready;
+            else erase(write.chunk,write.local);
+        }
+    }
+    std::optional<IronBreak> reserve(Player& player,const BlockPos& pos) {
+        if (!inSave(player)||pos.x < -30000000||pos.x>30000000||pos.z < -30000000||pos.z>30000000) return {};
+        const auto& region=player.getDimensionBlockSourceConst();
+        if (pos.y<region.getMinHeight()||pos.y>=region.getMaxHeight()) return {};
+        const auto* chunk=region.getChunkAt(pos);
+        if (!chunk||!inScope(*chunk)) return {};
+        const auto kind=ironKind(region.getBlock(pos));
+        if (!kind) return {};
+        const auto eye=player.getEyePos();
+        const Vec3 center{static_cast<float>(pos.x)+.5f,static_cast<float>(pos.y)+.5f,static_cast<float>(pos.z)+.5f};
+        const double dx=static_cast<double>(eye.x)-center.x,dy=static_cast<double>(eye.y)-center.y,
+                     dz=static_cast<double>(eye.z)-center.z;
+        const auto reach=dx*dx+dy*dy+dz*dz;
+        if (!std::isfinite(reach)||reach>36) return {};
+        const BlockPos eyeCell{static_cast<int>(std::floor(eye.x)),static_cast<int>(std::floor(eye.y)),
+                               static_cast<int>(std::floor(eye.z))};
+        const BlockPos minimum{std::min(eyeCell.x,pos.x),std::min(eyeCell.y,pos.y),std::min(eyeCell.z,pos.z)};
+        const BlockPos maximum{std::max(eyeCell.x,pos.x),std::max(eyeCell.y,pos.y),std::max(eyeCell.z,pos.z)};
+        if (minimum.y<region.getMinHeight()||maximum.y>=region.getMaxHeight()||
+            !region.areChunksFullyLoaded(minimum,maximum)) return {};
+        const auto hit=region.clip(eye,center,false,ShapeType::Collision,7,false,false,&player,
+                                   [](const BlockSource&,const Block&,bool){return true;},false);
+        if (hit.mType!=HitResultType::Tile||hit.mBlock!=pos||
+            !fs::equivalent(path,fs::canonical(fs::u8path(raw)))||
+            !markerMatches(path,".eternalworld-commission-id",marker)||
+            !markerMatches(path,".eternalworld-commission-natural-iron-id",marker)) return {};
+        const auto id=liveActor(player);
+        if (!id||(!id->high&&!id->low)) return {};
+        const ChunkBlockPos local{pos,region.getMinHeight()};
+        std::lock_guard lock(mutex);
+        auto* original=find(chunk,local);
+        if (!original||original->stage!=Stage::Ready||original->kind!=kind) return {};
+        original->stage=Stage::Reserved;
+        return IronBreak{*this,oreBreak,{chunk,local,original->sequence},pos,&player,*id,kind};
+    }
+    bool take(const IronWrite& write) {
+        std::lock_guard lock(mutex);
+        const auto* original=find(write.chunk,write.local);
+        if (!original||original->sequence!=write.sequence) return false;
+        const bool exact=original->stage==Stage::Broken;
+        erase(write.chunk,write.local);
+        return exact;
+    }
+    void report(const IronBreak& candidate) {
+        const auto live=ll::service::getLevel();
+        if (!live||&*live!=&level) return;
+        live->forEachPlayer([&](Player& player) {
+            if (&player!=candidate.player||!inSave(player)) return true;
+            const auto id=liveActor(player);
+            const auto& source=player.getDimensionBlockSourceConst();
+            if (id&&sameId(*id,candidate.id)&&source.getChunkAt(candidate.pos)==candidate.write.chunk&&
+                source.getBlock(candidate.pos).isAir()) {
+                if (const auto* api=ironApi(host)) {
+                    const ElVerifiedNaturalIron proof{sizeof(proof),EL_COMMISSIONS_NATIVE_VERSION,world,*id,wall(),
+                        candidate.pos.x,candidate.pos.y,candidate.pos.z,candidate.kind};
+                    (void)api->observe(&proof);
+                }
+            }
+            return false;
+        });
+    }
+};
+std::atomic<std::shared_ptr<NativeIronScope>> activeIron{};
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedOreFeature,ll::memory::HookPriority::Normal,OreFeature,&OreFeature::$place,std::optional<BlockPos>,
+    IFeature::PlacementContext const& context
+) {
+    const auto scope=activeIron.load(std::memory_order_acquire);
+    if (!scope) return origin(context);
+    GenerationFrame frame{*scope,oreFrame,{}};
+    oreFrame=&frame;
+    try {
+        auto result=origin(context);
+        oreFrame=frame.parent;
+        try {scope->finishVein(frame,result.has_value());} catch (...) {}
+        return result;
+    } catch (...) {
+        oreFrame=frame.parent;
+        try {scope->finishVein(frame,false);} catch (...) {}
+        throw;
+    }
+}
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedIronChunkSet,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setBlock,const Block&,
+    ChunkBlockPos const& pos,Block const& block,BlockSource* source,std::shared_ptr<BlockActor> actor,
+    BlockChangeContext const& change
+) {
+    const auto scope=activeIron.load(std::memory_order_acquire);
+    std::optional<IronWrite> witness;
+    if (scope) try {witness=scope->startWrite(*this,pos,block);} catch (...) {}
+    const auto& result=origin(pos,block,source,std::move(actor),change);
+    if (witness) try {
+        const auto& after=this->getBlock(pos);
+        scope->finishWrite(*witness,after.isAir(),ironKind(after));
+    } catch (...) {try {scope->forget(this);} catch (...) {}}
+    return result;
+}
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedIronChunkSetSimple,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setBlockSimple,void,
+    ChunkBlockPos const& pos,Block const& block
+) {
+    const auto scope=activeIron.load(std::memory_order_acquire);
+    std::optional<IronWrite> witness;
+    if (scope) try {witness=scope->startWrite(*this,pos,block);} catch (...) {}
+    origin(pos,block);
+    if (witness) try {
+        const auto& after=this->getBlock(pos);
+        scope->finishWrite(*witness,after.isAir(),ironKind(after));
+    } catch (...) {try {scope->forget(this);} catch (...) {}}
+}
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedIronChunkReplace,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setBlockVolume,void,
+    BlockVolume const& blocks,uint yOffset
+) {
+    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
+    origin(blocks,yOffset);
+    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
+}
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedIronChunkLegacyReplace,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setAllBlockTypeIDAndData,void,
+    buffer_span<BlockID> ids,buffer_span<NibblePair> data
+) {
+    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
+    origin(std::move(ids),std::move(data));
+    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
+}
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedIronChunkUnload,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::$dtor,void
+) {
+    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
+    origin();
+}
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedNaturalIronBreak,ll::memory::HookPriority::Low,SurvivalMode,&SurvivalMode::$destroyBlock,bool,
+    BlockPos const& pos,uchar face
+) {
+    const auto scope=activeIron.load(std::memory_order_acquire);
+    if (!scope||face>=6||!scope->host.onBoundThread()) return origin(pos,face);
+    auto guard=scope->host.guardTrustedDispatch();
+    if (!guard||activeIron.load(std::memory_order_acquire)!=scope) return origin(pos,face);
+    std::optional<IronBreak> candidate;
+    try {
+        if (auto reserved=scope->reserve(this->mPlayer,pos)) candidate.emplace(std::move(*reserved));
+    } catch (...) {}
+    if (!candidate) return origin(pos,face);
+    oreBreak=&*candidate;
+    try {
+        const auto result=origin(pos,face);
+        oreBreak=candidate->parent;
+        try {if (scope->take(candidate->write)&&result) scope->report(*candidate);} catch (...) {}
+        return result;
+    } catch (...) {
+        oreBreak=candidate->parent;
+        try {(void)scope->take(candidate->write);} catch (...) {}
+        throw;
+    }
+}
 const ElWalkingApi* walkingApi(eternal::host::Host& host) {
     const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
         {EL_WALKING_SERVICE,sizeof(EL_WALKING_SERVICE)-1,0},
@@ -398,6 +691,19 @@ struct LifeCommissionHooks::Impl {
     std::atomic_bool wheatHooked{false};
     std::atomic<std::shared_ptr<WalkingScope>> walking{};
     std::atomic_bool walkingHooked{false};
+    std::atomic<std::shared_ptr<NativeIronScope>> iron{};
+    std::mutex ironRegistration;
+    std::size_t ironHooks{};
+    struct IronHook {int (*arm)();bool (*disarm)();};
+    inline static const std::array ironHooksList{
+        IronHook{[](){return IsolatedIronChunkSet::hook();},[](){return IsolatedIronChunkSet::unhook();}},
+        IronHook{[](){return IsolatedIronChunkSetSimple::hook();},[](){return IsolatedIronChunkSetSimple::unhook();}},
+        IronHook{[](){return IsolatedIronChunkReplace::hook();},[](){return IsolatedIronChunkReplace::unhook();}},
+        IronHook{[](){return IsolatedIronChunkLegacyReplace::hook();},[](){return IsolatedIronChunkLegacyReplace::unhook();}},
+        IronHook{[](){return IsolatedIronChunkUnload::hook();},[](){return IsolatedIronChunkUnload::unhook();}},
+        IronHook{[](){return IsolatedNaturalIronBreak::hook();},[](){return IsolatedNaturalIronBreak::unhook();}},
+        IronHook{[](){return IsolatedOreFeature::hook();},[](){return IsolatedOreFeature::unhook();}},
+    };
     std::atomic_bool active{false};
     const Level* optedLevel{};
     std::string rawStorage,optedMarker;
@@ -446,6 +752,37 @@ struct LifeCommissionHooks::Impl {
         if (!wheat.load(std::memory_order_acquire)) return;
         if (const auto* api=wheatApi(host);api && api->flush()!=EC_OK)
             warning("Life mature wheat batch not saved");
+    }
+    void stopIronLocked() noexcept {
+        auto scope=iron.exchange({},std::memory_order_acq_rel);
+        if (scope) (void)activeIron.compare_exchange_strong(scope,{},std::memory_order_acq_rel);
+        while (ironHooks) (void)ironHooksList[--ironHooks].disarm();
+    }
+    void stopIron() noexcept {
+        std::lock_guard lock(ironRegistration);
+        stopIronLocked();
+    }
+    void armIron(Level& level) {
+        std::lock_guard lock(ironRegistration);
+        if (ironHooks||!active.load(std::memory_order_acquire)||!ironApi(host)||!markerMatches(optedStorage,".eternalworld-commission-natural-iron-id",optedMarker)) return;
+        auto scope=std::make_shared<NativeIronScope>(host,level,rawStorage,optedMarker,optedStorage,optedInstance,liveActor);
+        // Mutations and unload must be observable before any natural generation is admitted.
+        for (const auto& hook:ironHooksList) {
+            if (hook.arm()!=0) {
+                stopIronLocked();warning("Life natural iron observation unavailable");return;
+            }
+            ++ironHooks;
+        }
+        std::shared_ptr<NativeIronScope> expected;
+        if (!active.load(std::memory_order_acquire)||
+            !activeIron.compare_exchange_strong(expected,scope,std::memory_order_acq_rel)) {stopIronLocked();return;}
+        iron.store(scope,std::memory_order_release);
+        try {log(EM_LOG_INFO,"Life native natural iron observer active for one isolated save");} catch (...) {}
+    }
+    void flushIron() {
+        if (!iron.load(std::memory_order_acquire)) return;
+        if (const auto* api=ironApi(host);api&&api->flush()!=EC_OK)
+            warning("Life natural iron batch not saved");
     }
     void stopWalking() noexcept {
         auto current=walking.exchange({},std::memory_order_acq_rel);
@@ -525,7 +862,7 @@ struct LifeCommissionHooks::Impl {
         const auto now=Steady::now();
         const auto* api=ingress(host);
         const bool flushDue=now-lastFlush>=std::chrono::minutes(1);
-        if (flushDue) flushWheat();
+        if (flushDue) {flushWheat();flushIron();}
         if (!api) { candidates.clear();lastFlush=now;return; }
         for (auto at=candidates.begin();at!=candidates.end();) {
             const auto id=at->first;
@@ -560,6 +897,7 @@ void LifeCommissionHooks::enable(const std::filesystem::path& modDirectory) noex
         impl_->active.store(false,std::memory_order_release);
         impl_->stopWheat();
         impl_->stopWalking();
+        impl_->stopIron();
         if (!contentEnabled(impl_->host)) return;
         const auto selection=optIn(modDirectory);
         if (!selection) return;
@@ -616,6 +954,10 @@ void LifeCommissionHooks::enable(const std::filesystem::path& modDirectory) noex
                 if (fs::symlink_status(storage/".eternalworld-commission-walking-id").type()==fs::file_type::regular)
                     impl_->armWalking(*live);
             } catch (...) {}
+            try {
+                if (fs::symlink_status(storage/".eternalworld-commission-natural-iron-id").type()==fs::file_type::regular)
+                    impl_->armIron(*live);
+            } catch (...) {impl_->stopIron();}
         } else impl_->warning("Life hostile defeat observer unavailable");
     } catch (...) {impl_->warning("Life hostile defeat observer unavailable");}
 }
@@ -668,6 +1010,7 @@ void LifeCommissionHooks::flush() noexcept {
         if (const auto* api=ingress(impl_->host);api && api->flush()!=EC_OK)
             impl_->warning("Life verified defeats not saved; batch retained");
         impl_->flushWheat();
+        impl_->flushIron();
         impl_->drainWalking(true);
     } catch (...) {impl_->warning("Life verified defeat flush interrupted");}
 }
@@ -678,5 +1021,6 @@ void LifeCommissionHooks::disable() noexcept {
     impl_->active.store(false,std::memory_order_release);
     impl_->stopWheat();
     impl_->stopWalking();
+    impl_->stopIron();
 }
 } // namespace eternal::adapter

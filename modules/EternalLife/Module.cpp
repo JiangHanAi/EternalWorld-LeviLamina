@@ -63,6 +63,7 @@ EcId128 commissionWorld{};
 EcId128 orbXpWorld{};
 std::vector<VerifiedCommissionKill> pendingDefeats; // Only the bound Host thread touches this.
 std::vector<VerifiedMatureWheat> pendingWheat;
+std::vector<VerifiedNaturalIron> pendingNaturalIron;
 std::vector<VerifiedWalkBatch> pendingWalk;
 std::vector<std::int64_t> pendingWalkRemaining;
 bool walkNeedsRetry{};
@@ -608,6 +609,13 @@ EcStatus persistWheat() {
     if (result==EC_OK) pendingWheat.clear();
     return result;
 }
+EcStatus persistNaturalIron() {
+    if (pendingNaturalIron.empty()) return EC_OK;
+    if (!life) return EC_NOT_READY;
+    const auto result=ec(life->applyNaturalIron(pendingNaturalIron));
+    if (result==EC_OK) pendingNaturalIron.clear();
+    return result;
+}
 EcStatus persistWalking() {
     if (pendingWalk.empty()) return EC_OK;
     if (!life) return EC_NOT_READY;
@@ -624,7 +632,7 @@ EcStatus persistWalking() {
 }
 bool verifiedCommissionEvent(std::uint32_t event) {
     return event==ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED || event==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED ||
-           event==ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED;
+           event==ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED || event==ETERNAL_COMMISSION_NATURAL_IRON_ORE_MINED;
 }
 EcStatus EC_CALL flushDefeats() noexcept {
     const auto* owner=nativeOwner.load(std::memory_order_acquire);
@@ -705,15 +713,17 @@ EcStatus EC_CALL resolveCommissionReward(const ElCommissionRewardQuery* query,El
                 active.period<ETERNAL_COMMISSION_DAILY || active.period>ETERNAL_COMMISSION_EVENT) return EC_NOT_FOUND;
             const bool wheat=pinned.event_kind==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED;
             const bool walking=pinned.event_kind==ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED;
-            if (const auto saved=walking?persistWalking():(wheat?persistWheat():persistDefeats());saved!=EC_OK)
-                return saved;
+            const bool iron=pinned.event_kind==ETERNAL_COMMISSION_NATURAL_IRON_ORE_MINED;
+            if (const auto saved=iron?persistNaturalIron():walking?persistWalking():wheat?persistWheat():persistDefeats();
+                saved!=EC_OK) return saved;
             const auto reward=readCommissionAward(*terms,key,version);
             const auto live=active.content.version==version?reward:readCommissionAward(*terms,key,active.content.version);
             if (!reward || !live || *reward!=*live) return EC_NOT_FOUND;
             result=life->prepareCommissionReward(world,player,{std::string(key),query->definition_revision,
                 static_cast<int64_t>(pinned.goal),static_cast<int64_t>(pinned.starts_at_unix_ms),
                 static_cast<int64_t>(pinned.ends_at_unix_ms),static_cast<Period>(pinned.period)},*reward,now,
-                walking?CommissionProof::OverworldWalking:(wheat?CommissionProof::MatureWheat:CommissionProof::HostileDefeat));
+                iron?CommissionProof::NaturalIron:walking?CommissionProof::OverworldWalking:
+                wheat?CommissionProof::MatureWheat:CommissionProof::HostileDefeat);
         } else return EC_INVALID_ARGUMENT;
         if (result.status!=Status::Ok) return ec(result.status);
         if (result.claimId.empty()) return EC_NOT_FOUND;
@@ -853,6 +863,34 @@ EcStatus EC_CALL flushMatureWheat() noexcept {
 }
 constexpr ElMatureWheatApi wheatIngress{sizeof(ElMatureWheatApi),EL_COMMISSIONS_NATIVE_VERSION,
     EL_COMMISSIONS_NATIVE_MAJOR, EL_COMMISSIONS_NATIVE_MINOR,observeMatureWheat,flushMatureWheat};
+EcStatus EC_CALL observeNaturalIron(const ElVerifiedNaturalIron* input) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    constexpr int border=30000000;
+    if (!input||input->struct_size!=sizeof(*input)||input->struct_version!=EL_COMMISSIONS_NATIVE_VERSION||
+        input->ore_kind<1||input->ore_kind>2||(!input->player_id.high&&!input->player_id.low)||
+        (!input->world_instance.high&&!input->world_instance.low)||input->observed_at_unix_ms<3*msPerDay||
+        input->x < -border||input->x>border||input->z < -border||input->z>border||input->y < -2048||input->y>2047)
+        return EC_INVALID_ARGUMENT;
+    if (!sameClosureId(input->world_instance,commissionWorld)) return EC_DENIED;
+    try {
+        const auto now=wall();
+        if (input->observed_at_unix_ms>now||now-input->observed_at_unix_ms>2000) return EC_EXPIRED;
+        VerifiedNaturalIron fact{playerKey(input->world_instance),playerKey(input->player_id),
+            input->observed_at_unix_ms,input->x,input->y,input->z,input->ore_kind,{}};
+        if (const auto status=collectCommissionPins(fact.definitions,fact.observedAt,
+                ETERNAL_COMMISSION_NATURAL_IRON_ORE_MINED,false);status!=EC_OK) return status;
+        if (fact.definitions.empty()) return EC_OK;
+        if (pendingNaturalIron.size()>=128) if (const auto status=persistNaturalIron();status!=EC_OK) return status;
+        pendingNaturalIron.push_back(std::move(fact));
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL flushNaturalIron() noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    try {return persistNaturalIron();} catch (...) {return EC_INTERNAL_ERROR;}
+}
+constexpr ElNaturalIronApi naturalIronIngress{sizeof(ElNaturalIronApi),EL_COMMISSIONS_NATIVE_VERSION,
+    EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,observeNaturalIron,flushNaturalIron};
 EcStatus submitWalkingSlice(const ElVerifiedWalkSlice* input,std::span<const CommissionPin> pins,std::int64_t now) {
     if (walkNeedsRetry||pendingWalk.size()>230||
         std::any_of(pendingWalk.begin(),pendingWalk.end(),[&](const auto& f) {
@@ -1642,6 +1680,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if (const auto status=host.publish_service(host.instance,&progressOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
+        const EmServiceOffer ironOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_NATURAL_IRON_SERVICE),
+            EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,&naturalIronIngress,sizeof(naturalIronIngress),0};
+        if (const auto status=host.publish_service(host.instance,&ironOffer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
         const EmServiceOffer walkingOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_WALKING_SERVICE),
             EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,&walkingIngress,sizeof(walkingIngress),0};
         if (const auto status=host.publish_service(host.instance,&walkingOffer);status!=EM_OK) {
@@ -1776,6 +1819,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
             if (persistWalking()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life walking batch not saved"));
         } catch (...) { host.log(host.instance,EM_LOG_WARNING,view("Life walking batch not saved")); }
     }
+    if (enabled && life) {
+        try {
+            if (persistNaturalIron()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life natural iron batch not saved"));
+        } catch (...) { host.log(host.instance,EM_LOG_WARNING,view("Life natural iron batch not saved")); }
+    }
+    pendingNaturalIron.clear();
     pendingWalk.clear();
     pendingWalkRemaining.clear();
     walkNeedsRetry=false;

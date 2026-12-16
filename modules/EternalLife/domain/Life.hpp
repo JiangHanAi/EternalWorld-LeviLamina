@@ -224,7 +224,7 @@ struct CommissionClosure {
     std::int64_t finalizedAt{};
     CommissionAward award;
 };
-enum class CommissionProof { HostileDefeat, MatureWheat, OverworldWalking };
+enum class CommissionProof { HostileDefeat, MatureWheat, OverworldWalking, NaturalIron };
 struct VerifiedWalkBatch {
     std::string id,world,player;
     CommissionPin pin;
@@ -233,6 +233,13 @@ struct VerifiedWalkBatch {
 struct WalkRemaining {
     Status status{Status::Invalid};
     std::int64_t milliblocks{};
+};
+struct VerifiedNaturalIron {
+    std::string world,player;
+    std::int64_t observedAt{};
+    std::int32_t x{},y{},z{};
+    unsigned kind{};
+    std::vector<CommissionPin> definitions;
 };
 struct VerifiedMatureWheat {
     std::string world,player;
@@ -343,6 +350,7 @@ public:
     Status applyVerifiedBatch(std::string_view key, std::span<const VerifiedProgress> progress);
     OrbXpBatch applyOrbXp(std::string_view world,std::span<const VerifiedOrbXp> facts,std::int64_t now);
     Status applyMatureWheat(std::span<const VerifiedMatureWheat>);
+    Status applyNaturalIron(std::span<const VerifiedNaturalIron>);
     Status applyWalking(std::span<const VerifiedWalkBatch>);
     WalkRemaining commissionWalkRemaining(std::string_view world,std::string_view player,const CommissionPin&);
     Status applyCommissionKills(std::span<const VerifiedCommissionKill> facts);

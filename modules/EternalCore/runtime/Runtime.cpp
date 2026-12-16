@@ -97,6 +97,9 @@ struct Runtime::Impl {
     EcCommissionXpPermitApi commissionXpPermitApi{};
     EcWorldHomeHoldApi worldHomeHoldApi{};
     EcId128 worldHomeHoldWorld{};
+    EcWorldDeathFareApi worldDeathFareApi{};
+    EcId128 worldDeathFareWorld{};
+    std::uint64_t worldDeathEpochStart{};
     EcMakeupFeeApi makeupFeeApi{};
     EcId128 makeupFeeWorld{};
     std::string makeupFeeScope,makeupFeeSystem;
@@ -281,6 +284,38 @@ struct Runtime::Impl {
         worldHomeHoldWorld=world;
 #endif
     }
+    bool worldDeathFareAvailable()const noexcept {
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        return core&&devValidation&&validatedAssets&&!zero(worldDeathFareWorld);
+#else
+        return false;
+#endif
+    }
+    void loadWorldDeathFareScope() {
+        worldDeathFareWorld={};
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+        const auto file=configDirectory/"world-death-fare-validation.id";
+        std::error_code error;
+        const auto fileStatus=std::filesystem::symlink_status(file,error);
+        if (fileStatus.type()==std::filesystem::file_type::not_found &&
+            (!error || error==std::errc::no_such_file_or_directory)) return;
+        if (error || fileStatus.type()!=std::filesystem::file_type::regular ||
+            !devValidation || !validatedAssets || !core)
+            throw std::runtime_error("World death-return fares need an isolated Core scope");
+        std::ifstream input(file,std::ios::binary);
+        std::array<char,35> data{};
+        if (!input) throw std::runtime_error("World death-return fare marker unreadable");
+        input.read(data.data(),static_cast<std::streamsize>(data.size()));
+        if (input.bad() || !input.eof() || input.gcount()<32)
+            throw std::runtime_error("Invalid World death-return fare marker length");
+        std::string_view line(data.data(),static_cast<std::size_t>(input.gcount()));
+        if (line.ends_with("\n")) line.remove_suffix(1);
+        if (line.ends_with("\r")) line.remove_suffix(1);
+        const auto world=parseId(line);
+        if (zero(world)||id(world)!=line) throw std::runtime_error("Invalid World death-return fare marker");
+        worldDeathFareWorld=world;
+#endif
+    }
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
     void loadAcquisitionEarning(const Json& node) {
         using eternal::sdk::acquisitionHex;
@@ -456,6 +491,7 @@ struct Runtime::Impl {
                 }
             }
             loadWorldHomeHoldScope();
+            loadWorldDeathFareScope();
             loaded=true;return true;
         }catch(const std::exception&){failure="Core private configuration or database failed validation";core.reset();policies.clear();return false;}
     }
@@ -479,8 +515,13 @@ struct Runtime::Impl {
         commissionXpPermitApi={};
         makeupFeeApi={};
         worldHomeHoldApi={};
+        worldDeathFareApi={};
         acquisitionEarningApi={};
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if(worldDeathFareAvailable()) {
+            worldDeathFareApi={sizeof(worldDeathFareApi),EC_WORLD_DEATH_HOLD_VERSION,
+                EC_WORLD_DEATH_HOLD_MAJOR,EC_WORLD_DEATH_HOLD_MINOR,applyWorldDeathFare,lookupWorldDeathFare};
+        }
         if(worldHomeHoldAvailable()) {
             worldHomeHoldApi={sizeof(worldHomeHoldApi),EC_WORLD_HOME_HOLD_VERSION,
                 EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,applyWorldHomeHold,lookupWorldHomeHold};
@@ -513,12 +554,12 @@ struct Runtime::Impl {
     EmStatus enable(const EmHostContext& value){
         if(!loaded)return EM_NOT_READY;if(enabled||current)return EM_CONFLICT;
         if(!valid(&value)||value.abi_major!=EM_ABI_MAJOR||value.abi_minor<EM_ABI_MINOR||!value.instance||!value.publish_service)return EM_ABI_MISMATCH;
-        host=value;thread=std::this_thread::get_id();ownerThread=OpenThread(SYNCHRONIZE,FALSE,GetCurrentThreadId());if(!ownerThread)return EM_INTERNAL_ERROR;epoch=randomId().low;if(!epoch)epoch=1;tables();enabled=true;current=this;
+        host=value;thread=std::this_thread::get_id();ownerThread=OpenThread(SYNCHRONIZE,FALSE,GetCurrentThreadId());if(!ownerThread)return EM_INTERNAL_ERROR;epoch=randomId().low;if(!epoch)epoch=1;worldDeathEpochStart=now();tables();enabled=true;current=this;
         if(core){auto policy=policies.find("core");if(policy!=policies.end()&&policy->second)nativeBinding=createBinding("core",1,policy->second,EC_P2_PERMISSION_ALL,1000000,10000,6000000,60000,60000);}
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};acquisitionEarningApi={};makeupFeeApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};makeupFeeApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -1465,6 +1506,119 @@ struct Runtime::Impl {
             return EC_OK;
         });
     }
+    static EcStatus EC_CALL applyWorldDeathFare(EcNativeBridgeToken nonce,const EcWorldDeathFareRequest* request,
+                                                EcWorldDeathFareResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bridge=self.bridge(nonce);
+            if(bridge!=EC_OK)return bridge;
+            if(!self.worldDeathFareAvailable())return EC_UNSUPPORTED;
+            if(!valid(request)||!valid(out)||request->reserved||request->reserved2||request->dimension!=0||
+               request->died_at_unix_ms<=0||
+               zero(request->world_instance)||zero(request->order_id)||zero(request->original_death)||
+               !request->session_generation||request->action<EC_WORLD_DEATH_READ||
+               request->action>EC_WORLD_DEATH_RELEASE)
+                return EC_INVALID_ARGUMENT;
+            if(!equal(request->world_instance,self.worldDeathFareWorld))return EC_DENIED;
+            const bool capture=request->action==EC_WORLD_DEATH_CAPTURE;
+            const bool needsProof=request->action==EC_WORLD_DEATH_HOLD||request->action==EC_WORLD_DEATH_BEGIN||capture;
+            const unsigned exact=needsProof?EC_WORLD_DEATH_EXACT_DEATH:0u;
+            const unsigned required=exact|(capture?EC_WORLD_DEATH_OBSERVED_ARRIVAL:0u);
+            if(request->proof_flags!=required||
+               (capture?(zero(request->attempt_id)||zero(request->arrival_observation)):
+                        (!zero(request->attempt_id)||!zero(request->arrival_observation))))
+                return EC_INVALID_ARGUMENT;
+            Session* session=nullptr;
+            const auto checked=self.extract(request->player,session);
+            if(checked!=EC_OK)return checked;
+            if(session->generation!=request->session_generation||
+               !equal(playerId(session->actor.playerId()),request->player_id))return EC_REVOKED;
+            static_assert(static_cast<unsigned>(WorldDeathFareAction::Release)==EC_WORLD_DEATH_RELEASE);
+            static_assert(static_cast<unsigned>(WorldDeathFareState::Released)==EC_WORLD_DEATH_RELEASED);
+            const WorldDeathFareIntent scope{id(request->order_id),id(request->world_instance),id(request->original_death),
+                id(EcId128{self.epoch,0}),capture?id(request->attempt_id):std::string{},
+                capture?id(request->arrival_observation):std::string{},session->generation,self.now(),
+                self.worldDeathEpochStart,request->died_at_unix_ms,request->x,request->y,request->z};
+            const auto proof=self.core->worldDeathFare(session->actor,static_cast<WorldDeathFareAction>(request->action),scope);
+            if(proof.coolingDown)return EC_LIMIT_EXCEEDED;
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(proof.openedAt<=0||proof.changedAt<proof.openedAt)return EC_STORAGE_FAILURE;
+            const auto tx=[](std::string_view value)->std::optional<EcReceiptId> {
+                if(value.size()!=35||!value.starts_with("tx_"))return {};
+                const auto result=parseId(value.substr(3));
+                if(zero(result)||value.substr(3)!=id(result))return {};
+                return result;
+            };
+            const auto hold=tx(proof.holdTx);
+            if(!hold)return EC_STORAGE_FAILURE;
+            auto result=dto<EcWorldDeathFareResult>();
+            result.player_id=request->player_id;
+            result.world_instance=request->world_instance;
+            result.order_id=request->order_id;
+            result.original_death=request->original_death;
+            result.died_at_unix_ms=request->died_at_unix_ms;
+            result.state=static_cast<uint32_t>(proof.state);
+            result.hold_receipt=*hold;
+            result.opened_at_unix_ms=static_cast<uint64_t>(proof.openedAt);
+            result.changed_at_unix_ms=static_cast<uint64_t>(proof.changedAt);
+            if(!proof.attempt.empty()) {
+                result.attempt_id=parseId(proof.attempt);
+                if(zero(result.attempt_id)||id(result.attempt_id)!=proof.attempt)return EC_STORAGE_FAILURE;
+            }
+            if(!proof.arrival.empty()) {
+                result.arrival_observation=parseId(proof.arrival);
+                if(zero(result.arrival_observation)||id(result.arrival_observation)!=proof.arrival)return EC_STORAGE_FAILURE;
+            }
+            if(proof.state==WorldDeathFareState::Held||proof.state==WorldDeathFareState::Begun)
+                result.held_minor=worldDeathFareMinor;
+            else if(proof.state==WorldDeathFareState::Captured) result.captured_minor=worldDeathFareMinor;
+            else if(proof.state==WorldDeathFareState::Released) {
+                const auto release=tx(proof.releaseTx);
+                if(!release)return EC_STORAGE_FAILURE;
+                result.release_receipt=*release;
+            } else return EC_STORAGE_FAILURE;
+            if(proof.fresh) {
+                if(request->action!=EC_WORLD_DEATH_BEGIN||proof.state!=WorldDeathFareState::Begun||
+                   zero(result.attempt_id))return EC_STORAGE_FAILURE;
+                result.flags=EC_WORLD_DEATH_FRESH_ATTEMPT;
+            }
+            *out=result;
+            return EC_OK;
+        });
+    }
+    static EcStatus EC_CALL lookupWorldDeathFare(EcNativeBridgeToken nonce,const EcWorldDeathFareJournalQuery* query,
+                                                 EcWorldDeathFareJournalResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bridge=self.bridge(nonce);
+            if(bridge!=EC_OK)return bridge;
+            if(!self.worldDeathFareAvailable())return EC_UNSUPPORTED;
+            if(!valid(query)||!valid(out)||zero(query->player_id)||!query->session_generation||
+               !equal(query->world_instance,self.worldDeathFareWorld))return EC_INVALID_ARGUMENT;
+            Session* session=nullptr;
+            const auto checked=self.extract(query->player,session);
+            if(checked!=EC_OK)return checked;
+            if(session->generation!=query->session_generation||
+               !equal(playerId(session->actor.playerId()),query->player_id))return EC_REVOKED;
+            const auto [result,scope]=self.core->worldDeathFareJournal(session->actor,id(query->world_instance),
+                zero(query->order_id)?std::string{}:id(query->order_id));
+            if(result!=Status::Ok)return status(result);
+            auto check=dto<EcWorldDeathFareRequest>();
+            check.action=EC_WORLD_DEATH_READ;
+            check.player=query->player;
+            check.session_generation=query->session_generation;
+            check.player_id=query->player_id;
+            check.world_instance=query->world_instance;
+            check.order_id=parseId(scope.order);
+            check.original_death=parseId(scope.death);
+            check.died_at_unix_ms=scope.diedAt;check.x=scope.x;check.y=scope.y;check.z=scope.z;
+            auto answer=dto<EcWorldDeathFareJournalResult>();
+            answer.receipt=dto<EcWorldDeathFareResult>();
+            const auto confirmed=applyWorldDeathFare(nonce,&check,&answer.receipt);
+            if(confirmed!=EC_OK)return confirmed;
+            answer.x=check.x;answer.y=check.y;answer.z=check.z;
+            *out=answer;
+            return EC_OK;
+        });
+    }
     static EcStatus EC_CALL applyStarterSilver(EcNativeBridgeToken nonce,
         const EcStarterSilverRequest* request,EcStarterSilverResult* out) noexcept {
         return call([&](Impl& self)->EcStatus {
@@ -1865,6 +2019,9 @@ const EcAcquisitionEarningApi* Runtime::acquisitionApi()const noexcept {
 }
 const EcFirstJoinApi* Runtime::firstJoinApi()const noexcept {
     return impl_->core&&impl_->firstJoin.read?&impl_->firstJoin:nullptr;
+}
+const EcWorldDeathFareApi* Runtime::worldDeathFareApi()const noexcept {
+    return impl_->worldDeathFareApi.apply?&impl_->worldDeathFareApi:nullptr;
 }
 const EcWorldHomeHoldApi* Runtime::worldHomeHoldApi()const noexcept {
     return impl_->worldHomeHoldApi.apply?&impl_->worldHomeHoldApi:nullptr;

@@ -475,6 +475,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV15))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=16){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=16");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV16))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -486,7 +491,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -602,6 +607,11 @@ struct Core::Impl {
                     giftScopeMigration.number(2,now());
                     giftScopeMigration.done();
                 }
+                execute(db,detail::schemaV16.data());
+                Statement deathFareMigration(db,"INSERT INTO schema_migration VALUES(16,?,?)");
+                deathFareMigration.text(1,detail::sha256(detail::schemaV16));
+                deathFareMigration.number(2,now());
+                deathFareMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1337,6 +1347,21 @@ SELECT 1 FROM world_home_holds h WHERE
 LIMIT 1
 )SQL");
         if (worldHomeEscrow.row()) value.ledgerConsistent=false;
+        static_assert(worldDeathFareMinor==15000);
+        Statement deathFareEscrow(impl_->db,R"SQL(
+SELECT 1 FROM world_death_return_holds h WHERE
+ (SELECT count(*) FROM entries e WHERE e.transactionId=h.holdTx)!=1 OR
+ NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+            WHERE t.transactionId=h.holdTx AND t.actorUuid=h.playerUuid AND t.operation='world_death_hold'
+            AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=-15000) OR
+ (h.state=4 AND (
+  (SELECT count(*) FROM entries e WHERE e.transactionId=h.releaseTx)!=1 OR
+  NOT EXISTS(SELECT 1 FROM entries e JOIN transactions t ON t.transactionId=e.transactionId
+             WHERE t.transactionId=h.releaseTx AND t.actorUuid=h.playerUuid AND t.operation='world_death_release'
+             AND t.status='committed' AND e.uuid=h.playerUuid AND e.asset='coin' AND e.delta=15000)))
+LIMIT 1
+)SQL");
+        if (deathFareEscrow.row()) value.ledgerConsistent=false;
         Statement receipts(
             impl_->db,
             "SELECT 1 FROM transactions t LEFT JOIN receipts r ON r.transactionId=t.transactionId "
@@ -3373,6 +3398,239 @@ WorldHomeProof Core::worldHomeHold(const Actor& actor,WorldHomeAction action,con
         return out;
     } catch (const SqlError& e) {return {sqlStatus(e)};}
     catch (...) {return {Status::StorageError};}
+}
+
+namespace {
+constexpr std::string_view deathFareModule="core.world-death-return";
+constexpr std::string_view deathFareDebit="world_death_hold",deathFareRefund="world_death_release";
+struct StoredDeathFare {
+    std::string owner,world,death,epoch;
+    std::int64_t session{},diedAt{},x{},y{},z{};
+    std::uint64_t openedTick{},changedTick{};
+    WorldDeathFareProof proof;
+};
+std::optional<StoredDeathFare> deathFareRow(sqlite3* db,std::string_view order) {
+    Statement q(db,"SELECT playerUuid,worldId,deathId,epoch,session,diedAt,x,y,z,openedTick,changedTick,"
+                   "state,holdTx,coalesce(releaseTx,''),coalesce(attemptId,''),coalesce(arrivalId,''),openedAt,changedAt "
+                   "FROM world_death_return_holds WHERE orderId=?");
+    q.text(1,order);
+    if(!q.row())return {};
+    return StoredDeathFare{q.string(0),q.string(1),q.string(2),q.string(3),
+        q.integer(4),q.integer(5),q.integer(6),q.integer(7),q.integer(8),
+        static_cast<std::uint64_t>(q.integer(9)),static_cast<std::uint64_t>(q.integer(10)),
+        {Status::Ok,static_cast<WorldDeathFareState>(q.integer(11)),q.string(12),q.string(13),q.string(14),
+         q.string(15),q.integer(16),q.integer(17),false,false}};
+}
+std::string deathFareFingerprint(std::string_view order,const StoredDeathFare& row) {
+    // Preserve private death geometry only in the original scope row.
+    return detail::sha256(fields({"original-death-return-v1",order,row.owner,row.world,row.death,row.epoch,
+        std::to_string(row.session),std::to_string(row.diedAt),std::to_string(row.x),std::to_string(row.y),
+        std::to_string(row.z),std::to_string(row.openedTick)}));
+}
+std::string deathFareTerms(std::string_view action,std::string_view fingerprint,std::string_view original) {
+    return fields({action,fingerprint,original,std::to_string(worldDeathFareMinor)});
+}
+std::string deathFareReceipt(std::string_view tx,std::string_view req,std::string_view hash,
+        std::string_view op,std::string_view fingerprint,std::string_view original,std::int64_t delta) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(req)+
+        ",\"requestHash\":"+quote(hash)+",\"operation\":"+quote(op)+",\"status\":\"committed\","+
+        "\"deathReturnFingerprint\":"+quote(fingerprint)+",\"originalHold\":"+quote(original)+
+        ",\"deltaMinor\":"+std::to_string(delta)+"}";
+}
+bool deathFareLegProof(sqlite3* db,std::string_view tx,std::string_view actor,std::string_view op,
+                      std::string_view req,std::string_view fingerprint,std::string_view hold,std::int64_t delta) {
+    if(!giftIdValid(tx))return false;
+    const auto payload=deathFareTerms(op,fingerprint,op==deathFareRefund?hold:std::string_view{});
+    const auto hash=detail::sha256(payload);
+    Statement q(db,"SELECT r.payload FROM transactions t JOIN receipts r ON r.transactionId=t.transactionId "
+                   "WHERE t.transactionId=? AND t.actorUuid=? AND t.operation=? AND t.executorScope=? AND "
+                   "t.moduleId=? AND t.idempotencyKey=? AND t.requestId=? AND t.payload=? AND t.requestHash=? "
+                   "AND r.requestHash=t.requestHash AND t.status='committed' AND t.resultCode=0");
+    q.text(1,tx);q.text(2,actor);q.text(3,op);q.text(4,requestScope({std::string(deathFareModule)}));
+    q.text(5,deathFareModule);q.text(6,req);q.text(7,req);q.text(8,payload);q.text(9,hash);
+    auto expected=deathFareReceipt(tx,req,hash,op,fingerprint,hold,delta);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(deathFareModule)+",\"requestId\":"+quote(req)+"}";
+    if(!q.row()||q.string(0)!=expected)return false;
+    Statement posting(db,"SELECT uuid,asset,delta FROM entries WHERE transactionId=? LIMIT 2");
+    posting.text(1,tx);
+    return posting.row()&&posting.string(0)==actor&&posting.string(1)=="coin"&&
+        posting.integer(2)==delta&&!posting.row();
+}
+} // namespace
+
+std::pair<Status,WorldDeathFareIntent> Core::worldDeathFareJournal(const Actor& actor,std::string_view world,
+                                                                  std::string_view order) const {
+    if(!rewardId(world)||(!order.empty()&&!rewardId(order)))return {Status::Invalid,{}};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!authenticated(db,actor))return {Status::PermissionDenied,{}};
+        std::string exact(order);
+        if(exact.empty()) {
+            Statement q(db,"SELECT orderId FROM world_death_return_holds WHERE playerUuid=? "
+                           "AND state IN (1,2) AND worldId=?");
+            q.text(1,actor.uuid());q.text(2,world);
+            if(!q.row())return {Status::NotFound,{}};
+            exact=q.string(0);
+            if(!rewardId(exact)||q.row())return {Status::StorageError,{}};
+        }
+        const auto r=deathFareRow(db,exact);
+        if(!r||r->owner!=actor.uuid()||r->world!=world)return {Status::NotFound,{}};
+        return {Status::Ok,{exact,r->world,r->death,r->epoch,{}, {},
+            static_cast<std::uint64_t>(r->session),0,0,r->diedAt,
+            static_cast<int32_t>(r->x),static_cast<int32_t>(r->y),static_cast<int32_t>(r->z)}};
+    }catch(const SqlError& e){return {sqlStatus(e),{}};}
+    catch(...){return {Status::StorageError,{}};}
+}
+
+WorldDeathFareProof Core::worldDeathFare(const Actor& actor,WorldDeathFareAction action,const WorldDeathFareIntent& f) {
+    if(action<WorldDeathFareAction::Read||action>WorldDeathFareAction::Release||
+       !rewardId(f.order)||!rewardId(f.world)||!rewardId(f.death)||!rewardId(f.epoch)||f.order==f.death||
+       !f.session||f.session>INT64_MAX||f.tick>INT64_MAX||f.tick<f.epochStart||f.diedAt<=0||
+       f.x < -1048573 || f.x>1048573 || f.z < -1048573 || f.z>1048573 || f.y < -2048 || f.y>=2048)
+        return {Status::Invalid};
+    if(action==WorldDeathFareAction::Capture) {
+        if(!rewardId(f.attempt)||!rewardId(f.arrival)||f.attempt==f.arrival||f.arrival==f.order||f.arrival==f.death)
+            return {Status::Invalid};
+    }else if(!f.attempt.empty()||!f.arrival.empty())return {Status::Invalid};
+    auto* db=impl_->db;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Transaction tx(db);
+        if(!authenticated(db,actor))return {Status::PermissionDenied};
+        const auto wall=now();
+        if(wall<=0)return {Status::StorageError};
+        const auto holdKey="death-hold:"+f.order,refundKey="death-release:"+f.order;
+        const auto original=deathFareRow(db,f.order);
+        if(!original) {
+            if(action!=WorldDeathFareAction::Hold)return {Status::NotFound};
+            if(wall<f.diedAt)return {Status::Conflict};
+            {
+                Statement active(db,"SELECT 1 FROM world_death_return_holds WHERE playerUuid=? AND state IN (1,2)");
+                active.text(1,actor.uuid());
+                if(active.row())return {Status::Conflict};
+                Statement used(db,"SELECT 1 FROM world_death_return_holds WHERE playerUuid=? AND worldId=? "
+                                  "AND deathId=? AND state IN (1,2,3)");
+                used.text(1,actor.uuid());used.text(2,f.world);used.text(3,f.death);
+                if(used.row())return {Status::Conflict};
+                Statement last(db,"SELECT epoch,changedTick FROM world_death_return_holds "
+                                  "WHERE playerUuid=? AND state=3 ORDER BY id DESC LIMIT 1");
+                last.text(1,actor.uuid());
+                if(last.row()) {
+                    // Same process: trusted steady-clock interval from capture.
+                    // Other process: wait a whole interval since this Core opened,
+                    // ignoring downtime rather than trusting a wall-clock jump.
+                    const auto since=last.string(0)==f.epoch ? static_cast<uint64_t>(last.integer(1)):f.epochStart;
+                    if(f.tick<since || f.tick-since<worldDeathCooldownMs) {
+                        WorldDeathFareProof unavailable{Status::Conflict};unavailable.coolingDown=true;return unavailable;
+                    }
+                }
+            }
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if(before<worldDeathFareMinor)return {Status::InsufficientFunds};
+            if(accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)return {Status::Overflow};
+            const auto transaction=randomId(db);
+            const StoredDeathFare row{actor.uuid(),f.world,f.death,f.epoch,static_cast<std::int64_t>(f.session),
+                f.diedAt,f.x,f.y,f.z,f.tick,f.tick,{Status::Ok,WorldDeathFareState::Held,transaction,{},{},{},wall,wall}};
+            const auto fingerprint=deathFareFingerprint(f.order,row);
+            const auto payload=deathFareTerms(deathFareDebit,fingerprint,{});
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{std::string(deathFareModule),"world.death-return.held",holdKey};
+            impl_->record(transaction,holdKey,hash,payload,deathFareDebit,actor,
+                          "Reserved fixed fare for exact original death return",wall,meta,actor.uuid());
+            Statement add(db,"INSERT INTO world_death_return_holds(orderId,playerUuid,worldId,deathId,diedAt,x,y,z,"
+                             "epoch,session,state,holdTx,openedAt,changedAt,openedTick,changedTick) "
+                             "VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)");
+            add.text(1,f.order);add.text(2,actor.uuid());add.text(3,f.world);add.text(4,f.death);add.number(5,f.diedAt);
+            add.number(6,f.x);add.number(7,f.y);add.number(8,f.z);add.text(9,f.epoch);add.number(10,row.session);
+            add.text(11,transaction);add.number(12,wall);add.number(13,wall);
+            add.number(14,static_cast<int64_t>(f.tick));add.number(15,static_cast<int64_t>(f.tick));add.done();
+            const auto after=before-worldDeathFareMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->inject(FaultPoint::AfterDebit);
+            impl_->entry(transaction,actor.uuid(),Asset::Coin,-worldDeathFareMinor,after,wall);
+            (void)impl_->complete(tx,transaction,hash,deathFareReceipt(transaction,holdKey,hash,
+                deathFareDebit,fingerprint,transaction,-worldDeathFareMinor),wall,Status::Ok,meta);
+            return row.proof;
+        }
+        const auto& row=*original;
+        if(row.owner!=actor.uuid())return {Status::NotFound};
+        if(row.world!=f.world||row.death!=f.death||row.diedAt!=f.diedAt||
+           row.x!=f.x||row.y!=f.y||row.z!=f.z)return {Status::Conflict};
+        const auto fingerprint=deathFareFingerprint(f.order,row);
+        const auto& proof=row.proof;
+        if(!deathFareLegProof(db,proof.holdTx,actor.uuid(),deathFareDebit,holdKey,fingerprint,
+                             proof.holdTx,-worldDeathFareMinor)||
+           (proof.state==WorldDeathFareState::Released&&!deathFareLegProof(db,proof.releaseTx,actor.uuid(),
+                deathFareRefund,refundKey,fingerprint,proof.holdTx,worldDeathFareMinor)))return {Status::StorageError};
+        if(action==WorldDeathFareAction::Read){tx.commit();return proof;}
+        const bool sameEpoch=row.epoch==f.epoch;
+        const bool sameSession=sameEpoch&&row.session==static_cast<int64_t>(f.session);
+        const auto stamp=std::max(wall,proof.changedAt);
+        if(action==WorldDeathFareAction::Hold) {
+            if(!sameSession)return {Status::Conflict};
+            tx.commit();return proof;
+        }
+        if(action==WorldDeathFareAction::Release) {
+            if(proof.state==WorldDeathFareState::Released){tx.commit();return proof;}
+            if(proof.state!=WorldDeathFareState::Held)return {Status::Conflict};
+            const auto before=amount(db,actor.uuid(),Asset::Coin);
+            if(before>INT64_MAX-worldDeathFareMinor||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)
+                return {Status::Overflow};
+            const auto refund=randomId(db);
+            const auto payload=deathFareTerms(deathFareRefund,fingerprint,proof.holdTx);
+            const auto hash=detail::sha256(payload);
+            const DomainRequestMetadata meta{std::string(deathFareModule),"world.death-return.released",refundKey};
+            impl_->record(refund,refundKey,hash,payload,deathFareRefund,actor,
+                          "Released exact unattempted death return fare",stamp,meta,actor.uuid());
+            // Cross-epoch release retains the old process's monotonic stamp.
+            Statement update(db,"UPDATE world_death_return_holds SET state=4,releaseTx=?,changedAt=?,changedTick=? "
+                                "WHERE orderId=? AND state=1");
+            update.text(1,refund);update.number(2,stamp);
+            update.number(3,static_cast<int64_t>(sameEpoch?std::max(f.tick,row.changedTick):row.changedTick));
+            update.text(4,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            const auto after=before+worldDeathFareMinor;
+            writeBalance(db,actor.uuid(),Asset::Coin,after);
+            impl_->entry(refund,actor.uuid(),Asset::Coin,worldDeathFareMinor,after,stamp);
+            (void)impl_->complete(tx,refund,hash,deathFareReceipt(refund,refundKey,hash,
+                deathFareRefund,fingerprint,proof.holdTx,worldDeathFareMinor),stamp,Status::Ok,meta);
+            auto out=proof;out.state=WorldDeathFareState::Released;out.releaseTx=refund;out.changedAt=stamp;return out;
+        }
+        if(!sameSession||f.tick<row.changedTick)return {Status::Conflict};
+        if(action==WorldDeathFareAction::Begin) {
+            if(proof.state==WorldDeathFareState::Begun){tx.commit();return proof;}
+            if(proof.state!=WorldDeathFareState::Held||f.tick-row.openedTick>=worldDeathActionWindowMs)
+                return {Status::Conflict};
+            const auto attempt=randomId(db).substr(3);
+            if(!rewardId(attempt))return {Status::StorageError};
+            Statement update(db,"UPDATE world_death_return_holds SET state=2,attemptId=?,changedAt=?,changedTick=? "
+                                "WHERE orderId=? AND state=1");
+            update.text(1,attempt);update.number(2,stamp);update.number(3,static_cast<int64_t>(f.tick));
+            update.text(4,f.order);update.done();
+            if(sqlite3_changes(db)!=1)return {Status::Conflict};
+            impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+            auto out=proof;out.state=WorldDeathFareState::Begun;out.attempt=attempt;out.changedAt=stamp;out.fresh=true;
+            return out;
+        }
+        if(proof.attempt!=f.attempt)return {Status::Conflict};
+        if(proof.state==WorldDeathFareState::Captured) {
+            if(proof.arrival!=f.arrival)return {Status::Conflict};
+            tx.commit();return proof;
+        }
+        if(proof.state!=WorldDeathFareState::Begun||f.tick-row.changedTick>=worldDeathActionWindowMs)
+            return {Status::Conflict};
+        Statement update(db,"UPDATE world_death_return_holds SET state=3,arrivalId=?,changedAt=?,changedTick=? "
+                            "WHERE orderId=? AND state=2");
+        update.text(1,f.arrival);update.number(2,stamp);update.number(3,static_cast<int64_t>(f.tick));
+        update.text(4,f.order);update.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        impl_->inject(FaultPoint::BeforeCommit);tx.commit();impl_->inject(FaultPoint::AfterCommit);
+        // State 3 consumes the already removed hold and starts the cooldown.
+        auto out=proof;out.state=WorldDeathFareState::Captured;out.arrival=f.arrival;out.changedAt=stamp;return out;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+    catch(...){return {Status::StorageError};}
 }
 
 Result Core::receipt(const Actor &actor, std::string_view key,
