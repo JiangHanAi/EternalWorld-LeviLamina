@@ -30,7 +30,7 @@ constexpr auto maxTracking=512u, maxPerDeath=48u, maxNbt=4096u;
 
 bool same(EcPlayerId a,EcPlayerId b){return a.low==b.low&&a.high==b.high;}
 std::optional<ActorUniqueID> sourceId(Actor& actor) {
-    const auto* component=actor.getEntityContext().tryGetComponent<ActorUniqueIDComponent>();
+    const auto component=actor.getEntityContext().tryGetComponent<ActorUniqueIDComponent>();
     if(!component)return {};
     const auto id=component->mActorUniqueID.get(); // Read existing saved identity; do not allocate.
     if(!id.rawID||id==ActorUniqueID::INVALID_ID()||id.rawID==-1)return {};

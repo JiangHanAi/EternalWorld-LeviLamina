@@ -97,7 +97,7 @@ bool same(LifeXpObserver::Session a,LifeXpObserver::Session b) {
     return a.id.low==b.id.low&&a.id.high==b.id.high&&a.generation==b.generation&&a.generation;
 }
 std::optional<ActorUniqueID> savedId(Actor& actor) {
-    const auto* component=actor.getEntityContext().tryGetComponent<ActorUniqueIDComponent>();
+    const auto component=actor.getEntityContext().tryGetComponent<ActorUniqueIDComponent>();
     if(!component)return {};
     const auto id=component->mActorUniqueID.get();
     if(id==ActorUniqueID::INVALID_ID()||!id.rawID||id.rawID==-1)return {};
