@@ -587,6 +587,7 @@ struct WorldValidation::State {
                 return false;
             });
         }
+        if (observed) travel.onConfirmedMove(who);
         return observed;
     }
 

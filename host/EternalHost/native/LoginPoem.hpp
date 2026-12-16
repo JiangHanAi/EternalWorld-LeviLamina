@@ -2,7 +2,10 @@
 
 #include "PresentationTheme.hpp"
 #include "EternalSDK/UI/login_poem_abi.h"
+#include "mc/network/packet/SetTitlePacket.h"
 #include "mc/world/actor/player/Player.h"
+#include <array>
+#include <optional>
 #include "mc/world/level/Level.h"
 #include <atomic>
 #include <chrono>
@@ -19,6 +22,27 @@ class LoginPoem final {
     Host& host_;
     std::atomic_bool active_{false};
     std::vector<Pending> pending_; // owned by the bound game thread.
+    struct RecentPreference { EcPlayerId actor{}; Clock::time_point until{}; };
+    std::array<RecentPreference,64> recentPreferences_{};
+    Clock::time_point nextPreference_{};
+
+    bool permitPreference(EcPlayerId actor) noexcept {
+        const auto now=Clock::now();
+        if (now<nextPreference_) return false;
+        RecentPreference* available=nullptr;
+        for (auto& current:recentPreferences_) {
+            if (sameActor(current.actor,actor)) {
+                if (now<current.until) return false;
+                available=&current;
+                break;
+            }
+            if (!available && now>=current.until) available=&current;
+        }
+        if (!available) return false;
+        *available={actor,now+std::chrono::seconds(2)};
+        nextPreference_=now+std::chrono::milliseconds(200);
+        return true;
+    }
 
     static bool sameActor(EcPlayerId a,EcPlayerId b) {
         return a.low==b.low && a.high==b.high;
@@ -41,7 +65,8 @@ class LoginPoem final {
         const auto* api=static_cast<const EpLoginPoemNativeApi*>(ref.table);
         return api->struct_size>=sizeof(*api) && api->struct_size<=ref.table_size &&
             api->struct_version==EM_STRUCT_VERSION && api->api_major==EP_LOGIN_POEM_MAJOR &&
-            api->api_minor>=EP_LOGIN_POEM_MINOR && api->reserve && api->record_attempt?api:nullptr;
+            api->api_minor>=EP_LOGIN_POEM_MINOR && api->reserve && api->record_attempt &&
+            api->read_surface && api->set_surface && api->reserve_surface ? api : nullptr;
     }
     template<std::size_t N> static std::string text(const char (&bytes)[N]) {
         const auto end=std::find(std::begin(bytes),std::end(bytes),'\0');
@@ -58,12 +83,30 @@ public:
         active_.store(false,std::memory_order_release);
         if (!host_.onBoundThread()) return;
         pending_.clear();
+        recentPreferences_={};nextPreference_={};
         try {
             auto dispatch=host_.guardTrustedDispatch();
             if (dispatch && endpoint()) active_.store(true,std::memory_order_release);
         } catch (...) {}
     }
     void stop() noexcept {active_.store(false,std::memory_order_release);}
+
+    // Only a currently authenticated caller, established by LLAdapter, may
+    // obtain or store the caller's own setting. No other account input.
+    std::optional<uint32_t> preference(LoginPoemSession viewer,std::optional<uint32_t> setting) noexcept {
+        if (!active_.load(std::memory_order_acquire) || !host_.onBoundThread() ||
+            !host_.isDispatching() || !viewer.generation || (!viewer.id.low && !viewer.id.high) ||
+            (setting && *setting>EP_LOGIN_POEM_QUIET) || !permitPreference(viewer.id)) return {};
+        try {
+            const auto* api=endpoint();
+            if (!api) return {};
+            const EpLoginPoemPlayer request{sizeof(request),EM_STRUCT_VERSION,viewer.id,viewer.generation,0};
+            if (setting) return api->set_surface(&request,*setting)==EM_OK ? setting : std::nullopt;
+            uint32_t current=UINT32_MAX;
+            if (api->read_surface(&request,&current)!=EM_OK || current>EP_LOGIN_POEM_QUIET) return {};
+            return current;
+        } catch (...) {return {};}
+    }
 
     void candidate(LoginPoemSession session,uint64_t coreEpoch) noexcept {
         if (!active_.load(std::memory_order_acquire) || !host_.onBoundThread() || !coreEpoch ||
@@ -109,20 +152,32 @@ public:
                 const EpLoginPoemPlayer request{sizeof(request),EM_STRUCT_VERSION,
                     session->id,session->generation,0};
                 EpLoginPoemOutput out{sizeof(out),EM_STRUCT_VERSION};
-                if (api->reserve(&request,&out)!=EM_OK) return true;
+                uint32_t surface=UINT32_MAX;
+                if (api->reserve_surface(&request,&out,&surface)!=EM_OK ||
+                    (surface!=EP_LOGIN_POEM_CHAT && surface!=EP_LOGIN_POEM_CENTER)) return true;
                 if (out.struct_size!=sizeof(out) || out.struct_version!=EM_STRUCT_VERSION ||
                     !out.revision || out.reserved || out.tail_reserved[0] || out.tail_reserved[1]) return true;
                 auto line=text(out.line);
                 const auto author=text(out.author);
                 const auto title=text(out.title);
                 if (line.empty() || author.empty() || title.empty()) return true;
-                const auto message="今日诗笺："+styled(std::move(line),text(out.color))+" ｜ "+author+"《"+title+"》";
+                const auto color=text(out.color);
+                const bool center=surface==EP_LOGIN_POEM_CENTER && line.size()<=120;
                 const auto verified=resolve(player);
                 if (!active_.load(std::memory_order_acquire) || !ready(level,player) ||
                     !verified || !same(*verified,*session)) return true;
                 // The reservation is already durable. Unconfirmed outcomes
                 // must not replay at the same service day, even after restart.
-                try {player.sendMessage(message);} catch (...) {}
+                if (center) {
+                    // One typed title, only to this player; never clear or
+                    // change global/title timing. Long verses use chat intact.
+                    SetTitlePacket packet(SetTitlePacketPayload::TitleType::Title,
+                        styled(std::move(line),color),std::optional<std::string>{});
+                    try {player.sendNetworkPacket(packet);} catch (...) {}
+                } else {
+                    const auto message="今日诗笺："+styled(std::move(line),color)+" ｜ "+author+"《"+title+"》";
+                    try {player.sendMessage(message);} catch (...) {}
+                }
                 (void)api->record_attempt(&request,out.service_day);
                 return true;
             });

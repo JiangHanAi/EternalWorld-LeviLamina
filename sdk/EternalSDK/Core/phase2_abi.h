@@ -253,6 +253,11 @@ typedef struct EcPhase2Submission {
     uint64_t reserved1;
 } EcPhase2Submission;
 
+/* Isolated, Commerce-only receipt profile: receipt_id is the original
+ * Commerce purchase REQUEST/key. Successful results omit balances and are
+ * based on the original committed receipt and both coin ledger entries.
+ * Unknown tagged requests fail closed on older providers. */
+#define EC_P2_RECEIPT_CONSIGNMENT_BUY_V1 UINT64_C(0x4557434f4e535601)
 typedef struct EcPhase2ReceiptRequest {
     EcPhase2RequestMeta meta;
     EcReceiptId receipt_id;

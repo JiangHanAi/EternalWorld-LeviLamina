@@ -251,6 +251,7 @@ class Core {
                        const DomainRequestMetadata &metadata);
     // Indexed read of the existing actor/order key; never calls mutation/replay.
     // Canonical request must match the original market transaction byte for byte.
+    Result consignmentBuyReceipt(const Actor& buyer,std::string_view originalRequest) const;
     Result marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
                               std::string_view canonicalRequest) const;
     // Read an exact original Commerce credit, or its durable zero-entry

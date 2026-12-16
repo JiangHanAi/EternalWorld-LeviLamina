@@ -31,5 +31,7 @@ public:
     void disable() noexcept;
     void onTick(Level&) noexcept;
     void onDisconnect(WorldTravelSession) noexcept;
+    // Only after the Host has observed exact same-session native displacement.
+    void onConfirmedMove(WorldTravelSession) noexcept;
 };
 } // namespace eternal::adapter

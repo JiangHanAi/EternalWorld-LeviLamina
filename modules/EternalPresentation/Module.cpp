@@ -117,7 +117,7 @@ template<std::size_t N> bool field(char (&out)[N],const Json& value,const char* 
     std::memcpy(out,text.data(),text.size());
     return true;
 }
-EmStatus EM_CALL reserveLoginPoem(const EpLoginPoemPlayer* player,EpLoginPoemOutput* out) noexcept {
+EmStatus reserveLogin(const EpLoginPoemPlayer* player,EpLoginPoemOutput* out,uint32_t* surface) noexcept {
     if (!livePlayer(player) || !sized(out)) return EM_INVALID_ARGUMENT;
     *out={sizeof(*out),EM_STRUCT_VERSION};
     try {
@@ -129,6 +129,10 @@ EmStatus EM_CALL reserveLoginPoem(const EpLoginPoemPlayer* player,EpLoginPoemOut
         if (now<=0) return EM_NOT_READY;
         const EpFrame frame{sizeof(frame),EM_STRUCT_VERSION,static_cast<uint64_t>(now),0,0};
         if (!eternal::presentation::validFrame(frame)) return EM_NOT_READY;
+        const auto key=playerKey(player->player);
+        const auto chosen=state.loginPoems->surface(key);
+        if (chosen==EP_LOGIN_POEM_QUIET || (!surface && chosen!=EP_LOGIN_POEM_CHAT))
+            return EM_NOT_FOUND; // Quiet, or an older Host cannot honor this surface.
         const auto body=state.model->poem(frame);
         if (body.is_null()) return EM_NOT_FOUND;
         EpLoginPoemOutput resolved{sizeof(resolved),EM_STRUCT_VERSION};
@@ -139,9 +143,38 @@ EmStatus EM_CALL reserveLoginPoem(const EpLoginPoemPlayer* player,EpLoginPoemOut
             !field(resolved.line,body,"line") || !field(resolved.author,body,"author") ||
             !field(resolved.title,body,"title") || !field(resolved.color,body.at("style"),"color"))
             return EM_INTERNAL_ERROR;
-        if (!state.loginPoems->reserve(playerKey(player->player),static_cast<int64_t>(resolved.service_day),
+        if (!state.loginPoems->reserve(key,static_cast<int64_t>(resolved.service_day),
                                       std::to_string(player->session_generation))) return EM_CONFLICT;
         *out=resolved;
+        if (surface) *surface=chosen;
+        return EM_OK;
+    } catch (...) {return EM_INTERNAL_ERROR;}
+}
+EmStatus EM_CALL reserveLoginPoem(const EpLoginPoemPlayer* player,EpLoginPoemOutput* out) noexcept {
+    return reserveLogin(player,out,nullptr);
+}
+EmStatus EM_CALL reserveLoginPoemSurface(const EpLoginPoemPlayer* player,EpLoginPoemOutput* out,
+                                         uint32_t* surface) noexcept {
+    if (!surface) return EM_INVALID_ARGUMENT;
+    return reserveLogin(player,out,surface);
+}
+EmStatus EM_CALL readLoginPoemSurface(const EpLoginPoemPlayer* player,uint32_t* surface) noexcept {
+    if (!livePlayer(player) || !surface) return EM_INVALID_ARGUMENT;
+    try {
+        std::lock_guard lock(state.mutex);
+        if (!state.ready || !state.loginPoems) return EM_NOT_READY;
+        if (state.thread!=std::this_thread::get_id()) return EM_WRONG_THREAD;
+        *surface=state.loginPoems->surface(playerKey(player->player));
+        return EM_OK;
+    } catch (...) {return EM_INTERNAL_ERROR;}
+}
+EmStatus EM_CALL setLoginPoemSurface(const EpLoginPoemPlayer* player,uint32_t surface) noexcept {
+    if (!livePlayer(player) || surface>EP_LOGIN_POEM_QUIET) return EM_INVALID_ARGUMENT;
+    try {
+        std::lock_guard lock(state.mutex);
+        if (!state.ready || !state.loginPoems) return EM_NOT_READY;
+        if (state.thread!=std::this_thread::get_id()) return EM_WRONG_THREAD;
+        state.loginPoems->setSurface(playerKey(player->player),surface);
         return EM_OK;
     } catch (...) {return EM_INTERNAL_ERROR;}
 }
@@ -157,7 +190,8 @@ EmStatus EM_CALL recordLoginPoemAttempt(const EpLoginPoemPlayer* player,uint64_t
     } catch (...) {return EM_INTERNAL_ERROR;}
 }
 const EpLoginPoemNativeApi loginApi{sizeof(loginApi),EM_STRUCT_VERSION,
-    EP_LOGIN_POEM_MAJOR,EP_LOGIN_POEM_MINOR,reserveLoginPoem,recordLoginPoemAttempt};
+    EP_LOGIN_POEM_MAJOR,EP_LOGIN_POEM_MINOR,reserveLoginPoem,recordLoginPoemAttempt,
+    readLoginPoemSurface,setLoginPoemSurface,reserveLoginPoemSurface};
 const EmServiceOffer loginOffer{sizeof(loginOffer),EM_STRUCT_VERSION,view(EP_LOGIN_POEM_SERVICE),
     EP_LOGIN_POEM_MAJOR,EP_LOGIN_POEM_MINOR,0,&loginApi,sizeof(loginApi),0};
 const EpPresentationApi api{sizeof(api), EM_STRUCT_VERSION, theme, motd, poem, player, notice, particles};

@@ -104,6 +104,12 @@ struct ConsignmentResult {
     std::string error;
 };
 
+struct ConsignmentRecoveryIntent {
+    Status status{Status::Invalid};
+    std::string settlementKey,seller;
+    std::int64_t grossMinor{},startedAtMs{},deliveryId{};
+};
+
 struct MarketListing {
     std::int64_t id{}, priceMinor{}, expiresAtMs{};
     std::string item, displayName, state;
@@ -326,6 +332,10 @@ class Commerce {
                                         std::int64_t nowMs) const;
     Status buyConsignment(std::int64_t id, std::string_view buyerUuid, std::int64_t nowMs);
     Status returnDueConsignments(std::int64_t nowMs, std::size_t limit = 100);
+    ConsignmentRecoveryIntent consignmentRecoveryIntent(std::int64_t id,std::string_view buyer) const;
+    Status recoverConsignment(std::int64_t id,std::string_view buyer,
+                              const ConsignmentRecoveryIntent& original,std::string_view receipt,
+                              std::int64_t completedAt,std::int64_t now);
     Status cancelConsignment(std::int64_t id, std::string_view sellerUuid, std::int64_t nowMs);
     Status returnExpiredConsignment(std::int64_t id, std::int64_t nowMs);
     AcquisitionResult requestAcquisition(std::string_view requesterUuid, std::string_view item,

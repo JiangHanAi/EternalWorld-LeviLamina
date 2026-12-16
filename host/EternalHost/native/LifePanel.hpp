@@ -16,7 +16,7 @@
 #include <utility>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, ConfirmWelcome, StarterView, ClaimStarter, RegisterCheckin, CheckinReceipts, Makeup, Progress, Contacts };
+enum class Action { Status, Profile, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinReceipts, Makeup, Progress, Contacts };
 struct Request { Action action; std::int64_t parameter{}; contacts_panel::Request contacts{}; };
 using Reply=contacts_panel::Reply;
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
@@ -31,6 +31,9 @@ inline std::string command(const Request& request) {
         return !request.parameter?contacts_panel::command(request.contacts):std::string{};
     if (request.action==Action::RegisterCheckin)
         return request.parameter>0 ? "invoke life check-in "+std::to_string(request.parameter):std::string{};
+    if (request.action==Action::HandbookChapter)
+        return request.parameter>=1&&request.parameter<=3 ?
+            "invoke life starter-handbook "+std::to_string(request.parameter):std::string{};
     if (request.action==Action::Makeup)
         return request.parameter>=1&&request.parameter<=7 ?
             "invoke life makeup-window "+std::to_string(request.parameter):std::string{};
@@ -41,6 +44,8 @@ inline std::string command(const Request& request) {
     case Action::ConfirmWelcome:return "invoke life welcome";
     case Action::StarterView:return "invoke life starter-status panel";
     case Action::ClaimStarter:return "invoke life starter-claim confirm";
+    case Action::HandbookState:return "invoke life starter-handbook state";
+    case Action::AttachHandbook:return "invoke life starter-handbook attach";
     case Action::CheckinReceipts:return "invoke life check-in-receipts";
     case Action::Progress:return "invoke life progress";
     default:return {};
@@ -157,7 +162,8 @@ inline bool confirm(Player& player,Invoke invoke,Request request,std::string tit
                 const auto reply=invoke(sender,request);
                 if (!reply || !displayable(reply->text) ||
                     (reply->result!=EC_OK && !(reply->result==EC_CONFLICT &&
-                        (request.action==Action::RegisterCheckin || request.action==Action::ClaimStarter))) ||
+                        (request.action==Action::RegisterCheckin || request.action==Action::ClaimStarter ||
+                         request.action==Action::AttachHandbook))) ||
                     !show(sender,invoke,title,formatted(reply->text),inn)) unavailable(sender);
             } catch (...) {unavailable(sender);}
         });
@@ -191,14 +197,39 @@ inline bool starter(Player& player,Invoke invoke) noexcept {
             return show(player,std::move(invoke),"新手行囊","已核验资格。请先在江湖档案中阅读并确认入门引导。");
         case StarterState::Ready:
             return confirm(player,std::move(invoke),{Action::ClaimStarter},"新手行囊",
-                           "登记本人的行囊申请并保存私密回执。这一步不发放银两、物品或手册。",
+                           "登记本人的行囊申请并开通账号绑定电子手册。这一步不发放银两或背包物品。",
                            "确认登记申请");
         case StarterState::AwaitingSettlement:
             return show(player,std::move(invoke),"新手行囊",
-                        "已登记，整包尚未结算。普通物品逐件核验；银两以隔离账本原单为准，受保护手册待处理。\n私密回执："+self->receipt);
+                        "已登记，整包尚未结算。普通物品逐件核验；银两以隔离账本原单为准。可在我的入门手册查看电子版；未发行背包手册。\n私密回执："+self->receipt);
         }
         return false;
     } catch (...) {return false;}
+}
+inline bool starterHandbook(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto gate=invoke(player,{Action::HandbookState});
+        if(!gate||gate->result!=EC_OK)return false;
+        if(gate->text=="locked:v1")return show(player,std::move(invoke),"我的入门手册",
+            "尚无绑定电子手册。请查看本人的新手行囊资格。公开规矩与须知仍可从 /eternal handbook 阅读。");
+        if(gate->text=="attach:v1")return confirm(player,std::move(invoke),{Action::AttachHandbook},
+            "我的入门手册","仅将本人的已核验原申请关联到账号绑定电子手册；不创建新申请，不改变任何背包或银两。",
+            "绑定我的电子手册");
+        if(gate->text!="owned:v1")return false;
+        ll::form::SimpleForm form("我的入门手册","账号绑定 · 第 1 版。不占背包格，不作为物品或货币发放凭证。");
+        form.appendButton("开卷 · 认清自己的回执");
+        form.appendButton("行囊 · 核对交付");
+        form.appendButton("初入江湖 · 找到规矩与帮助");
+        form.appendButton("返回江湖档案");
+        form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
+            if(reason||choice<0||choice>3)return;
+            // The Core self-route rechecks the live account and entitlement for each chapter.
+            const bool shown=choice==3?open(sender,invoke):
+                readPage(sender,invoke,{Action::HandbookChapter,choice+1},"我的入门手册");
+            if(!shown)unavailable(sender);
+        });
+        return true;
+    }catch(...){return false;}
 }
 inline bool checkin(Player& player,Invoke invoke,bool inn) noexcept {
     try {
@@ -256,6 +287,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("知己名录");
         form.appendButton("新手行囊");
         form.appendButton("签到登记回执");
+        form.appendButton("我的入门手册");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason) return;
             bool opened=false;
@@ -268,6 +300,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 5:opened=openContacts(sender,invoke);break;
             case 6:opened=starter(sender,invoke);break;
             case 7:opened=readPage(sender,invoke,{Action::CheckinReceipts},"签到登记回执");break;
+            case 8:opened=starterHandbook(sender,invoke);break;
             default:return;
             }
             if (!opened) unavailable(sender);

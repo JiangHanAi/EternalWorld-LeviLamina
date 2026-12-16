@@ -821,10 +821,56 @@ struct Runtime::Impl {
         if(out.operation==EC_P2_OP_ROLE_GRANT||out.operation==EC_P2_OP_ROLE_REVOKE){for(const auto& player:json.at("players"))if(target.player&&player.at("uuid")==target.player->uuid)out.target_revision=player.at("permissionRevision").get<uint64_t>();}
         if(receipt.replayed)out.flags|=EC_P2_SUBMISSION_REPLAYED;return EC_OK;
     }
+    EcStatus consignmentBuyProof(const Binding& binding,const Session& actor,EcRequestId original,
+                                 EcPhase2Receipt& out) {
+        if(!developmentAvailable()||binding.module!="commerce"||!(binding.caps&EC_MODULE_CAP_MONEY))
+            return EC_DENIED;
+        const auto key=id(original);
+        const auto result=core->consignmentBuyReceipt(actor.actor,key);
+        if(result.status!=Status::Ok)return status(result.status);
+        try {
+            const auto receipt=Json::parse(result.receipt);
+            const auto tx=receipt.at("transactionId").get<std::string>();
+            if(tx.size()!=35||!tx.starts_with("tx_")||receipt.at("idempotencyKey")!=key||
+               receipt.at("requestId")!=key||receipt.at("moduleId")!="commerce"||
+               receipt.at("operation")!="transfer"||receipt.at("status")!="committed"||
+               receipt.at("sourceUuid")!=actor.actor.uuid()||!receipt.at("amount").is_number_integer()||
+               !receipt.at("sourceBalance").is_number_integer()||!receipt.at("targetBalance").is_number_integer()||
+               !receipt.at("createdAt").is_number_integer()||!receipt.at("completedAt").is_number_integer())
+                return EC_STORAGE_FAILURE;
+            const auto seller=core->player(receipt.at("targetUuid").get<std::string>());
+            const auto gross=receipt.at("amount").get<std::int64_t>();
+            const auto completed=receipt.at("completedAt").get<std::int64_t>();
+            if(seller.status!=Status::Ok||!seller.player||gross<=0||completed<=0||
+               completed<receipt.at("createdAt").get<std::int64_t>())return EC_STORAGE_FAILURE;
+            EcPhase2MutationRequest expected{};
+            expected.operation=EC_P2_OP_TRANSFER;expected.asset=EC_P2_ASSET_MONEY;
+            expected.target=playerId(actor.actor.playerId());expected.recipient=playerId(seller.player->playerId);
+            expected.minor_units=gross;expected.reserved[0]=static_cast<uint64_t>(gross/20);
+            const auto request=canonical(expected,"Commerce buy");
+            if(receipt.at("request")!=request||receipt.at("requestHash")!=detail::sha256(request.dump()))
+                return EC_CONFLICT;
+            auto proof=dto<EcPhase2Receipt>();
+            proof.receipt_id=parseId(std::string_view(tx).substr(3));
+            if(zero(proof.receipt_id)||tx!="tx_"+id(proof.receipt_id)||zero(expected.recipient))
+                return EC_STORAGE_FAILURE;
+            proof.request_id=original;proof.operation=EC_P2_OP_TRANSFER;proof.asset=EC_P2_ASSET_MONEY;
+            proof.state=EC_RECEIPT_COMMITTED;proof.result=EC_OK;
+            proof.target=expected.target;proof.recipient=expected.recipient;proof.minor_units=gross;
+            proof.completed_at_unix_ms=static_cast<uint64_t>(completed);
+            out=proof;
+            return EC_OK;
+        }catch(const Json::exception&){return EC_STORAGE_FAILURE;}
+    }
     static EcStatus EC_CALL pollReceipt(const EcPhase2ReceiptRequest* request,EcPhase2Receipt* out)noexcept{return call([&](Impl& self)->EcStatus{
-        if(!request||!valid(out)||request->reserved||zero(request->receipt_id))return EC_INVALID_ARGUMENT;
+        if(!request||!valid(out)||zero(request->receipt_id)||
+           (request->reserved&&request->reserved!=EC_P2_RECEIPT_CONSIGNMENT_BUY_V1))return EC_INVALID_ARGUMENT;
         auto code=self.production(request->meta,EC_P2_FEATURE_RECEIPTS);if(code!=EC_OK)return code;auto found=self.capabilities.find(id(request->meta.capability));if(found==self.capabilities.end())return EC_DENIED;
         Capability* cap=nullptr;Binding* binding=nullptr;Session* actor=nullptr;code=self.authorize(request->meta,sizeof(*request),EC_P2_OP_RECEIPT_READ,0,found->second.actorUuid,"",0,0,cap,binding,actor);if(code!=EC_OK)return code;
+        if(request->reserved==EC_P2_RECEIPT_CONSIGNMENT_BUY_V1){
+            if(!cap->developmentOnly)return EC_UNSUPPORTED;
+            return self.consignmentBuyProof(*binding,*actor,request->receipt_id,*out);
+        }
         DomainRequestMetadata metadata;metadata.moduleId=binding->module;return self.receiptValue(self.core->receiptById(actor->actor,"tx_"+id(request->receipt_id),metadata),*out);
     });}
     static EcStatus EC_CALL readOutbox(const EcPhase2OutboxRequest* request,EcPhase2OutboxBuffer* out)noexcept{return call([&](Impl& self)->EcStatus{if(!request||!valid(out)||request->reserved0||request->reserved1||out->reserved0||out->reserved1||(!out->data&&out->capacity)||request->limit<1||request->limit>100||request->after_event_id>static_cast<std::uint64_t>(INT64_MAX))return EC_INVALID_ARGUMENT;auto code=self.production(request->meta,EC_P2_FEATURE_OUTBOX);if(code!=EC_OK)return code;auto cap=self.capabilities.find(id(request->meta.capability));if(cap==self.capabilities.end())return EC_DENIED;Capability* grant=nullptr;Binding* b=nullptr;Session* s=nullptr;code=self.authorize(request->meta,sizeof(*request),EC_P2_OP_OUTBOX_READ,0,cap->second.actorUuid,"",0,0,grant,b,s);if(code!=EC_OK)return code;std::vector<EcPhase2OutboxEvent> rows;auto entries=self.core->eventsAfter(static_cast<int64_t>(request->after_event_id),request->limit);out->next_event_id=request->after_event_id;for(const auto& event:entries){out->next_event_id=static_cast<uint64_t>(event.id);if(event.targetUuid!=s->actor.uuid()&&!self.core->hasRole(s->actor,Role::Owner)&&!self.core->hasRole(s->actor,Role::Admin))continue;auto target=self.core->player(event.targetUuid);if(!target.player)continue;auto payload=Json::parse(event.payload);auto row=dto<EcPhase2OutboxEvent>();row.event_id=static_cast<uint64_t>(event.id);row.receipt_id=parseId(std::string_view(event.txId).substr(3));row.target=playerId(target.player->playerId);row.type=event.type=="role_changed"?EC_P2_OUTBOX_ROLE_CHANGED:EC_P2_OUTBOX_ASSET_CHANGED;row.request_id=parseId(event.requestId);row.occurred_at_unix_ms=static_cast<uint64_t>(event.createdAt);if(row.type==EC_P2_OUTBOX_ROLE_CHANGED){row.asset=EC_P2_ASSET_NONE;row.account_revision=target.player->permissionRevision;}else{auto label=payload.value("asset","");if(label!="coin"&&label!="reputation")return EC_STORAGE_FAILURE;row.asset=label=="reputation"?EC_P2_ASSET_REPUTATION:EC_P2_ASSET_MONEY;auto currentBalance=self.core->balance(event.targetUuid,asset(row.asset));if(currentBalance.status!=Status::Ok)return status(currentBalance.status);row.authoritative_balance=currentBalance.amount;row.account_revision=currentBalance.revision;}rows.push_back(row);}out->required=static_cast<uint32_t>(rows.size());out->count=0;if(out->capacity<rows.size())return EC_BUFFER_TOO_SMALL;std::copy(rows.begin(),rows.end(),out->data);out->count=out->required;return EC_OK;});}

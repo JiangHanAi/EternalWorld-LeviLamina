@@ -454,13 +454,17 @@ bool correctVerdict(View verdict,bool warning) {
     return warning?(verdict=="uphold" || verdict=="dismiss"):(verdict=="approve" || verdict=="reject");
 }
 
-Case beginReview(const EcPhase2Invocation& inv,View actor,Number id,ReviewChannel channel,View verdict={}) {
+Case reviewableCase(Number id,View actor) {
     const auto row=journal->get(id);
     const bool warning=row.kind=="warning";
     if (warning ? !panelAllows(Inbox::Alerts,row,actor) : row.state!="pending")
         throw Fault::Conflict;
-    if (channel==ReviewChannel::Panel && !correctVerdict(verdict,warning))
-        throw Fault::Invalid;
+    return row;
+}
+
+Case beginReview(const EcPhase2Invocation& inv,View actor,Number id,ReviewChannel channel,View verdict) {
+    const auto row=reviewableCase(id,actor);
+    if (!correctVerdict(verdict,row.kind=="warning")) throw Fault::Invalid;
     const auto targetVersion=targetRevision(inv,playerId(row.player),true);
     review=Review{row.id,row.state,std::string(actor),confirmationCode(),std::string(verdict),
         inv.session_generation,inv.permission_revision,inv.identity_revision,targetVersion,
@@ -479,7 +483,7 @@ Change consumeReview(const EcPhase2Invocation& inv,Number id,View code,ReviewCha
     if (ticket.id!=id || ticket.session!=inv.session_generation ||
         ticket.permissionRevision!=inv.permission_revision || ticket.identityRevision!=inv.identity_revision ||
         ticket.moduleGeneration!=inv.module_generation || ticket.expires<=std::chrono::steady_clock::now() ||
-        (channel==ReviewChannel::Panel && ticket.verdict!=event.verb)) throw ReviewExpired{};
+        ticket.verdict!=event.verb) throw ReviewExpired{};
     const auto c=journal->get(id);
     if (c.state!=ticket.state || targetRevision(inv,playerId(c.player),true)!=ticket.targetRoleRevision)
         throw Fault::Conflict;
@@ -672,9 +676,23 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
         return syncAudit(out);
     }
     if (verb=="review") {
-        const auto c=beginReview(inv,actor,number(args),ReviewChannel::Command);
-        return reply(out,details(c,actor)+" ｜ "+(c.kind=="warning"?"dismiss/uphold":"approve/reject")+
-            " ｜ 60 秒内确认：confirm "+std::to_string(c.id)+" "+review->code+" <决定> <理由>");
+        const auto id=number(word(args));
+        if (args.empty()) {
+            // Preserve the established case lookup. An inspection is not
+            // authorization to pick a different verdict at confirmation.
+            const auto c=reviewableCase(id,actor);
+            (void)targetRevision(inv,playerId(c.player),true);
+            return reply(out,details(c,actor)+" ｜ 请先选择决定：review "+std::to_string(c.id)+" "+
+                (c.kind=="warning"?"<dismiss|uphold>":"<approve|reject>")+"。本次没有发确认码。");
+        }
+        const auto verdict=word(args);
+        if (!args.empty()) throw Fault::Invalid;
+        const auto c=beginReview(inv,actor,id,ReviewChannel::Command,verdict);
+        const auto label=verdict=="approve"?"通过申请":verdict=="reject"?"驳回申请":
+                         verdict=="dismiss"?"撤销警示":"维持警示";
+        return reply(out,details(c,actor)+" ｜ 已选："+label+"（只写案件记录，不执行处罚）"+
+            " ｜ 60 秒内确认：confirm "+std::to_string(c.id)+" "+review->code+" "+
+            std::string(verdict)+" <理由>");
     }
     if (verb=="confirm") {
         const auto id=number(word(args));

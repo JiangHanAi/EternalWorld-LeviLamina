@@ -132,6 +132,10 @@ bool nativeAuditReference(std::string_view reference) {
     return reference.starts_with("native:")&&reference.size()==39&&
            reference.substr(7).find_first_not_of("0123456789abcdef")==reference.npos;
 }
+bool acquisitionProofId(std::string_view value) {
+    return value.size()==32&&value.find_first_not_of("0123456789abcdef")==value.npos&&
+           value!="00000000000000000000000000000000";
+}
 bool canonicalStack(std::string_view payload) {
     constexpr std::string_view prefix="bds-le1:";
     return payload.starts_with(prefix) && payload.size()>prefix.size() &&
@@ -400,7 +404,7 @@ struct Commerce::Impl {
                                             detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
-                                            detail::schemaV20, detail::schemaV21, detail::schemaV22};
+                                            detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1600,6 +1604,87 @@ Status Commerce::buyConsignment(std::int64_t id, std::string_view buyerUuid, std
     }
 }
 
+ConsignmentRecoveryIntent Commerce::consignmentRecoveryIntent(std::int64_t id,std::string_view buyer) const {
+    if(id<=0||!acquisitionProofId(buyer))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,R"SQL(
+SELECT s.requestId,c.sellerUuid,c.priceMinor,s.createdAtMs,s.payloadHash,
+       c.listedAtMs,c.expiresAtMs,coalesce(r.deliveryId,0)
+  FROM consignments c JOIN settlements s ON s.resource=? AND s.actor=?
+  JOIN consignment_custody k ON k.consignmentId=c.id AND k.sellerUuid=c.sellerUuid
+       AND k.item=c.item AND k.nbt=c.nbt
+  JOIN native_custody_attempts n ON n.reference=k.reference AND n.sellerUuid=k.sellerUuid
+       AND n.state='held' AND n.item=k.item AND n.nbt=k.nbt
+  JOIN native_custody_save_reviews v ON v.reference=n.reference AND v.decision='taken'
+  LEFT JOIN consignment_purchase_recoveries r ON r.consignmentId=c.id AND r.buyer=s.actor
+       AND r.settlementKey=s.requestId
+  LEFT JOIN delivery_requests d ON d.id=r.deliveryId AND d.playerUuid=s.actor
+       AND d.source=? AND d.item=c.item AND d.nbt=c.nbt
+ WHERE c.id=? AND ((s.committed=0 AND c.status='listed' AND r.deliveryId IS NULL) OR
+       (s.committed=1 AND c.status='sold' AND c.buyerUuid=s.actor AND d.id IS NOT NULL))
+)SQL");
+        const auto order=std::to_string(id);
+        q.text(1,"buy:"+order); q.text(2,buyer); q.text(3,"consignment:"+order); q.number(4,id);
+        if(!q.row())return {Status::NotFound};
+        const auto key=q.string(0),seller=q.string(1),digest=q.string(4);
+        const auto gross=q.integer(2),started=q.integer(3),listed=q.integer(5),
+                   expiry=q.integer(6),delivery=q.integer(7);
+        if(!acquisitionProofId(key)||!acquisitionProofId(seller)||seller==buyer||gross<=0||
+           digest!=detail::sha256(order)||started<listed||started>=expiry||q.row())
+            return {Status::Conflict};
+        return {Status::Ok,key,seller,gross,started,delivery};
+    } catch(const SqlError& e) {return {sqlStatus(e)};}
+}
+
+Status Commerce::recoverConsignment(std::int64_t id,std::string_view buyer,
+        const ConsignmentRecoveryIntent& original,std::string_view receipt,std::int64_t completedAt,
+        std::int64_t now) {
+    if(id<=0||!acquisitionProofId(buyer)||!acquisitionProofId(receipt)||
+       original.status!=Status::Ok||completedAt<=0||completedAt<original.startedAtMs||now<completedAt)
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return Status::Busy;
+        Transaction tx(db);
+        const auto current=consignmentRecoveryIntent(id,buyer);
+        if(current.status!=Status::Ok)return current.status;
+        if(current.settlementKey!=original.settlementKey||current.seller!=original.seller||
+           current.grossMinor!=original.grossMinor||current.startedAtMs!=original.startedAtMs)
+            return Status::Conflict;
+        if(current.deliveryId) {
+            Statement replay(db,"SELECT 1 FROM consignment_purchase_recoveries WHERE consignmentId=? "
+                "AND buyer=? AND settlementKey=? AND receiptId=? AND deliveryId=? AND completedAtMs=?");
+            replay.number(1,id); replay.text(2,buyer); replay.text(3,current.settlementKey);
+            replay.text(4,receipt); replay.number(5,current.deliveryId); replay.number(6,completedAt);
+            return replay.row()?Status::Ok:Status::Conflict;
+        }
+        if(original.deliveryId)return Status::Conflict;
+        // If any parcel (including a legacy one) already owns this source, keep it unchanged.
+        const auto order=std::to_string(id),source="consignment:"+order;
+        Statement occupied(db,"SELECT 1 FROM delivery_requests WHERE source=?");
+        occupied.text(1,source);
+        if(occupied.row())return Status::Conflict;
+        // Use the original reservation time; a locked sale may safely recover after shelf expiry.
+        const auto sold=buyConsignment(id,buyer,current.startedAtMs);
+        if(sold!=Status::Ok)return sold;
+        Statement parcel(db,"SELECT id FROM delivery_requests WHERE source=? AND playerUuid=? AND status='pending'");
+        parcel.text(1,source);parcel.text(2,buyer);
+        if(!parcel.row())return Status::Conflict;
+        Statement proof(db,"INSERT INTO consignment_purchase_recoveries VALUES(?,?,?,?,?,?,?)");
+        proof.number(1,id); proof.text(2,buyer); proof.text(3,current.settlementKey); proof.text(4,receipt);
+        proof.number(5,parcel.integer(0)); proof.number(6,completedAt); proof.number(7,now); proof.done();
+        Statement finish(db,"UPDATE settlements SET committed=1 WHERE actor=? AND requestId=? "
+            "AND resource=? AND committed=0 AND createdAtMs=? AND payloadHash=?");
+        finish.text(1,buyer); finish.text(2,current.settlementKey); finish.text(3,"buy:"+order);
+        finish.number(4,current.startedAtMs); finish.text(5,detail::sha256(order)); finish.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch(const SqlError& e) {return sqlStatus(e);}
+}
+
 Status Commerce::cancelConsignment(std::int64_t id, std::string_view sellerUuid,
                                    std::int64_t nowMs) {
     std::lock_guard lock(impl_->mutex);
@@ -1920,13 +2005,6 @@ Status Commerce::fulfillQuotedAcquisition(std::int64_t id, bool requireNativeCus
         update.number(1,id);update.done();
         return sqlite3_changes(impl_->db)==1?Status::Ok:Status::Conflict;
     } catch (const SqlError &e) {return sqlStatus(e);}
-}
-
-namespace {
-bool acquisitionProofId(std::string_view value) {
-    return value.size()==32&&value.find_first_not_of("0123456789abcdef")==value.npos&&
-           value!="00000000000000000000000000000000";
-}
 }
 
 AcquisitionCreditIntent Commerce::acquisitionCreditIntent(std::int64_t id,std::string_view actor,

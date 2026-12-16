@@ -52,6 +52,11 @@ struct NoticeFence {
     std::string key;
     std::int64_t version{};
 };
+struct CommissionRollover {
+    std::string_view sourceKey;
+    std::int64_t sourceVersion{};
+    std::int64_t startsAt{};
+};
 struct Write {
     Action action{};
     Kind kind{};
@@ -65,6 +70,8 @@ struct Write {
     // Used only by interactive withdrawal. A republish of the same revision
     // after review must not be mistaken for the reviewed publication.
     std::optional<NoticeFence> noticeFence{};
+    // Only a create-only structured draft, copied from an exact release.
+    std::optional<CommissionRollover> rollover{};
 };
 struct Result {
     Status status{Status::Invalid};

@@ -1233,6 +1233,47 @@ Result Core::marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
         return {sqlStatus(error),{},false,error.what()};
     }
 }
+Result Core::consignmentBuyReceipt(const Actor& buyer,std::string_view originalRequest) const {
+    if(originalRequest.size()!=32||originalRequest.find_first_not_of("0123456789abcdef")!=originalRequest.npos)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!impl_->permits(buyer,Permission::PermissionRead))return {Status::PermissionDenied};
+        Statement q(impl_->db,R"SQL(
+SELECT t.transactionId,t.payload,t.requestHash,r.payload,r.requestHash,t.createdAt,
+       json_extract(r.payload,'$.createdAt'),json_extract(r.payload,'$.transactionId'),
+       json_extract(r.payload,'$.sourceUuid'),json_extract(r.payload,'$.targetUuid'),
+       json_extract(r.payload,'$.amount'),json_extract(r.payload,'$.sourceBalance'),
+       json_extract(r.payload,'$.targetBalance')
+  FROM transactions t LEFT JOIN receipts r ON t.transactionId=r.transactionId
+ WHERE t.executorScope=? AND t.actorUuid=? AND t.idempotencyKey=? AND t.requestId=?
+       AND t.operation='transfer' AND t.moduleId='commerce' AND t.status='committed' AND t.resultCode=0
+)SQL");
+        q.text(1,requestScope({"commerce"})); q.text(2,buyer.uuid());
+        q.text(3,originalRequest); q.text(4,originalRequest);
+        if(!q.row())return {Status::NotFound};
+        const auto tx=q.string(0),hash=q.string(2),payload=q.string(3),seller=q.string(9);
+        const auto gross=q.integer(10),buyerBalance=q.integer(11),sellerBalance=q.integer(12);
+        if(payload.empty()||hash!=q.string(4)||hash!=detail::sha256(q.string(1))||q.integer(5)<=0||
+           q.integer(5)!=q.integer(6)||tx!=q.string(7)||q.string(8)!=buyer.uuid()||
+           !uuid(seller)||seller==buyer.uuid()||gross<=0)return {Status::StorageError};
+        Statement entries(impl_->db,"SELECT uuid,asset,delta,balanceAfter FROM entries "
+                                      "WHERE transactionId=? LIMIT 3");
+        entries.text(1,tx);
+        bool debited=false,credited=false;
+        while(entries.row()){
+            const auto who=entries.string(0);
+            if(entries.string(1)!="coin")return {Status::StorageError};
+            if(who==buyer.uuid()&&!debited&&entries.integer(2)==-gross&&entries.integer(3)==buyerBalance)
+                debited=true;
+            else if(who==seller&&!credited&&entries.integer(2)==gross-gross/20&&entries.integer(3)==sellerBalance)
+                credited=true;
+            else return {Status::StorageError};
+        }
+        return debited&&credited?Result{Status::Ok,payload,true,{}}:Result{Status::StorageError};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
 Result Core::acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
                                       std::string_view sellerUuid,std::int64_t amount,
                                       std::string_view canonicalRequest,bool rejected) const {

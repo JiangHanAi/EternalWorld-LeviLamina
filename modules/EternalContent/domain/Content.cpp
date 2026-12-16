@@ -231,15 +231,23 @@ struct Content::Impl {
 Content::Content(const std::string &filename) : impl_(std::make_unique<Impl>(filename)) {}
 Content::~Content() = default;
 
-Result Content::change(const Write &w) {
+Result Content::change(const Write &input) {
+    auto w=input;
     const bool draft = w.action == Action::Draft;
     const bool publish = w.action == Action::Publish;
     const bool structured = w.kind == Kind::Activity && commissionKey(w.key);
-    if ((w.commission && (!draft || !structured || !validCommission(*w.commission))) ||
-        (draft && structured && !w.commission) || !(draft || publish || w.action == Action::Withdraw) ||
+    const auto& rollover=w.rollover;
+    if ((rollover && (!draft || !structured || w.expected || w.commission ||
+            !w.title.empty() || !w.body.empty() || !validKey(Kind::Activity,rollover->sourceKey) ||
+            !commissionKey(rollover->sourceKey) || rollover->sourceKey==w.key ||
+            rollover->sourceVersion<=0 || rollover->startsAt<=0)) ||
+        (w.commission && (!draft || !structured || !validCommission(*w.commission))) ||
+        (draft && structured && !w.commission && !rollover) ||
+        !(draft || publish || w.action == Action::Withdraw) ||
         !validKey(w.kind, w.key) || !validId(w.actor) || !validId(w.request) ||
         !validText(w.reason, maxReason) || w.atMs < 0 || w.expected < 0 ||
-        (draft && (w.version || !validText(w.title, maxTitle) || !validText(w.body, maxBody, true))) ||
+        (draft && (w.version || (!rollover &&
+            (!validText(w.title, maxTitle) || !validText(w.body, maxBody, true))))) ||
         (!draft && (w.version <= 0 || !w.title.empty() || !w.body.empty())) ||
         (w.action == Action::Withdraw && w.version != w.expected) ||
         (w.noticeFence && (w.action!=Action::Withdraw || (w.kind==Kind::Activity && w.key.starts_with("commission-")) ||
@@ -250,6 +258,32 @@ Result Content::change(const Write &w) {
     auto *db = impl_->db;
     try {
         Transaction tx(db);
+        std::string sourceTitle, sourceBody, auditedReason;
+        if (rollover) {
+            auto definition=commissionSpec(db,rollover->sourceKey,rollover->sourceVersion);
+            if (!definition) return {Status::NotFound};
+            if (!validCommission(*definition)) return {Status::StorageError};
+            if (definition->period==CommissionPeriod::Event) return {Status::Invalid};
+            const auto duration=definition->endsAt-definition->startsAt;
+            if (rollover->startsAt<definition->endsAt ||
+                rollover->startsAt>std::numeric_limits<std::int64_t>::max()-duration)
+                return {Status::Invalid};
+            definition->startsAt=rollover->startsAt;
+            definition->endsAt=rollover->startsAt+duration;
+            if (!validCommission(*definition)) return {Status::Invalid};
+            {
+                Statement copy(db,"SELECT title,body FROM revisions WHERE kind=5 AND key=? AND version=?");
+                copy.text(1,rollover->sourceKey);copy.number(2,rollover->sourceVersion);
+                if (!copy.row()) return {Status::StorageError};
+                sourceTitle=copy.text(0);sourceBody=copy.text(1);
+            }
+            if (!validText(sourceTitle,maxTitle) || !validText(sourceBody,maxBody,true))
+                return {Status::StorageError};
+            auditedReason="续期自 "+std::string(rollover->sourceKey)+" v"+
+                          std::to_string(rollover->sourceVersion)+" | "+std::string(w.reason);
+            if (!validText(auditedReason,maxReason)) return {Status::Invalid};
+            w.title=sourceTitle;w.body=sourceBody;w.reason=auditedReason;w.commission=*definition;
+        }
         {
             Statement prior(db, "SELECT a.action,a.kind,a.key,a.expected,a.version,a.reason,r.title,r.body "
                                 "FROM publication_audit a JOIN revisions r USING(kind,key,version) "
@@ -265,6 +299,12 @@ Result Content::change(const Write &w) {
                 return same ? Result{Status::Ok, prior.number(4), true} : Result{Status::Conflict};
             }
         }
+        // A true replay can recover the original receipt even after the old
+        // publication rotates or the copied window begins. New requests must
+        // still match the released source and create only a future draft.
+        if (rollover && (w.atMs>=rollover->startsAt ||
+            revision(db,Kind::Activity,rollover->sourceKey,true)!=rollover->sourceVersion))
+            return {Status::Conflict};
         const auto latest = revision(db, w.kind, w.key, false);
         if ((draft ? latest : revision(db, w.kind, w.key, true)) != w.expected)
             return {Status::Conflict};

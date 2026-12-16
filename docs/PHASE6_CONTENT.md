@@ -85,12 +85,15 @@ Host 现在提供只读 `/eternal handbook`。其五栏表单查询同一已发�
 按照 v3.3.3 §25–29，Content 维护运营者填写的规则定义，与进度、事件验证和结算隔离。新库不会预载或发布规格中的示例任务，迁移也不会生成奖励。带 commission- 前缀的 activities 条目必须由具备 ContentManage 权限的账号以结构化命令起草，并继续走现有版本检查、发布/撤回与原因审计：
 
     invoke content edit commission-draft activities <commission-id> <原草稿版本或0> <daily|weekly|event> <事件> <整数目标> <开始毫秒> <结束毫秒> <标题> | <正文> | <原因>
+    invoke content edit commission-rollover activities <新条目> <源条目> <源公开版本> <新周期开始毫秒> <理由>
     invoke content edit inspect activities <commission-id>
     invoke content edit publish activities <commission-id> <待发布版本> <当前公开版本或0> <原因>
     invoke content read commissions <daily|weekly|event> [游标]
     invoke content read commissions get <commission-id>
 
 时间使用 Unix 毫秒，窗口左闭右开。日常须覆盖北京时间 04:00 开始的完整一天，周常须覆盖周一 04:00 开始的完整一周；每个日常/周常窗口最多 3 条，活动须由运营明确开始和结束。发布过期定义会被拒绝。已公布的同 ID 规则在其生效窗口内只允许更新文案，不能替换事件、目标或时间；显式撤回后也不能用同 ID 在原周期重置规则。当前不是自动轮换器。
+
+`commission-rollover` 可用已发布的日常或周常定义，直接起草下一个或更晚的完整周期。运营者填写一个从未使用的 `commission-` 标识、源条目与其确切公开版本、未来的开始时间及理由；结束时间按日/周自动求出。源定义若已替换或撤回、新标识已存在或窗口不合法，则不创建草稿。复制的是标题、正文、事件和目标，不复制旧周期进度、资格或奖励；活动定义不能通过本命令续期。审计原因包含源条目和版本，连同输入理由最多 180 UTF-8 字节。与其他草稿相同，需另行审核并明确发布，届时仍受同窗口最多 3 条限制，未来定义不会提前生效。
 
 只允许 natural-log-broken、natural-iron-ore-mined、hostile-mob-defeated、overworld-distance-travelled、mature-crop-harvested。未来可信事件必须分别证明天然方块来源、合格的敌对目标归因、非传送的主世界移动及收获时作物成熟；背包里已经拥有多少物品不能证明进度。只有敌对击败具备 Host 原生来源，且只在显式授权的隔离测试存档启用。其他名称是定义约束，不表示对应事件已接线。
 

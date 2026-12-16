@@ -267,6 +267,44 @@ EcStatus EM_CALL onGift(void *, const EcPhase2Invocation *invocation,
     }
 }
 
+EcStatus domainStatus(Status status);
+
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus recoverConsignmentPurchase(const EcPhase2Invocation& invocation,std::int64_t order,EcUtf8Buffer* reply) {
+    const auto buyer=hex128(invocation.subject);
+    const auto original=commerce->consignmentRecoveryIntent(order,buyer);
+    if(original.status!=Status::Ok)
+        return replyText(reply,"未找到本人可核验的原寄售结算。未变更物品和款项。",domainStatus(original.status));
+    EcPhase2InvocationAuthorization auth{};
+    auth.invocation=invocation.invocation;auth.target=invocation.subject;auth.operation=EC_P2_OP_RECEIPT_READ;
+    EcPhase2InvocationGrant grant{};
+    auto status=client.authorize(auth,grant);
+    if(status!=EC_OK)return status;
+    if(hex128(grant.subject)!=buyer)return EC_DENIED;
+    EcPhase2ReceiptRequest query{};
+    const auto key=parse128(original.settlementKey);
+    query.meta.capability=grant.capability;query.receipt_id=key;
+    query.reserved=EC_P2_RECEIPT_CONSIGNMENT_BUY_V1;
+    EcPhase2Receipt proof{};
+    status=client.receipt(query,proof);
+    if(status!=EC_OK)return replyText(reply,"未证实原寄售款已扣，保留原单，不另扣款或发货。",
+        status==EC_NOT_FOUND||status==EC_CONFLICT?EC_PENDING:status);
+    if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_PHASE2_STRUCT_VERSION||
+       proof.reserved0||proof.reserved1||proof.flags||zero(proof.receipt_id)||
+       hex128(proof.request_id)!=original.settlementKey||
+       proof.operation!=EC_P2_OP_TRANSFER||proof.asset!=EC_P2_ASSET_MONEY||proof.result!=EC_OK||
+       proof.state!=EC_RECEIPT_COMMITTED||hex128(proof.target)!=buyer||hex128(proof.recipient)!=original.seller||
+       proof.minor_units!=original.grossMinor||proof.completed_at_unix_ms==0||
+       proof.completed_at_unix_ms>static_cast<uint64_t>(INT64_MAX))
+        return replyText(reply,"Core 原收据与寄售或权限不符；不恢复。",EC_CONFLICT);
+    const auto done=commerce->recoverConsignment(order,buyer,original,hex128(proof.receipt_id),
+        static_cast<std::int64_t>(proof.completed_at_unix_ms),wall());
+    return replyText(reply,done==Status::Ok?
+        "原寄售结算已补记或此前已完成，可在取件箱查看。没有重复付款或补发。":
+        "Core 已确认原付款，但本地订单或托管核验未通过。未补发。",domainStatus(done));
+}
+#endif
+
 EcStatus EM_CALL onBuy(void *, const EcPhase2Invocation *invocation,
                        EcUtf8Buffer *reply) noexcept {
     try {
@@ -274,11 +312,22 @@ EcStatus EM_CALL onBuy(void *, const EcPhase2Invocation *invocation,
             return EC_INVALID_ARGUMENT;
         if (!commerce)
             return replyText(reply, "Commerce not ready", EC_NOT_READY);
+        if(!invocation->arguments.data||!invocation->arguments.length)return EC_INVALID_ARGUMENT;
         const std::string_view args(invocation->arguments.data, invocation->arguments.length);
+        auto field=args;
+        const auto recovering=field.starts_with("recover ");
+        if(recovering)field.remove_prefix(8);
         std::int64_t id = 0;
-        const auto parsed = std::from_chars(args.data(), args.data() + args.size(), id);
-        if (parsed.ec != std::errc{} || parsed.ptr != args.data() + args.size() || id <= 0)
-            return replyText(reply, "usage: buy <consignmentId>", EC_INVALID_ARGUMENT);
+        const auto parsed = std::from_chars(field.data(),field.data()+field.size(),id);
+        if (parsed.ec != std::errc{}||parsed.ptr!=field.data()+field.size()||id<=0||field.starts_with("0"))
+            return replyText(reply, "用法：buy <寄售单号> 或 buy recover <原寄售单号>（隔离验证）",EC_INVALID_ARGUMENT);
+        if(recovering) {
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+            return recoverConsignmentPurchase(*invocation,id,reply);
+#else
+            return EC_UNSUPPORTED;
+#endif
+        }
         const auto buyerUuid = hex128(invocation->subject);
         Charge charge{*invocation};
         const auto outcome = commerce->settle(buyerUuid, hex128(invocation->request_id),
@@ -290,7 +339,14 @@ EcStatus EM_CALL onBuy(void *, const EcPhase2Invocation *invocation,
                     return Payment::Rejected;
                 return charge.submit(EC_P2_OP_TRANSFER, parse128(sale->sellerUuid),
                                      sale->priceMinor, "Commerce buy", sale->priceMinor / 20);
-            });
+            },eternal::commerce::PendingSettlementReplay::ReconcileOnly);
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        if(outcome==Status::Busy||outcome==Status::Conflict){
+            if(commerce->consignmentRecoveryIntent(id,buyerUuid).status==Status::Ok)
+                return replyText(reply,"原寄售结算待核对，可用 buy recover "+std::to_string(id)+
+                    "，不要另开购买。",EC_PENDING);
+        }
+#endif
         return charge.result(reply, outcome, "Commerce buy accepted");
     } catch (...) {
         return EC_INTERNAL_ERROR;
@@ -1480,7 +1536,11 @@ constexpr RouteSpec routes[]{
     {"list",op(EC_P2_OP_ASSET_READ),onList},
     {"delivery",op(EC_P2_OP_ROLE_READ),onDelivery},
     {"parcels",op(EC_P2_OP_ASSET_READ),onParcels},
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+    {"buy",op(EC_P2_OP_TRANSFER)|op(EC_P2_OP_RECEIPT_READ),onBuy},
+#else
     {"buy",op(EC_P2_OP_TRANSFER),onBuy},
+#endif
     {"balance",op(EC_P2_OP_ASSET_READ),onBalance},
     {"market",op(EC_P2_OP_ASSET_READ)|op(EC_P2_OP_ROLE_READ),onSystemMarket},
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD

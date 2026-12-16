@@ -1150,6 +1150,33 @@ struct LLAdapter::Impl {
         } catch (...) {output.error("个人浮条暂不可用。");}
     }
 
+    void poemDeliveryCommand(CommandOrigin const& origin,CommandOutput& output,
+                             std::optional<uint32_t> setting) {
+        try {
+            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("诗笺偏好仅可由已认证的本人在游戏内操作。");return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("此命令需要玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            auto dispatch=host.guardTrustedDispatch();
+            const auto session=dispatch && player.isPlayerInitialized() && !player.isLoading() ?
+                liveSession(player) : std::nullopt;
+            const auto* core=session?ingress():nullptr;
+            if (!session || !core || !core->instance_epoch) {
+                output.error("玩家会话暂不可用。");return;
+            }
+            const auto mode=loginPoem.preference({session->id,session->generation},setting);
+            if (!mode) {output.error("诗笺偏好暂不可用，或操作过快，请稍后重试。");return;}
+            switch (*mode) {
+            case EP_LOGIN_POEM_CHAT: output.success("首登诗笺：仅本人聊天。");return;
+            case EP_LOGIN_POEM_CENTER: output.success("首登诗笺：仅本人屏幕中央，长句仍走聊天。");return;
+            case EP_LOGIN_POEM_QUIET: output.success("首登诗笺：静默，不推送；仍可主动查看今日诗笺。");return;
+            default: output.error("无法核实诗笺偏好。");return;
+            }
+        } catch (...) {output.error("诗笺偏好暂不可用。");}
+    }
+
     std::optional<personal_hud::Session> resolveHudPlayer(Player& player,bool authenticate) {
         if(authenticate) {
             const auto live=liveSession(player);
@@ -1174,8 +1201,10 @@ struct LLAdapter::Impl {
                     api->tick(api->bridge_nonce, static_cast<uint64_t>(millis));
                     commissionHooks.onTick(event.level());
                     friendPresence.tick(event.level(),epoch);
-                    loginPoem.tick(event.level(),epoch,[this](Player& player)
+                    loginPoem.tick(event.level(),epoch,[this,epoch](Player& player)
                             ->std::optional<presentation::LoginPoemSession> {
+                        const auto* current=ingress();
+                        if (!current || current->instance_epoch!=epoch) return {};
                         const auto session=liveSession(player);
                         if (!session) return {};
                         return presentation::LoginPoemSession{session->id,session->generation};
@@ -1270,6 +1299,20 @@ struct LLAdapter::Impl {
             bindHud("checkin",personal_hud::Mode::Checkin);
             bindHud("off",personal_hud::Mode::Off);
             bindHud("status",personal_hud::Mode::Status);
+            const auto bindPoem=[&](const char* text,std::optional<uint32_t> setting) {
+                hud.overload().text("poem-delivery").text(text).execute(
+                    [weakHud,setting](CommandOrigin const& origin,CommandOutput& output) {
+                        const auto lease=weakHud.lock();
+                        if (!lease) {output.error("诗笺偏好暂不可用。");return;}
+                        std::lock_guard lock(lease->mutex);
+                        if (lease->owner) lease->owner->poemDeliveryCommand(origin,output,setting);
+                        else output.error("诗笺偏好暂不可用。");
+                    });
+            };
+            bindPoem("chat",EP_LOGIN_POEM_CHAT);
+            bindPoem("center",EP_LOGIN_POEM_CENTER);
+            bindPoem("off",EP_LOGIN_POEM_QUIET);
+            bindPoem("status",std::nullopt);
             const std::weak_ptr<PanelAccess> weakHomes=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)

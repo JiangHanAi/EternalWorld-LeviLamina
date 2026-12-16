@@ -9,6 +9,7 @@
 #include "EternalSDK/Life/native_commission_abi.h"
 #include "EternalSDK/Content/commissions_abi.h"
 #include "domain/Life.hpp"
+#include "domain/StarterHandbook.hpp"
 #include <atomic>
 #include <algorithm>
 #include <array>
@@ -342,7 +343,9 @@ std::string starterLabel(const StarterClaim& row) {
     case StarterState::AwaitingSettlement:
         return "新手行囊申请已登记 ｜ 私密回执 "+row.receipt+" ｜ 申请回执不等于到账。"+
                (row.silverLinked?"300 两隔离账本已核验。":"银两尚无已关联原单。")+
-               "普通物品逐件核验；受保护手册待处理。";
+               "普通物品逐件核验。"+
+               (row.handbookLinked?"已开通绑定电子手册。":"尚未开通绑定电子手册。")+
+               "原生背包手册未发行。";
     }
     return "新手行囊状态暂不可用。";
 }
@@ -525,7 +528,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide、presence。",EC_INVALID_ARGUMENT);
 }
 
-enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, Checkin, CheckinReceipts, CheckinPlan, Makeup, Progress, Titles, Friends };
+enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, StarterHandbook, Checkin, CheckinReceipts, CheckinPlan, Makeup, Progress, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
@@ -534,7 +537,8 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             input->arguments.reserved || (input->arguments.length && !input->arguments.data))
             return EC_INVALID_ARGUMENT;
         if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin &&
-                     action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan)
+                     action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan &&
+                     action!=Action::StarterHandbook)
             if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
@@ -581,6 +585,28 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
                 return replyText(output,starterLabel(result),
                     result.state==StarterState::AwaitingSettlement?EC_OK:EC_CONFLICT);
             }
+        } else if constexpr(action==Action::StarterHandbook) {
+            const auto args=input->arguments.length?
+                std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
+            if(args=="attach") {
+                const auto result=life->attachExistingStarterHandbook(player,now);
+                return replyText(output,result==Status::Ok?
+                    "本人绑定电子手册已开通。可从江湖档案打开；未创建新行囊申请或背包物品。":
+                    "未能关联电子手册；须有本人已登记且可核验的行囊申请。",ec(result));
+            }
+            const bool chapter=args.size()==1&&args[0]>='1'&&args[0]<='3';
+            if(!args.empty()&&args!="state"&&!chapter)return EC_INVALID_ARGUMENT;
+            const auto book=life->starterHandbook(player,now);
+            if(book.status!=Status::Ok)return ec(book.status);
+            if(args=="state")return replyText(output,book.edition==1?"owned:v1":
+                book.eligibleToAttach?"attach:v1":"locked:v1");
+            if(book.edition!=1)return replyText(output,book.eligibleToAttach?
+                "已有原申请，使用 starter-handbook attach 绑定本人电子手册。":
+                "尚无本人绑定电子手册。请先从江湖档案登记符合资格的行囊申请。",EC_DENIED);
+            if(!chapter)return replyText(output,"账号绑定电子手册（第 1 版） ｜ "
+                "1 个人回执 ｜ 2 核对交付 ｜ 3 规矩与帮助。");
+            const auto& page=starterHandbookV1[static_cast<std::size_t>(args[0]-'1')];
+            return replyText(output,std::string(page.title)+" ｜ "+std::string(page.text));
         } else if constexpr(action==Action::Checkin) {
             // The existing direct command can omit a day. The native UI always
             // pins its confirmation to the date it displayed, checked against
@@ -716,6 +742,7 @@ constexpr Route routes[]{
     {"profile",identity,run<Action::Profile>}, {"panel-status",identity,run<Action::PanelStatus>},
     {"welcome",identity,run<Action::Welcome>}, {"starter-status",identity,run<Action::StarterView>},
     {"starter-claim",identity,run<Action::ClaimStarter>},
+    {"starter-handbook",identity,run<Action::StarterHandbook>},
     {"check-in",identity,run<Action::Checkin>}, {"check-in-receipts",identity,run<Action::CheckinReceipts>},
     {"check-in-plan",identity,run<Action::CheckinPlan>},
     {"makeup-window",identity,run<Action::Makeup>},

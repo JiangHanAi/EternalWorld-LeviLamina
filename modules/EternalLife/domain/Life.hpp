@@ -22,12 +22,19 @@ struct StarterSilverRoute {
     bool eligible{};
     bool linked{};
 };
+struct StarterHandbook {
+    Status status{Status::StorageError};
+    // 1 = account-bound edition 1; 0 = no access. Never return another player's IDs.
+    std::uint32_t edition{};
+    bool eligibleToAttach{};
+};
 struct StarterClaim {
     Status status{Status::StorageError};
     StarterState state{StarterState::Unverified};
     std::string receipt; // Private opaque reference, never authority to issue assets.
     std::int64_t submittedAt{};
     bool silverLinked{};
+    bool handbookLinked{};
 };
 enum class FriendAction { Code=1, Rotate, Request, Accept, Reject, Withdraw, Remove, Block, Unblock, Hide, Presence };
 enum class FriendStatus { Ok, Invalid, Unavailable, Conflict, Limit, StorageError };
@@ -140,6 +147,10 @@ public:
     StarterClaim starterStatus(std::string_view player, std::int64_t now) const;
     // No caller-supplied receipt, reward, eligibility flag, or settlement state.
     StarterClaim requestStarterClaim(std::string_view player, std::int64_t now);
+    // Read-only account entitlement; neither a token nor a physical item receipt.
+    StarterHandbook starterHandbook(std::string_view player,std::int64_t now) const;
+    // Explicit linkage for a previously verified request. Never creates a starter claim.
+    Status attachExistingStarterHandbook(std::string_view player,std::int64_t now);
     // Indexed, best-effort presentation read. No receipt, streak scan or writes.
     Status todayCheckin(std::string_view player, std::int64_t now, CheckinState& out) const;
     PlayerSummary summary(std::string_view player, std::int64_t now) const;

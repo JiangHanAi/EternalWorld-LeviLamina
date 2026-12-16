@@ -95,17 +95,27 @@ SELECT 1 FROM starterPlans s JOIN profiles p ON p.player=s.player
     eligible.bind(1,player);eligible.bind(2,receipt);eligible.bind(3,now);
     return eligible.row();
 }
+bool attachStarterHandbook(sqlite3* db,std::string_view player,std::string_view receipt,I now) {
+    if(!starterEligible(db,player,receipt,now))return false;
+    Statement bind(db,"INSERT INTO starterHandbooks(player,claimReceipt,edition,issuedAt) VALUES(?,?,1,?) "
+                      "ON CONFLICT(player) DO NOTHING");
+    bind.bind(1,player);bind.bind(2,receipt);bind.bind(3,now);bind.done();
+    return true;
+}
 StarterClaim starterRecord(sqlite3* db,std::string_view player,I now) {
-    Statement q(db,"SELECT s.requestedAt,COALESCE(p.welcomeAt,0),c.receipt,c.submittedAt,l.coreReceipt IS NOT NULL "
+    Statement q(db,"SELECT s.requestedAt,COALESCE(p.welcomeAt,0),c.receipt,c.submittedAt,l.coreReceipt IS NOT NULL,"
+                   "h.edition,h.issuedAt "
                    "FROM starterPlans s JOIN profiles p ON p.player=s.player "
                    "LEFT JOIN starterClaims c ON c.player=s.player AND c.planVersion=s.planVersion "
-                   "LEFT JOIN starterSilverLinks l ON l.player=c.player WHERE s.player=?");
+                   "LEFT JOIN starterSilverLinks l ON l.player=c.player "
+                   "LEFT JOIN starterHandbooks h ON h.player=c.player AND h.claimReceipt=c.receipt WHERE s.player=?");
     q.bind(1,player);
     if (!q.row()) return {Status::Ok,StarterState::Unverified};
     auto receipt=q.string(2);
     if (!receipt.empty()) {
         if (!hexKey(receipt)) throw std::runtime_error("Invalid starter claim receipt");
-        return {Status::Ok,StarterState::AwaitingSettlement,std::move(receipt),q.integer(3),q.integer(4)!=0};
+        const bool issued=q.integer(5)==1 && q.integer(6)>=q.integer(3) && q.integer(6)<=now;
+        return {Status::Ok,StarterState::AwaitingSettlement,std::move(receipt),q.integer(3),q.integer(4)!=0,issued};
     }
     const auto welcome=q.integer(1);
     if (q.integer(0)>now || welcome>now) return {Status::Conflict};
@@ -201,7 +211,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 10) || owner != appId) {
+            } else if ((version < 1 || version > 11) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -213,6 +223,7 @@ struct Life::Impl {
             if (version < 8) execute(db,detail::checkinCoreLedgerSchema.data());
             if (version < 9) execute(db,detail::starterItemRouteSchema.data());
             if (version < 10) execute(db,detail::starterSilverSchema.data());
+            if (version < 11) execute(db,detail::starterHandbookSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -327,7 +338,18 @@ StarterClaim Life::requestStarterClaim(std::string_view player,I now) {
         auto db=impl_->db;
         Transaction tx(db);
         auto current=starterRecord(db,player,now);
-        if (current.status!=Status::Ok || current.state!=StarterState::Ready) return current;
+        if(current.status!=Status::Ok)return current;
+        if(current.state==StarterState::AwaitingSettlement) {
+            // A pre-011 claimant may explicitly confirm to bind the digital entitlement.
+            // Replays do not update issuance time or reissue a physical asset.
+            if(!current.handbookLinked&&!attachStarterHandbook(db,player,current.receipt,now))
+                return {Status::Conflict};
+            current=starterRecord(db,player,now);
+            if(!current.handbookLinked)return {Status::Conflict};
+            tx.commit();
+            return current;
+        }
+        if(current.state!=StarterState::Ready)return current;
         std::random_device random;
         for (unsigned attempt=0;attempt<8;++attempt) {
             const auto receipt=randomHex(random);
@@ -337,11 +359,42 @@ StarterClaim Life::requestStarterClaim(std::string_view player,I now) {
                                 "ON CONFLICT(receipt) DO NOTHING");
             insert.bind(1,receipt); insert.bind(2,now); insert.bind(3,player); insert.done();
             if (sqlite3_changes(db)!=1) continue;
+            if(!attachStarterHandbook(db,player,receipt,now))return {Status::Conflict};
+            auto recorded=starterRecord(db,player,now);
+            if(!recorded.handbookLinked)return {Status::Conflict};
             tx.commit();
-            return {Status::Ok,StarterState::AwaitingSettlement,receipt,now};
+            return recorded;
         }
         return {Status::StorageError};
     } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+StarterHandbook Life::starterHandbook(std::string_view player,I now) const {
+    if(!hexKey(player)||!validTime(now))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        const auto claim=starterRecord(db,player,now);
+        if(claim.status!=Status::Ok)return {claim.status};
+        if(claim.state!=StarterState::AwaitingSettlement)return {Status::Ok};
+        // Revalidate exact, real frozen v1 provenance, not merely the presence of a receipt string.
+        if(!starterEligible(db,player,claim.receipt,now))return {Status::Conflict};
+        return {Status::Ok,claim.handbookLinked?1u:0u,!claim.handbookLinked};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::attachExistingStarterHandbook(std::string_view player,I now) {
+    if(!hexKey(player)||!validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto current=starterRecord(db,player,now);
+        if(current.status!=Status::Ok)return current.status;
+        if(current.state!=StarterState::AwaitingSettlement||
+           !attachStarterHandbook(db,player,current.receipt,now)||
+           !starterRecord(db,player,now).handbookLinked)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
 }
 Status Life::todayCheckin(std::string_view player, I now, CheckinState& out) const {
     const auto day=shanghaiCycle(now).day;

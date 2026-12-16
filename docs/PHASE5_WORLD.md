@@ -120,15 +120,23 @@
 - 收帖人用 `/ecore travel accept <书帖码>` 或 `/ecore travel decline <书帖码>`
   答复，有效期 60 秒。书帖码只定位请示，不能单独授权：须复核双方当前 Core
   稳定 ID 及会话代数。接受后 World 再查 Life 双向避世；拒绝不触发新消息。
-- 服务端在接受时记录双方位置和维度，观察最多五秒；观测到任一方移动、维度
-  改变、离线或失去会话立即结束观察。晚到断连仅取消匹配会话。Host 停用、
-  存档离开或 World 服务代数变化不会沿用旧书帖。书帖队列与短间隔限流只存在
-  内存，不保留玩家对象到下一帧。
-- 固定版公开接口只有游戏线程观察，不能证明两次 tick 之间没有往返移动。
-  因此本入口到期调用精确取消，不调用 READY，也不做扣款、区块预载或传送。
-  能接受书帖不代表通过真实传送验收。未运行构建、客户端或实服验证。
+- 发帖人可用 `/ecore travel cancel` 撤回本人当前发出的书帖；双方也可用
+  `/ecore travel cancel <书帖码>` 撤销这张书帖，已接受进入观察后仍然可撤回。
+  未认证/重连前的会话、第三方、错误或过期码不会取消他人的书帖。必须从本人直接
+  游戏连接发起，不允许控制台或其他来源代执行。只有 World 确认撤销才提示成功，
+  并仅向仍在场的对方原认证会话发送无身份、位置和隐私原因的取消提示。
+- 服务端在接受时记录双方位置和维度，观察最多五秒；tick 可核实的移动、维度改变、
+  离线或失去会话会结束观察。固定版原生死亡回调会撤下同一会话的有关书帖，即使
+  尚未接受。Host 已经实际观察到免费地标或主居所抵达时，同线程撤下该会话正在
+  预备观察的书帖，不等下一次 tick。晚到断连仅取消匹配会话。Host 停用、存档离开
+  或 World 服务代数变化不会沿用旧书帖。队列和限流只驻内存，不跨帧保存玩家对象。
+- 以上没有覆盖全部原生移动路径，无法证明两个 tick 之间没有来回移动。到期仍
+  精确取消，不调用 READY，也不为同行扣款、区块预载或传送。未运行构建、客户端
+  或实服验证；集中验收应覆盖双方在等待与预备期撤回、旧会话/第三方拒绝、原生
+  死亡与实际免费路线抵达时撤销，以及观察不通过不会推进到付费或位移。
 
-采样源：[LeviLamina v26.51.6 ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/world/ServerLevelTickEvent.cpp)。
+原生依据：[固定版 Player::die 前置通知](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerDieEvent.cpp#L14-L24)、
+[固定版 ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/world/ServerLevelTickEvent.cpp)。
 
 ## 隔离存档：箱柜右击与拆除保护
 

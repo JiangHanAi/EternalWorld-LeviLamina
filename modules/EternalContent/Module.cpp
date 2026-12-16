@@ -392,7 +392,19 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
         action.request = request;
         action.atMs = nowMs();
         std::string body;
-        if (operation == "draft" || operation == "commission-draft") {
+        if (operation == "commission-rollover") {
+            action.action=Action::Draft;
+            CommissionRollover rollover{};
+            rollover.sourceKey=token(args);
+            if (kind!=Kind::Activity || !commissionKey(key) || !commissionKey(rollover.sourceKey) ||
+                !integer(token(args),rollover.sourceVersion) || !rollover.sourceVersion ||
+                !integer(token(args),rollover.startsAt) || !rollover.startsAt || args.empty())
+                return reply(*out,
+                    "用法：edit commission-rollover activities <新条目> <源条目> <源公开版本> <新周期开始毫秒> <理由>",
+                    EC_INVALID_ARGUMENT);
+            action.rollover=rollover;
+            action.reason=args;
+        } else if (operation == "draft" || operation == "commission-draft") {
             action.action = Action::Draft;
             if (!integer(token(args), action.expected))
                 return EC_INVALID_ARGUMENT;
@@ -442,7 +454,10 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
         } else {
             return EC_INVALID_ARGUMENT;
         }
-        return answer(*out, store->change(action));
+        const auto result=store->change(action);
+        if (operation=="commission-rollover" && result.status==Status::Ok)
+            return reply(*out,"续期草稿 v"+std::to_string(result.version)+" 已保存，未发布。");
+        return answer(*out,result);
     } catch (...) {
         return EC_STORAGE_FAILURE;
     }

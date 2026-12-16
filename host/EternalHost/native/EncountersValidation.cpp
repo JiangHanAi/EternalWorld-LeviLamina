@@ -22,6 +22,7 @@
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -252,11 +253,16 @@ struct Run final {
     uint64_t ticket{}, eventNo{}, operatorGeneration{};
     Work work{Work::None};
     Clock::time_point sentAt{},flushedAt{Clock::now()};
-    bool registered{},tainted{};
+    bool registered{},tainted{},replayed{};
     std::atomic_bool closed{};
     std::array<EeNativeHit,EE_NATIVE_MAX_HITS> hits{};
     uint32_t hitCount{};
     std::optional<EeNativeTerminal> terminal;
+    // Preserve the payload of the last accepted write independently of
+    // subsequent observations. Never reconstruct a batch or a death fact.
+    std::array<EeNativeHit,EE_NATIVE_MAX_HITS> sentHits{};
+    uint32_t sentHitCount{};
+    std::optional<EeNativeTerminal> sentTerminal;
     Observation* ongoing{};
 
     Run(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup,
@@ -276,6 +282,12 @@ struct Run final {
         if(!host.onBoundThread()||closed)return false;
         const auto live=ll::service::getLevel();
         return live && &*live==level && live->getLevelStorage().getFullPath().value==storage;
+    }
+    bool verifiedSave() const noexcept {
+        try {
+            return scope()&&fs::equivalent(settings.storage,fs::canonical(fs::u8path(storage)))&&
+                   matchesMarker(settings);
+        } catch(...) {return false;}
     }
     bool stillHasReadableActor(Mob* mob) const {
         return scope()&&level->fetchEntity(settings.entity,true)==mob &&
@@ -372,14 +384,14 @@ struct Run final {
     void abort() {
         tainted=true;
         if(closed||!registered||work==Work::Terminal)return;
+        if(operatorGeneration&&terminal&&terminal->state==EE_NATIVE_ABORTED)return;
         terminal=EeNativeTerminal{sizeof(EeNativeTerminal),EE_NATIVE_VERSION,settings.round,key(2),{},
                                    timestamp(),EE_NATIVE_ABORTED,0};
         hitCount=0;
     }
     bool haltFromConsole(EcId128 round) {
         if(!host.onBoundThread()||closed||!registered||terminal||ongoing||!same(round,settings.round)||
-           !scope()||!fs::equivalent(settings.storage,fs::canonical(fs::u8path(storage)))||
-           !matchesMarker(settings))return false;
+           !verifiedSave())return false;
         auto* mob=level->fetchEntity(settings.entity,false);
         if(!mob||!exact(*mob)||!mob->isInWorld()||!mob->isAlive()||mob->isDead())return false;
         uint64_t generation{};
@@ -390,7 +402,7 @@ struct Run final {
     }
     bool request(Work type,EcStatus status,uint64_t pending){
         if(status!=EC_PENDING||!pending)return false;
-        ticket=pending;work=type;sentAt=Clock::now();return true;
+        ticket=pending;work=type;sentAt=Clock::now();replayed=false;return true;
     }
     bool spawn(EeSpawnFn submit) {
         const EeNativeSpawn spawn{sizeof(EeNativeSpawn),EE_NATIVE_VERSION,settings.round,key(1),
@@ -398,6 +410,33 @@ struct Run final {
         uint64_t pending{};
         const auto status=submit(&spawn,&pending);
         return request(Work::Spawn,status,pending);
+    }
+    EcStatus submitTerminal(const EeNativeApi& api,const EeNativeTerminal& event,uint64_t& pending) {
+        if(!operatorGeneration)return api.finish(&event,&pending);
+        // Never substitute an ordinary abort, a different operation or a
+        // different provider generation for the explicit console decision.
+        uint64_t generation{};
+        const auto* operatorApi=operatorService(host,generation);
+        if(!operatorApi||generation!=operatorGeneration||event.state!=EE_NATIVE_ABORTED)return EC_NOT_READY;
+        const EeNativeOperatorAbort disposition{event,key(1)};
+        return operatorApi->abort(&disposition,&pending);
+    }
+    bool retryReceipt(const EeNativeApi& sameIngress,EcStatus polled) {
+        if(replayed||(work!=Work::Hits&&work!=Work::Terminal)||
+           (polled!=EC_PENDING&&polled!=EC_NOT_FOUND)||!verifiedSave())return false;
+        uint64_t pending{};
+        EcStatus status=EC_NOT_READY;
+        if(work==Work::Hits&&sentHitCount&&(!terminal||terminal->state!=EE_NATIVE_ABORTED)) {
+            const EeNativeHitBatch original{sizeof(EeNativeHitBatch),EE_NATIVE_VERSION,
+                settings.round,sentHits.data(),sentHitCount,0};
+            status=sameIngress.hits(&original,&pending);
+        } else if(work==Work::Terminal&&sentTerminal) {
+            status=submitTerminal(sameIngress,*sentTerminal,pending);
+        } else return false; // Registration/reservation and engine effects are not replayable here.
+        replayed=true;
+        if(status!=EC_PENDING||!pending)return false;
+        ticket=pending;sentAt=Clock::now();
+        return true;
     }
     void tick() {
         if(closed||!host.onBoundThread())return;
@@ -408,13 +447,22 @@ struct Run final {
             EcStatus result=EC_INTERNAL_ERROR;
             const auto polled=api->poll(ticket,&result);
             if(polled==EC_PENDING&&Clock::now()-sentAt<=workDeadline)return;
+            if(retryReceipt(*api,polled))return;
             const auto last=std::exchange(work,Work::None);
+            sentHitCount=0;sentTerminal.reset();
             if(polled!=EC_OK||result!=EC_OK) {
                 if(last==Work::Spawn||last==Work::Terminal){
                     closed=true;
-                    if(operatorGeneration)log(EM_LOG_WARNING,"Isolated operator halt receipt was not confirmed");
+                    if(last==Work::Terminal)log(EM_LOG_WARNING,"Isolated encounter terminal receipt was not confirmed; inspect the exact round");
                     return;
                 }
+                if(!verifiedSave()){
+                    closed=true;
+                    log(EM_LOG_WARNING,"Isolated encounter hit receipt unresolved after save verification failed");
+                    return;
+                }
+                // Accepted work remains ordered before the abort, even if its
+                // receipt was lost. Do not construct a kill with a missing batch.
                 abort();
             } else if(last==Work::Spawn) {
                 registered=true;
@@ -438,42 +486,26 @@ struct Run final {
         }
         uint64_t pending{};
         if(hitCount && (terminal||hitCount>=hits.size()/2||Clock::now()-flushedAt>=flushInterval)) {
+            if(!verifiedSave()){closed=true;return;}
             const EeNativeHitBatch batch{sizeof(EeNativeHitBatch),EE_NATIVE_VERSION,settings.round,hits.data(),hitCount,0};
             const auto status=api->hits(&batch,&pending);
-            if(request(Work::Hits,status,pending)) {hitCount=0;flushedAt=Clock::now();return;}
+            if(request(Work::Hits,status,pending)) {
+                std::copy_n(hits.begin(),hitCount,sentHits.begin());
+                sentHitCount=std::exchange(hitCount,0);
+                flushedAt=Clock::now();
+                return;
+            }
             abort();
         }
         if(terminal) {
-            if(operatorGeneration) {
-                // Never substitute a regular abort or another generation for
-                // the explicit console decision.
-                uint64_t generation{};
-                const auto* operatorApi=operatorService(host,generation);
-                bool verified=false;
-                try {
-                    verified=operatorApi&&generation==operatorGeneration&&
-                             fs::equivalent(settings.storage,fs::canonical(fs::u8path(storage)))&&matchesMarker(settings);
-                } catch(...) {} // An uncertain marker closes this attempt, never retries it.
-                if(!verified){
-                    closed=true;
-                    log(EM_LOG_WARNING,"Isolated operator halt not confirmed: save marker or service changed");
-                    return;
-                }
-                const EeNativeOperatorAbort disposition{*terminal,key(1)};
-                const auto status=operatorApi->abort(&disposition,&pending);
-                if(!request(Work::Terminal,status,pending)) {
-                    closed=true;
-                    log(EM_LOG_WARNING,"Isolated operator halt was not accepted by the durable queue");
-                }
-                return;
+            // No new or replayed terminal write crosses a changed marker.
+            if(!verifiedSave()){closed=true;return;}
+            const auto status=submitTerminal(*api,*terminal,pending);
+            if(request(Work::Terminal,status,pending))sentTerminal=terminal;
+            else {
+                closed=true;
+                log(EM_LOG_WARNING,"Isolated encounter terminal was not accepted by the durable queue");
             }
-            // Before forwarding any death proof, verify the current storage
-            // and provisioned marker again (never perform file IO in a hit hook).
-            if(terminal->state==EE_NATIVE_KILLED&&
-               (!fs::equivalent(settings.storage,fs::canonical(fs::u8path(storage)))||
-                !matchesMarker(settings)))abort();
-            const auto status=api->finish(&*terminal,&pending);
-            if(!request(Work::Terminal,status,pending))closed=true;
         }
     }
 };

@@ -2,6 +2,9 @@
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/service/Bedrock.h"
+#include "ll/api/event/EventBus.h"
+#include "ll/api/event/player/PlayerDieEvent.h"
+#include "mc/network/NetworkIdentifier.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOriginType.h"
@@ -122,6 +125,7 @@ struct TravelValidation::Impl {
     Level* bound{};
     std::string raw;
     bool registered{};
+    ll::event::ListenerPtr playerDeath;
     std::uint64_t policyGeneration{};
     struct Rate {EcPlayerId sender,recipient;Clock::time_point until;};
     std::vector<Ticket> tickets;
@@ -135,8 +139,10 @@ struct TravelValidation::Impl {
         return &live==bound && live.getLevelStorage().getFullPath().value==raw;
     }
     std::optional<WorldTravelSession> validPlayer(Player& p) {
-        if (!p.isInWorld() || !p.isAlive() || !inScope(p.getLevel())) return {};
-        return resolve(p);
+        if (p.isSimulated() || !p.isPlayerInitialized() || !p.isInWorld() ||
+            !p.isAlive() || p.isDead() || !inScope(p.getLevel())) return {};
+        const auto session=resolve(p);
+        return session && present(session->id) && session->generation ? session : std::nullopt;
     }
     const EwNativeApi* currentPolicy() noexcept {
         const auto current=policy(host);
@@ -205,7 +211,7 @@ struct TravelValidation::Impl {
             output.error(unavailable);
             return;
         }
-        output.success("同行书帖已送出，六十秒内可答复。");
+        output.success("同行书帖已送出，六十秒内可答复。可用 /ecore travel cancel 撤回。");
     }
     void reply(Player& player,WorldTravelSession recipient,std::string_view value,bool accept,
                const EwNativeApi* api,CommandOutput& output) {
@@ -243,10 +249,38 @@ struct TravelValidation::Impl {
         it->senderStart=from;
         it->recipientStart=to;
         it->end=Clock::now()+warmupWindow;
-        output.success("已接受，开始五秒预备观察。验证模式不会传送或扣费。");
-        try { sender->player->sendMessage("对方已接受同行书帖。五秒内任一方移动均取消；验证模式不会传送。"); }
+        output.success("已接受，开始五秒预备观察。可用 /ecore travel cancel <书帖码> 退出。验证模式不会传送或扣费。");
+        try { sender->player->sendMessage("对方已接受同行书帖。观察到移动即取消；你也可以用 /ecore travel cancel 撤回。验证模式不会传送。"); }
         catch (...) {}
     }
+
+    void cancel(Player& player,const WorldTravelSession& who,std::optional<EcRequestId> token,
+                const EwNativeApi* api,CommandOutput& output) {
+        // A bare command only withdraws the caller's own outgoing ticket.
+        // Tokens are locators; the authenticated actor AND session authorize.
+        const auto entry=std::find_if(tickets.begin(),tickets.end(),[&](const Ticket& t) {
+            if (!token) return sameSession(t.sender,who);
+            return same(t.id,*token) && (sameSession(t.sender,who) || sameSession(t.recipient,who));
+        });
+        if (entry==tickets.end()) {output.error(unavailable); return;}
+        const auto t=*entry;
+        const auto& other=sameSession(t.sender,who) ? t.recipient : t.sender;
+        const auto result=route(api,EW_TRAVEL_CANCEL,who,other,t.id);
+        // Never allow an old local copy to be accepted after a cancellation
+        // attempt. A provider denial is not reported as confirmed cancellation.
+        tickets.erase(entry);
+        if (result!=EC_OK) {output.error(unavailable); return;}
+        output.success("同行书帖已取消，没有传送或扣费。");
+        // Only the other exact session, still present in the same save; no
+        // reason, position, privacy state or name is disclosed.
+        try {
+            const auto peer=findPeer(player.getLevel(),[&](Player&,const WorldTravelSession& candidate) {
+                return sameSession(candidate,other);
+            });
+            if (peer) peer->player->sendMessage("与你有关的同行书帖已取消。");
+        } catch (...) {}
+    }
+
     void command(CommandOrigin const& origin,CommandOutput& output,const Params& params) {
         try {
             if (!enabled() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -257,21 +291,52 @@ struct TravelValidation::Impl {
             auto* entity=origin.getEntity();
             if (!entity || !entity->isPlayer()) { output.error(unavailable); return; }
             auto& player=static_cast<Player&>(*entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error(unavailable); return;
+            }
             const auto session=validPlayer(player);
             const auto* api=currentPolicy();
             if (!session || !api) { output.error(unavailable); return; }
             const std::string_view input(params.request.mText);
-            const auto separator=input.find(' ');
-            if (separator==std::string_view::npos) {
-                output.error("用法：/ecore travel invite <在线角色名>，或 accept / decline <书帖码>。"); return;
-            }
-            const auto action=input.substr(0,separator), args=input.substr(separator+1);
             const auto now=Clock::now();
             reap(api,now);
+            if (input=="cancel") {cancel(player,*session,{},api,output); return;}
+            const auto separator=input.find(' ');
+            if (separator==std::string_view::npos) {
+                output.error("操作：invite <在线角色名>、accept / decline <书帖码>、cancel [书帖码]。"); return;
+            }
+            const auto action=input.substr(0,separator), args=input.substr(separator+1);
             if (action=="invite") invite(player,*session,args,api,output,now);
             else if (action=="accept" || action=="decline") reply(player,*session,args,action=="accept",api,output);
-            else output.error("未知的同行书帖操作。");
+            else if (action=="cancel") {
+                const auto token=decode(args);
+                if (!token) {output.error(unavailable); return;}
+                cancel(player,*session,token,api,output);
+            } else output.error("未知的同行书帖操作。");
         } catch (...) { output.error(unavailable); }
+    }
+    void invalidate(WorldTravelSession session,bool acceptedOnly) {
+        if (tickets.empty()) return;
+        auto dispatch=host.guardTrustedDispatch();
+        const auto* api=dispatch ? currentPolicy() : nullptr;
+        std::erase_if(tickets,[&](const Ticket& t) {
+            if (acceptedOnly && !t.senderStart) return false;
+            const bool sender=sameSession(t.sender,session);
+            if (!sender && !sameSession(t.recipient,session)) return false;
+            (void)route(api,EW_TRAVEL_CANCEL,session,sender ? t.recipient : t.sender,t.id);
+            return true;
+        });
+    }
+    void beforeDeath(Player& player) noexcept {
+        try {
+            if (!enabled() || tickets.empty() || player.isSimulated() || !inScope(player.getLevel())) return;
+            // Pinned PlayerDieEvent is emitted by Player::die itself, before
+            // the original. Death revokes even not-yet-accepted invitations.
+            // Do not route this through validPlayer's alive-state gate.
+            const auto session=resolve(player);
+            if (session && present(session->id) && session->generation) invalidate(*session,false);
+        } catch (...) {}
     }
     void disconnect(WorldTravelSession session) {
         auto dispatch=host.guardTrustedDispatch();
@@ -363,6 +428,13 @@ void TravelValidation::enable(const std::filesystem::path& modDirectory,std::str
                 });
             impl_->registered=true;
         }
+        if (!impl_->playerDeath) {
+            const std::weak_ptr<Impl> access=impl_;
+            impl_->playerDeath=ll::event::EventBus::getInstance().emplaceListener<ll::event::PlayerDieEvent>(
+                [access](auto& event) { if (auto live=access.lock()) live->beforeDeath(event.self()); },
+                ll::event::EventPriority::Highest);
+        }
+        if (!impl_->playerDeath) throw std::runtime_error("Travel lifecycle listener unavailable");
         impl_->log(EM_LOG_INFO,"Isolated travel validation: invitations only; no movement or payments");
         impl_->active.store(true,std::memory_order_release);
     } catch (...) {
@@ -386,5 +458,9 @@ void TravelValidation::onTick(Level& level) noexcept {
 void TravelValidation::onDisconnect(WorldTravelSession session) noexcept {
     if (!impl_->enabled()) return;
     try { impl_->disconnect(session); } catch (...) {}
+}
+void TravelValidation::onConfirmedMove(WorldTravelSession session) noexcept {
+    if (!impl_->enabled()) return;
+    try { impl_->invalidate(session,true); } catch (...) {}
 }
 } // namespace eternal::adapter

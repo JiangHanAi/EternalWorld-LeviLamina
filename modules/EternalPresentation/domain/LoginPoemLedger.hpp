@@ -23,6 +23,13 @@ class LoginPoemLedger final {
 PRAGMA application_id=1163350092;
 PRAGMA user_version=1;
 )SQL";
+    // Byte-for-byte mirror of migrations/EternalPresentation/002_login_poem_delivery.sql.
+    static constexpr char deliverySchema[]=R"SQL(CREATE TABLE login_poem_delivery(
+    player TEXT PRIMARY KEY CHECK(length(player)=32),
+    surface INTEGER NOT NULL CHECK(surface IN (1,2))
+) STRICT;
+PRAGMA user_version=2;
+)SQL";
     static void check(int rc) {
         if (rc!=SQLITE_OK) throw std::runtime_error("Login poem storage error");
     }
@@ -52,6 +59,15 @@ PRAGMA user_version=1;
         }
     };
     void exec(const char* sql) {check(sqlite3_exec(db_,sql,nullptr,nullptr,nullptr));}
+    void upgrade(bool fresh) {
+        exec("BEGIN IMMEDIATE;");
+        try {
+            if (fresh) exec(schema);
+            // No changes to the at-most-once high-water/attempt table.
+            exec(deliverySchema);
+            exec("COMMIT;");
+        } catch (...) {sqlite3_exec(db_,"ROLLBACK",nullptr,nullptr,nullptr);throw;}
+    }
     std::int64_t readNumber(const char* sql) {
         Query q(db_,sql);
         if (!q.step()) throw std::runtime_error("Missing login poem metadata");
@@ -72,13 +88,12 @@ public:
             if (!exists) {
                 if (version || application || readNumber("SELECT count(*) FROM sqlite_schema"))
                     throw std::runtime_error("Login poem store already owns a schema");
-                exec("BEGIN IMMEDIATE;");
-                try {
-                    exec(schema);
-                    exec("COMMIT;");
-                } catch (...) {sqlite3_exec(db_,"ROLLBACK",nullptr,nullptr,nullptr);throw;}
-            } else if (version!=1 || application!=appId)
-                throw std::runtime_error("Unexpected login poem store schema");
+                upgrade(true);
+            } else {
+                if (application!=appId || (version!=1 && version!=2))
+                    throw std::runtime_error("Unexpected login poem store schema");
+                if (version==1) upgrade(false);
+            }
             Query journal(db_,"PRAGMA journal_mode=WAL;");
             if (!journal.step() || !journal.equals("wal")) throw std::runtime_error("Login poem WAL unavailable");
         } catch (...) {
@@ -91,6 +106,25 @@ public:
     LoginPoemLedger(const LoginPoemLedger&)=delete;
     LoginPoemLedger& operator=(const LoginPoemLedger&)=delete;
 
+    // Missing row is the original chat behavior. Store only deviations.
+    std::uint32_t surface(std::string_view player) {
+        Query q(db_,"SELECT surface FROM login_poem_delivery WHERE player=?");
+        q.bind(1,player);
+        if (!q.step()) return 0;
+        const auto value=q.number();
+        if (value<1 || value>2) throw std::runtime_error("Invalid login poem surface");
+        return static_cast<std::uint32_t>(value);
+    }
+    void setSurface(std::string_view player,std::uint32_t surface) {
+        if (surface>2) throw std::invalid_argument("Invalid login poem surface");
+        Query q(db_,surface ? "INSERT INTO login_poem_delivery VALUES(?,?) "
+            "ON CONFLICT(player) DO UPDATE SET surface=excluded.surface "
+            "WHERE login_poem_delivery.surface<>excluded.surface" :
+            "DELETE FROM login_poem_delivery WHERE player=?");
+        q.bind(1,player);
+        if (surface) q.bind(2,static_cast<std::int64_t>(surface));
+        if (q.step()) throw std::runtime_error("Unexpected login poem preference result");
+    }
     bool reserve(std::string_view player,std::int64_t day,std::string_view session) {
         // One row per player. The committed high-water also denies a stale
         // service day after a wall-clock rollback; nothing is reissued mid-day.
