@@ -74,6 +74,16 @@ Life 已启用时，认证并完成加载的玩家可通过 `/ecore life → 称
 同一世界观察 20 个真实 tick 间隔；样本过旧或低于 16 TPS 时跳过。仅在主世界白昼、不被遮挡且亮度与区块状态通过核验时允许发送。每次最多一粒，每人五秒、全服一秒限额。没有持续监听玩家位置、循环发包或向其他玩家广播。未构建、启动或在手机端验收，未实际配置或发送。
 
 
+## 正式个人风华阁（默认关闭，仅隔离存档）
+
+`/ecore fenghua` 是本人原生目录，和仅用于目视验证的 `particle-preview` 完全分离。落樱、清风、寒霜、星火、墨韵、金芒均含 I–V 五阶。每一款独立逐阶购买，固定 1000 / 2000 / 4000 / 8000 / 15000 两，无跳阶和自动装配。选中一个已拥有的阶位才会换装，也可关闭；一次只存一项，关闭不清空持有。只有视觉效果，不广播、不加属性、不生成实体。
+
+- 仅验证构建可由私有 Core `core.json` 的 `validationFenghuaWorld` 启用原账服务。它必须与当前绑定隔离存档的 `.eternalworld-validation-id` 同值，Host 还须有当前 `config/presentation-fenghua.id` 独立标记。两者须运营者自行设置，本源码和安装默认不写入。
+- 原创资源包在 `resources/EternalFenghua/`，UUID `7e611846-c2aa-4efc-97b0-bceee5112a71`、版本 1.0.0。隔离服需显式安装并要求客户端加载，之后玩家重新连接。只认可实际新登录、当前引擎持有且要求加载这一资源包的同一客户端；运行时不把静态目录等同于客户端渲染。购买和佩戴前，Host 还会核验当前资源栈中该款粒子和贴图源自唯一匹配包，粒子 JSON 装载可读且是固定的一次单发射。未挂载、来源重复或定义不符时不购买或佩戴；旧会话不能用重载补发资格。可读到的真实购买原单仍可核对。
+- Core 同一个事务核验本人及同款前序阶原账，再写入一次银两借记与永久原单。已存在原单或同账号重复确认不二扣；缺失、损坏、另存档或来源冲突不重建原单。装备原子替换一项，读取时重新核对已结算 Core 原账，并非通过拥有等级估算效果。
+- 序列采样点来自真实的同存档服务器 tick，在单调时钟观察 20 个完整间隔。测量低于 16 TPS、时间断续/过旧、资源包/Presentation 不可用、本人离线或会话变化时停止全部风华发包。实际发包最多每 600 ms 一个认证本人采样，每次不超过五个独立单发射，不因卡帧补发。低阶不动则不发送，较高阶站立最多一粒；黑暗、未加载或目标不是空气时不发。每个效果的粒子生命最长约 0.75 秒，不设置循环发射器。
+- 原生资源包门由固定 LeviLamina v26.51.6 的 [Minecraft 资源加载器](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/Minecraft.h#L54-L72)、[资源栈与路径查询](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/resources/ResourcePackManager.h)、[LevelData 的资源包要求](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelData.h) 和 [原生粒子包](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SpawnParticleEffectPacket.h) 实现。没有修改底层握手，也不宣称观察到客户端已画出。待统一验收：两个独立客户端的必需包重新登录／移除、配置错误拒付、异款不计前序、本阶复买、关闭与重启、低于 16 TPS 停止、每款真实可见及温和的包量恢复。未构建、启动 BDS、客户端运行或修改正式服务器。
+
 ## 首次完成登录：今日诗笺（默认关闭）
 
 只在 Presentation 已启用、维护人员主动配置了完整的 `poems.json`，并且私有 `config/presentation/login-poem.json` 含整数 `schema_version: 1` 及布尔 `enabled: true` 时开放。不存在该文件、标志关闭或没有已配置的诗库时，不开启原生发送；不自动复制/加载 `poems.example.json`。本批次没有创建、修改或启用真实运行配置。

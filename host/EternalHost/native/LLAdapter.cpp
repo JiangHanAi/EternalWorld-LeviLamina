@@ -6,6 +6,7 @@
 #include "PersonalHud.hpp"
 #include "SelfLedgerHud.hpp"
 #include "DefaultTitle.hpp"
+#include "FenghuaPanel.hpp"
 #include "ContentEditorPanel.hpp"
 #include "ContentHandbook.hpp"
 #include "MobileMenuCommands.hpp"
@@ -362,7 +363,16 @@ struct LLAdapter::Impl {
     struct Session {
         EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid;
         std::chrono::steady_clock::time_point handbookAfter{},managementClockAfter{};
+        EcId128 fenghuaPackWorld{}; // Only a genuine join while the matching kit is mandatory and loaded.
+        std::optional<Vec3> fenghuaLastPosition;
+        fenghua::Clock::time_point fenghuaLastSample{},fenghuaAssetUntil{};
+        std::uint32_t fenghuaAsset{};
     };
+    fenghua::Cadence fenghuaCadence;
+    std::size_t fenghuaCursor{};
+    Level* fenghuaTickLevel{};
+    std::uint64_t fenghuaTickEpoch{};
+
     // Associate the accepted generation with this actual engine connection.
     // A late disconnect from an earlier connection must not revoke a new one.
     std::unordered_map<Player*, Session> sessions;
@@ -546,6 +556,9 @@ struct LLAdapter::Impl {
                 lifeJoin(*api,identity->value,result);
                 worldJoin(result);
                 if (genuine) {
+                    if(const auto world=worldValidation.fenghuaWorld(player.getLevel());
+                       world&&fenghua::mandatoryKit(player.getLevel()))
+                        sessions.at(&player).fenghuaPackWorld=*world;
                     friendPresence.candidate({result.player_id,result.session_generation},epoch);
                     loginPoem.candidate({result.player_id,result.session_generation},epoch);
                 }
@@ -2191,6 +2204,119 @@ struct LLAdapter::Impl {
         }
     }
 
+    void driveFenghua(Level& level,std::uint64_t epoch) noexcept {
+        try {
+            if(!active || !host.onBoundThread() || !epoch || sessions.empty() || sessions.size()>64) {
+                fenghuaCadence.reset();return;
+            }
+            const auto live=ll::service::getLevel();
+            if(!live||&*live!=&level){fenghuaCadence.reset();return;}
+            if(fenghuaTickLevel!=&level||fenghuaTickEpoch!=epoch){
+                fenghuaTickLevel=&level;fenghuaTickEpoch=epoch;fenghuaCadence.reset();fenghuaCursor=0;
+            }
+            const auto when=fenghua::Clock::now();
+            if(!fenghuaCadence.observe(when))return;
+            const auto world=worldValidation.fenghuaWorld(level);
+            if(!world||!fenghua::mandatoryKit(level))return;
+            auto guard=host.guardTrustedDispatch();
+            const auto* ingressApi=guard?ingress():nullptr;
+            if(!ingressApi||ingressApi->instance_epoch!=epoch||!presentation::readApi(host))return;
+            std::size_t eligible{};
+            bool serviced{};
+            level.forEachPlayer([&](Player& p) {
+                auto found=sessions.find(&p);
+                if(found==sessions.end()||!fenghua::same(found->second.fenghuaPackWorld,*world)||
+                   !p.isPlayerInitialized()||p.isLoading()||!p.isAlive()||!p.isInWorld()||
+                   &p.getLevel()!=&level||!inventoryMode(p))return true;
+                if(eligible++!=fenghuaCursor)return true;
+                serviced=true;
+                auto& state=found->second;
+                auto identity=authenticated(p);
+                const auto session=liveSession(p);
+                if(!identity||!session||session->generation!=state.generation||
+                   !fenghua::same(session->id,state.player))return false;
+                const auto pos=p.getPosition();
+                if(!fenghua::finite(pos))return false;
+                const auto distance=state.fenghuaLastPosition?fenghua::distance2(pos,*state.fenghuaLastPosition):0.0f;
+                const bool moving=state.fenghuaLastPosition&&when>=state.fenghuaLastSample&&
+                    when-state.fenghuaLastSample<std::chrono::seconds(8)&&distance>=0.0016f&&distance<=16.0f;
+                state.fenghuaLastPosition=pos;state.fenghuaLastSample=when;
+                identity->bindName();
+                EcFenghuaOriginal proof{};
+                const auto status=fenghua::apply(host,*ingressApi,identity->value,state.player,state.generation,
+                    *world,EC_FENGHUA_ACTIVE,0,0,proof);
+                const auto* style=fenghua::catalog::style(proof.style);
+                if(status!=EC_OK||proof.flags!=EC_FENGHUA_ORIGINAL||!style)return false;
+                if(state.fenghuaAsset!=style->id||state.fenghuaAssetUntil<=when) {
+                    state.fenghuaAsset=0;
+                    if(!fenghua::loadedStyle(level,*style))return false;
+                    state.fenghuaAsset=style->id;state.fenghuaAssetUntil=when+std::chrono::seconds(3);
+                }
+                if(fenghua::Clock::now()-when<=std::chrono::milliseconds(125))
+                    fenghua::emit(p,proof,pos,moving);
+                return false; // One authenticated viewer and at most five packets per admitted sample.
+            });
+            fenghuaCursor=serviced?fenghuaCursor+1:0;
+        } catch (...) {fenghuaCadence.reset();}
+    }
+    void openFenghua(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
+                output.error("风华阁仅对本人认证客户端开放。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("需要真实玩家身份。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请从本人客户端打开风华阁。");return;
+            }
+            const auto session=liveSession(player);
+            const auto* api=ingress();
+            const auto world=worldValidation.fenghuaWorld(player.getLevel());
+            if(!session||!api||!api->instance_epoch||!world){
+                output.error("当前存档未开放隔离风华阁。");return;
+            }
+            const auto epoch=api->instance_epoch;
+            const auto expires=fenghua::Clock::now()+std::chrono::minutes(2);
+            const auto opened=sessions.at(&player);
+            const std::weak_ptr<PanelAccess> weak=panelAccess;
+            auto invoke=[weak,opened,epoch,world=*world,expires](Player& sender,fenghua_panel::Request request)
+                ->std::optional<fenghua_panel::Reply>{
+                const auto lease=weak.lock();
+                if(!lease)return {};
+                std::lock_guard lock(lease->mutex);
+                auto* self=lease->owner;
+                if(!self||!self->active||fenghua::Clock::now()>=expires)return {};
+                auto guard=self->host.guardTrustedDispatch();
+                auto identity=authenticated(sender);
+                const auto session=self->liveSession(sender);
+                const auto found=self->sessions.find(&sender);
+                const auto* api=guard?self->ingress():nullptr;
+                const auto current=self->worldValidation.fenghuaWorld(sender.getLevel());
+                if(!api||api->instance_epoch!=epoch||!identity||!session||found==self->sessions.end()||
+                   !current||!fenghua::same(*current,world)||!fenghua::same(session->id,opened.player)||
+                   session->generation!=opened.generation||opened.xuid!=identity->value.trusted_xuid||
+                   std::memcmp(&identity->value.client_uuid,&opened.client,sizeof(EcUuid))||
+                   !sender.isPlayerInitialized()||sender.isLoading()||!sender.isInWorld()||!sender.isAlive())return {};
+                if(request.action==EC_FENGHUA_BUY||request.action==EC_FENGHUA_EQUIP) {
+                    const auto* style=fenghua::catalog::style(request.style);
+                    if(!style||!inventoryMode(sender)||self->sessions.size()>64||
+                       !fenghua::same(found->second.fenghuaPackWorld,world)||!presentation::readApi(self->host)||
+                       !fenghua::loadedStyle(sender.getLevel(),*style))
+                        return fenghua_panel::Reply{EC_DENIED,{}};
+                    const auto bound=self->worldValidation.fenghuaWorld(sender.getLevel());
+                    if(!bound||!fenghua::same(*bound,world))return {};
+                }
+                identity->bindName();
+                EcFenghuaOriginal result{};
+                const auto status=fenghua::apply(self->host,*api,identity->value,session->id,session->generation,world,
+                    request.action,request.style,request.tier,result);
+                return fenghua_panel::Reply{status,result};
+            };
+            if(fenghua_panel::open(player,std::move(invoke)))output.success("已请求打开风华阁。");
+            else output.error("风华阁未启用或暂不可用。");
+        }catch(...){output.error("风华阁暂不可用。");}
+    }
     void openLife(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -2608,6 +2734,7 @@ struct LLAdapter::Impl {
                         if (!session) return {};
                         return presentation::LoginPoemSession{session->id,session->generation};
                     });
+                    driveFenghua(event.level(),epoch);
                     personalHud.tick(event.level(),epoch,[this,epoch](Player& player,bool authenticate)
                             ->std::optional<personal_hud::Session> {
                         if(authenticate) {
@@ -2701,6 +2828,17 @@ struct LLAdapter::Impl {
                 .overload().text("life")
                 .execute([this](CommandOrigin const& origin,CommandOutput& output) {
                     openLife(origin,output);
+                });
+            const std::weak_ptr<PanelAccess> weakFenghua=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("fenghua")
+                .execute([weakFenghua](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakFenghua.lock();
+                    if(!lease){output.error("风华阁暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->openFenghua(origin,output);
+                    else output.error("风华阁暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
@@ -3153,6 +3291,7 @@ struct LLAdapter::Impl {
             registered = true;
         }
         sessions.clear();
+        fenghuaCadence.reset();fenghuaCursor=0;fenghuaTickLevel=nullptr;fenghuaTickEpoch=0;
         if (auto level = ll::service::getLevel()) level->forEachPlayer([this](Player& player) { join(player); return true; });
         if (!worldValidation.enable(modDirectory)) {
             active=false;

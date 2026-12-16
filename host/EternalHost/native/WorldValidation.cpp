@@ -583,6 +583,7 @@ struct WorldValidation::State {
     Level* level{};
     std::string rawStorage;
     fs::path acquisitionStorage,acquisitionOptIn,consignmentExpiryOptIn;
+    fs::path fenghuaOptIn;
     std::string acquisitionInstance;
 
     EcId128 instance{};
@@ -2158,6 +2159,18 @@ void WorldValidation::disable() noexcept {
     state_->deathLog.disable();
     state_->active.store(false,std::memory_order_release);
 }
+std::optional<EcId128> WorldValidation::fenghuaWorld(Level& level) noexcept {
+    try {
+        auto& s=*state_;
+        if(!s.active.load(std::memory_order_acquire)||!s.host.onBoundThread()||s.level!=&level||
+           (!s.instance.low&&!s.instance.high)||s.acquisitionStorage.empty())return {};
+        auto live=ll::service::getLevel();
+        if(!live || &*live!=&level || level.getLevelStorage().getFullPath().value!=s.rawStorage||
+           !matchesMarkerFile(s.fenghuaOptIn,s.acquisitionInstance)||
+           !matchesMarker(s.acquisitionStorage,s.acquisitionInstance))return {};
+        return s.instance;
+    }catch(...){return {};}
+}
 std::optional<EcId128> WorldValidation::consignmentExpiryWorld(Level& level) noexcept {
     try {
         auto& s=*state_;
@@ -2387,6 +2400,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.acquisitionInstance=configured->instanceText;
         state.acquisitionOptIn=modDirectory/"config"/"acquisition-validation-id.txt";
         state.consignmentExpiryOptIn=modDirectory/"config"/"consignment-expiry-validation-id.txt";
+        state.fenghuaOptIn=modDirectory/"config"/"presentation-fenghua.id";
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
