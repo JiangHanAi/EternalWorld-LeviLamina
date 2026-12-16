@@ -95,6 +95,18 @@ struct CheckinMaterialRoute {
     std::string coreReceipt;
     std::uint32_t code{},count{};
 };
+struct OrdinaryClosurePlan {
+    Status status{Status::StorageError};
+    bool ready{},unsupported{};
+    std::int64_t day{},materialId{},coreCommittedAt{},recordedAt{};
+    std::string coreReceipt,xpAttempt;
+    std::uint32_t itemCode{},count{};
+};
+struct CheckinSavedMaterial {
+    std::int64_t id{},attempt{},reviewedAt{};
+    std::uint32_t code{},count{},slot{};
+    std::string beforeHash,afterHash,proofHash;
+};
 struct NativeCheckinXp {
     Status status{Status::StorageError};
     std::string attempt,world;
@@ -107,6 +119,7 @@ struct PlayerSummary {
     StarterClaim starter;
     CheckinState checkin{CheckinState::Unrequested};
     std::int64_t xpEarned{}, lifetimeCheckins{}, streak{};
+    std::string pendingTodayReceipt; // Optional: exact key for the authenticated check-in panel.
 };
 struct TaskProgress {
     std::string definitionKey;
@@ -165,7 +178,7 @@ public:
     Status attachExistingStarterHandbook(std::string_view player,std::int64_t now);
     // Indexed, best-effort presentation read. No receipt, streak scan or writes.
     Status todayCheckin(std::string_view player, std::int64_t now, CheckinState& out) const;
-    PlayerSummary summary(std::string_view player, std::int64_t now) const;
+    PlayerSummary summary(std::string_view player, std::int64_t now,bool includePendingReceipt=false) const;
     Checkin requestCheckin(std::string_view player, std::int64_t now);
     CheckinReceiptPage recentCheckinReceipts(std::string_view player,std::int64_t now) const;
     // An exact self-owned plan read; no authority, execution keys or payment evidence leave the domain.
@@ -177,6 +190,10 @@ public:
     CheckinMaterialRoute checkinMaterialRoute(std::string_view player,std::string_view claim,std::string_view world,
         std::int64_t now,std::int64_t originalId=0,std::int64_t day=-1,std::string_view coreReceipt={},
         std::uint32_t itemCode=0,std::uint32_t count=0);
+    OrdinaryClosurePlan ordinaryClosurePlan(std::string_view player,std::string_view claim,std::string_view world,
+                                            std::int64_t now) const;
+    OrdinaryClosurePlan finalizeOrdinaryCheckin(std::string_view player,std::string_view claim,std::string_view world,
+        std::string_view provenCoreReceipt,const CheckinSavedMaterial* material,std::int64_t now);
     NativeCheckinXp beginCheckinXp(std::string_view player,std::string_view claim,std::string_view world,
                                    std::int64_t before,std::int64_t now);
     Status observeCheckinXp(std::string_view attempt,std::int64_t exactAfter,std::int64_t now);

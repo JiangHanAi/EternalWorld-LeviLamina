@@ -16,8 +16,13 @@
 #include <utility>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, DefaultTitle, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinReceipts, Makeup, Progress, Contacts };
-struct Request { Action action; std::int64_t parameter{}; contacts_panel::Request contacts{}; };
+enum class Action { Status, Profile, DefaultTitle, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinPanel, FinalizeCheckin, CheckinReceipts, Makeup, Progress, Contacts };
+struct Request {
+    Action action;
+    std::int64_t parameter{};
+    contacts_panel::Request contacts{};
+    std::string receipt; // Only a server-captured exact claim for FinalizeCheckin.
+};
 using Reply=contacts_panel::Reply;
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
 
@@ -26,7 +31,12 @@ inline bool leaseOnly(const Request& request) {
            request.contacts.action==contacts_panel::Action::Lease &&
            !request.contacts.number && request.contacts.code.empty();
 }
+inline bool exactReceipt(std::string_view receipt) {
+    return receipt.size()==32 && receipt.find_first_not_of("0123456789abcdef")==receipt.npos &&
+        receipt!="00000000000000000000000000000000";
+}
 inline std::string command(const Request& request) {
+    if (!request.receipt.empty()) return {};
     if (request.action==Action::Contacts)
         return !request.parameter?contacts_panel::command(request.contacts):std::string{};
     if (request.action==Action::RegisterCheckin)
@@ -46,6 +56,7 @@ inline std::string command(const Request& request) {
     case Action::ClaimStarter:return "invoke life starter-claim confirm";
     case Action::HandbookState:return "invoke life starter-handbook state";
     case Action::AttachHandbook:return "invoke life starter-handbook attach";
+    case Action::CheckinPanel:return "invoke life check-in-panel";
     case Action::CheckinReceipts:return "invoke life check-in-receipts";
     case Action::Progress:return "invoke life progress";
     default:return {};
@@ -81,6 +92,34 @@ inline std::optional<SelfStatus> status(Player& player,const Invoke& invoke) {
         !object.at("welcomed").is_boolean() || !object.at("starter_pending").is_boolean()) return {};
     return SelfStatus{*day,static_cast<int>(*check),object.at("welcomed").get<bool>(),
                      object.at("starter_pending").get<bool>()};
+}
+enum class CheckinDisplay { Unregistered=0, Pending=1, Settled=2 };
+struct CheckinView {
+    CheckinDisplay state{};
+    std::int64_t day{},streak{};
+    std::string receipt;
+};
+inline std::optional<CheckinView> checkinView(Player& player,const Invoke& invoke) {
+    if (!invoke || player.isSimulated()) return {};
+    const auto reply=invoke(player,{Action::CheckinPanel});
+    if (!reply || reply->result!=EC_OK || reply->text.size()>512) return {};
+    const auto json=nlohmann::json::parse(reply->text,nullptr,false);
+    if (!json.is_object() || json.size()!=5 || !json.contains("v") || !json.contains("day") ||
+        !json.contains("state") || !json.contains("streak") || !json.contains("receipt") ||
+        !json.at("receipt").is_string()) return {};
+    const auto version=signedNumber(json.at("v"));
+    const auto day=signedNumber(json.at("day"));
+    const auto state=signedNumber(json.at("state"));
+    const auto streak=signedNumber(json.at("streak"));
+    if (!version || *version!=1 || !day || *day<=0 || !state || *state<0 || *state>2 ||
+        !streak || *streak<0 || (*streak>0 && *streak-1>*day)) return {};
+    auto receipt=json.at("receipt").get<std::string>();
+    const auto current=static_cast<CheckinDisplay>(*state);
+    if (!receipt.empty() && (current!=CheckinDisplay::Pending || !exactReceipt(receipt))) return {};
+    return CheckinView{current,*day,*streak,std::move(receipt)};
+}
+inline std::string settledStreak(std::int64_t streak) {
+    return "已结算连签："+std::to_string(streak)+" 天。";
 }
 enum class StarterState { Unverified=0, GuideRequired=1, Ready=2, AwaitingSettlement=3 };
 struct StarterStatus { StarterState state; std::string receipt; };
@@ -244,8 +283,61 @@ inline bool starterHandbook(Player& player,Invoke invoke) noexcept {
         return true;
     }catch(...){return false;}
 }
+inline bool finalizeMyCheckin(Player& player,Invoke invoke,const CheckinView& current) noexcept {
+    try {
+        if (current.state!=CheckinDisplay::Pending || current.day<=0 || !exactReceipt(current.receipt))
+            return false;
+        ll::form::SimpleForm form("核验今日签到",
+            "本回执已登记，但只有银两与声望、独立经验存档，以及冻单需领取的物资都被证实后，才结算并计入连签。\n"+
+            settledStreak(current.streak)+"\n\n请先按原回执完成各项核验。本操作不会发放或补发任何奖励。\n私密回执："+current.receipt);
+        form.appendButton("核验并结算这张回执");
+        form.appendButton("返回江湖档案");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),current,used](
+            Player& sender,int choice,ll::form::FormCancelReason reason) {
+            try {
+                if (reason || (choice!=0 && choice!=1) || used->exchange(true)) return;
+                if (choice==1) {if (!open(sender,invoke)) unavailable(sender);return;}
+                const auto reply=invoke(sender,{Action::FinalizeCheckin,current.day,{},current.receipt});
+                if (!reply) {unavailable(sender);return;}
+                std::string content;
+                if (reply->result==EC_OK && reply->text==std::to_string(current.day)) {
+                    content="这张回执对应的原服务日已结算。没有再次发放任何奖励。";
+                    const auto after=checkinView(sender,invoke);
+                    if (after && after->day==current.day && after->state==CheckinDisplay::Settled)
+                        content+="\n"+settledStreak(after->streak);
+                    else content+="\n最新连签未能复核，请返回档案查看。";
+                } else if (reply->result==EC_PENDING) {
+                    content="原回执的证据尚未齐全，本次未确认结算，也没有增加连签。请核对账本、经验存档及需要领取的物资。";
+                } else if (reply->result==EC_UNSUPPORTED) {
+                    content="此回执的冻单类别暂不支持整单核验。未确认结算，不发放替代物资。";
+                } else if (reply->result==EC_DENIED) {
+                    content="当前存档未开启结算核验，或会话已失效。没有确认任何新结算。";
+                } else {
+                    content="没有确认这张原回执结算。请重新打开档案查询，不要重复领取奖励。";
+                }
+                if (!show(sender,invoke,"本人签到核验",std::move(content))) unavailable(sender);
+            } catch (...) {unavailable(sender);}
+        });
+        return true;
+    } catch (...) {return false;}
+}
 inline bool checkin(Player& player,Invoke invoke,bool inn) noexcept {
     try {
+        if (!inn) {
+            const auto self=checkinView(player,invoke);
+            if (!self) return false;
+            if (self->state==CheckinDisplay::Settled)
+                return show(player,std::move(invoke),"今日签到","今日签到已结算。\n"+settledStreak(self->streak));
+            if (self->state==CheckinDisplay::Pending) {
+                if (self->receipt.empty()) return show(player,std::move(invoke),"今日签到",
+                    "今日已登记，未能核对精确的本人回执。尚未结算，不计入连签。\n"+settledStreak(self->streak));
+                return finalizeMyCheckin(player,std::move(invoke),*self);
+            }
+            return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},"今日签到",
+                "为当前北京时间 04:00 周期登记私密回执。登记不发奖励，也不计入连签。\n"+settledStreak(self->streak),
+                "确认登记今日签到");
+        }
         const auto self=status(player,invoke);
         if (!self) return false;
         const char* title=inn?"江湖客栈 · 今日签到":"今日签到";
@@ -289,7 +381,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         const auto self=status(player,invoke);
         if (!self) return false;
         std::string info=self->checkin==0?"今日尚未登记签到。":
-            self->checkin==1?"今日签到已登记，奖励尚未结算。":"今日已签到。";
+            self->checkin==1?"今日已登记，整笔尚未结算，不计入连签。":"今日签到已结算。";
         if (!self->welcomed) info+="\n你还可以查看入门引导。";
         if (const auto identity=defaultTitle(player,invoke)) info=*identity+"\n\n"+info;
         ll::form::SimpleForm form("江湖档案",info);

@@ -59,6 +59,7 @@ ConsignmentResult listFixture(Commerce &commerce, std::string_view seller, std::
 constexpr char downgradeBeforeCustody[] =
     "DROP TABLE consignment_purchase_recoveries;"
     "DROP TABLE acquisition_rejection_proofs;"
+    "DROP TABLE native_checkin_material_saved_proofs;"
     "DROP TRIGGER native_checkin_delivery_fixed;DROP TABLE native_checkin_materials;"
     "DROP TRIGGER native_starter_delivery_fixed;"
     "DROP TABLE native_starter_parcels;DROP TABLE native_starter_routes;"

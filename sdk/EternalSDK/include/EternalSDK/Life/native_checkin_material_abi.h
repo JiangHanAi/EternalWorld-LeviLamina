@@ -8,7 +8,10 @@
 #define EL_CHECKIN_MATERIAL_MINOR 0u
 /* Two trusted Host-only same-save services. Life selects the exact frozen v1
  * standard material; Host has independently read the authoritative Core
- * ledger original. The client supplies neither an item nor a raw stack. */
+ * ledger original. Item codes 1–7 keep their original semantics. Codes 8
+ * (standard healing) and 9 (standard night vision) each represent one
+ * drinkable vanilla stack with a distinct pinned engine auxiliary value.
+ * The client supplies neither an item nor a raw stack, aux, or command. */
 typedef struct ElCheckinMaterial {
     uint32_t struct_size,struct_version;
     EcPlayerId player_id;

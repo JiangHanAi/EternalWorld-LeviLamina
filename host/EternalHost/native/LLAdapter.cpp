@@ -43,7 +43,10 @@
 #include "mc/server/commands/CommandRawText.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/actor/player/Inventory.h"
+#include "mc/world/item/Item.h"
 #include "mc/world/item/ItemStack.h"
+#include "mc/world/item/alchemy/Potion.h"
+#include "mc/world/effect/MobEffectIds.h"
 #include "mc/world/item/SaveContext.h"
 #include "mc/world/attribute/AttributeInstance.h"
 #include "mc/world/attribute/AttributeInstanceConstRef.h"
@@ -110,6 +113,34 @@ std::optional<ItemStack> decodeStack(std::string_view value) {
     if (stack.isNull() || !stack.mCount || stack.mCount > stack.getMaxStackSize()) return {};
     return stack;
 }
+bool registeredCheckinPotion(const eternal::sdk::CheckinNativeStack& plan) {
+    if (!plan.aux) return true;
+    const bool healing=plan.code==eternal::sdk::checkinHealingCode && plan.aux==21;
+    const bool nightVision=plan.code==eternal::sdk::checkinNightVisionCode && plan.aux==5;
+    if (!healing && !nightVision) return false;
+
+    const auto& registry=Potion::mPotionsById();
+    const auto& nameRegistry=Potion::mPotionsByName();
+    const auto variant=healing?PotionVariant::Heal:PotionVariant::NightVision;
+    const auto type=healing?MobEffectIds::Heal:MobEffectIds::NightVision;
+    const auto registered=[&](int aux) -> const MobEffectInstance* {
+        const auto& potion=registry[static_cast<std::size_t>(aux)];
+        if (!potion || *potion->mId!=aux || *potion->mVar!=variant || potion->mEffects->size()!=1)
+            return nullptr;
+        const auto byName=nameRegistry.find(*potion->mNameId);
+        if (byName==nameRegistry.end() || byName->second!=aux) return nullptr;
+        const auto& effect=potion->mEffects->front();
+        return *effect.mId==static_cast<unsigned>(type) && *effect.mAmplifier==0?&effect:nullptr;
+    };
+    const auto* effect=registered(plan.aux);
+    if (!effect) return false;
+    if (healing) return registry[21]==Potion::Healing();
+    // Verify that the runtime standard Night Vision is distinct from the
+    // extended duration. A missing or remapped registry refuses delivery.
+    const auto* longer=registered(6);
+    const auto standardTicks=*effect->mDuration->mValue;
+    return longer && standardTicks>0 && *longer->mDuration->mValue>standardTicks;
+}
 struct InventoryWork {
     Player* player;
     int slot{-1};
@@ -148,18 +179,19 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
             constexpr std::string_view marketPrefix="market-v1:";
             const std::string_view itemId(item.data,item.length);
             std::optional<ItemStack> stack;
+            std::optional<eternal::sdk::CheckinNativeStack> checkinPlan;
             std::string expected(encoded);
             constexpr std::string_view starterPrefix="starter-v1:";
-            constexpr std::string_view checkinPrefix="checkin-v1:";
             if(work.checkinLevel) {
                 const auto mode=player.getPlayerGameType();
                 const auto at=std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count();
-                if(work.starterLine||!encoded.starts_with(checkinPrefix)||
-                   player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||!player.isAlive()||
-                   &player.getLevel()!=work.checkinLevel||(mode!=GameType::Survival&&mode!=GameType::Adventure)||
-                   at<259200000||at>253402271999999LL||(at+14400000)/86400000!=work.checkinDay)
-                    return EC_COMMERCE_INVENTORY_UNCHANGED;
+                checkinPlan=eternal::sdk::checkinNativeStack(itemId,encoded);
+                if(work.starterLine||!checkinPlan||player.isSimulated()||!player.isPlayerInitialized()||
+                   player.isLoading()||!player.isAlive()||&player.getLevel()!=work.checkinLevel||
+                   (mode!=GameType::Survival&&mode!=GameType::Adventure)||at<259200000||
+                   at>253402271999999LL||(at+14400000)/86400000!=work.checkinDay||
+                   !registeredCheckinPotion(*checkinPlan)) return EC_COMMERCE_INVENTORY_UNCHANGED;
             }
             if (work.starterLine) {
                 // This callback accepts no generic stack, market instruction or client-supplied quantity.
@@ -172,22 +204,33 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                    exact[work.starterLine-1].nbt!=encoded)return EC_COMMERCE_INVENTORY_UNCHANGED;
             }
             if (work.checkinLevel||work.starterLine||encoded.starts_with(marketPrefix)) {
-                const auto prefix=work.checkinLevel?checkinPrefix:work.starterLine?starterPrefix:marketPrefix;
-                const auto amount=encoded.substr(prefix.size());
-                int count{};
-                const auto number=std::from_chars(amount.data(),amount.data()+amount.size(),count);
-                if (number.ec!=std::errc{} || number.ptr!=amount.data()+amount.size() || count<1 || count>64)
-                    return EC_COMMERCE_INVENTORY_UNCHANGED;
-                if(work.checkinLevel&&std::none_of(eternal::sdk::checkinMaterials.begin(),eternal::sdk::checkinMaterials.end(),
-                    [&](const auto& spec){return spec.item==itemId&&static_cast<uint32_t>(count)>=spec.minimum&&
-                                                      static_cast<uint32_t>(count)<=spec.maximum;}))
-                    return EC_COMMERCE_INVENTORY_UNCHANGED;
+                int count{},aux{};
+                if (checkinPlan) {
+                    count=static_cast<int>(checkinPlan->count);
+                    aux=checkinPlan->aux;
+                } else {
+                    const auto amount=encoded.substr((work.starterLine?starterPrefix:marketPrefix).size());
+                    const auto number=std::from_chars(amount.data(),amount.data()+amount.size(),count);
+                    if (number.ec!=std::errc{} || number.ptr!=amount.data()+amount.size() || count<1 || count>64)
+                        return EC_COMMERCE_INVENTORY_UNCHANGED;
+                }
                 stack.emplace();
-                stack->reinit(itemId,count,0);
+                stack->reinit(itemId,count,aux);
                 if (stack->isNull() || stack->mCount!=count || count>stack->getMaxStackSize())
                     return EC_COMMERCE_INVENTORY_UNCHANGED;
+                if (aux) {
+                    const auto native=stack->mItem;
+                    if (!native || !native->uniqueAuxValues() || !native->isValidAuxValue(aux) ||
+                        stack->getTypeName()!=itemId || stack->getAuxValue()!=aux)
+                        return EC_COMMERCE_INVENTORY_UNCHANGED;
+                }
                 expected=encodeStack(*stack);
                 if (expected.empty()) return EC_COMMERCE_INVENTORY_UNCHANGED;
+                if (aux) {
+                    const auto roundtrip=decodeStack(expected);
+                    if (!roundtrip || roundtrip->getTypeName()!=itemId || roundtrip->mCount!=count ||
+                        roundtrip->getAuxValue()!=aux) return EC_COMMERCE_INVENTORY_UNCHANGED;
+                }
             } else {
                 const auto decoded=decodeStack(encoded);
                 if (!decoded) return EC_COMMERCE_INVENTORY_UNCHANGED;
@@ -962,6 +1005,39 @@ struct LLAdapter::Impl {
             }
         }catch(...){output.error("银两结果未确认。请只用 recover 核对原单。");}
     }
+    void finalizeCheckinCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            const std::string_view action=params.request.mText;
+            if(!action.starts_with("confirm ")||action.size()!=40) {
+                output.error("用 /ecore life-finalize confirm <本人签到私密回执> 核对所有奖励并登记结算。");return;
+            }
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("签到结算仅限本人已认证的游戏会话。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("请从本人客户端核验签到原单。");return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            const auto session=liveSession(player);
+            auto identity=authenticated(player);
+            if(!api||!session||!identity||!inventoryMode(player)||!player.isPlayerInitialized()||player.isLoading()) {
+                output.error("当前会话不符合隔离验证要求。");return;
+            }
+            identity->bindName();
+            std::int64_t day{-1};
+            const auto status=life_ledger::finalizeCheckin(host,modDirectory,player.getLevel(),*api,
+                identity->value,session->id,session->generation,action.substr(8),day);
+            if(status==EC_OK)output.success("原服务日的各项奖励凭证已核验并结算。连签按相邻的已结算日期计算，没有补发。");
+            else if(status==EC_PENDING)output.error("仍缺一项确切的原单或独立存盘复核；未计入签到，未重新发奖。");
+            else if(status==EC_UNSUPPORTED)output.error("原冻单物资暂无获准的精确映射；原计划未改，签到未结算。");
+            else if(status==EC_DENIED)output.error("隔离签到未启用，或当前存档身份不匹配。");
+            else output.error("无法核对本人同一原签到回执；没有补发或变更结算。");
+        }catch(...){output.error("签到结算未确认；请核对原回执。");}
+    }
     void checkinItemsCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             const std::string_view action=params.request.mText;
@@ -1117,6 +1193,18 @@ struct LLAdapter::Impl {
             // submitting a Core command. Actions still use fresh protected
             // Core invocations; this never confers action authority.
             if (life_panel::leaseOnly(page)) return life_panel::Reply{EC_OK,{}};
+            if (page.action==life_panel::Action::FinalizeCheckin) {
+                if (inn || page.parameter<=0 || !life_panel::exactReceipt(page.receipt) ||
+                    !sender.isPlayerInitialized() || sender.isLoading() || !sender.isAlive() ||
+                    !sender.isInWorld() || !inventoryMode(sender)) return {};
+                identity->bindName();
+                std::int64_t originalDay{};
+                const auto result=life_ledger::finalizeCheckin(self->host,self->modDirectory,sender.getLevel(),*api,
+                    identity->value,current->second.player,current->second.generation,page.receipt,originalDay);
+                // A displayed day is never an authority or a selector for new rewards.
+                if (result==EC_OK && originalDay!=page.parameter) return life_panel::Reply{EC_CONFLICT,{}};
+                return life_panel::Reply{result,result==EC_OK?std::to_string(originalDay):std::string{}};
+            }
             if (page.action==life_panel::Action::DefaultTitle) {
                 if (page.parameter || !sender.isPlayerInitialized() || sender.isLoading()) return {};
                 auto line=presentation::defaultTitleLine(self->host,current->second.player,identity->name);
@@ -1694,6 +1782,16 @@ struct LLAdapter::Impl {
                     openLife(origin,output);
                 });
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("life-finalize").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if(!lease){output.error("签到结算暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->finalizeCheckinCommand(origin,output,params);
+                    else output.error("签到结算暂不可用。");
+                });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-items").required("request")

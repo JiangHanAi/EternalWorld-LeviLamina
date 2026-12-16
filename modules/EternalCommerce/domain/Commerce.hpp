@@ -248,6 +248,11 @@ struct CheckinMaterialKey {
     std::int64_t day{},originalId{};
     std::uint32_t code{},count{};
 };
+struct CheckinMaterialSavedProof {
+    Status status{Status::Invalid};
+    std::int64_t attempt{},slot{-1},reviewedAtMs{};
+    std::string beforeHash,afterHash,proofDigest;
+};
 struct StarterItemKey {
     std::string player,claim,world;
     std::int64_t line{},originalId{};
@@ -324,6 +329,8 @@ class Commerce {
     // counterparty data, NBT, evidence refs, staff notes or financial receipt payloads.
     // Host-only validation flow. A nonzero original ID is never replaced or re-created.
     DeliveryResult reserveCheckinMaterial(const CheckinMaterialKey&,std::int64_t nowMs);
+    CheckinMaterialSavedProof readCheckinMaterialSavedProof(const CheckinMaterialKey&,
+                                                           std::int64_t expectedAttempt) const;
     DeliveryResult reserveStarterItem(const StarterItemKey&,std::int64_t nowMs);
     DeliveryResult pendingNativeParcel(std::string_view player,std::int64_t id) const;
     InboxPage personalInbox(std::string_view player,InboxKind kind,std::int64_t before,

@@ -2,6 +2,7 @@
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
+#include "EternalSDK/Life/native_checkin_material_proof_abi.h"
 #include "domain/Commerce.hpp"
 #include "domain/SystemMarket.hpp"
 #include "domain/Sha256.hpp"
@@ -1013,6 +1014,34 @@ EcStatus EC_CALL pickupCheckinMaterial(const ElCheckinMaterial* request,EcCommer
 }
 const EcCheckinMaterialApi checkinMaterialApi{sizeof(checkinMaterialApi),EL_CHECKIN_MATERIAL_VERSION,
     EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,reserveCheckinMaterial,pickupCheckinMaterial};
+EcStatus EC_CALL readCheckinMaterialProof(const ElCheckinMaterial* request,
+                                         EcCheckinMaterialProof* out) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        // This is a read of an existing original, so do not apply today's
+        // reservation restriction. A previous day's later Owner review can be read.
+        if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_MATERIAL_VERSION||
+           request->original_id<=0||request->expected_attempt<0||request->day<0||
+           !out||out->struct_size!=sizeof(*out)||out->struct_version!=EC_CHECKIN_MATERIAL_PROOF_VERSION)
+            return EC_INVALID_ARGUMENT;
+        const auto result=commerce->readCheckinMaterialSavedProof(checkinMaterialKey(*request),request->expected_attempt);
+        if(result.status!=Status::Ok)return domainStatus(result.status);
+        EcCheckinMaterialProof proof{sizeof(proof),EC_CHECKIN_MATERIAL_PROOF_VERSION};
+        proof.route=*request;
+        proof.route.expected_attempt=result.attempt;
+        proof.reviewed_at_unix_ms=static_cast<uint64_t>(result.reviewedAtMs);
+        proof.slot=static_cast<uint32_t>(result.slot);
+        std::memcpy(proof.before_hash,result.beforeHash.data(),sizeof(proof.before_hash));
+        std::memcpy(proof.after_hash,result.afterHash.data(),sizeof(proof.after_hash));
+        std::memcpy(proof.proof_digest,result.proofDigest.data(),sizeof(proof.proof_digest));
+        *out=proof;
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const EcCheckinMaterialProofApi checkinMaterialProofApi{sizeof(checkinMaterialProofApi),
+    EC_CHECKIN_MATERIAL_PROOF_VERSION,EC_CHECKIN_MATERIAL_PROOF_MAJOR,EC_CHECKIN_MATERIAL_PROOF_MINOR,
+    readCheckinMaterialProof};
+
 const EcStarterItemsApi starterApi{sizeof(starterApi),EL_STARTER_ITEMS_VERSION,
     EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,reserveStarter,pickupStarter};
 #endif
@@ -1853,6 +1882,12 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EC_CHECKIN_MATERIAL_SERVICE),EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,0,
             &checkinMaterialApi,sizeof(checkinMaterialApi),0};
         if(host.publish_service(host.instance,&checkinMaterialOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer checkinMaterialProofOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_CHECKIN_MATERIAL_PROOF_SERVICE),EC_CHECKIN_MATERIAL_PROOF_MAJOR,
+            EC_CHECKIN_MATERIAL_PROOF_MINOR,0,&checkinMaterialProofApi,sizeof(checkinMaterialProofApi),0};
+        if(host.publish_service(host.instance,&checkinMaterialProofOffer)!=EM_OK) {
             removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
         const EmServiceOffer starterOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_STARTER_ITEMS_SERVICE),

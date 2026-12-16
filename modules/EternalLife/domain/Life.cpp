@@ -212,7 +212,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 13) || owner != appId) {
+            } else if ((version < 1 || version > 14) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -227,6 +227,7 @@ struct Life::Impl {
             if (version < 11) execute(db,detail::starterHandbookSchema.data());
             if (version < 12) execute(db,detail::checkinNativeXpSchema.data());
             if (version < 13) execute(db,detail::checkinMaterialSchema.data());
+            if (version < 14) execute(db,detail::ordinaryFinalizationSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -425,7 +426,7 @@ Status Life::todayCheckin(std::string_view player, I now, CheckinState& out) con
     } catch (const std::runtime_error&) { return Status::StorageError; }
 }
 
-PlayerSummary Life::summary(std::string_view player, I now) const {
+PlayerSummary Life::summary(std::string_view player, I now,bool includePendingReceipt) const {
     const auto cycle = shanghaiCycle(now);
     if (!hexKey(player) || cycle.day < 0) return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
@@ -440,6 +441,8 @@ PlayerSummary Life::summary(std::string_view player, I now) const {
         out.starter=starterRecord(impl_->db,player,now);
         if (out.starter.status!=Status::Ok) return {out.starter.status};
         out.checkin = state(impl_->db,player,cycle.day);
+        if (includePendingReceipt && out.checkin==CheckinState::AwaitingSettlement)
+            out.pendingTodayReceipt=checkinReceipt(impl_->db,player,cycle.day);
         Statement count(impl_->db,"SELECT count(*) FROM checkins WHERE player=? AND day<=? AND settledAt IS NOT NULL");
         count.bind(1,player); count.bind(2,cycle.day);
         if (count.row()) out.lifetimeCheckins=count.integer(0);
@@ -659,6 +662,116 @@ SELECT c.item,c.itemCount FROM checkinClaims c
         if(originalId&&originalId!=original)return {Status::Conflict};
         tx.commit();
         return {Status::Ok,ledger.plan.day,original,ledger.coreReceipt,code,static_cast<std::uint32_t>(units)};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+namespace {
+OrdinaryClosurePlan closurePlan(sqlite3* db,std::string_view player,std::string_view claim,std::string_view world,I now) {
+    const auto ledger=checkinLedgerRow(db,player,claim);
+    if(!ledger.plan.found||ledger.world!=world||!hexKey(ledger.coreReceipt)||
+       ledger.completedAt<ledger.boundAt||ledger.boundAt<ledger.submittedAt||ledger.completedAt>now||
+       shanghaiCycle(ledger.completedAt).day!=ledger.plan.day)return {Status::Conflict};
+    OrdinaryClosurePlan out{Status::Ok};
+    out.day=ledger.plan.day;out.coreReceipt=ledger.coreReceipt;out.coreCommittedAt=ledger.completedAt;
+    Statement legs(db,R"SQL(
+SELECT c.item,c.itemCount,c.extraCoinMinor,x.xp,m.intentKey,m.item,m.itemCount,
+       k.originalId,s.settledAt,f.finalizedAt
+ FROM checkinClaims c
+ JOIN checkins s ON s.player=c.player AND s.day=c.day
+ JOIN checkinSettlementLegs x ON x.player=c.player AND x.day=c.day AND x.kind=2
+  AND x.intentKey='life.checkin.v1/'||c.receipt||'/xp' AND x.xp=c.xp AND x.xp BETWEEN 60 AND 120
+ LEFT JOIN checkinSettlementLegs m ON m.player=c.player AND m.day=c.day AND m.kind=3
+ LEFT JOIN checkinMaterialRoutes k ON k.player=c.player AND k.day=c.day
+ LEFT JOIN checkinOrdinaryFinalizations f ON f.player=c.player AND f.day=c.day
+ WHERE c.player=? AND c.day=? AND c.receipt=? AND c.planVersion=1
+)SQL");
+    legs.bind(1,player);legs.bind(2,out.day);legs.bind(3,claim);
+    if(!legs.row())return {Status::Conflict};
+    const auto item=legs.string(0);
+    const auto count=legs.integer(1);
+    const auto extraCoin=legs.integer(2);
+    const auto itemLeg=legs.string(4);
+    const auto recorded=legs.integer(9);
+    if((ledger.settled&&(!recorded||legs.integer(8)!=recorded||recorded>now))||
+       (!ledger.settled&&recorded))return {Status::Conflict};
+    out.recordedAt=recorded;
+    if(item.empty()){
+        // Explicit extra purse instead of item; an accidental missing material record never qualifies.
+        if(count!=1||extraCoin<5000||extraCoin>10000||!itemLeg.empty()||legs.integer(7))return {Status::Conflict};
+    }else{
+        if(extraCoin||count<1||count>16||itemLeg!="life.checkin.v1/"+std::string(claim)+"/item"||
+           item!=legs.string(5)||count!=legs.integer(6))return {Status::Conflict};
+        for(std::uint32_t code=1;code<=eternal::sdk::checkinMaterials.size();++code)
+            if(const auto* spec=eternal::sdk::checkinMaterial(code,static_cast<std::uint32_t>(count));
+               spec&&spec->item==item){out.itemCode=code;break;}
+        if(!out.itemCode){out.unsupported=true;return out;}
+        out.count=static_cast<std::uint32_t>(count);
+        out.materialId=legs.integer(7);
+        if(out.materialId<=0)return out;
+    }
+    const auto xp=xpAttempt(db,{},player,claim);
+    if(xp.attempt.empty()||!xp.verified)return out;
+    if(xp.world!=world||xp.day!=out.day||xp.amount!=legs.integer(3)||xp.startedAt<ledger.completedAt||
+       xp.exactLiveAt<xp.startedAt||xp.exactLiveAt>now)return {Status::Conflict};
+    Statement audit(db,"SELECT reviewer,traceHash,reloadHash,reviewedAt FROM nativeCheckinXpReviews WHERE attemptId=?");
+    audit.bind(1,xp.attempt);
+    if(!audit.row()||!hexKey(audit.string(0))||!xpEvidenceHash(audit.string(1))||
+       !xpEvidenceHash(audit.string(2))||audit.string(1)==audit.string(2)||
+       audit.integer(3)<=xp.exactLiveAt||audit.integer(3)>now||(recorded&&audit.integer(3)>recorded))
+        return {Status::Conflict};
+    out.xpAttempt=xp.attempt;out.ready=true;
+    return out;
+}
+}
+OrdinaryClosurePlan Life::ordinaryClosurePlan(std::string_view player,std::string_view claim,
+                                               std::string_view world,I now) const {
+    if(!hexKey(player)||!hexKey(claim)||!hexKey(world)||!validTime(now))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return closurePlan(impl_->db,player,claim,world,now);}
+    catch(const std::runtime_error&){return {Status::StorageError};}
+}
+OrdinaryClosurePlan Life::finalizeOrdinaryCheckin(std::string_view player,std::string_view claim,std::string_view world,
+    std::string_view provenCoreReceipt,const CheckinSavedMaterial* material,I now) {
+    if(!hexKey(player)||!hexKey(claim)||!hexKey(world)||!hexKey(provenCoreReceipt)||!validTime(now))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        auto plan=closurePlan(db,player,claim,world,now);
+        if(plan.status!=Status::Ok||!plan.ready)return plan;
+        if(plan.coreReceipt!=provenCoreReceipt||bool(material)!=(plan.materialId>0))return {Status::Conflict};
+        const CheckinSavedMaterial none{};
+        const auto& proof=material?*material:none;
+        if(material&&(proof.id!=plan.materialId||proof.code!=plan.itemCode||proof.count!=plan.count||proof.attempt<=0||
+           proof.slot>=36||proof.reviewedAt<plan.coreCommittedAt||proof.reviewedAt>now||
+           !xpEvidenceHash(proof.beforeHash)||!xpEvidenceHash(proof.afterHash)||proof.beforeHash==proof.afterHash||
+           !xpEvidenceHash(proof.proofHash)))return {Status::Conflict};
+        if(plan.recordedAt) {
+            Statement prior(db,"SELECT claimReceipt,coreReceipt,xpAttempt,materialId,materialAttempt,materialSlot,"
+                               "materialBeforeHash,materialAfterHash,materialProofHash,materialReviewedAt "
+                               "FROM checkinOrdinaryFinalizations WHERE player=? AND day=?");
+            prior.bind(1,player);prior.bind(2,plan.day);
+            if(!prior.row()||prior.string(0)!=claim||prior.string(1)!=provenCoreReceipt||prior.string(2)!=plan.xpAttempt||
+               prior.integer(3)!=proof.id||prior.integer(4)!=proof.attempt||prior.integer(5)!=proof.slot||
+               prior.string(6)!=proof.beforeHash||prior.string(7)!=proof.afterHash||prior.string(8)!=proof.proofHash||
+               prior.integer(9)!=proof.reviewedAt||proof.reviewedAt>plan.recordedAt)return {Status::Conflict};
+            return plan; // Exact read-only replay.
+        }
+        Statement add(db,R"SQL(
+INSERT INTO checkinOrdinaryFinalizations(player,day,claimReceipt,coreReceipt,xpAttempt,
+ materialId,materialAttempt,materialSlot,materialBeforeHash,materialAfterHash,materialProofHash,materialReviewedAt,finalizedAt)
+ VALUES(?,?,?,?,?,NULLIF(?,0),NULLIF(?,0),CASE WHEN ?=0 THEN NULL ELSE ? END,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),NULLIF(?,0),?)
+)SQL");
+        add.bind(1,player);add.bind(2,plan.day);add.bind(3,claim);add.bind(4,provenCoreReceipt);add.bind(5,plan.xpAttempt);
+        add.bind(6,proof.id);add.bind(7,proof.attempt);add.bind(8,proof.id);add.bind(9,proof.slot);
+        add.bind(10,proof.beforeHash);add.bind(11,proof.afterHash);add.bind(12,proof.proofHash);
+        add.bind(13,proof.reviewedAt);add.bind(14,now);add.done();
+        Statement settled(db,"UPDATE checkins SET settledAt=? WHERE player=? AND day=? AND settledAt IS NULL");
+        settled.bind(1,now);settled.bind(2,player);settled.bind(3,plan.day);settled.done();
+        if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        tx.commit();
+        plan.recordedAt=now;
+        return plan;
     }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 NativeCheckinXp Life::beginCheckinXp(std::string_view player,std::string_view claim,std::string_view world,

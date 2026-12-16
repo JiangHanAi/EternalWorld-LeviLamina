@@ -204,7 +204,7 @@ INSERT INTO native_save_proof_bindings(evidenceRef,attemptHash,intakeReference,d
     return sqlite3_changes(db)==1?Status::Ok:Status::Conflict;
 }
 constexpr std::string_view starterPrefix="starter-v1:";
-constexpr std::string_view checkinPrefix="checkin-v1:";
+constexpr auto checkinPrefix=eternal::sdk::checkinMaterialPrefix;
 bool materialKeyValid(const CheckinMaterialKey& k) {
     const auto hex=[](std::string_view id) {
         return id.size()==32&&id.find_first_not_of('0')!=id.npos&&
@@ -218,16 +218,50 @@ std::string materialSource(const CheckinMaterialKey& k) {
         ":"+std::to_string(k.day)).substr(0,48);
 }
 std::string materialStack(const CheckinMaterialKey& k) {
-    return std::string(checkinPrefix)+std::to_string(k.count);
+    return eternal::sdk::checkinStackInstruction(k.code,k.count);
 }
 bool materialProof(sqlite3* db,const Delivery& row,const CheckinMaterialKey& k) {
     if(!materialKeyValid(k)||k.originalId!=row.id||k.player!=row.playerUuid||row.source!=materialSource(k)||
-       row.item!=eternal::sdk::checkinMaterial(k.code,k.count)->item||row.nbt!=materialStack(k))return false;
+       row.item!=eternal::sdk::checkinMaterial(k.code,k.count)->stackItem()||row.nbt!=materialStack(k))return false;
     Statement q(db,"SELECT 1 FROM native_checkin_materials WHERE playerUuid=? AND day=? AND worldId=? "
                    "AND claimId=? AND coreReceipt=? AND itemCode=? AND quantity=? AND deliveryId=?");
     q.text(1,k.player);q.number(2,k.day);q.text(3,k.world);q.text(4,k.claim);q.text(5,k.coreReceipt);
     q.number(6,k.code);q.number(7,k.count);q.number(8,row.id);
     return q.row();
+}
+std::optional<CheckinMaterialKey> materialOrigin(sqlite3* db,const Delivery& row) {
+    Statement q(db,"SELECT playerUuid,claimId,worldId,coreReceipt,day,itemCode,quantity "
+                   "FROM native_checkin_materials WHERE deliveryId=?");
+    q.number(1,row.id);
+    if(!q.row())return {};
+    const auto code=q.integer(5),quantity=q.integer(6);
+    if(code<1||code>UINT32_MAX||quantity<1||quantity>UINT32_MAX)return {};
+    CheckinMaterialKey route{q.string(0),q.string(1),q.string(2),q.string(3),q.integer(4),row.id,
+        static_cast<std::uint32_t>(code),static_cast<std::uint32_t>(quantity)};
+    if(!materialProof(db,row,route))return {};
+    return route;
+}
+bool materialAuditFits(const CheckinMaterialKey& k,const Delivery& row,const CustodyAuditDetail& audit) {
+    return row.createdAtMs>=0&&row.createdAtMs<=253402271999999LL&&
+        (row.createdAtMs+14400000)/86400000==k.day&&audit.loggedAtMs>0&&audit.loggedAtMs>=row.createdAtMs&&
+        audit.reference==std::to_string(row.id)&&audit.item==row.item&&audit.attempt==row.attemptCount&&
+        audit.attempt>0&&audit.quantity==k.count&&audit.slot>=0&&audit.slot<=35&&
+        (audit.observation=="memory"||audit.observation=="uncertain")&&
+        audit.payloadHash==detail::sha256(row.nbt)&&
+        audit.beforeHash==detail::sha256(parcelEmptySlotCanonical)&&attemptHashValid(audit.afterHash)&&
+        audit.beforeHash!=audit.afterHash&&
+        audit.attemptHash==auditAttemptHash(CustodyAuditKind::Parcel,audit,row.playerUuid,row.source,row.createdAtMs);
+}
+std::string materialSavedDigest(const CheckinMaterialKey& k,const CustodyAuditDetail& audit,
+        std::int64_t reviewedAt,std::string_view reviewer,std::string_view requestId,std::string_view evidenceRef) {
+    std::string seal="checkin-material-saved-v1";
+    const auto add=[&](std::string_view field){
+        seal+=':';seal+=std::to_string(field.size());seal+=':';seal+=field;
+    };
+    add(k.player);add(k.world);add(k.claim);add(k.coreReceipt);add(std::to_string(k.day));
+    add(std::to_string(k.originalId));add(std::to_string(k.code));add(std::to_string(k.count));
+    add(audit.attemptHash);add(std::to_string(reviewedAt));add(reviewer);add(requestId);add(evidenceRef);
+    return detail::sha256(seal);
 }
 struct StarterStack { std::string_view item, instruction; };
 constexpr std::array<StarterStack,4> starterStacks{{
@@ -430,7 +464,8 @@ struct Commerce::Impl {
                                             detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
-                                            detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23, detail::schemaV24};
+                                            detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23, detail::schemaV24, detail::schemaV25,
+                                            detail::schemaV26};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -468,6 +503,9 @@ struct Commerce::Impl {
                     migration.number(3, now());
                     migration.done();
                 }
+                // foreign_key_check also runs with enforcement disabled, so
+                // an invalid copied reference rolls back the whole migration.
+                verifyDatabase(db);
                 tx.commit();
                 execute(db, "PRAGMA foreign_keys=ON");
                 verifyDatabase(db);
@@ -1075,7 +1113,7 @@ DeliveryResult Commerce::reserveCheckinMaterial(const CheckinMaterialKey& k,std:
             if(old.row())return {Status::Conflict,{},"Unlinked check-in parcel"};
             Statement add(db,"INSERT INTO delivery_requests(playerUuid,item,nbt,source,createdAtMs,updatedAtMs) "
                              "VALUES(?,?,?,?,?,?)");
-            add.text(1,k.player);add.text(2,eternal::sdk::checkinMaterial(k.code,k.count)->item);
+            add.text(1,k.player);add.text(2,eternal::sdk::checkinMaterial(k.code,k.count)->stackItem());
             add.text(3,materialStack(k));add.text(4,source);add.number(5,at);add.number(6,at);add.done();
             id=sqlite3_last_insert_rowid(db);
             Statement pin(db,"INSERT INTO native_checkin_materials VALUES(?,?,?,?,?,?,?,?)");
@@ -1090,6 +1128,46 @@ DeliveryResult Commerce::reserveCheckinMaterial(const CheckinMaterialKey& k,std:
         return row;
     }catch(const SqlError& e){return {sqlStatus(e),{},"Check-in parcel unavailable"};}
 }
+CheckinMaterialSavedProof Commerce::readCheckinMaterialSavedProof(const CheckinMaterialKey& k,
+        std::int64_t expectedAttempt) const {
+    if(!materialKeyValid(k)||k.originalId<=0||expectedAttempt<0)return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        const auto result=delivery(k.originalId);
+        if(!result.delivery)return {result.status};
+        const auto& row=*result.delivery;
+        if(!materialProof(db,row,k))return {Status::Conflict};
+        if(expectedAttempt&&row.attemptCount!=expectedAttempt)return {Status::Conflict};
+        if(row.status!="delivered"){
+            if(row.status=="pending"||row.status=="delivering"||row.status=="reconciling")
+                return {Status::Busy};
+            return {Status::Conflict};
+        }
+        Statement evidence(db,R"SQL(
+SELECT p.slot,p.beforeHash,p.afterHash,s.observedAtMs,s.observation,s.reviewedAtMs,
+       s.proofDigest,b.attemptHash,v.reviewer,v.requestId,v.evidenceRef
+ FROM native_checkin_material_saved_proofs s
+ JOIN native_parcel_slot_plans p ON p.deliveryId=s.deliveryId AND p.attempt=s.attempt
+ JOIN native_save_proof_bindings b ON b.deliveryId=s.deliveryId AND b.attempt=s.attempt
+ JOIN native_parcel_save_reviews v ON v.deliveryId=s.deliveryId AND v.attempt=s.attempt
+ WHERE s.deliveryId=? AND s.attempt=? AND b.intakeReference IS NULL
+       AND v.decision='delivered' AND v.reviewedAtMs=s.reviewedAtMs AND v.evidenceRef=b.evidenceRef COLLATE BINARY
+)SQL");
+        evidence.number(1,row.id);evidence.number(2,row.attemptCount);
+        if(!evidence.row())return {Status::Conflict};
+        CustodyAuditDetail audit{Status::Ok,std::to_string(row.id),row.item,evidence.string(4),
+            detail::sha256(row.nbt),row.attemptCount,evidence.integer(0),k.count,evidence.integer(3)};
+        audit.beforeHash=evidence.string(1);audit.afterHash=evidence.string(2);audit.attemptHash=evidence.string(7);
+        const auto reviewed=evidence.integer(5);
+        const auto digest=evidence.string(6),reviewer=evidence.string(8),request=evidence.string(9),ref=evidence.string(10);
+        if(!materialAuditFits(k,row,audit)||reviewed<audit.loggedAtMs||reviewed!=row.updatedAtMs||
+           !acquisitionProofId(reviewer)||!acquisitionProofId(request)||!saveEvidenceValid(ref)||
+           digest!=materialSavedDigest(k,audit,reviewed,reviewer,request,ref))return {Status::Conflict};
+        return {Status::Ok,audit.attempt,audit.slot,reviewed,audit.beforeHash,audit.afterHash,digest};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
 DeliveryResult Commerce::reserveStarterItem(const StarterItemKey& k,std::int64_t at) {
     if(!starterKeyValid(k)||at<0)return {Status::Invalid,{},"Invalid starter route"};
     std::lock_guard lock(impl_->mutex);
@@ -1360,8 +1438,10 @@ SELECT item,updatedAtMs,
         const auto payload=q.string(3);
         constexpr std::string_view market="market-v1:";
         std::int64_t quantity{};
-        if(payload.starts_with(market)||payload.starts_with(starterPrefix)||payload.starts_with(checkinPrefix)){
-            const auto prefix=payload.starts_with(market)?market:payload.starts_with(starterPrefix)?starterPrefix:checkinPrefix;
+        if (payload.starts_with(checkinPrefix)) {
+            if (const auto stack=eternal::sdk::checkinNativeStack(q.string(0),payload)) quantity=stack->count;
+        } else if(payload.starts_with(market)||payload.starts_with(starterPrefix)){
+            const auto prefix=payload.starts_with(market)?market:starterPrefix;
             const auto value=std::string_view(payload).substr(prefix.size());
             const auto parsed=std::from_chars(value.data(),value.data()+value.size(),quantity);
             if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||quantity<1||quantity>64)
@@ -2868,11 +2948,20 @@ Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryR
         if (prior.row())
             return prior.integer(0)==id && prior.integer(1)==attempt && prior.string(2)==label &&
                    (!native||(prior.string(3)==evidenceRef&&prior.string(4)==attemptHash))?Status::Ok:Status::Conflict;
+        std::optional<CustodyAuditDetail> materialSeal;
+        std::string materialSealDigest;
         if(native){
             if(!attemptHashValid(attemptHash))return Status::Invalid;
             const auto current=parcelAuditDetail(id,attempt);
             if(current.status!=Status::Ok)return current.status;
             if(nowMs<current.loggedAtMs||current.attemptHash!=attemptHash)return Status::Conflict;
+            if(received&&row.delivery->source.starts_with(checkinPrefix)){
+                const auto origin=materialOrigin(impl_->db,*row.delivery);
+                if(!origin||!materialAuditFits(*origin,*row.delivery,current)||
+                   !acquisitionProofId(reviewer)||!acquisitionProofId(requestId))return Status::Conflict;
+                materialSealDigest=materialSavedDigest(*origin,current,nowMs,reviewer,requestId,evidenceRef);
+                materialSeal=current;
+            }
             const auto binding=bindNativeSaveProof(impl_->db,evidenceRef,attemptHash,{},id,attempt);
             if(binding!=Status::Ok)return binding;
         }
@@ -2896,6 +2985,12 @@ Status Commerce::reviewDelivery(std::int64_t id, std::int64_t attempt, DeliveryR
         log.text(5,label);log.number(6,nowMs);
         if(native)log.text(7,evidenceRef);
         log.done();
+        if(materialSeal){
+            Statement seal(impl_->db,"INSERT INTO native_checkin_material_saved_proofs "
+                "(deliveryId,attempt,observedAtMs,observation,reviewedAtMs,proofDigest) VALUES(?,?,?,?,?,?)");
+            seal.number(1,id);seal.number(2,attempt);seal.number(3,materialSeal->loggedAtMs);
+            seal.text(4,materialSeal->observation);seal.number(5,nowMs);seal.text(6,materialSealDigest);seal.done();
+        }
         tx.commit();
         return Status::Ok;
     } catch (const SqlError &e) {

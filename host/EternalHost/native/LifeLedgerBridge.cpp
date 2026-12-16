@@ -4,6 +4,7 @@
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
+#include "EternalSDK/Life/native_checkin_finalize_abi.h"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
@@ -137,6 +138,69 @@ EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& 
         if(!current||!same(*current,*world))return EC_DENIED;
         return commerce->pickup(&request,prepare,applyStack,context);
     } catch (...) {return EC_DENIED;}
+}
+EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
+                         const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
+                         std::string_view receipt,std::int64_t& day) noexcept {
+    try {
+        const auto claim=key(receipt);
+        if(!host.onBoundThread()||!claim||!generation||!present(player))return EC_INVALID_ARGUMENT;
+        const auto* life=service<ElCheckinFinalizeApi>(host,EL_CHECKIN_FINALIZE_SERVICE,
+            EL_CHECKIN_FINALIZE_VERSION,EL_CHECKIN_FINALIZE_MAJOR,EL_CHECKIN_FINALIZE_MINOR);
+        if(!life||!life->preview||!life->commit)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level);
+        if(!world)return EC_DENIED;
+        // The existing read-only receipt route compares all Core ledger legs; a missing original
+        // never creates a payout, even if Life has old local projections.
+        switch(apply(host,mod,level,ingress,identity,player,generation,"recover "+std::string(receipt))){
+        case Outcome::Linked:break;
+        case Outcome::Disabled:return EC_DENIED;
+        case Outcome::NoMatch:return EC_NOT_FOUND;
+        case Outcome::OriginalNeedsLink:case Outcome::Unconfirmed:return EC_PENDING;
+        default:return EC_CONFLICT;
+        }
+        const ElCheckinFinalizeQuery query{sizeof(query),EL_CHECKIN_FINALIZE_VERSION,player,*world,*claim,0};
+        ElCheckinFinalizePlan plan{sizeof(plan),EL_CHECKIN_FINALIZE_VERSION};
+        const auto found=life->preview(&query,&plan);
+        if(found!=EC_OK)return found;
+        if(plan.struct_size!=sizeof(plan)||plan.struct_version!=EL_CHECKIN_FINALIZE_VERSION||
+           !same(plan.player_id,player)||!same(plan.world_instance,*world)||!same(plan.claim_id,*claim)||
+           !present(plan.core_receipt)||plan.day<0||plan.core_committed_at<=0||
+           static_cast<uint64_t>(plan.core_committed_at)>wall()||plan.material_id<0||
+           cycle(static_cast<uint64_t>(plan.core_committed_at))!=plan.day||
+           (plan.material_id>0?!eternal::sdk::checkinMaterial(plan.item_code,plan.count):bool(plan.item_code||plan.count)))
+            return EC_CONFLICT;
+        EcCheckinMaterialProof material{sizeof(material),EC_CHECKIN_MATERIAL_PROOF_VERSION};
+        if(plan.material_id>0){
+            const auto inventory=isolatedWorld(mod,level,LedgerScope::CheckinMaterial);
+            if(!inventory||!same(*inventory,*world))return EC_DENIED;
+            const auto* commerce=service<EcCheckinMaterialProofApi>(host,EC_CHECKIN_MATERIAL_PROOF_SERVICE,
+                EC_CHECKIN_MATERIAL_PROOF_VERSION,EC_CHECKIN_MATERIAL_PROOF_MAJOR,EC_CHECKIN_MATERIAL_PROOF_MINOR);
+            if(!commerce||!commerce->read)return EC_PENDING;
+            const ElCheckinMaterial selection{sizeof(selection),EL_CHECKIN_MATERIAL_VERSION,player,*world,*claim,
+                plan.core_receipt,plan.day,plan.material_id,0,plan.item_code,plan.count};
+            const auto saved=commerce->read(&selection,&material);
+            if(saved!=EC_OK)return saved==EC_NOT_FOUND?EC_PENDING:saved;
+            const auto& actual=material.route;
+            if(material.struct_size!=sizeof(material)||material.struct_version!=EC_CHECKIN_MATERIAL_PROOF_VERSION||
+               material.reserved||material.slot>=36||material.reviewed_at_unix_ms<static_cast<uint64_t>(plan.core_committed_at)||
+               material.reviewed_at_unix_ms>wall()||actual.struct_size!=sizeof(actual)||
+               actual.struct_version!=EL_CHECKIN_MATERIAL_VERSION||actual.day!=plan.day||
+               actual.original_id!=plan.material_id||actual.expected_attempt<=0||actual.item_code!=plan.item_code||
+               actual.count!=plan.count||!same(actual.player_id,player)||!same(actual.world_instance,*world)||
+               !same(actual.claim_id,*claim)||!same(actual.core_receipt,plan.core_receipt))return EC_CONFLICT;
+            const auto currentInventory=isolatedWorld(mod,level,LedgerScope::CheckinMaterial);
+            if(!currentInventory||!same(*currentInventory,*world))return EC_DENIED;
+        }
+        const auto current=isolatedWorld(mod,level);
+        if(!current||!same(*current,*world))return EC_DENIED;
+        std::int64_t closed{-1};
+        const auto result=life->commit(&query,plan.core_receipt,plan.material_id>0?&material:nullptr,&closed);
+        if(result!=EC_OK)return result;
+        if(closed!=plan.day)return EC_CONFLICT;
+        day=closed;
+        return EC_OK;
+    }catch(...){return EC_DENIED;}
 }
 EcStatus claimCheckinMaterial(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
     const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,std::string_view receipt,

@@ -4,6 +4,7 @@
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
+#include "EternalSDK/Life/native_checkin_finalize_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_friend_presence_abi.h"
@@ -195,6 +196,68 @@ EcStatus EC_CALL verifyStarterSilver(const EcStarterSilverQuery* query,const EcS
 }
 const ElStarterSilverApi starterSilverApi{sizeof(starterSilverApi),EC_STARTER_SILVER_VERSION,
     EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR,verifyStarterSilver};
+bool validClosureQuery(const ElCheckinFinalizeQuery* q) {
+    return q&&q->struct_size==sizeof(*q)&&q->struct_version==EL_CHECKIN_FINALIZE_VERSION&&!q->reserved;
+}
+bool sameClosureId(EcId128 a,EcId128 b){return a.low==b.low&&a.high==b.high;}
+EcStatus closureStatus(const OrdinaryClosurePlan& plan) {
+    if(plan.status!=Status::Ok)return ec(plan.status);
+    if(plan.unsupported)return EC_UNSUPPORTED;
+    return plan.ready?EC_OK:EC_PENDING;
+}
+EcStatus EC_CALL previewCheckinClosure(const ElCheckinFinalizeQuery* q,ElCheckinFinalizePlan* out) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!validClosureQuery(q)||!out||out->struct_size!=sizeof(*out)||out->struct_version!=EL_CHECKIN_FINALIZE_VERSION)
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto row=life->ordinaryClosurePlan(playerKey(q->player_id),playerKey(q->claim_id),
+                                                 playerKey(q->world_instance),wall());
+        if(const auto status=closureStatus(row);status!=EC_OK)return status;
+        if(row.coreReceipt.size()!=32)return EC_STORAGE_FAILURE;
+        EcId128 id{};
+        const char* text=row.coreReceipt.data();
+        const auto high=std::from_chars(text,text+16,id.high,16),low=std::from_chars(text+16,text+32,id.low,16);
+        if(high.ec!=std::errc{}||low.ec!=std::errc{}||high.ptr!=text+16||low.ptr!=text+32||(!id.high&&!id.low))
+            return EC_STORAGE_FAILURE;
+        *out={sizeof(*out),EL_CHECKIN_FINALIZE_VERSION,q->player_id,q->world_instance,q->claim_id,id,
+              row.day,row.coreCommittedAt,row.materialId,row.recordedAt,row.itemCode,row.count};
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL commitCheckinClosure(const ElCheckinFinalizeQuery* q,EcId128 coreReceipt,
+                                    const EcCheckinMaterialProof* receipt,int64_t* day) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!validClosureQuery(q)||!day||(!coreReceipt.high&&!coreReceipt.low))return EC_INVALID_ARGUMENT;
+    try {
+        CheckinSavedMaterial saved{};
+        if(receipt){
+            const auto& r=receipt->route;
+            if(receipt->struct_size!=sizeof(*receipt)||receipt->struct_version!=EC_CHECKIN_MATERIAL_PROOF_VERSION||
+               receipt->reserved||r.struct_size!=sizeof(r)||r.struct_version!=EL_CHECKIN_MATERIAL_VERSION||
+               r.original_id<=0||r.expected_attempt<=0||r.day<0||!sameClosureId(r.player_id,q->player_id)||
+               !sameClosureId(r.world_instance,q->world_instance)||!sameClosureId(r.claim_id,q->claim_id)||
+               !sameClosureId(r.core_receipt,coreReceipt)||
+               receipt->reviewed_at_unix_ms>static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+                return EC_INVALID_ARGUMENT;
+            // Catch caller/route changes before finalization; Life then rechecks these proofs
+            // inside its own transaction before committing a single exact service day.
+            const auto plan=life->ordinaryClosurePlan(playerKey(q->player_id),playerKey(q->claim_id),playerKey(q->world_instance),wall());
+            if(const auto status=closureStatus(plan);status!=EC_OK)return status;
+            if(r.day!=plan.day||r.original_id!=plan.materialId||r.item_code!=plan.itemCode||r.count!=plan.count)
+                return EC_CONFLICT;
+            saved={r.original_id,r.expected_attempt,static_cast<int64_t>(receipt->reviewed_at_unix_ms),
+                   r.item_code,r.count,receipt->slot,std::string(receipt->before_hash,64),
+                   std::string(receipt->after_hash,64),std::string(receipt->proof_digest,64)};
+        }
+        const auto outcome=life->finalizeOrdinaryCheckin(playerKey(q->player_id),playerKey(q->claim_id),
+            playerKey(q->world_instance),playerKey(coreReceipt),receipt?&saved:nullptr,wall());
+        if(const auto status=closureStatus(outcome);status!=EC_OK)return status;
+        *day=outcome.day;
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElCheckinFinalizeApi checkinFinalizeApi{sizeof(checkinFinalizeApi),EL_CHECKIN_FINALIZE_VERSION,
+    EL_CHECKIN_FINALIZE_MAJOR,EL_CHECKIN_FINALIZE_MINOR,previewCheckinClosure,commitCheckinClosure};
 EcStatus EC_CALL bindCheckinMaterial(ElCheckinMaterial* request) noexcept {
     if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
     if(!request||request->struct_size!=sizeof(*request)||request->struct_version!=EL_CHECKIN_MATERIAL_VERSION||
@@ -673,7 +736,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide、presence。",EC_INVALID_ARGUMENT);
 }
 
-enum class Action { Profile, PanelStatus, Welcome, StarterView, ClaimStarter, StarterHandbook, Checkin, CheckinReceipts, CheckinPlan, Makeup, Progress, Titles, Friends };
+enum class Action { Profile, PanelStatus, CheckinPanel, Welcome, StarterView, ClaimStarter, StarterHandbook, Checkin, CheckinReceipts, CheckinPlan, Makeup, Progress, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
@@ -704,6 +767,17 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
                 ",\"checkin\":"+std::to_string(state)+",\"welcomed\":"+
                 (row.welcomeAcknowledged?"true":"false")+",\"starter_pending\":"+
                 (row.starter.state==StarterState::Unverified?"false":"true")+"}");
+        } else if constexpr(action==Action::CheckinPanel) {
+            const auto day=shanghaiCycle(now).day;
+            const auto row=life->summary(player,now,true);
+            if (day<=0 || row.status!=Status::Ok) return EC_NOT_READY;
+            const auto state=row.checkin==CheckinState::Unrequested?0:
+                row.checkin==CheckinState::AwaitingSettlement?1:2;
+            // Only this self route reads the indexed current pending claim.
+            // Streak is Life's settled service-day sequence, never a UI guess.
+            return replyText(output,"{\"v\":1,\"day\":"+std::to_string(day)+
+                ",\"state\":"+std::to_string(state)+",\"streak\":"+std::to_string(row.streak)+
+                ",\"receipt\":\""+row.pendingTodayReceipt+"\"}");
         } else if constexpr(action==Action::Welcome) {
             // Acknowledge onboarding, never infer authenticated first-seen or starter eligibility.
             status=ec(life->acknowledgeWelcome(player,now));
@@ -806,8 +880,8 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             text+=" ｜ 账本计划："+amount+" 两与 "+std::to_string(plan.reputation)+" 声望（同一项）";
             text+=" ｜ 原版经验计划："+std::to_string(plan.xp);
             if (!plan.item.empty()) {
-                if (plan.item=="healing_potion") text+=" ｜ 金疮药 ×1（正式物品类型未绑定）";
-                else if (plan.item=="night_vision_potion") text+=" ｜ 夜行药 ×1（正式物品类型未绑定）";
+                if (plan.item=="healing_potion") text+=" ｜ 金疮药 ×1（普通饮用治疗药水，领取需隔离引擎核验）";
+                else if (plan.item=="night_vision_potion") text+=" ｜ 夜行药 ×1（普通饮用夜视药水，领取需隔离引擎核验）";
                 else text+=" ｜ 物品计划："+plan.item+" ×"+std::to_string(plan.itemCount);
             } else text+=" ｜ 本次盘缠已计入银两计划，无独立物品。";
             return replyText(output,text);
@@ -943,6 +1017,7 @@ struct Route { const char* name; uint64_t operations; EcPhase2CommandCallback ca
 constexpr auto identity=op(EC_P2_OP_IDENTITY_READ);
 constexpr Route routes[]{
     {"profile",identity,run<Action::Profile>}, {"panel-status",identity,run<Action::PanelStatus>},
+    {"check-in-panel",identity,run<Action::CheckinPanel>},
     {"welcome",identity,run<Action::Welcome>}, {"starter-status",identity,run<Action::StarterView>},
     {"starter-claim",identity,run<Action::ClaimStarter>},
     {"starter-handbook",identity,run<Action::StarterHandbook>},
@@ -1044,6 +1119,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,0,&starterItemsApi,sizeof(starterItemsApi),0};
         if (const auto status=host.publish_service(host.instance,&starterOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer finalizeOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_CHECKIN_FINALIZE_SERVICE),
+            EL_CHECKIN_FINALIZE_MAJOR,EL_CHECKIN_FINALIZE_MINOR,0,&checkinFinalizeApi,sizeof(checkinFinalizeApi),0};
+        if(const auto status=host.publish_service(host.instance,&finalizeOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer materialOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_CHECKIN_MATERIAL_SERVICE),
             EL_CHECKIN_MATERIAL_MAJOR,EL_CHECKIN_MATERIAL_MINOR,0,&checkinMaterialApi,sizeof(checkinMaterialApi),0};
