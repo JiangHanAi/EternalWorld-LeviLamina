@@ -421,6 +421,19 @@ struct LLAdapter::Impl {
               return PresenceSession{session->id,session->generation};
           }), personalHud(host), loginPoem(host) {
         panelAccess->owner=this;
+        worldValidation.configureLandInspection([this](Player& player)->std::optional<WorldValidation::LandWallet> {
+            if (!active || !host.onBoundThread()) return {};
+            auto identity=authenticated(player);
+            const auto current=liveSession(player);
+            const auto* api=ingress();
+            if (!identity || !current || !api) return {};
+            identity->bindName();
+            using self_ledger_hud::Asset;
+            const auto rep=self_ledger_hud::read(*api,identity->value,current->id,requestId(),Asset::Reputation);
+            const auto coins=self_ledger_hud::read(*api,identity->value,current->id,requestId(),Asset::Money);
+            if (!rep || !coins) return {};
+            return WorldValidation::LandWallet{*coins,*rep};
+        });
         worldValidation.configurePaidTravel([this](Player& inviter,Player& receiver,const WorldValidation::PairAction& execute) {
             if (!active || !host.onBoundThread() || !execute) return;
             auto a=authenticated(inviter),b=authenticated(receiver);

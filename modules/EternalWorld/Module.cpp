@@ -139,6 +139,17 @@ EcStatus EC_CALL resolveDeathReturn(const EwDeathReturnQuery* in,EwDeathReturnCa
 const EwDeathReturnApi deathReturn{sizeof(deathReturn),EW_DEATH_RETURN_VERSION,
     EW_DEATH_RETURN_MAJOR,EW_DEATH_RETURN_MINOR,resolveDeathReturn};
 
+EcStatus EC_CALL inspectExpansion(const EwLandExpansionQuery* in,EwLandExpansionCandidate* out) noexcept {
+    if (const auto status=gate();status!=EC_OK) return status;
+    if (!out || out->struct_size!=sizeof(*out) || out->struct_version!=EW_LAND_EXPANSION_VERSION ||
+        out->reserved || !in || in->struct_size!=sizeof(*in) || in->struct_version!=EW_LAND_EXPANSION_VERSION)
+        return EC_ABI_MISMATCH;
+    try {return world->inspectLandExpansion(*in,*out);}
+    catch (...) {return EC_STORAGE_FAILURE;}
+}
+const EwLandExpansionApi expansion{sizeof(expansion),EW_LAND_EXPANSION_VERSION,
+    EW_LAND_EXPANSION_MAJOR,EW_LAND_EXPANSION_MINOR,inspectExpansion};
+
 enum class Route { Land, Homes, Deaths, Duel };
 template<Route action>
 EcStatus EC_CALL invoke(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
@@ -233,6 +244,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EW_HOME_INSPECTION_SERVICE),EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_ORDINARY_MINOR,
             0,&homeInspection,sizeof(homeInspection),0};
         if (const auto status=host.publish_service(host.instance,&inspectionOffer);status!=EM_OK) {
+            release(count); return status;
+        }
+        const EmServiceOffer expandOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EW_LAND_EXPANSION_SERVICE),
+            EW_LAND_EXPANSION_MAJOR,EW_LAND_EXPANSION_MINOR,0,&expansion,sizeof(expansion),0};
+        if (const auto status=host.publish_service(host.instance,&expandOffer);status!=EM_OK) {
             release(count); return status;
         }
         const EmServiceOffer deathReturnOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <limits>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -464,6 +465,76 @@ Result World::duel(EcPlayerId player,Text args) {
         q.put(1,who); q.put(2,args=="on"?1:0); q.done();
     }
     return {EC_OK,duelEnabled(db,who) ? "比武切磋：开启，仍须双方同意。" : "比武切磋：关闭。"};
+}
+
+EcStatus World::inspectLandExpansion(const EwLandExpansionQuery& q,EwLandExpansionCandidate& out) {
+    if (!nonzero(q.actor) || !valid(q.at) || q.at.dimension!=0 ||
+        q.at.y < -2048 || q.at.y>=2048) return EC_INVALID_ARGUMENT;
+    auto* db=state->db;
+    const auto owner=key(q.actor),world=key(q.at.world_instance);
+    Tx tx(db,false);
+    if (!hasPlayer(db,owner)) return EC_DENIED;
+    const auto lot=findLand(db,q.at);
+    // A builder or manager may not view, quote or reserve another owner's expansion.
+    if (!lot.id || lot.owner!=owner) return EC_NOT_FOUND;
+    Query row(db,"SELECT owner,world,dimension,x0,z0,width,source FROM lands WHERE id=?");
+    row.put(1,lot.id);
+    if (!row.row() || row.str(0)!=owner || row.str(1)!=world || row.num(2)!=0) return EC_CONFLICT;
+    const auto x0=row.num(3),z0=row.num(4),width=row.num(5);
+    const auto source=row.str(6);
+    if (row.row() || !playerKey(source) || x0 < -blockLimit || z0 < -blockLimit ||
+        x0>=blockLimit || z0>=blockLimit) return EC_STORAGE_FAILURE;
+    const auto current=std::find_if(std::begin(tiers),std::end(tiers),[&](const auto& t){return t.width==width;});
+    if (current==std::end(tiers) || x0+width>blockLimit || z0+width>blockLimit ||
+        q.at.x<x0 || q.at.x>=x0+width || q.at.z<z0 || q.at.z>=z0+width) return EC_STORAGE_FAILURE;
+    if (current+1==std::end(tiers)) return EC_LIMIT_EXCEEDED;
+    const auto nextTier=*(current+1);
+    const auto cx=static_cast<int>(x0+width/2),cz=static_cast<int>(z0+width/2);
+    const auto nx=cx-nextTier.width/2,nz=cz-nextTier.width/2;
+    const auto x1=nx+nextTier.width,z1=nz+nextTier.width;
+    if (nx < -blockLimit || nz < -blockLimit || x1>blockLimit || z1>blockLimit) return EC_DENIED;
+    // The immutable first-claim event supplies the original center. Recover its
+    // elevation only from the stored exact fingerprint, not from current feet.
+    EcId128 evidence{};
+    const auto hi=std::from_chars(source.data(),source.data()+16,evidence.high,16);
+    const auto lo=std::from_chars(source.data()+16,source.data()+32,evidence.low,16);
+    if (hi.ec!=std::errc{} || lo.ec!=std::errc{} || !nonzero(evidence)) return EC_STORAGE_FAILURE;
+    Query proof(db,"SELECT fingerprint,seenAt FROM native_events WHERE event=?");
+    proof.put(1,source);
+    if (!proof.row() || !validTime(proof.num(1))) return EC_STORAGE_FAILURE;
+    const auto recorded=proof.str(0);
+    const auto prefix=owner+":"+std::to_string(EW_OBS_FIRST_LAND)+":"+world+":0:"+std::to_string(cx)+":";
+    const auto suffix=":"+std::to_string(cz)+":0:"+key({});
+    if (!recorded.starts_with(prefix) || !recorded.ends_with(suffix) ||
+        recorded.size()<=prefix.size()+suffix.size() || proof.row()) return EC_STORAGE_FAILURE;
+    const std::string_view height(recorded.data()+prefix.size(),recorded.size()-prefix.size()-suffix.size());
+    int originalY{};
+    const auto nativeY=std::from_chars(height.data(),height.data()+height.size(),originalY);
+    if (nativeY.ec!=std::errc{} || nativeY.ptr!=height.data()+height.size() ||
+        originalY < -2048 || originalY>=2048 ||
+        recorded!=nativeEventFingerprint(q.actor,EW_OBS_FIRST_LAND,{q.at.world_instance,0,cx,originalY,cz},0,{}))
+        return EC_STORAGE_FAILURE;
+
+    // Verify the candidate's existing index is complete, then compare the new
+    // rectangle against the authoritative parcels (not only an index that
+    // could have a missing entry). Closed-open sides may touch, never overlap.
+    Query index(db,"SELECT world,dimension,cx,cz FROM land_cells WHERE land=? ORDER BY cx,cz");
+    index.put(1,lot.id);
+    for (int x=cell(static_cast<int>(x0));x<=cell(static_cast<int>(x0+width-1));++x)
+        for (int z=cell(static_cast<int>(z0));z<=cell(static_cast<int>(z0+width-1));++z)
+            if (!index.row() || index.str(0)!=world || index.num(1)!=0 || index.num(2)!=x || index.num(3)!=z)
+                return EC_STORAGE_FAILURE;
+    if (index.row()) return EC_STORAGE_FAILURE;
+    Query overlap(db,"SELECT 1 FROM lands WHERE id!=? AND world=? AND dimension=? "
+                     "AND x0<? AND x0+width>? AND z0<? AND z0+width>? LIMIT 1");
+    overlap.put(1,lot.id);overlap.put(2,world);overlap.put(3,0);
+    overlap.put(4,x1);overlap.put(5,nx);overlap.put(6,z1);overlap.put(7,nz);
+    if (overlap.row()) return EC_CONFLICT;
+    out={sizeof(out),EW_LAND_EXPANSION_VERSION,q.actor,evidence,q.at.world_instance,lot.id,
+        nextTier.requiredReputation,nextTier.priceMinor,0,cx,cz,static_cast<int>(x0),static_cast<int>(z0),
+        nx,nz,static_cast<uint32_t>(width),static_cast<uint32_t>(nextTier.width),0};
+    tx.commit();
+    return EC_OK;
 }
 
 Result World::land(EcPlayerId player,EcRequestId request,Text args,Time now) {

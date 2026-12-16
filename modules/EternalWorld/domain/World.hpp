@@ -2,6 +2,7 @@
 #include "EternalSDK/World/native_world_abi.h"
 #include "EternalSDK/World/native_death_return_abi.h"
 #include "EternalSDK/World/native_home_inspection_abi.h"
+#include "EternalSDK/World/native_land_expansion_abi.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -37,6 +38,7 @@ public:
     EcStatus travel(const EwTravelAction& action, Time steadyMs, SocialCheck mayInvite);
     Result duel(EcPlayerId player, std::string_view args);
     Result land(EcPlayerId player, EcRequestId request, std::string_view args, Time now);
+    EcStatus inspectLandExpansion(const EwLandExpansionQuery&,EwLandExpansionCandidate&);
     Result homes(EcPlayerId player, std::string_view args);
     EcStatus resolvePrivateHome(const EwPrivateHomeQuery&,EwBlock& candidate,bool ordinaryOnly=false);
     EcStatus resolvePrimaryHome(const EwPrimaryHomeQuery&,EwPrimaryHomeLocation&);

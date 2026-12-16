@@ -113,6 +113,23 @@ bool inspectLoadedOverworldLanding(const Player& player,const BlockPos& candidat
 bool inspectPrivateHomeLanding(const Player& player,int dimension,const BlockPos& candidate) {
     return dimension==0 && inspectLoadedOverworldLanding(player,candidate);
 }
+bool inspectLoadedLandFootprint(const Player& player,int x0,int z0,int x1,int z1) {
+    if (static_cast<int>(player.getDimensionId())!=0 ||
+        x0<=-preciseLimit || z0<=-preciseLimit || x1>=preciseLimit || z1>=preciseLimit ||
+        x1<=x0 || z1<=z0 || x1-x0>96 || z1-z0>96) return false;
+    const auto& source=player.getDimensionBlockSourceConst();
+    auto& chunks=source.getDimensionConst().getChunkSource();
+    const ChunkPos first(BlockPos{x0,0,z0}),last(BlockPos{x1-1,0,z1-1});
+    for (int x=first.x;x<=last.x;++x) for (int z=first.z;z<=last.z;++z) {
+        const ChunkPos key(BlockPos{x*16,0,z*16});
+        const auto chunk=chunks.getAvailableChunk(key);
+        if (!chunk || chunk->mIsCurrentLoadStateIndeterminate.get().load(std::memory_order_acquire) ||
+            chunk->mLoadState.get().load(std::memory_order_acquire)!=ChunkState::Loaded ||
+            source.getChunkAt(BlockPos{x*16,0,z*16})!=chunk.get()) return false;
+    }
+    return true;
+}
+
 std::optional<BlockPos> inspectNaturalRoamingColumn(const Player& player,int x,int z) {
     if (static_cast<int>(player.getDimensionId())!=0 ||
         std::abs(static_cast<double>(x))>=preciseLimit-2 || std::abs(static_cast<double>(z))>=preciseLimit-2)

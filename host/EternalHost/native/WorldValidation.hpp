@@ -62,6 +62,9 @@ public:
     using PairAction=std::function<void(const EcNativePlayerIdentity&,const EcNativePlayerIdentity&,const EcNativeIngressApi&)>;
     using PairAuthenticate=std::function<void(Player&,Player&,const PairAction&)>;
     void configurePaidTravel(PairAuthenticate);
+    struct LandWallet {std::int64_t minor,reputation;};
+    using ReadLandWallet=std::function<std::optional<LandWallet>(Player&)>;
+    void configureLandInspection(ReadLandWallet);
     std::string pairFareOrder(Player&,const EcNativePlayerIdentity&,const EcNativeIngressApi&,
                                EcId128 order,bool release) noexcept;
     void onTravelTick(Level&) noexcept;

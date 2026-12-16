@@ -7,6 +7,7 @@
 #include "WorldServiceNpc.hpp"
 #include "WorldHomeSafety.hpp"
 #include "EternalSDK/World/native_home_inspection_abi.h"
+#include "EternalSDK/World/native_land_expansion_abi.h"
 #include "WorldDuelValidation.hpp"
 #include "WorldExplosionValidation.hpp"
 #include "WorldFireValidation.hpp"
@@ -68,6 +69,7 @@ constexpr char deathLogName[] = "world-death-validation.id";
 constexpr char deathReturnName[] = "world-death-return-validation.id";
 constexpr char deathFareRouteName[] = "world-death-fare-route-validation.id";
 constexpr char roamName[] = "world-roam-validation.json";
+constexpr char landExpansionName[] = "world-land-expansion-validation.json";
 constexpr char pairTravelName[] = "world-invite-paid-route-validation.id";
 constexpr int roamLimit=1048573;
 constexpr int roamChecks=96;
@@ -463,39 +465,39 @@ std::optional<PublicLanding> landmarkSettings(const fs::path& modDirectory,const
         throw std::runtime_error("Landmark landing outside supported geometry");
     return PublicLanding{BlockPos{x,y,z},storage,std::string(instance)};
 }
-struct RoamBox {
+struct ApprovedRegion {
     int x0,z0,x1,z1; // inclusive block columns
     bool containsPlatform(int x,int z) const noexcept {
         return x>x0 && x<x1 && z>z0 && z<z1;
     }
-    bool intersects(const RoamBox& b) const noexcept {
+    bool intersects(const ApprovedRegion& b) const noexcept {
         return x0<=b.x1 && x1>=b.x0 && z0<=b.z1 && z1>=b.z0;
     }
     int eligibleColumns() const noexcept {return (x1-x0-1)*(z1-z0-1);}
 };
-struct RoamSettings {
+struct ApprovedRegions {
     fs::path file;
     std::string original;
-    std::vector<RoamBox> bounds;
+    std::vector<ApprovedRegion> bounds;
 };
-std::optional<RoamSettings> roamSettings(const fs::path& modDirectory,std::string_view id) {
-    const auto file=modDirectory/"config"/roamName;
+std::optional<ApprovedRegions> approvedRegionSettings(const fs::path& modDirectory,std::string_view id,const char* name) {
+    const auto file=modDirectory/"config"/name;
     std::error_code error;
     const auto status=fs::symlink_status(file,error);
     if (status.type()==fs::file_type::not_found &&
         (!error || error==std::errc::no_such_file_or_directory)) return {};
     if (error || status.type()!=fs::file_type::regular)
-        throw std::runtime_error("Cannot inspect isolated roam configuration");
+        throw std::runtime_error("Cannot inspect isolated region configuration");
     auto raw=readBounded(file);
     constexpr std::array<std::string_view,3> keys{"schema_version","world_instance_id","regions"};
     std::array<bool,keys.size()> seen{};
     const auto json=nlohmann::json::parse(raw,[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& token) {
-        if (depth>4) throw std::runtime_error("Roam configuration is too deeply nested");
+        if (depth>4) throw std::runtime_error("Region configuration is too deeply nested");
         if (event==nlohmann::json::parse_event_t::key) {
             const auto& key=token.get_ref<const std::string&>();
             const auto pos=std::find(keys.begin(),keys.end(),key);
             if (depth!=1 || pos==keys.end() || seen[static_cast<std::size_t>(pos-keys.begin())])
-                throw std::runtime_error("Unknown or repeated roam configuration key");
+                throw std::runtime_error("Unknown or repeated region configuration key");
             seen[static_cast<std::size_t>(pos-keys.begin())]=true;
         }
         return true;
@@ -504,19 +506,19 @@ std::optional<RoamSettings> roamSettings(const fs::path& modDirectory,std::strin
         !std::all_of(seen.begin(),seen.end(),[](bool present) {return present;}) ||
         !json.at("schema_version").is_number_integer() || json.at("schema_version")!=1 ||
         !json.at("world_instance_id").is_string() || json.at("world_instance_id").get_ref<const std::string&>()!=id)
-        throw std::runtime_error("Roam regions require the isolated save marker");
+        throw std::runtime_error("Approved regions require the isolated save marker");
     const auto& regions=json.at("regions");
     if (!regions.is_array() || regions.empty() || regions.size()>24)
-        throw std::runtime_error("Invalid roam region count");
-    RoamSettings out{file,std::move(raw),{}};
+        throw std::runtime_error("Invalid approved region count");
+    ApprovedRegions out{file,std::move(raw),{}};
     for (const auto& entry:regions) {
-        if (!entry.is_array() || entry.size()!=4) throw std::runtime_error("Invalid roam region tuple");
-        const RoamBox r{boundedInteger(entry[0]),boundedInteger(entry[1]),
+        if (!entry.is_array() || entry.size()!=4) throw std::runtime_error("Invalid approved region tuple");
+        const ApprovedRegion r{boundedInteger(entry[0]),boundedInteger(entry[1]),
                         boundedInteger(entry[2]),boundedInteger(entry[3])};
         if (r.x0 < -roamLimit || r.z0 < -roamLimit || r.x1>roamLimit || r.z1>roamLimit ||
             r.x1-r.x0<3 || r.x1-r.x0>1023 || r.z1-r.z0<3 || r.z1-r.z0>1023 ||
-            std::any_of(out.bounds.begin(),out.bounds.end(),[&](const RoamBox& b){return b.intersects(r);}))
-            throw std::runtime_error("Invalid or overlapping roam bounds");
+            std::any_of(out.bounds.begin(),out.bounds.end(),[&](const ApprovedRegion& b){return b.intersects(r);}))
+            throw std::runtime_error("Invalid or overlapping approved bounds");
         out.bounds.push_back(r);
     }
     return out;
@@ -592,7 +594,12 @@ struct WorldValidation::State {
     EcId128 instance{};
     std::optional<ClaimPolicy> claims;
     public_terrain::Snapshot publicTerrain;
-    bool claimCommandRegistered{};
+    bool claimCommandRegistered{}, expansionCommandRegistered{};
+    std::optional<ApprovedRegions> expansionBounds;
+    fs::path expansionConfigRoot,expansionStorage;
+    std::string expansionMarker;
+    ReadLandWallet readExpansionWallet;
+    std::chrono::steady_clock::time_point nextExpansionReview{};
     std::array<std::optional<PublicLanding>,freeLandmarks.size()> landings{};
     std::array<bool,freeLandmarks.size()> landmarkRegistered{};
     bool homeMarkEnabled{}, homeMarkRegistered{}, primaryHomeRegistered{};
@@ -602,7 +609,7 @@ struct WorldValidation::State {
     std::optional<VerifiedSave> ordinaryHomeSave,deathReturnSave;
     fs::path deathLogOptIn,deathReturnOptIn,deathFareOptIn;
     bool deathReturnCommandRegistered{};
-    std::optional<RoamSettings> roam;
+    std::optional<ApprovedRegions> roam;
     std::optional<VerifiedSave> travelJournalSave;
     fs::path paidPairOptIn;
     PairAuthenticate pairAuthenticate;
@@ -1476,7 +1483,7 @@ struct WorldValidation::State {
         const auto anchor=player.getLevel().getSharedSpawnPos();
         if (anchor.x!=original.anchorX || anchor.z!=original.anchorZ ||
             !inRoamAnnulus(original.at.x,original.at.z,anchor.x,anchor.z) ||
-            !std::any_of(roam->bounds.begin(),roam->bounds.end(),[&](const RoamBox& b) {
+            !std::any_of(roam->bounds.begin(),roam->bounds.end(),[&](const ApprovedRegion& b) {
                 return b.containsPlatform(original.at.x,original.at.z);
             })) return false;
         std::uint64_t gen{};
@@ -2087,6 +2094,127 @@ struct WorldValidation::State {
         return true;
     }
 
+    struct ExpansionRead {EwLandExpansionCandidate value;std::uint64_t generation;};
+    std::pair<EcStatus,ExpansionRead> readExpansion(Player& player,const WorldTravelSession& who) {
+        const auto live=actor(player);
+        if (!live || !sameTravelSession(*live,who) || !readyForFreeTravel(player) ||
+            !hasVerifiedTravelSave(player,expansionStorage,expansionMarker)) return {EC_DENIED,{}};
+        const auto feet=player.getFeetPos();
+        if (!std::isfinite(feet.x) || !std::isfinite(feet.y) || !std::isfinite(feet.z) ||
+            std::abs(feet.x)>roamLimit || std::abs(feet.z)>roamLimit || std::abs(feet.y)>2046)
+            return {EC_DENIED,{}};
+        const EmServiceRequest name{sizeof(name),EM_STRUCT_VERSION,
+            {EW_LAND_EXPANSION_SERVICE,sizeof(EW_LAND_EXPANSION_SERVICE)-1,0},
+            EW_LAND_EXPANSION_MAJOR,EW_LAND_EXPANSION_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(name,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.table_size<sizeof(EwLandExpansionApi)) return {EC_NOT_READY,{}};
+        const auto* api=static_cast<const EwLandExpansionApi*>(ref.table);
+        if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
+            api->struct_version!=EW_LAND_EXPANSION_VERSION || api->api_major!=EW_LAND_EXPANSION_MAJOR ||
+            !api->inspect) return {EC_NOT_READY,{}};
+        const EwLandExpansionQuery request{sizeof(request),EW_LAND_EXPANSION_VERSION,who.id,
+            {instance,0,static_cast<int32_t>(std::floor(feet.x)),static_cast<int32_t>(std::floor(feet.y)),
+                        static_cast<int32_t>(std::floor(feet.z))}};
+        EwLandExpansionCandidate item{};
+        item.struct_size=sizeof(item);item.struct_version=EW_LAND_EXPANSION_VERSION;
+        const auto result=api->inspect(&request,&item);
+        if (result!=EC_OK) return {result,{}};
+        const bool known=(item.width==32 && item.next_width==48 && item.reputation_threshold==100 && item.price_minor==80000) ||
+            (item.width==48 && item.next_width==64 && item.reputation_threshold==300 && item.price_minor==200000) ||
+            (item.width==64 && item.next_width==96 && item.reputation_threshold==800 && item.price_minor==500000);
+        const auto bound=[](int n){return n>=-roamLimit && n<=roamLimit;};
+        if (!known || item.struct_size!=sizeof(item) || item.struct_version!=EW_LAND_EXPANSION_VERSION || item.reserved ||
+            !presentId(item.original_claim) || !equalId(item.owner,who.id) || !equalId(item.world_instance,instance) ||
+            item.land_id<=0 || item.dimension!=0 || !bound(item.center_x) || !bound(item.center_z) ||
+            !bound(item.x0) || !bound(item.z0) || !bound(item.next_x0) || !bound(item.next_z0) ||
+            item.center_x!=item.x0+static_cast<int>(item.width)/2 ||
+            item.center_z!=item.z0+static_cast<int>(item.width)/2 ||
+            item.center_x!=item.next_x0+static_cast<int>(item.next_width)/2 ||
+            item.center_z!=item.next_z0+static_cast<int>(item.next_width)/2 ||
+            request.at.x<item.x0 || request.at.z<item.z0 ||
+            request.at.x>=item.x0+static_cast<int>(item.width) || request.at.z>=item.z0+static_cast<int>(item.width))
+            return {EC_CONFLICT,{}};
+        return {EC_OK,{item,ref.generation}};
+    }
+    static bool sameExpansion(const ExpansionRead& a,const ExpansionRead& b) noexcept {
+        const auto& x=a.value;const auto& y=b.value;
+        return a.generation==b.generation && equalId(x.owner,y.owner) &&
+            equalId(x.world_instance,y.world_instance) && equalId(x.original_claim,y.original_claim) &&
+            x.land_id==y.land_id && x.width==y.width && x.next_width==y.next_width &&
+            x.dimension==y.dimension && x.center_x==y.center_x && x.center_z==y.center_z &&
+            x.x0==y.x0 && x.z0==y.z0 && x.next_x0==y.next_x0 && x.next_z0==y.next_z0 &&
+            x.reputation_threshold==y.reputation_threshold && x.price_minor==y.price_minor;
+    }
+    bool inspectExpansionGeometry(Player& player,const EwLandExpansionCandidate& p) {
+        if (!expansionBounds || readBounded(expansionBounds->file)!=expansionBounds->original) return false;
+        const auto width=static_cast<int>(p.next_width);
+        const public_terrain::Bounds area{0,p.next_x0,p.next_z0,p.next_x0+width,p.next_z0+width};
+        if (!std::any_of(expansionBounds->bounds.begin(),expansionBounds->bounds.end(),[&](const ApprovedRegion& permit) {
+                return area.x0>=permit.x0 && area.z0>=permit.z0 && area.x1-1<=permit.x1 && area.z1-1<=permit.z1;
+            })) return false;
+        const auto currentClaims=claimSettings(expansionConfigRoot,expansionMarker);
+        const PlotCenter exactCenter{0,p.center_x,p.center_z};
+        if (!claims || !currentClaims || !claims->permits(exactCenter) || !currentClaims->permits(exactCenter))
+            return false;
+        const auto reserved=[&](const ClaimPolicy& policy) {
+            return std::any_of(policy.reserved.begin(),policy.reserved.end(),[&](const Reserved& r) {
+                return r.dimension==area.dimension && r.x0<area.x1 && r.x1>area.x0 && r.z0<area.z1 && r.z1>area.z0;
+            });
+        };
+        if (reserved(*claims) || reserved(*currentClaims)) return false;
+        const auto currentTerrain=publicTerrainSettings(expansionConfigRoot,expansionMarker);
+        if ((publicTerrain && publicTerrain->intersects(area)) ||
+            (currentTerrain && currentTerrain->intersects(area))) return false;
+        const auto overlaps=[&](const std::optional<PublicLanding>& landing) {
+            return landing && landing->position.x-1<area.x1 && landing->position.x+2>area.x0 &&
+                landing->position.z-1<area.z1 && landing->position.z+2>area.z0;
+        };
+        for (std::size_t i=0;i<freeLandmarks.size();++i) {
+            if (overlaps(landings[i]) ||
+                overlaps(landmarkSettings(expansionConfigRoot,expansionStorage,expansionMarker,freeLandmarks[i])))
+                return false;
+        }
+        return inspectLoadedLandFootprint(player,area.x0,area.z0,area.x1,area.z1);
+    }
+    void expandLandCheck(CommandOrigin const& origin,CommandOutput& output) {
+        constexpr std::string_view denied="未能核验本人宅地的下一阶扩建范围。没有改地籍、预留或扣费。";
+        try {
+            if (!active.load(std::memory_order_acquire) || !host.onBoundThread() || !expansionBounds ||
+                !readExpansionWallet || origin.getOriginType()!=CommandOriginType::Player) {output.error(denied);return;}
+            auto guard=host.guardTrustedDispatch();
+            auto* entity=origin.getEntity();
+            if (!guard || !entity || !entity->isPlayer()) {output.error(denied);return;}
+            auto& player=static_cast<Player&>(*entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {output.error(denied);return;}
+            const auto who=actor(player);
+            const auto now=std::chrono::steady_clock::now();
+            if (!who || !who->generation || now<nextExpansionReview) {output.error(denied);return;}
+            nextExpansionReview=now+std::chrono::milliseconds(350);
+            const auto [status,initial]=readExpansion(player,*who);
+            if (status==EC_LIMIT_EXCEEDED) {output.success("本人这块宅地已达 96×96。没有改地籍或扣费。");return;}
+            if (status!=EC_OK || !inspectExpansionGeometry(player,initial.value)) {output.error(denied);return;}
+            const auto wallet=readExpansionWallet(player);
+            const auto [fresh,again]=readExpansion(player,*who);
+            if (fresh!=EC_OK || !sameExpansion(initial,again) || !inspectExpansionGeometry(player,again.value)) {
+                output.error(denied);return;
+            }
+            const auto& next=again.value;
+            const auto w=std::to_string(next.width),nw=std::to_string(next.next_width);
+            const auto threshold=std::to_string(next.reputation_threshold),fee=std::to_string(next.price_minor/100);
+            const std::string eligible=!wallet ? "账本状态暂不能核实。" :
+                (wallet->reputation<next.reputation_threshold ? "当前江湖声望未达门槛。" :
+                 wallet->minor<next.price_minor ? "声望已达门槛，但银两不足。" : "当前满足声望与银两条件。");
+            output.success("宅地 "+std::to_string(next.land_id)+"："+w+"×"+w+" → "+nw+"×"+nw+
+                "，中心不变。候选角点 ("+std::to_string(next.next_x0)+","+std::to_string(next.next_z0)+
+                ") 至 ("+std::to_string(next.next_x0+static_cast<int>(next.next_width)-1)+","+
+                std::to_string(next.next_z0+static_cast<int>(next.next_width)-1)+")。需声望 "+threshold+
+                "（不会扣声望）与 "+fee+" 银两。"+eligible+
+                "仅核验，不预留、不扩建、不扣费。");
+        } catch (...) {output.error(denied);}
+    }
+
     void claimFirst(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active.load(std::memory_order_acquire) ||
@@ -2455,6 +2583,10 @@ std::string WorldValidation::ordinaryHomeOrder(Player& player,const EcNativePlay
     try {return state_->checkHomeOrder(player,identity,ingress,order,release);}
     catch (...) {return {};}
 }
+void WorldValidation::configureLandInspection(ReadLandWallet read) {
+    state_->readExpansionWallet=std::move(read);
+}
+
 void WorldValidation::configurePaidTravel(PairAuthenticate authenticate) {
     auto& s=*state_;
     s.pairAuthenticate=std::move(authenticate);
@@ -2668,6 +2800,11 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
+        state.expansionBounds.reset();
+        state.expansionStorage.clear();
+        state.expansionMarker.clear();
+        state.expansionConfigRoot.clear();
+        state.nextExpansionReview={};
         state.publicTerrain.reset();
         state.landings={};
         state.recentFreeTravel={};
@@ -2794,6 +2931,27 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             }
         }
         if (identified) {
+            try {
+                state.expansionBounds=approvedRegionSettings(modDirectory,configured->instanceText,landExpansionName);
+                if (state.expansionBounds && state.claims && state.readExpansionWallet) {
+                    state.expansionStorage=storage;
+                    state.expansionMarker=configured->instanceText;
+                    state.expansionConfigRoot=modDirectory;
+                    if (!state.expansionCommandRegistered) {
+                        ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                            "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                            .overload().text("land-expand-check")
+                            .execute([access](CommandOrigin const& origin,CommandOutput& output) {
+                                if (auto owner=access.lock()) owner->expandLandCheck(origin,output);
+                                else output.error("宅地扩建核验暂不可用。没有扣费。");
+                            });
+                        state.expansionCommandRegistered=true;
+                    }
+                }
+            } catch (...) {
+                state.expansionBounds.reset();
+                state.log(EM_LOG_WARNING,"Isolated land expansion preflight inactive: invalid configuration");
+            }
             state.configureHome(modDirectory,configured->instanceText,access);
             state.configurePrimaryHome(modDirectory,storage,configured->instanceText,access);
             state.configurePublicHome(modDirectory,storage,configured->instanceText,access);
@@ -2818,7 +2976,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.active.store(true,std::memory_order_release);
         if (identified) {
             state.travelJournalSave=State::VerifiedSave{storage,configured->instanceText};
-            try {state.roam=roamSettings(modDirectory,configured->instanceText);}
+            try {state.roam=approvedRegionSettings(modDirectory,configured->instanceText,roamName);}
             catch (...) {state.log(EM_LOG_WARNING,"Isolated roam inactive: invalid region configuration");}
             try {
                 if (homeOptIn(modDirectory,configured->instanceText,pairTravelName))
