@@ -328,6 +328,21 @@ struct MakeupFeeProof {
     bool replayed{};
     bool ready{};
 };
+struct Streak15WalletIntent {
+    std::string world,origin;
+    std::int64_t calendarMonth{},triggerDay{},earnedAt{};
+    bool makeup{};
+};
+struct Streak15WalletPolicy {
+    std::string world;
+    std::int64_t calendarMonth{},maxAwards{};
+};
+struct Streak15WalletProof {
+    Status status{Status::Invalid};
+    std::string order,transaction;
+    std::int64_t committedAt{},coinAfter{},reputationAfter{};
+    bool replayed{};
+};
 struct MakeupWalletIntent {
     MakeupFeeIntent fee;
     std::string feeOrder,feeTransaction,item;
@@ -543,6 +558,8 @@ class Core {
         bool preflight=false);
     // Exact original fee + immutable v1 draw only; never generic wallet or XP.
     MakeupWalletProof makeupWallet(const Actor&,const MakeupWalletIntent&,bool settle);
+    static bool validStreak15WalletPolicy(const Streak15WalletPolicy&);
+    Streak15WalletProof streak15Wallet(const Actor&,const Streak15WalletIntent&,const Streak15WalletPolicy&,bool settle);
     // One exact historical native XP handoff. No asset changes, no retry after any permit.
     MakeupXpPermitProof makeupXpPermit(const Actor&,const MakeupXpPermitIntent&,bool admit);
     StarterSilverProof settleStarterSilver(const Actor&,const StarterSilverIntent&);

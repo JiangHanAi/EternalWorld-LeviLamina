@@ -1,5 +1,6 @@
 #include "Life.hpp"
 #include "EternalSDK/Life/checkin_economy.hpp"
+#include "EternalSDK/Life/native_streak15_abi.h"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Content/commission_rewards_abi.h"
@@ -765,6 +766,39 @@ SELECT t.threshold,t.triggerDay,t.earnedAt,t.coinMinor,t.xp,t.reputation,t.parce
                 static_cast<StreakParcel>(q.integer(6)),q.integer(7)!=0});
         }
         return page;
+    } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+Streak15Original Life::streak15Original(std::string_view player,std::string_view world,I month,I now) const {
+    if (!hexKey(player)||!hexKey(world)||!validTime(now)||month<197001||month>999912||
+        month%100<1||month%100>12) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,R"SQL(
+SELECT t.world,t.triggerDay,t.earnedAt,t.ordinaryReceipt,t.makeupReservation,t.coinMinor,t.xp,t.reputation,t.parcel,
+       t.leftDays+t.rightDays+1,
+       (SELECT count(*) FROM lifeStreakMilestoneEvidence e JOIN lifeMilestoneDayProofs d
+        ON d.player=e.player AND d.world=t.world AND d.serviceDay=e.serviceDay AND d.closedAt=e.closedAt
+        AND d.ordinaryReceipt IS e.ordinaryReceipt AND d.makeupReservation IS e.makeupReservation
+        WHERE e.player=t.player AND e.calendarMonth=t.calendarMonth AND e.threshold=t.threshold),
+       EXISTS(SELECT 1 FROM lifeStreakMilestoneEvidence e WHERE e.player=t.player
+        AND e.calendarMonth=t.calendarMonth AND e.threshold=t.threshold AND e.serviceDay=t.triggerDay
+        AND e.closedAt=t.earnedAt AND e.ordinaryReceipt IS t.ordinaryReceipt
+        AND e.makeupReservation IS t.makeupReservation)
+ FROM lifeStreakMilestoneEntitlements t WHERE t.player=? AND t.calendarMonth=? AND t.threshold=15
+)SQL");
+        q.bind(1,player);q.bind(2,month);
+        if (!q.row()) return {Status::Ok};
+        const auto earnedAt=q.integer(2);
+        const auto ordinary=q.string(3),makeup=q.string(4);
+        const bool madeByMakeup=!makeup.empty();
+        if (q.string(0)!=world||!validTime(earnedAt)||earnedAt>now||shanghaiCalendarMonth(earnedAt)!=month||
+            q.integer(1)>shanghaiCycle(earnedAt).day||!(madeByMakeup?hexKey(makeup)&&ordinary.empty():hexKey(ordinary))||
+            q.integer(5)!=(madeByMakeup?0:EC_STREAK15_STANDARD_COIN)||q.integer(6)!=EC_STREAK15_XP||
+            q.integer(7)!=EC_STREAK15_REPUTATION||q.integer(8)!=static_cast<I>(StreakParcel::None)||
+            q.integer(9)<EC_STREAK15_TIER||q.integer(9)!=q.integer(10)||q.integer(11)!=1)
+            return {Status::Conflict};
+        return {Status::Ok,madeByMakeup?makeup:ordinary,month,q.integer(1),earnedAt,q.integer(5),
+            q.integer(6),q.integer(7),madeByMakeup};
     } catch (const std::runtime_error&) {return {Status::StorageError};}
 }
 Status Life::equippedTitle(std::string_view player,honorary::Title& out) const {

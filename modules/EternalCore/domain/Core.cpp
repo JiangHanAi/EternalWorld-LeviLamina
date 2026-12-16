@@ -1,5 +1,6 @@
 #include "EternalSDK/Commerce/acquisition_rules.hpp"
 #include "EternalSDK/Life/makeup_draw_v1.hpp"
+#include "EternalSDK/Life/native_streak15_abi.h"
 #include <array>
 #include "Core.hpp"
 #include "Schema.hpp"
@@ -513,6 +514,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV22))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=23){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=23");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV23))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -524,7 +530,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -682,11 +688,18 @@ struct Core::Impl {
                     fenghuaMigration.number(2,now());
                     fenghuaMigration.done();
                 }
-                execute(db,detail::schemaV22.data());
-                Statement pairFareMigration(db,"INSERT INTO schema_migration VALUES(22,?,?)");
-                pairFareMigration.text(1,detail::sha256(detail::schemaV22));
-                pairFareMigration.number(2,now());
-                pairFareMigration.done();
+                if(version<22){
+                    execute(db,detail::schemaV22.data());
+                    Statement pairFareMigration(db,"INSERT INTO schema_migration VALUES(22,?,?)");
+                    pairFareMigration.text(1,detail::sha256(detail::schemaV22));
+                    pairFareMigration.number(2,now());
+                    pairFareMigration.done();
+                }
+                execute(db,detail::schemaV23.data());
+                Statement streak15Migration(db,"INSERT INTO schema_migration VALUES(23,?,?)");
+                streak15Migration.text(1,detail::sha256(detail::schemaV23));
+                streak15Migration.number(2,now());
+                streak15Migration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -3361,6 +3374,162 @@ FenghuaProof Core::fenghua(const Actor& actor,std::string_view world,std::uint32
             fenghuaReceipt(actor,world,terms,style,tier,id,after,at),at,Status::Ok,meta);
         return done.status==Status::Ok?FenghuaProof{Status::Ok,style,tier,terms.order,id,at,false}:FenghuaProof{done.status};
     }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::string_view streak15Operation="life.streak15.wallet.v1";
+constexpr std::string_view streak15Module="core.life-streak15-wallet";
+constexpr std::int64_t streak15DayMs=86400000;
+bool streak15MonthValid(std::int64_t month) {
+    return month>=197001&&month<=999912&&month%100>=1&&month%100<=12;
+}
+std::int64_t streak15Month(std::int64_t at) {
+    using namespace std::chrono;
+    if(at<259200000||at>rewardDateLimit)return 0;
+    const year_month_day date{sys_days{days{(at+8*3600000)/streak15DayMs}}};
+    return date.ok()?static_cast<int>(date.year())*100+static_cast<unsigned>(date.month()):0;
+}
+std::int64_t streak15Coin(bool makeup) {return makeup?0:EC_STREAK15_STANDARD_COIN;}
+std::int64_t streak15Kind(bool makeup) {return makeup?EL_STREAK15_MAKEUP:EL_STREAK15_ORDINARY;}
+std::string streak15Terms(const Actor& actor,const Streak15WalletIntent& f) {
+    return fields({streak15Operation,actor.uuid(),actor.playerId(),f.world,f.origin,std::to_string(streak15Kind(f.makeup)),
+        std::to_string(f.calendarMonth),"15",std::to_string(f.triggerDay),std::to_string(f.earnedAt),
+        std::to_string(streak15Coin(f.makeup)),std::to_string(EC_STREAK15_REPUTATION),std::to_string(EC_STREAK15_XP)});
+}
+std::string streak15Receipt(std::string_view tx,std::string_view order,std::string_view hash,
+        const Actor& actor,const Streak15WalletIntent& f,std::int64_t at,std::int64_t silver,std::int64_t rep) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(order)+",\"requestHash\":"+quote(hash)+
+        ",\"operation\":"+quote(streak15Operation)+",\"status\":\"committed\",\"targetUuid\":"+quote(actor.uuid())+
+        ",\"world\":"+quote(f.world)+",\"origin\":"+quote(f.origin)+",\"originKind\":"+std::to_string(streak15Kind(f.makeup))+
+        ",\"calendarMonth\":"+std::to_string(f.calendarMonth)+",\"tier\":15,\"triggerDay\":"+std::to_string(f.triggerDay)+
+        ",\"earnedAt\":"+std::to_string(f.earnedAt)+",\"completedAt\":"+std::to_string(at)+
+        ",\"coinMinor\":"+std::to_string(streak15Coin(f.makeup))+",\"reputation\":50,\"unpaidXp\":500,\"coinAfter\":"+
+        std::to_string(silver)+",\"reputationAfter\":"+std::to_string(rep)+"}";
+}
+Streak15WalletProof originalStreak15(sqlite3* db,const Actor& actor,const Streak15WalletIntent& f,
+        std::string_view order,std::string_view payload,std::string_view hash,std::int64_t observedAt) {
+    const DomainRequestMetadata trace{std::string(streak15Module)};
+    Statement row(db,R"SQL(
+SELECT p.calendarMonth,p.tier,p.world,p.originId,p.originKind,p.triggerDay,p.earnedAt,p.committedAt,
+       p.coinMinor,p.reputation,p.promisedXp,p.coinAfter,p.reputationAfter,p.orderId,p.transactionId,
+       coalesce(p.coinEntryId,0),p.reputationEntryId,
+       t.actorUuid,t.executorScope,t.moduleId,t.operation,t.status,t.resultCode,t.requestId,t.idempotencyKey,
+       t.createdAt,t.payload,t.requestHash,r.requestHash,r.payload,p.playerUuid
+ FROM isolated_streak15_wallet p LEFT JOIN transactions t USING(transactionId) LEFT JOIN receipts r USING(transactionId)
+ WHERE (p.playerUuid=?1 AND p.calendarMonth=?2 AND p.tier=15) OR (p.originKind=?3 AND p.originId=?4) LIMIT 2
+)SQL");
+    row.text(1,actor.uuid());row.number(2,f.calendarMonth);row.number(3,streak15Kind(f.makeup));row.text(4,f.origin);
+    if(!row.row()){
+        Statement orphan(db,"SELECT 1 FROM transactions WHERE actorUuid=? AND executorScope=? AND idempotencyKey=?");
+        orphan.text(1,actor.uuid());orphan.text(2,requestScope(trace));orphan.text(3,order);
+        return {orphan.row()?Status::StorageError:Status::NotFound};
+    }
+    if(row.string(30)!=actor.uuid()||row.integer(0)!=f.calendarMonth||row.integer(1)!=EC_STREAK15_TIER||
+       row.string(2)!=f.world||
+       row.string(3)!=f.origin||row.integer(4)!=streak15Kind(f.makeup)||row.integer(5)!=f.triggerDay||
+       row.integer(6)!=f.earnedAt)return {Status::Conflict};
+    const auto coin=streak15Coin(f.makeup);
+    const auto at=row.integer(7),coinAfter=row.integer(11),repAfter=row.integer(12);
+    const auto tx=row.string(14);
+    const auto coinEntry=row.integer(15),repEntry=row.integer(16);
+    auto expected=streak15Receipt(tx,order,hash,actor,f,at,coinAfter,repAfter);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(streak15Module)+",\"requestId\":"+quote(order)+"}";
+    if(at<f.earnedAt||at>observedAt||streak15Month(at)!=f.calendarMonth||
+       row.integer(8)!=coin||row.integer(9)!=EC_STREAK15_REPUTATION||row.integer(10)!=EC_STREAK15_XP||
+       coinAfter<coin||repAfter<EC_STREAK15_REPUTATION||row.string(13)!=order||
+       !std::string_view(tx).starts_with("tx_")||!rewardId(std::string_view(tx).substr(3))||
+       (coin?coinEntry<=0:coinEntry!=0)||repEntry<=0||coinEntry==repEntry||
+       row.string(17)!=actor.uuid()||row.string(18)!=requestScope(trace)||row.string(19)!=streak15Module||
+       row.string(20)!=streak15Operation||row.string(21)!="committed"||row.integer(22)!=0||
+       row.string(23)!=order||row.string(24)!=order||row.integer(25)!=at||row.string(26)!=payload||
+       row.string(27)!=hash||row.string(28)!=hash||row.string(29)!=expected||row.row())return {Status::StorageError};
+    Statement entries(db,"SELECT id,uuid,asset,delta,balanceAfter FROM entries WHERE transactionId=? LIMIT 3");
+    entries.text(1,tx);
+    bool foundCoin=!coin,foundRep=false;
+    while(entries.row()){
+        if(entries.string(1)!=actor.uuid())return {Status::StorageError};
+        if(!foundCoin&&entries.integer(0)==coinEntry&&entries.string(2)=="coin"&&entries.integer(3)==coin&&
+           entries.integer(4)==coinAfter)foundCoin=true;
+        else if(!foundRep&&entries.integer(0)==repEntry&&entries.string(2)=="reputation"&&
+                entries.integer(3)==EC_STREAK15_REPUTATION&&entries.integer(4)==repAfter)foundRep=true;
+        else return {Status::StorageError};
+    }
+    return foundCoin&&foundRep?Streak15WalletProof{Status::Ok,std::string(order),tx,at,coinAfter,repAfter,true}:
+                               Streak15WalletProof{Status::StorageError};
+}
+} // namespace
+
+bool Core::validStreak15WalletPolicy(const Streak15WalletPolicy& policy) {
+    return rewardId(policy.world)&&streak15MonthValid(policy.calendarMonth)&&policy.maxAwards>=1&&policy.maxAwards<=64;
+}
+Streak15WalletProof Core::streak15Wallet(const Actor& actor,const Streak15WalletIntent& f,
+                                        const Streak15WalletPolicy& policy,bool settle) {
+    if(!rewardId(f.world)||!rewardId(f.origin)||!streak15MonthValid(f.calendarMonth)||
+       streak15Month(f.earnedAt)!=f.calendarMonth||f.triggerDay<0||
+       f.triggerDay>(f.earnedAt+14400000)/streak15DayMs)return {Status::Invalid};
+    if(!validStreak15WalletPolicy(policy)||f.world!=policy.world)return {Status::PermissionDenied};
+    const auto order=detail::sha256(fields({streak15Operation,actor.playerId(),std::to_string(f.calendarMonth),"15"})).substr(0,32);
+    if(!rewardId(order))return {Status::StorageError};
+    const auto payload=streak15Terms(actor,f),hash=detail::sha256(payload);
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!impl_->permits(actor,Permission::MoneyRead)||!impl_->permits(actor,Permission::ReputationRead))
+            return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto observedAt=now();
+        const auto prior=originalStreak15(db,actor,f,order,payload,hash,observedAt);
+        if(prior.status!=Status::NotFound||!settle)return prior;
+        if(f.earnedAt>observedAt||policy.calendarMonth!=f.calendarMonth||streak15Month(observedAt)!=f.calendarMonth)
+            return {Status::PermissionDenied};
+        Transaction tx(db);
+        const auto at=now();
+        if(at<observedAt||streak15Month(at)!=f.calendarMonth)return {Status::PermissionDenied};
+        const auto locked=originalStreak15(db,actor,f,order,payload,hash,at);
+        if(locked.status!=Status::NotFound)return locked;
+        {
+            Statement cap(db,"SELECT count(*) FROM isolated_streak15_wallet WHERE world=? AND calendarMonth=? AND tier=15");
+            cap.text(1,f.world);cap.number(2,f.calendarMonth);
+            if(!cap.row())return {Status::StorageError};
+            if(cap.integer(0)>=policy.maxAwards)return {Status::Overflow};
+        }
+        const auto coin=streak15Coin(f.makeup);
+        const auto oldCoin=amount(db,actor.uuid(),Asset::Coin),oldRep=amount(db,actor.uuid(),Asset::Reputation);
+        if(oldCoin<0||oldRep<0||(coin&&(oldCoin>INT64_MAX-coin||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX))||
+           oldRep>INT64_MAX-EC_STREAK15_REPUTATION||accountRevision(db,actor.uuid(),Asset::Reputation)==INT64_MAX)
+            return {Status::Overflow};
+        const auto coinAfter=oldCoin+coin,repAfter=oldRep+EC_STREAK15_REPUTATION,paymentTime=at;
+        const auto txId=randomId(db);
+        const DomainRequestMetadata meta{std::string(streak15Module),std::string(streak15Operation),order,0};
+        impl_->record(txId,order,hash,payload,streak15Operation,actor,
+                      "Exact isolated 15-day streak wallet original; XP not paid",paymentTime,meta,actor.uuid());
+        std::int64_t coinEntry=0;
+        if(coin){
+            writeBalance(db,actor.uuid(),Asset::Coin,coinAfter);
+            coinEntry=impl_->entry(txId,actor.uuid(),Asset::Coin,coin,coinAfter,paymentTime);
+            if(coinEntry<=0)return {Status::StorageError};
+        }
+        impl_->inject(FaultPoint::AfterDebit);
+        writeBalance(db,actor.uuid(),Asset::Reputation,repAfter);
+        const auto repEntry=impl_->entry(txId,actor.uuid(),Asset::Reputation,EC_STREAK15_REPUTATION,repAfter,paymentTime);
+        if(repEntry<=0||coinEntry==repEntry)return {Status::StorageError};
+        Statement pin(db,R"SQL(
+INSERT INTO isolated_streak15_wallet(playerUuid,calendarMonth,tier,world,originId,originKind,triggerDay,earnedAt,
+ committedAt,coinMinor,reputation,promisedXp,coinAfter,reputationAfter,orderId,transactionId,coinEntryId,reputationEntryId)
+ VALUES(?,?,15,?,?,?,?,?,?,?,50,500,?,?,?,?,NULLIF(?,0),?)
+)SQL");
+        pin.text(1,actor.uuid());pin.number(2,f.calendarMonth);pin.text(3,f.world);pin.text(4,f.origin);
+        pin.number(5,streak15Kind(f.makeup));pin.number(6,f.triggerDay);pin.number(7,f.earnedAt);pin.number(8,paymentTime);
+        pin.number(9,coin);pin.number(10,coinAfter);pin.number(11,repAfter);pin.text(12,order);pin.text(13,txId);
+        pin.number(14,coinEntry);pin.number(15,repEntry);pin.done();
+        const auto committed=impl_->complete(tx,txId,hash,streak15Receipt(txId,order,hash,actor,f,paymentTime,coinAfter,repAfter),
+                                              paymentTime,Status::Ok,meta);
+        if(committed.status!=Status::Ok)return {committed.status};
+        auto proof=originalStreak15(db,actor,f,order,payload,hash,paymentTime);
+        proof.replayed=false;
+        return proof.status==Status::NotFound?Streak15WalletProof{Status::StorageError}:proof;
+    } catch(const SqlError& e) {return {sqlStatus(e)};}
 }
 
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,

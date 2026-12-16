@@ -198,6 +198,12 @@ struct StreakMilestone {
     StreakParcel parcel{};
     bool madeByMakeup{};
 };
+struct Streak15Original {
+    Status status{Status::StorageError};
+    std::string origin;
+    std::int64_t calendarMonth{},triggerDay{},earnedAt{},coinMinor{},xp{},reputation{};
+    bool madeByMakeup{};
+};
 struct StreakMilestonePage {
     Status status{Status::StorageError};
     std::int64_t calendarMonth{};
@@ -329,6 +335,8 @@ public:
     Status todayCheckin(std::string_view player, std::int64_t now, CheckinState& out) const;
     PlayerSummary summary(std::string_view player, std::int64_t now,bool includePendingReceipt=false) const;
     StreakMilestonePage streakMilestones(std::string_view player,std::int64_t now) const;
+    Streak15Original streak15Original(std::string_view player,std::string_view world,
+                                      std::int64_t month,std::int64_t now) const;
     Status equippedTitle(std::string_view player,honorary::Title& out) const;
     PaidTitleAppearance equippedPaidTitle(std::string_view player) const;
     Status equipPaidTitle(std::string_view player,std::uint32_t rank,std::string_view world,

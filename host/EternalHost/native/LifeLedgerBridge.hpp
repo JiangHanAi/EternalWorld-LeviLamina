@@ -11,6 +11,7 @@
 #include "EternalSDK/Life/native_checkin_xp_abi.h"
 #include "EternalSDK/Life/native_commission_xp_abi.h"
 #include "EternalSDK/Life/native_makeup_draw_abi.h"
+#include "EternalSDK/Life/native_streak15_abi.h"
 #include "EternalSDK/Life/native_makeup_start_abi.h"
 #include "EternalSDK/Life/native_makeup_xp_abi.h"
 #include <cstdint>
@@ -43,6 +44,10 @@ EcStatus fundHistoricalMakeup(eternal::host::Host&,const std::filesystem::path&,
 EcStatus historicalMakeupDraw(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,
     bool freeze,ElHistoricalMakeupDrawResult&) noexcept;
+// Internal only; deliberately no caller from an interactive route until full native-XP closing exists.
+EcStatus streak15Wallet(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t calendarMonth,bool settle,
+    EcStreak15WalletResult&) noexcept;
 // Internal only: reads the original fixed wallet legs or settles them exactly once.
 EcStatus historicalMakeupWallet(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool settle,EcMakeupWalletResult&) noexcept;

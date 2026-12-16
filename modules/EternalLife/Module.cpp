@@ -24,6 +24,7 @@
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/Life/native_commission_abi.h"
+#include "EternalSDK/Life/native_streak15_abi.h"
 #include "EternalSDK/Life/native_commission_reward_abi.h"
 #include "EternalSDK/Life/native_commission_finalize_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
@@ -1079,6 +1080,30 @@ EcStatus EC_CALL flushMatureWheat() noexcept {
 }
 constexpr ElMatureWheatApi wheatIngress{sizeof(ElMatureWheatApi),EL_COMMISSIONS_NATIVE_VERSION,
     EL_COMMISSIONS_NATIVE_MAJOR, EL_COMMISSIONS_NATIVE_MINOR,observeMatureWheat,flushMatureWheat};
+EcStatus EC_CALL readStreak15(const ElStreak15Query* input,ElStreak15Original* out) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    if (!input||!out||input->struct_size!=sizeof(*input)||out->struct_size!=sizeof(*out)||
+        input->struct_version!=EC_STREAK15_VERSION||out->struct_version!=EC_STREAK15_VERSION||
+        (!input->player_id.high&&!input->player_id.low)||(!input->world_instance.high&&!input->world_instance.low))
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto row=life->streak15Original(playerKey(input->player_id),playerKey(input->world_instance),
+                                              input->calendar_month,wall());
+        if (row.status!=Status::Ok) return ec(row.status);
+        if (row.origin.empty()) return EC_NOT_FOUND;
+        EcId128 id{};
+        const char* head=row.origin.data();
+        const auto hi=std::from_chars(head,head+16,id.high,16),lo=std::from_chars(head+16,head+32,id.low,16);
+        if (hi.ec!=std::errc{}||lo.ec!=std::errc{}||hi.ptr!=head+16||lo.ptr!=head+32||(!id.high&&!id.low))
+            return EC_STORAGE_FAILURE;
+        *out={sizeof(*out),EC_STREAK15_VERSION,static_cast<std::uint32_t>(row.madeByMakeup?EL_STREAK15_MAKEUP:EL_STREAK15_ORDINARY),
+              EC_STREAK15_TIER,input->player_id,input->world_instance,id,row.calendarMonth,row.triggerDay,row.earnedAt,
+              row.coinMinor,row.reputation,row.xp};
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+constexpr ElStreak15OriginalApi streak15OriginalApi{sizeof(ElStreak15OriginalApi),EC_STREAK15_VERSION,
+    EC_STREAK15_MAJOR,EC_STREAK15_MINOR,readStreak15};
 EcStatus EC_CALL observeNaturalIron(const ElVerifiedNaturalIron* input) noexcept {
     if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
     constexpr int border=30000000;
@@ -1727,7 +1752,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
                 " ｜ 已结算签到 "+std::to_string(row.lifetimeCheckins)+" 日，连续 "+std::to_string(row.streak)+" 日";
             const auto milestones=life->streakMilestones(player,now);
             if (milestones.status==Status::Ok&&!milestones.pending.empty()) {
-                text+=" ｜ 本月已记录连签资格（未发放）：";
+                text+=" ｜ 本月已记录连签资格（未完成整体发放）：";
                 for (const auto& item:milestones.pending)
                     text+=" "+std::to_string(item.threshold)+" 日"+
                         (item.madeByMakeup?"（补签触发，无里程碑银两）":"");
@@ -1942,6 +1967,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,&naturalIronIngress,sizeof(naturalIronIngress),0};
         if (const auto status=host.publish_service(host.instance,&ironOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer streak15Offer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_STREAK15_ORIGINAL_SERVICE),
+            EC_STREAK15_MAJOR,EC_STREAK15_MINOR,0,&streak15OriginalApi,sizeof(streak15OriginalApi),0};
+        if (const auto status=host.publish_service(host.instance,&streak15Offer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer walkingOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_WALKING_SERVICE),
             EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,&walkingIngress,sizeof(walkingIngress),0};

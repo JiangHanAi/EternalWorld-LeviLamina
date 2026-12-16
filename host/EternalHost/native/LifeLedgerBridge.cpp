@@ -74,14 +74,15 @@ std::string readPrivate(const fs::path& path) {
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
 enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward,
-                         CommissionXp, MakeupReservation, MakeupXp, PaidTitle, MakeupMaterial, HandbookOriginal };
+                         CommissionXp, MakeupReservation, MakeupXp, PaidTitle, MakeupMaterial, HandbookOriginal, Streak15 };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::HandbookOriginal?"handbook-native.json":
+    const auto configName=scope==LedgerScope::Streak15?"streak15-wallet.json":
+                          scope==LedgerScope::HandbookOriginal?"handbook-native.json":
                           scope==LedgerScope::PaidTitle?"paid-titles.json":
                           scope==LedgerScope::MakeupMaterial?"makeup-material.json":
                           scope==LedgerScope::MakeupReservation?"makeup-reservation.json":
@@ -113,7 +114,8 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::HandbookOriginal?".eternalworld-handbook-native-id":
+    const auto markerName=scope==LedgerScope::Streak15?".eternalworld-streak15-wallet-id":
+                          scope==LedgerScope::HandbookOriginal?".eternalworld-handbook-native-id":
                           scope==LedgerScope::PaidTitle?".eternalworld-paid-titles-id":
                           scope==LedgerScope::MakeupMaterial?".eternalworld-makeup-material-id":
                           scope==LedgerScope::MakeupReservation?".eternalworld-makeup-reservation-id":
@@ -218,6 +220,55 @@ const T* service(eternal::host::Host& host,std::string_view name,std::uint32_t v
     return api->struct_size>=sizeof(T)&&api->struct_size<=ref.table_size&&api->struct_version==version&&
            api->api_major==major&&api->api_minor>=minor?api:nullptr;
 }
+}
+EcStatus streak15Wallet(eternal::host::Host& host,const fs::path& mod,Level& level,
+    const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+    std::uint64_t generation,std::int64_t month,bool settle,EcStreak15WalletResult& out) noexcept {
+    bool submitted=false;
+    try {
+        if(!host.onBoundThread()||!host.isDispatching()||!ingress.instance_epoch||!present(ingress.bridge_nonce)||
+           !present(player)||!generation||month<197001||month>999912||month%100<1||month%100>12)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::Streak15);
+        if(!world)return EC_DENIED;
+        const auto* life=service<ElStreak15OriginalApi>(host,EL_STREAK15_ORIGINAL_SERVICE,
+            EC_STREAK15_VERSION,EC_STREAK15_MAJOR,EC_STREAK15_MINOR);
+        const auto* core=service<EcStreak15WalletApi>(host,EC_STREAK15_WALLET_SERVICE,
+            EC_STREAK15_VERSION,EC_STREAK15_MAJOR,EC_STREAK15_MINOR);
+        if(!life||!life->read||!core||!core->apply)return EC_UNSUPPORTED;
+        const ElStreak15Query query{sizeof(query),EC_STREAK15_VERSION,player,*world,month};
+        ElStreak15Original original{sizeof(original),EC_STREAK15_VERSION};
+        if(const auto status=life->read(&query,&original);status!=EC_OK)return status;
+        const auto makeup=original.origin_kind==EL_STREAK15_MAKEUP;
+        if(original.struct_size!=sizeof(original)||original.struct_version!=EC_STREAK15_VERSION||
+           (!makeup&&original.origin_kind!=EL_STREAK15_ORDINARY)||original.tier!=EC_STREAK15_TIER||
+           !same(original.player_id,player)||!same(original.world_instance,*world)||!present(original.origin_id)||
+           original.calendar_month!=month||original.trigger_day<0||original.earned_at_unix_ms<259200000||
+           static_cast<std::uint64_t>(original.earned_at_unix_ms)>wall()||
+           original.coin_minor!=(makeup?0:EC_STREAK15_STANDARD_COIN)||
+           original.reputation!=EC_STREAK15_REPUTATION||original.xp!=EC_STREAK15_XP)return EC_CONFLICT;
+        EcStreak15WalletRequest request{sizeof(request),EC_STREAK15_VERSION};
+        request.action=settle?EC_STREAK15_SETTLE:EC_STREAK15_READ;
+        request.player=identity;request.session_generation=generation;request.original=original;
+        const auto current=isolatedWorld(mod,level,LedgerScope::Streak15);
+        if(!current||!same(*world,*current))return EC_DENIED;
+        EcStreak15WalletResult result{sizeof(result),EC_STREAK15_VERSION};
+        submitted=true;
+        if(const auto status=core->apply(ingress.bridge_nonce,&request,&result);status!=EC_OK)return status;
+        const auto& echo=result.original;
+        if(result.struct_size!=sizeof(result)||result.struct_version!=EC_STREAK15_VERSION||result.reserved||
+           (result.flags!=EC_STREAK15_ORIGINAL&&(!settle||result.flags!=EC_STREAK15_POSTED))||
+           !present(result.order_id)||!present(result.receipt_id)||same(result.order_id,result.receipt_id)||
+           result.committed_at_unix_ms<original.earned_at_unix_ms||
+           static_cast<std::uint64_t>(result.committed_at_unix_ms)>wall()||
+           result.coin_after<original.coin_minor||result.reputation_after<original.reputation||
+           echo.struct_size!=sizeof(echo)||echo.struct_version!=EC_STREAK15_VERSION||echo.origin_kind!=original.origin_kind||
+           echo.tier!=original.tier||!same(echo.player_id,player)||!same(echo.world_instance,*world)||
+           !same(echo.origin_id,original.origin_id)||echo.calendar_month!=month||echo.trigger_day!=original.trigger_day||
+           echo.earned_at_unix_ms!=original.earned_at_unix_ms||echo.coin_minor!=original.coin_minor||
+           echo.reputation!=original.reputation||echo.xp!=original.xp)return EC_STORAGE_FAILURE;
+        out=result;
+        return EC_OK;
+    }catch(...){return submitted?EC_INTERNAL_ERROR:EC_DENIED;}
 }
 bool paidTitleAvailable(eternal::host::Host& host,const fs::path& mod,Level& level) noexcept {
     try {
