@@ -101,8 +101,11 @@ std::optional<BlockPos> inspectPrivateHome(const Player& player) {
     return platform(source,at) ? std::optional<BlockPos>{at} : std::nullopt;
 }
 
-bool inspectPrivateHomeLanding(const Player& player,int dimension,const BlockPos& candidate) {
-    return dimension==0 && static_cast<int>(player.getDimensionId())==dimension &&
+bool inspectLoadedOverworldLanding(const Player& player,const BlockPos& candidate) {
+    return static_cast<int>(player.getDimensionId())==0 &&
         platform(player.getDimensionBlockSourceConst(),candidate);
+}
+bool inspectPrivateHomeLanding(const Player& player,int dimension,const BlockPos& candidate) {
+    return dimension==0 && inspectLoadedOverworldLanding(player,candidate);
 }
 } // namespace eternal::adapter

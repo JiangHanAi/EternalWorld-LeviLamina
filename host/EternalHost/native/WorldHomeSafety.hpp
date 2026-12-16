@@ -11,4 +11,6 @@ std::optional<BlockPos> inspectPrivateHome(const Player& player);
 // Inspects an already-authorized candidate in the current live dimension.
 // Reads loaded geometry only; never moves the player or requests a chunk.
 bool inspectPrivateHomeLanding(const Player& player,int dimension,const BlockPos& candidate);
+// Also used for the separately operator-approved, same-Overworld free Hub.
+bool inspectLoadedOverworldLanding(const Player& player,const BlockPos& candidate);
 } // namespace eternal::adapter

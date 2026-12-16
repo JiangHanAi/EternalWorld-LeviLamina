@@ -48,7 +48,11 @@ enum {
     EW_BREAK = 1, EW_PLACE, EW_OPEN, EW_TAKE, EW_DOOR, EW_REDSTONE, EW_BED,
     EW_MOVE, EW_TALK_NPC, EW_EXPLOSION, EW_FIRE, EW_PISTON, EW_DUEL,
     EW_LOOT_PICKUP, EW_LOOT_CLEAN, EW_LOOT_DESPAWN,
-    EW_BOUND_ITEM_MOVE, EW_BOUND_ITEM_TRANSFER, EW_BOUND_ITEM_DROP, EW_BOUND_ITEM_DEATH
+    EW_BOUND_ITEM_MOVE, EW_BOUND_ITEM_TRANSFER, EW_BOUND_ITEM_DROP, EW_BOUND_ITEM_DEATH,
+    /* Additive 1.2 check: World must find no private claim in this exact
+     * Overworld landing's 3x3 footprint. Older providers deny unknown actions.
+     * It neither certifies ground/loading nor moves a player. Host only. */
+    EW_HUB_LANDING
 };
 enum {
     EW_PRIMARY_SAFE_ZONE = 1, EW_OTHER_SAFE_ZONE = 2, EW_CURRENT_ARENA_EXCEPTION = 4,

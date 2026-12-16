@@ -291,6 +291,23 @@ EcStatus World::observe(const EwObservation& e) {
 
 EcStatus World::policy(const EwPolicyQuery& q) {
     auto* db=state->db;
+    if (q.action==EW_HUB_LANDING) {
+        if (q.flags || !nonzero(q.actor) || !valid(q.at) || q.at.dimension!=0 ||
+            q.at.x<=-blockLimit || q.at.x>=blockLimit-1 ||
+            q.at.z<=-blockLimit || q.at.z>=blockLimit-1) return EC_DENIED;
+        Tx view(db,false);
+        if (!hasPlayer(db,key(q.actor))) return EC_DENIED;
+        // A public Hub cannot land a visitor on a private claim, even when
+        // the clicked player personally has builder or owner privileges.
+        for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
+            auto cell=q.at;
+            cell.x+=dx;
+            cell.z+=dz;
+            if (findLand(db,cell).id) return EC_DENIED;
+        }
+        view.commit();
+        return EC_OK;
+    }
     if (q.action>=EW_BOUND_ITEM_MOVE && q.action<=EW_BOUND_ITEM_DEATH) {
         // Host authenticates ownership against the issued record, never lore alone.
         if (q.flags!=EW_VERIFIED_BOUND_OWNER || !nonzero(q.actor)) return EC_DENIED;

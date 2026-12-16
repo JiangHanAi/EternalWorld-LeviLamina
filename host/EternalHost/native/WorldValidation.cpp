@@ -16,6 +16,8 @@
 #include "ll/api/event/player/PlayerPlaceBlockEvent.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/deps/core/math/Vec3.h"
+#include "mc/network/NetworkIdentifier.h"
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOriginType.h"
 #include "mc/server/commands/CommandOutput.h"
@@ -25,6 +27,7 @@
 #include "mc/world/level/dimension/DimensionType.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/storage/LevelStorage.h"
+#include "mc/world/phys/AABB.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -52,6 +55,8 @@ constexpr char containerName[] = "world-container-validation.id";
 constexpr char fixtureName[] = "world-fixture-validation.id";
 constexpr char blastName[] = "world-explosion-validation.id";
 constexpr char homeName[] = "world-home-validation.id";
+constexpr char hubName[] = "world-hub-validation.json";
+constexpr auto hubRepeatWindow = std::chrono::seconds(2);
 constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
 namespace fs = std::filesystem;
 
@@ -317,6 +322,78 @@ std::optional<NoticeBoard> noticeBoardSettings(const fs::path& modDirectory, std
     return NoticeBoard{dimension,BlockPos{boundedInteger(location[1]),y,boundedInteger(location[3])}};
 }
 
+struct HubLanding {
+    BlockPos position;
+    fs::path storage;
+    std::string marker;
+    bool intersects(const PlotCenter& plot) const noexcept {
+        // Protect the public 3x3 destination from future first-plot claims.
+        return plot.dimension==0 && plot.x-plotHalf<position.x+2 && plot.x+plotHalf>position.x-1 &&
+            plot.z-plotHalf<position.z+2 && plot.z+plotHalf>position.z-1;
+    }
+};
+std::optional<HubLanding> hubSettings(const fs::path& modDirectory,const fs::path& storage,
+                                      std::string_view instance) {
+    const auto file=modDirectory/"config"/hubName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return {};
+    if (error) throw std::runtime_error("Cannot inspect isolated Hub configuration");
+    constexpr std::array<std::string_view,3> keys{"schema_version","world_instance_id","landing"};
+    std::array<bool,keys.size()> seen{};
+    auto inspect=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& value) {
+        if (depth>3) throw std::runtime_error("Hub configuration is too deeply nested");
+        if (event==nlohmann::json::parse_event_t::key) {
+            const auto& key=value.get_ref<const std::string&>();
+            const auto it=std::find(keys.begin(),keys.end(),key);
+            if (it==keys.end() || depth!=1 || seen[static_cast<std::size_t>(it-keys.begin())])
+                throw std::runtime_error("Unknown or duplicate Hub configuration key");
+            seen[static_cast<std::size_t>(it-keys.begin())]=true;
+        }
+        return true;
+    };
+    const auto json=nlohmann::json::parse(readBounded(file),inspect);
+    if (!json.is_object() || json.size()!=keys.size() ||
+        !std::all_of(seen.begin(),seen.end(),[](bool present) { return present; }) ||
+        !json.at("schema_version").is_number_integer() || json.at("schema_version")!=1 ||
+        !json.at("world_instance_id").is_string() ||
+        json.at("world_instance_id").get_ref<const std::string&>()!=instance)
+        throw std::runtime_error("Hub is not bound to the verified save");
+    const auto& tuple=json.at("landing");
+    if (!tuple.is_array() || tuple.size()!=4 || boundedInteger(tuple[0])!=0)
+        throw std::runtime_error("Hub needs an exact Overworld landing tuple");
+    const auto x=boundedInteger(tuple[1]),y=boundedInteger(tuple[2]),z=boundedInteger(tuple[3]);
+    if (x<=-EW_COORDINATE_LIMIT || x>=EW_COORDINATE_LIMIT-1 ||
+        z<=-EW_COORDINATE_LIMIT || z>=EW_COORDINATE_LIMIT-1 || y < -2048 || y > 2047)
+        throw std::runtime_error("Hub landing outside supported geometry");
+    return HubLanding{BlockPos{x,y,z},storage,std::string(instance)};
+}
+bool sameTravelSession(const WorldTravelSession& left,const WorldTravelSession& right) noexcept {
+    return left.generation && left.generation==right.generation &&
+        left.id.low==right.id.low && left.id.high==right.id.high;
+}
+bool readyForHub(const Player& player) {
+    if (player.isSimulated() || !player.isPlayerInitialized() || player.isLoading() ||
+        !player.isInWorld() || !player.isAlive() || player.isDead() ||
+        !player.isOnGround() || player.isSleeping() || player.getVehicle() ||
+        player.hasPassenger() || player.isSwimming() || player.isGliding() ||
+        player.isCrawling() || player.isSneaking() ||
+        static_cast<int>(player.getDimensionId())!=0) return false;
+    const auto mode=player.getPlayerGameType();
+    if (mode!=GameType::Survival && mode!=GameType::Adventure) return false;
+    const auto& box=player.getAABB();
+    const auto x=box.max.x-box.min.x, y=box.max.y-box.min.y, z=box.max.z-box.min.z;
+    return x>0 && x<=1.0f && y>0 && y<=1.95f && z>0 && z<=1.0f;
+}
+bool atHubLanding(const Player& player,const Vec3& requested) {
+    if (static_cast<int>(player.getDimensionId())!=0) return false;
+    const auto feet=player.getFeetPos();
+    return std::isfinite(feet.x) && std::isfinite(feet.y) && std::isfinite(feet.z) &&
+        std::abs(feet.x-requested.x)<=0.08f && std::abs(feet.y-requested.y)<=0.08f &&
+        std::abs(feet.z-requested.z)<=0.08f;
+}
+
 const EwNativeApi* findPolicy(eternal::host::Host& host,std::uint64_t* generation=nullptr) noexcept {
     const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
         {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,0};
@@ -349,6 +426,8 @@ struct WorldValidation::State {
     EcId128 instance{};
     std::optional<ClaimPolicy> claims;
     bool claimCommandRegistered{};
+    std::optional<HubLanding> hub;
+    bool hubCommandRegistered{};
     bool homeMarkEnabled{}, homeMarkRegistered{};
     bool containerProtection{}, fixtureProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
@@ -356,11 +435,11 @@ struct WorldValidation::State {
     ll::event::ListenerPtr place;
     std::optional<NoticeBoard> noticeBoard;
     ll::event::ListenerPtr noticeInteract;
-    struct RecentNotice {
+    struct RecentSessionAction {
         WorldTravelSession session{};
         std::chrono::steady_clock::time_point until{};
     };
-    std::array<RecentNotice,64> recentNotices{};
+    std::array<RecentSessionAction,64> recentNotices{}, recentHub{};
     personal_particle::Preview particlePreview;
     bool particlePreviewCommandRegistered{};
     ll::event::ListenerPtr use;
@@ -448,6 +527,113 @@ struct WorldValidation::State {
         }
     }
 
+    bool hasVerifiedHubSave(Player& player,const HubLanding& approved) const {
+        auto current=ll::service::getLevel();
+        return current && &*current==level && isBoundSave(player) &&
+            fs::equivalent(approved.storage,fs::canonical(fs::u8path(rawStorage))) &&
+            matchesMarker(approved.storage,approved.marker);
+    }
+
+    void goToHub(CommandOrigin const& origin,CommandOutput& output) {
+        bool attempted=false;
+        try {
+            if (!active.load(std::memory_order_acquire) || !host.onBoundThread() ||
+                !hub || (!instance.high && !instance.low) ||
+                origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("此处未开放免费回城。");
+                return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            auto* entity=origin.getEntity();
+            if (!dispatch || !entity || !entity->isPlayer()) {
+                output.error("请从已认证的玩家会话回城。");
+                return;
+            }
+            auto& player=static_cast<Player&>(*entity);
+            // Direct game connection only. Console, block, execute/virtual
+            // origins, a different connection, and another subclient cannot
+            // spend the recipient's authority to move.
+            if (!readyForHub(player) || !(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("请在隔离主世界以生存或冒险模式站稳后回城。");
+                return;
+            }
+            const auto who=actor(player);
+            if (!who || !who->generation) {
+                output.error("回城需要当前已认证的会话。");
+                return;
+            }
+            const auto now=std::chrono::steady_clock::now();
+            auto free=std::min_element(recentHub.begin(),recentHub.end(),
+                [](const RecentSessionAction& a,const RecentSessionAction& b) { return a.until<b.until; });
+            if (free->until>now ||
+                std::any_of(recentHub.begin(),recentHub.end(),[&](const RecentSessionAction& entry) {
+                    return entry.until>now && sameTravelSession(entry.session,*who);
+                })) {
+                output.error("回城操作过于频繁，请稍后再试。");
+                return;
+            }
+
+            const auto& landing=*hub;
+            std::uint64_t provider{};
+            const auto* policy=findPolicy(host,&provider);
+            if (!policy || !provider || !hasVerifiedHubSave(player,landing) ||
+                !allowed(*policy,who->id,0,EW_HUB_LANDING,landing.position) ||
+                !inspectLoadedOverworldLanding(player,landing.position)) {
+                output.error("主城落点暂不可用：无法确认载入、安全或权限。");
+                return;
+            }
+            const Vec3 point{static_cast<float>(landing.position.x)+0.5f,
+                             static_cast<float>(landing.position.y),
+                             static_cast<float>(landing.position.z)+0.5f};
+            if (atHubLanding(player,point)) {
+                output.success("你已在主城落点。");
+                return;
+            }
+
+            // No waits, chunk-load requests, stored readiness, or second
+            // teleport. Repeat exact identity, World and terrain immediately
+            // before the single native call on the currently bound thread.
+            const auto current=actor(player);
+            std::uint64_t freshProvider{};
+            const auto* freshPolicy=findPolicy(host,&freshProvider);
+            if (!current || !sameTravelSession(*who,*current) || !freshPolicy || freshProvider!=provider ||
+                !active.load(std::memory_order_acquire) || !readyForHub(player) ||
+                !hasVerifiedHubSave(player,landing) ||
+                !allowed(*freshPolicy,current->id,0,EW_HUB_LANDING,landing.position) ||
+                !inspectLoadedOverworldLanding(player,landing.position)) {
+                output.error("回城核验已失效，没有发出传送。");
+                return;
+            }
+
+            auto* original=&player;
+            const auto dimension=player.getDimensionId();
+            *free={*current,std::chrono::steady_clock::now()+hubRepeatWindow};
+            attempted=true;
+            player.teleport(point,dimension);
+            // The pinned teleport API returns void. Require live engine
+            // observation of arrival; the command return isn't proof. Do not
+            // dereference the pre-call player reference if it was replaced.
+            bool observed=false;
+            if (auto live=ll::service::getLevel();
+                active.load(std::memory_order_acquire) && live && &*live==level &&
+                live->getLevelStorage().getFullPath().value==rawStorage) {
+                live->forEachPlayer([&](Player& candidate) {
+                    if (&candidate!=original) return true;
+                    const auto after=actor(candidate);
+                    observed=after && sameTravelSession(*who,*after) && isBoundSave(candidate) &&
+                        candidate.isInWorld() && candidate.isAlive() && atHubLanding(candidate,point);
+                    return false;
+                });
+            }
+            if (observed) output.success("已免费返回主城。");
+            else output.error("已请求回城，但暂无法确认抵达；不会自动重试或扣费。");
+        } catch (...) {
+            output.error(attempted ? "已请求回城，但暂无法确认抵达；不会自动重试或扣费。" :
+                                     "回城核验暂不可用，没有发出传送。");
+        }
+    }
+
     void claimFirst(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active.load(std::memory_order_acquire) ||
@@ -487,7 +673,7 @@ struct WorldValidation::State {
             const PlotCenter center{static_cast<int>(player.getDimensionId()),
                                     static_cast<int>(std::floor(feet.x)),
                                     static_cast<int>(std::floor(feet.z))};
-            if (!claims->permits(center)) {
+            if (!claims->permits(center) || (hub && hub->intersects(center))) {
                 output.error("请站在已核验的宅地中心；有禁区重叠的地块不能申领。");
                 return;
             }
@@ -590,7 +776,7 @@ struct WorldValidation::State {
             if (!playerSession || !playerSession->generation) return;
             const auto now=std::chrono::steady_clock::now();
             const auto sameSession=std::find_if(recentNotices.begin(),recentNotices.end(),
-                [&](const RecentNotice& recent) {
+                [&](const RecentSessionAction& recent) {
                     return recent.until>now && recent.session.generation==playerSession->generation &&
                         recent.session.id.low==playerSession->id.low && recent.session.id.high==playerSession->id.high;
                 });
@@ -604,7 +790,7 @@ struct WorldValidation::State {
             // the command. No sign/book text, block-entity NBT or user-supplied key.
             if (!handbook::home(host,player)) return;
             auto oldest=std::min_element(recentNotices.begin(),recentNotices.end(),
-                [](const RecentNotice& a,const RecentNotice& b) { return a.until<b.until; });
+                [](const RecentSessionAction& a,const RecentSessionAction& b) { return a.until<b.until; });
             *oldest={*playerSession,now+noticeRepeatWindow};
             event.cancel();
         } catch (...) { /* Optional read-only view fails without disrupting vanilla. */ }
@@ -833,6 +1019,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
+        state.hub.reset();
+        state.recentHub={};
         state.homeMarkEnabled=false;
         state.noticeBoard.reset();
         state.recentNotices={};
@@ -916,6 +1104,24 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             } catch (...) {
                 state.particlePreview.reset();
                 state.log(EM_LOG_WARNING,"Isolated particle preview inactive: missing verified opt-in");
+            }
+        }
+        if (identified) {
+            try {
+                state.hub=hubSettings(modDirectory,storage,configured->instanceText);
+                if (state.hub && !state.hubCommandRegistered) {
+                    ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                        "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                        .overload().text("hub")
+                        .execute([access](CommandOrigin const& origin,CommandOutput& output) {
+                            if (auto owner=access.lock()) owner->goToHub(origin,output);
+                            else output.error("此处未开放免费回城。");
+                        });
+                    state.hubCommandRegistered=true;
+                }
+            } catch (...) {
+                state.hub.reset();
+                state.log(EM_LOG_WARNING,"Isolated World Hub inactive: configuration or command unavailable");
             }
         }
         if (identified) state.configureHome(modDirectory,configured->instanceText,access);
