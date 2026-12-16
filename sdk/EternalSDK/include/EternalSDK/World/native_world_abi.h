@@ -56,7 +56,9 @@ enum {
     EW_HUB_LANDING,
     /* Additive 1.3: no private claim may intersect a verified native fire
      * placement target. Only at is known; other and player IDs must be zero. */
-    EW_FIRE_PLACEMENT
+    EW_FIRE_PLACEMENT,
+    /* Additive 1.5: both verified automation endpoints must share a parcel or both be unclaimed. */
+    EW_CONTAINER_AUTOMATION
 };
 enum {
     EW_PRIMARY_SAFE_ZONE = 1, EW_OTHER_SAFE_ZONE = 2, EW_CURRENT_ARENA_EXCEPTION = 4,
@@ -93,6 +95,7 @@ typedef struct EwTravelAction {
  * v1.4 RECHECK tests the same current accepted pair, delay and Life rules
  * without consuming the original. It is not permission to debit or move. */
 #define EW_NATIVE_PAIR_RECHECK_MINOR UINT32_C(4)
+#define EW_NATIVE_AUTOMATION_MINOR UINT32_C(5)
 typedef EcStatus (EC_CALL *EwObserveFn)(const EwObservation*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwCheckFn)(const EwPolicyQuery*) EC_NOEXCEPT;
 typedef EcStatus (EC_CALL *EwTravelFn)(const EwTravelAction*) EC_NOEXCEPT;

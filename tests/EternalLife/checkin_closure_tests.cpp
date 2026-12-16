@@ -206,6 +206,37 @@ void requiredMaterialWithoutSavedProof() {
     f.checkCoreUnchanged(10000);
 }
 
+void friendPrivacyAndReopen() {
+    Scratch tmp;
+    const std::string a(32,'a'),b(32,'b'),outsider(32,'c');
+    const auto now=wall();
+    std::int64_t relation{};
+    {
+        life::Life store(tmp.file("friends.sqlite3"));
+        auto action=[&](const std::string& who,char id,life::FriendAction verb,std::string_view operand={}){
+            return store.friendsAct(who,std::string(32,id),verb,operand,30,now);
+        };
+        auto code=action(b,'1',life::FriendAction::Code);
+        require(code.status==life::FriendStatus::Ok&&!code.code.empty(),"Issue private friend code");
+        auto request=action(a,'2',life::FriendAction::Request,code.code);
+        require(request.status==life::FriendStatus::Ok&&request.id>0,"Request relationship");
+        relation=request.id;
+        require(action(outsider,'3',life::FriendAction::Accept,std::to_string(relation)).status!=life::FriendStatus::Ok,
+                "Unrelated actor accepted another person's request");
+        require(action(b,'4',life::FriendAction::Accept,std::to_string(relation)).status==life::FriendStatus::Ok,"Accept");
+        require(store.presenceMatch(a,b).status!=life::FriendStatus::Ok,"Default presence leaked");
+        require(action(a,'5',life::FriendAction::Presence,"on").status==life::FriendStatus::Ok,"First consent");
+        require(action(b,'6',life::FriendAction::Presence,"on").status==life::FriendStatus::Ok,"Second consent");
+        require(store.presenceMatch(a,b).status==life::FriendStatus::Ok,"Mutual consent");
+        require(action(b,'7',life::FriendAction::Hide,"on").status==life::FriendStatus::Ok,"Hide");
+        require(store.presenceMatch(a,b).status!=life::FriendStatus::Ok,"Hidden member leaked presence");
+        require(action(b,'8',life::FriendAction::Block,std::to_string(relation)).status==life::FriendStatus::Ok,"Block");
+    }
+    life::Life reopened(tmp.file("friends.sqlite3"));
+    require(reopened.presenceMatch(a,b).status!=life::FriendStatus::Ok &&
+            reopened.travelInvitationPolicy(a,b)!=life::FriendStatus::Ok,"Block lost after restart");
+    require(reopened.friends(a).connected.empty(),"Blocked relationship survived");
+}
 void test(const char* label,void (*run)()) {
     for(unsigned retries=0;retries<3;++retries) {
         try { run(); std::cout<<"PASS "<<label<<'\n';return; }
@@ -219,7 +250,8 @@ int main() {
     try {
         test("extra purse closes exact original after late saved XP and restores contiguous streak only",extraPurseAndLateStreak);
         test("an original required item lacking saved proof remains pending",requiredMaterialWithoutSavedProof);
-        std::cout<<"Life Check-in Domain: 2 groups passed\n";
+        test("friend consent, hidden presence and blocks survive reopen",friendPrivacyAndReopen);
+        std::cout<<"Life Check-in Domain: 3 groups passed\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<"FAIL "<<error.what()<<'\n';

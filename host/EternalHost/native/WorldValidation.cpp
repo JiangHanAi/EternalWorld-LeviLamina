@@ -14,6 +14,7 @@
 #include "WorldDuelValidation.hpp"
 #include "WorldExplosionValidation.hpp"
 #include "WorldFireValidation.hpp"
+#include "WorldAutomationValidation.hpp"
 #include "WorldDeathValidation.hpp"
 #include "WorldRemainsValidation.hpp"
 #include "WorldCleanupPreview.hpp"
@@ -584,6 +585,7 @@ struct WorldValidation::State {
     WorldDuelValidation duel;
     WorldExplosionValidation explosions;
     WorldFireValidation fire;
+    WorldAutomationValidation automation;
     WorldDeathValidation deathLog;
     WorldRemainsValidation remains;
     WorldCleanupPreview cleanupPreview;
@@ -2592,6 +2594,7 @@ void WorldValidation::disable() noexcept {
     state_->duel.disable();
     state_->explosions.disable();
     state_->fire.disable();
+    state_->automation.disable();
     state_->deathLog.disable();
     state_->remains.disable();
     state_->cleanupPreview.disable();
@@ -3142,6 +3145,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.explosions.enable(*live,state.rawStorage,state.instance,state.publicTerrain);
         if (fireOptIn(modDirectory,configured->instanceText))
             state.fire.enable(state.host,*live,state.rawStorage,state.instance,state.publicTerrain);
+        if (identified && homeOptIn(modDirectory,configured->instanceText,"world-automation-validation.id"))
+            state.automation.enable(state.host,*live,state.rawStorage,state.instance,state.publicTerrain);
         state.duel.enable(modDirectory,configured->instanceText,state.instance,*live,state.rawStorage);
         if (identified && findPolicy(state.host))
             state.log(EM_LOG_INFO,"Isolated World validation: block break and place policies armed");
@@ -3220,6 +3225,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.duel.disable();
         state.explosions.disable();
         state.fire.disable();
+        state.automation.disable();
         state.deathLog.disable();
         state.remains.disable();
         state.cleanupPreview.disable();

@@ -374,6 +374,15 @@ EcStatus World::observe(const EwObservation& e) {
 
 EcStatus World::policy(const EwPolicyQuery& q) {
     auto* db=state->db;
+    if (q.action==EW_CONTAINER_AUTOMATION || q.action==EW_PISTON) {
+        // Engine-only, adjacent endpoints in one exact save. No actor or
+        // client flags can authorize moving material across parcel boundaries.
+        if (q.flags || nonzero(q.actor) || nonzero(q.peer) || nonzero(q.death_event) || q.unix_ms ||
+            !valid(q.at) || !valid(q.other) || q.at.dimension>2 || !sameWorld(q.at,q.other) ||
+            q.at.y < -2048 || q.at.y >= 2048 || q.other.y < -2048 || q.other.y >= 2048)
+            return EC_DENIED;
+        return findLand(db,q.at).id==findLand(db,q.other).id ? EC_OK : EC_DENIED;
+    }
     if (q.action==EW_FIRE_PLACEMENT) {
         if (q.flags || !valid(q.at) || q.at.dimension>2 || nonzero(q.actor) ||
             nonzero(q.peer) || nonzero(q.death_event) || q.unix_ms ||
@@ -422,10 +431,9 @@ EcStatus World::policy(const EwPolicyQuery& q) {
     if (q.action==EW_MOVE || q.action==EW_TALK_NPC) return EC_OK;
     const auto land=findLand(db,q.at);
     if (q.action==EW_EXPLOSION) return land.id ? EC_DENIED : EC_OK;
-    if (q.action==EW_PISTON || q.action==EW_FIRE || q.action==EW_DUEL) {
+    if (q.action==EW_FIRE || q.action==EW_DUEL) {
         if (!valid(q.other) || !sameWorld(q.at,q.other)) return EC_DENIED;
         const auto other=findLand(db,q.other);
-        if (q.action==EW_PISTON) return land.id==other.id ? EC_OK : EC_DENIED;
         if (q.action==EW_FIRE) return !land.id && !other.id ? EC_OK : EC_DENIED;
         if (!nonzero(q.actor) || !nonzero(q.peer) || same(q.actor,q.peer) ||
             (q.flags & ~(EW_PRIMARY_SAFE_ZONE|EW_OTHER_SAFE_ZONE|EW_CURRENT_ARENA_EXCEPTION)))

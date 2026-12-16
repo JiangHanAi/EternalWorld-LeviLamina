@@ -654,3 +654,10 @@ Host 日志就是同一 Core 持久事务和原单状态，不并行维护容易
 在上述隔离预演已正确绑定时，另有由服主实际放置的 `.eternalworld-native-orb-merge-watch-id`（普通文件，内容同一世界 ID）才启用观测。范围仅限已核准预演盒中**发起尝试的位置**，目标经验球位置和身份未知。引擎函数按原参数执行一次并原样返回。在游戏线程仅用两个饱和计数保留最外层观测调用数和原生返回 `true` 的次数；冷却预演时写本服日志，不逐次广播，不保留 XP 数或玩家标识。默认关闭；删除独立标记后在真实 tick 定期发现并停用，重启不续计。
 
 此观测不发起合并、不增减球或玩家经验、不记录扣减或守恒结果，也不输入 Life019。Life019 仍以实际等级/点数正增量及已消费球原 ID 去重；经历原版合并的单个物理球不能据此外推为哪个原始掉落或已有几个源。只读源未构建或实机验证；§63 的额外优化仍未开放。
+
+
+## 隔离机械边界（活塞及方块漏斗）
+
+新增独立私有开关 `config/world-automation-validation.id`，内容须与已核验隔离世界标识相同，默认不启用。使用固定 LeviLamina 源码的 `PistonBlockActor::_checkAttachedBlocks` 原生规划结果、`getFacingDir`、附着与破坏列表，以及 `HopperBlockActor::_tick`。活塞只有在原生规划返回成功、实际方块及相关已载入位置均处于同一地籍（或均无宅地）时才返回许可；对方向未确认的伸缩，两侧候选都检查。方块漏斗保守检查本格、六邻格及已确认箱柜足迹，防止跨地籍自动搬运；不推定实际选中的容器。任何公共保护区、未加载或不明确位置均拒绝该次机械操作。此保守策略可能暂停贴边但本次没有跨界的装置；不加载新区块，不修改原生物品、列表或存档。矿车漏斗、其它间接搬运和活塞运行中断/重启的全路径尚需独立接入或实测。
+
+固定头文件：[PistonBlockActor](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/block/actor/PistonBlockActor.h)、[HopperBlockActor](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/block/actor/HopperBlockActor.h)。新增 World 原生接口 1.5 的容器自动搬运查询，未改变结构大小或旧接口版本要求。尚未完成真实 BDS 原生调用时序及边界测试，不能标为全部机械保护已验收。
