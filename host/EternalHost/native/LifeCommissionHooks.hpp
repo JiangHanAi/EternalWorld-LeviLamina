@@ -18,6 +18,8 @@ public:
     ~LifeCommissionHooks();
     void enable(const std::filesystem::path& modDirectory) noexcept;
     void onTick(Level& level) noexcept;
+    std::optional<ElEncounterCommissionFact> freezeEncounter(Level&,const ElVerifiedHostileDefeat&) noexcept;
+    EcStatus commitEncounter(Level&,const ElEncounterCommissionFact&) noexcept;
     void flush() noexcept;
     void disable() noexcept;
 };

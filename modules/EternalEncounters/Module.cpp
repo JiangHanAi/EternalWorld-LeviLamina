@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -256,6 +257,97 @@ EcStatus EC_CALL queueUnmonitoredClosure(const EeNativeCloseUnmonitored* input,u
 }
 const EeNativeScopedRoundApi scopedRound{sizeof(EeNativeScopedRoundApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
     queueScopedSpawn<ScopedWork::Existing>,queueScopedSpawn<ScopedWork::Bind>,queueUnmonitoredClosure};
+EcId128 parseId(std::string_view text) {
+    if(text.size()!=32)throw std::invalid_argument("Invalid stored commission ID");
+    EcId128 value{};
+    for(const auto part:{text.substr(0,16),text.substr(16)}) {
+        auto& out=part.data()==text.data()?value.high:value.low;
+        const auto parsed=std::from_chars(part.data(),part.data()+part.size(),out,16);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=part.data()+part.size())throw std::invalid_argument("Invalid commission ID");
+    }
+    if(zero(value))throw std::invalid_argument("Empty commission ID");
+    return value;
+}
+Json pinFacts(const ElEncounterCommissionFact& fact) {
+    if(!fact.pin_count||fact.pin_count>EL_MAX_ENCOUNTER_COMMISSION_PINS||fact.reserved)
+        throw std::invalid_argument("Invalid commission pins");
+    Json pins=Json::array();
+    for(uint32_t i=0;i<fact.pin_count;++i) {
+        const auto& pin=fact.pins[i];
+        if(pin.key_length<=11||pin.key_length>sizeof(pin.key)||pin.period<1||pin.period>3||
+           pin.version<=0||pin.target<=0||pin.target>1000000||pin.starts_at_unix_ms<=0||
+           pin.starts_at_unix_ms>fact.defeat.observed_at_unix_ms||
+           pin.ends_at_unix_ms<=fact.defeat.observed_at_unix_ms)throw std::invalid_argument("Invalid commission pin");
+        const std::string_view key(pin.key,pin.key_length);
+        if(!key.starts_with("commission-")||key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-")!=key.npos||
+           std::any_of(fact.pins,fact.pins+i,[&](const auto& earlier){
+               return std::string_view(earlier.key,earlier.key_length)==key;
+           }))throw std::invalid_argument("Invalid or duplicated commission key");
+        pins.push_back(Json::array({std::string(key),pin.period,pin.version,pin.target,
+                                   pin.starts_at_unix_ms,pin.ends_at_unix_ms}));
+    }
+    return pins;
+}
+EcStatus EC_CALL queueCommissionFinish(const EeNativeCommissionTerminal* input,uint64_t* ticket) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!input||!ticket||!valid(&input->event)||input->event.reserved||input->event.state!=EE_NATIVE_KILLED||
+       zero(input->event.fatal_hit)||input->fact.defeat.struct_size!=sizeof(ElVerifiedHostileDefeat)||
+       input->fact.defeat.struct_version!=EL_COMMISSIONS_NATIVE_VERSION||
+       zero(input->fact.defeat.player_id)||zero(input->fact.defeat.world_instance)||!input->fact.defeat.victim_id||
+       input->fact.defeat.observed_at_unix_ms<=0||
+       input->fact.defeat.observed_at_unix_ms>input->event.observed_at_unix_ms)return EC_INVALID_ARGUMENT;
+    *ticket=0;
+    try {
+        const auto& event=input->event;
+        const auto& kill=input->fact.defeat;
+        CommissionHandoff handoff{hex128(kill.world_instance),hex128({kill.victim_id,0}).substr(16),hex128(kill.player_id),
+            pinFacts(input->fact).dump(),kill.observed_at_unix_ms};
+        return inbox->post([db=repository.get(),round=hex128(event.round_key),key=hex128(event.event_key),
+                            fatal=hex128(event.fatal_hit),at=event.observed_at_unix_ms,handoff=std::move(handoff)]{
+            return ec(db->finish(round,{key,fatal,at,TerminalState::Killed},{},&handoff));
+        },ticket);
+    } catch(const std::invalid_argument&) {return EC_INVALID_ARGUMENT;}
+    catch(...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL readCommissionProof(const EeNativeCommissionLookup* input,ElEncounterCommissionFact* result) noexcept {
+    if(const auto access=owner();access!=EC_OK)return access;
+    if(!valid(input)||!result||zero(input->world_instance)||!input->canonical_storage.data||
+       !input->canonical_storage.length||input->canonical_storage.length>4096||input->canonical_storage.reserved)
+        return EC_INVALID_ARGUMENT;
+    try {
+        CommissionHandoff stored;
+        const auto world=hex128(input->world_instance);
+        const auto read=repository->readCommissionHandoff(hex128(input->round_key),
+            {world,{input->canonical_storage.data,input->canonical_storage.length}},stored);
+        if(read!=Result::Ok)return ec(read);
+        const auto pins=Json::parse(stored.pins);
+        if(!pins.is_array()||pins.empty()||pins.size()>EL_MAX_ENCOUNTER_COMMISSION_PINS)return EC_STORAGE_FAILURE;
+        ElEncounterCommissionFact snapshot{};
+        const auto victim=parseId("0000000000000000"+stored.victim);
+        snapshot.defeat={sizeof(ElVerifiedHostileDefeat),EL_COMMISSIONS_NATIVE_VERSION,input->world_instance,
+                         parseId(stored.killer),victim.low,stored.defeatedAt};
+        for(const auto& pin:pins) {
+            if(!pin.is_array()||pin.size()!=6)return EC_STORAGE_FAILURE;
+            auto& dst=snapshot.pins[snapshot.pin_count++];
+            const auto key=pin.at(0).get<std::string>();
+            if(key.empty()||key.size()>sizeof(dst.key))return EC_STORAGE_FAILURE;
+            for(std::size_t i=1;i<pin.size();++i)
+                if(!pin.at(i).is_number_integer()||(pin.at(i).is_number_unsigned()&&pin.at(i).get<uint64_t>()>INT64_MAX))
+                    return EC_STORAGE_FAILURE;
+            const auto period=pin.at(1).get<I>();
+            if(period<1||period>3)return EC_STORAGE_FAILURE;
+            dst.key_length=static_cast<uint32_t>(key.size());dst.period=static_cast<uint32_t>(period);
+            dst.version=pin.at(2).get<I>();dst.target=pin.at(3).get<I>();
+            dst.starts_at_unix_ms=pin.at(4).get<I>();dst.ends_at_unix_ms=pin.at(5).get<I>();
+            std::memcpy(dst.key,key.data(),key.size());
+        }
+        if(pinFacts(snapshot)!=pins)return EC_STORAGE_FAILURE;
+        *result=snapshot;
+        return EC_OK;
+    } catch(...) {return EC_STORAGE_FAILURE;}
+}
+const EeNativeCommissionApi commissionProof{sizeof(EeNativeCommissionApi),EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,
+    queueCommissionFinish,readCommissionProof};
 
 static_assert(static_cast<uint32_t>(AuditState::ReservedUnbound)==EE_AUDIT_RESERVED_UNBOUND &&
               static_cast<uint32_t>(AuditState::Active)==EE_AUDIT_ACTIVE &&
@@ -529,6 +621,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer scopedOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_SCOPED_ROUND_SERVICE_ID),
             EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&scopedRound,sizeof(scopedRound),0};
         if(const auto status=host.publish_service(host.instance,&scopedOffer);status!=EM_OK) {
+            removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
+        }
+        const EmServiceOffer commissionOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EE_NATIVE_COMMISSION_SERVICE_ID),
+            EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,&commissionProof,sizeof(commissionProof),0};
+        if(const auto status=host.publish_service(host.instance,&commissionOffer);status!=EM_OK) {
             removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         enabled=true;nativeOwner.store(&thisThread,std::memory_order_release);

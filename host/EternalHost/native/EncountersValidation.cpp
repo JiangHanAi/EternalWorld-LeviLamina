@@ -198,6 +198,19 @@ const EeNativeScopedRoundApi* scopedService(eternal::host::Host& host,uint64_t& 
     generation=ref.generation;
     return api;
 }
+const EeNativeCommissionApi* commissionService(eternal::host::Host& host,uint64_t& generation) noexcept {
+    const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        {EE_NATIVE_COMMISSION_SERVICE_ID,sizeof(EE_NATIVE_COMMISSION_SERVICE_ID)-1,0},
+        EE_NATIVE_MAJOR,EE_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(EeNativeCommissionApi)||
+       ref.api_major!=EE_NATIVE_MAJOR||!ref.generation)return nullptr;
+    const auto* api=static_cast<const EeNativeCommissionApi*>(ref.table);
+    if(api->struct_size<sizeof(*api)||api->struct_size>ref.table_size||
+       api->struct_version!=EE_NATIVE_VERSION||api->api_major!=EE_NATIVE_MAJOR||!api->finish||!api->read)return nullptr;
+    generation=ref.generation;
+    return api;
+}
 struct Anchor {
     Level* level{};
     BlockSource* region{};
@@ -262,7 +275,8 @@ struct Attribution {
 struct Observation {
     std::optional<Attribution> attribution;
     std::optional<float> before;
-    bool deathSeen{},disputed{};
+    bool deathSeen{},disputed{},commissionTarget{};
+    int64_t deathAt{};
 };
 struct Run final {
     using ResolveActor=EncountersValidation::ResolveActor;
@@ -270,6 +284,7 @@ struct Run final {
     eternal::host::Host& host;
     eternal::host::LogSink log;
     ResolveActor resolve;
+    EncountersValidation::FreezeCommission freezeCommission;
     Settings settings;
     Level* const level;
     const std::string storage;
@@ -290,11 +305,14 @@ struct Run final {
     std::array<EeNativeHit,EE_NATIVE_MAX_HITS> sentHits{};
     uint32_t sentHitCount{};
     std::optional<EeNativeTerminal> sentTerminal;
+    std::optional<ElVerifiedHostileDefeat> commissionCandidate;
+    std::optional<ElEncounterCommissionFact> commissionSnapshot;
+    uint64_t commissionGeneration{};
     Observation* ongoing{};
 
-    Run(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup,
+    Run(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup,EncountersValidation::FreezeCommission freeze,
         Settings value,Level& current,std::string save,uint64_t identity,uint64_t generation,float initialHp)
-        :host(h),log(std::move(sink)),resolve(std::move(lookup)),settings(std::move(value)),
+        :host(h),log(std::move(sink)),resolve(std::move(lookup)),freezeCommission(std::move(freeze)),settings(std::move(value)),
          level(&current),storage(std::move(save)),runtimeId(identity),ingressGeneration(generation),
          expectedHp(initialHp){}
 
@@ -372,7 +390,10 @@ struct Run final {
         if(!ongoing){abort();return;}
         if(ongoing->deathSeen)ongoing->disputed=true;
         ongoing->deathSeen=true;
+        ongoing->deathAt=unixMs();
         if(!ongoing->attribution||!ongoing->attribution->matches(attacker(mob,source)))ongoing->disputed=true;
+        else ongoing->commissionTarget=ongoing->attribution->kind==EE_NATIVE_DIRECT&&
+                                       mob.mTargetId.get()==ongoing->attribution->responsible;
     }
     Observation begin(Mob& mob,const ActorDamageSource& source) {
         return {attacker(mob,source),health(mob),false,false};
@@ -406,6 +427,12 @@ struct Run final {
             if(!mob.isDead()) {abort();return;}
             terminal=EeNativeTerminal{sizeof(EeNativeTerminal),EE_NATIVE_VERSION,settings.round,key(2),hit.event_key,
                 timestamp(),EE_NATIVE_KILLED,0};
+            // Use the same hostile direct-target threshold as the ordinary
+            // Life observer. P9 arrows alone do not opt Life into new criteria.
+            if(obs.commissionTarget&&*after==0&&!mob.isAlive()&&obs.deathAt>=startedAt&&obs.deathAt<=hit.observed_at_unix_ms)
+                commissionCandidate=ElVerifiedHostileDefeat{sizeof(ElVerifiedHostileDefeat),
+                    EL_COMMISSIONS_NATIVE_VERSION,id(settings.marker),proof.session.id,
+                    static_cast<uint64_t>(settings.entity.rawID),obs.deathAt};
         } else if(mob.isDead()||!mob.isAlive())abort();
     }
     void abort() {
@@ -414,6 +441,7 @@ struct Run final {
         if(operatorGeneration&&terminal&&terminal->state==EE_NATIVE_ABORTED)return;
         terminal=EeNativeTerminal{sizeof(EeNativeTerminal),EE_NATIVE_VERSION,settings.round,key(2),{},
                                    timestamp(),EE_NATIVE_ABORTED,0};
+        commissionCandidate.reset();commissionSnapshot.reset();commissionGeneration=0;
         hitCount=0;
     }
     bool haltFromConsole(EcId128 round) {
@@ -441,6 +469,13 @@ struct Run final {
         return request(Work::Spawn,status,pending);
     }
     EcStatus submitTerminal(const EeNativeApi& api,const EeNativeTerminal& event,uint64_t& pending) {
+        if(commissionSnapshot) {
+            uint64_t generation{};
+            const auto* bridge=commissionService(host,generation);
+            if(event.state!=EE_NATIVE_KILLED||!bridge||generation!=commissionGeneration)return EC_NOT_READY;
+            const EeNativeCommissionTerminal exact{event,*commissionSnapshot};
+            return bridge->finish(&exact,&pending);
+        }
         if(!operatorGeneration)return api.finish(&event,&pending);
         // Never substitute an ordinary abort, a different operation or a
         // different provider generation for the explicit console decision.
@@ -472,6 +507,14 @@ struct Run final {
         uint64_t generation{};
         const auto* api=service(host,generation);
         if(!api||generation!=ingressGeneration){closed=true;return;}
+        if(commissionCandidate) {
+            // Capture once at the next bound tick, even while hit receipts
+            // are outstanding. A restart only uses a durably committed copy.
+            const auto candidate=*commissionCandidate;
+            commissionCandidate.reset();
+            if(freezeCommission&&verifiedSave()&&commissionService(host,commissionGeneration))
+                commissionSnapshot=freezeCommission(*level,candidate);
+        }
         if(work!=Work::None) {
             EcStatus result=EC_INTERNAL_ERROR;
             const auto polled=api->poll(ticket,&result);
@@ -574,6 +617,8 @@ struct EncountersValidation::Impl {
     eternal::host::Host& host;
     eternal::host::LogSink log;
     ResolveActor resolve;
+    FreezeCommission freezeCommission;
+    CommitCommission commitCommission;
     std::shared_ptr<Run> run;
     std::optional<Settings> spawnSettings,recoverySettings;
     std::optional<Anchor> pendingAnchor;
@@ -583,8 +628,10 @@ struct EncountersValidation::Impl {
     bool spawnRequested{},recoveryRequested{};
     ll::event::ListenerPtr death,tick;
     bool hooked{};
-    Impl(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup)
-        :host(h),log(std::move(sink)),resolve(std::move(lookup)){}
+    Impl(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup,FreezeCommission freeze,
+         CommitCommission commit)
+        :host(h),log(std::move(sink)),resolve(std::move(lookup)),freezeCommission(std::move(freeze)),
+         commitCommission(std::move(commit)){}
     void stop() noexcept {
         reserveTicket=0;pendingIngressGeneration=pendingSpawnGeneration=pendingScopedGeneration=0;
         recoveryTicket=recoveryIngress=recoveryScope=0;recoverySettings.reset();recoveryRequested=false;
@@ -610,7 +657,7 @@ struct EncountersValidation::Impl {
             throw std::runtime_error("Encounter target did not match the approved template");
         const auto initial=health(entity);
         if(!initial||*initial<=0)throw std::runtime_error("Encounter target has no measurable live health");
-        self.run=std::make_shared<Run>(self.host,self.log,self.resolve,std::move(settings),level,raw,
+        self.run=std::make_shared<Run>(self.host,self.log,self.resolve,self.freezeCommission,std::move(settings),level,raw,
                                        entity.getRuntimeID().rawID,generation,*initial);
         const std::weak_ptr<Run> weak=self.run;
         auto& events=ll::event::EventBus::getInstance();
@@ -633,8 +680,9 @@ struct EncountersValidation::Impl {
     }
 
 };
-EncountersValidation::EncountersValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor resolve)
-    :impl_(std::make_unique<Impl>(host,std::move(log),std::move(resolve))){}
+EncountersValidation::EncountersValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor resolve,
+                                           FreezeCommission freeze,CommitCommission commit)
+    :impl_(std::make_unique<Impl>(host,std::move(log),std::move(resolve),std::move(freeze),std::move(commit))){}
 EncountersValidation::~EncountersValidation(){disable();}
 void EncountersValidation::disable() noexcept {impl_->stop();}
 bool EncountersValidation::enable(const fs::path& root) {
@@ -735,6 +783,25 @@ void EncountersValidation::pollConsoleSpawn() noexcept {
 bool EncountersValidation::requestConsoleHalt(std::string_view roundKey) {
     if(!impl_->host.onBoundThread()||!impl_->run)return false;
     return impl_->run->haltFromConsole(id(roundKey));
+}
+EcStatus EncountersValidation::syncConsoleCommission(std::string_view confirmedRound) {
+    auto& self=*impl_;
+    if(!self.host.onBoundThread()||!self.recoverySettings||!self.commitCommission||
+       confirmedRound.size()!=40||!confirmedRound.ends_with(" confirm"))return EC_INVALID_ARGUMENT;
+    const auto& settings=*self.recoverySettings;
+    if(!same(settings.round,id(confirmedRound.substr(0,32))))return EC_DENIED;
+    auto live=ll::service::getLevel();
+    if(!live)return EC_NOT_READY;
+    const auto path=storageBinding(settings,live->getLevelStorage().getFullPath().value);
+    if(!path)return EC_DENIED;
+    auto guard=self.host.guardTrustedDispatch();
+    uint64_t generation{};
+    const auto* bridge=guard?commissionService(self.host,generation):nullptr;
+    if(!bridge)return EC_NOT_READY;
+    const EeNativeCommissionLookup lookup{sizeof(lookup),EE_NATIVE_VERSION,settings.round,id(settings.marker),view(*path)};
+    ElEncounterCommissionFact original{};
+    if(const auto status=bridge->read(&lookup,&original);status!=EC_OK)return status;
+    return self.commitCommission(*live,original);
 }
 bool EncountersValidation::requestConsoleRecovery(std::string_view confirmedRound) {
     auto& self=*impl_;

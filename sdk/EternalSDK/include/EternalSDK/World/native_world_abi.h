@@ -4,7 +4,8 @@
 
 #define EW_NATIVE_SERVICE "world.native.policy"
 #define EW_NATIVE_MAJOR UINT32_C(1)
-#define EW_NATIVE_MINOR UINT32_C(2)
+#define EW_NATIVE_MINOR UINT32_C(2) /* compatible baseline requirement */
+#define EW_NATIVE_FIRE_PLACEMENT_MINOR UINT32_C(3)
 #define EW_NATIVE_STRUCT_VERSION UINT32_C(1)
 /* Shared geometry: a first plot is [x-width/2,x+width/2) × [z-width/2,z+width/2).
  * The coordinate guard is not evidence of an administrator-configured border. */
@@ -52,7 +53,10 @@ enum {
     /* Additive 1.2 check: World must find no private claim in this exact
      * Overworld landing's 3x3 footprint. Older providers deny unknown actions.
      * It neither certifies ground/loading nor moves a player. Host only. */
-    EW_HUB_LANDING
+    EW_HUB_LANDING,
+    /* Additive 1.3: no private claim may intersect a verified native fire
+     * placement target. Only at is known; other and player IDs must be zero. */
+    EW_FIRE_PLACEMENT
 };
 enum {
     EW_PRIMARY_SAFE_ZONE = 1, EW_OTHER_SAFE_ZONE = 2, EW_CURRENT_ARENA_EXCEPTION = 4,

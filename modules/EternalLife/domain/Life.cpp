@@ -211,7 +211,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 11) || owner != appId) {
+            } else if ((version < 1 || version > 12) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -224,6 +224,7 @@ struct Life::Impl {
             if (version < 9) execute(db,detail::starterItemRouteSchema.data());
             if (version < 10) execute(db,detail::starterSilverSchema.data());
             if (version < 11) execute(db,detail::starterHandbookSchema.data());
+            if (version < 12) execute(db,detail::checkinNativeXpSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -589,6 +590,119 @@ Status Life::recordCheckinLedger(std::string_view player,std::string_view receip
         tx.commit();
         return Status::Ok;
     } catch (const std::runtime_error&) {return Status::StorageError;}
+}
+namespace {
+NativeCheckinXp xpAttempt(sqlite3* db,std::string_view attempt,std::string_view player={},std::string_view claim={}) {
+    Statement q(db,R"SQL(
+SELECT a.attemptId,a.world,a.day,a.xp,a.beforeXp,a.startedAt,a.exactLiveAt,r.attemptId IS NOT NULL
+ FROM nativeCheckinXp a
+ JOIN checkinCoreLedger l ON l.player=a.player AND l.day=a.day AND l.world=a.world AND l.coreReceipt=a.coreReceipt
+ JOIN checkinClaims c ON c.player=a.player AND c.day=a.day AND c.receipt=a.claimReceipt AND c.xp=a.xp
+ JOIN checkinSettlementLegs e ON e.player=a.player AND e.day=a.day AND e.kind=2
+  AND e.xp=a.xp AND e.intentKey='life.checkin.v1/'||c.receipt||'/xp'
+ LEFT JOIN nativeCheckinXpReviews r ON r.attemptId=a.attemptId
+ WHERE (a.attemptId=? AND ?<>'') OR (a.player=? AND a.claimReceipt=?)
+)SQL");
+    q.bind(1,attempt);q.bind(2,attempt);q.bind(3,player);q.bind(4,claim);
+    if(!q.row())return {Status::Ok};
+    return {Status::Ok,q.string(0),q.string(1),q.integer(2),q.integer(3),q.integer(4),
+            q.integer(5),q.integer(6),q.integer(7)!=0};
+}
+bool xpEvidenceHash(std::string_view value) {
+    return value.size()==64&&value.find_first_not_of("0123456789abcdef")==value.npos&&
+        value.find_first_not_of('0')!=value.npos;
+}
+}
+NativeCheckinXp Life::beginCheckinXp(std::string_view player,std::string_view claim,std::string_view world,
+                                     I before,I now) {
+    if(!hexKey(player)||!hexKey(claim)||!hexKey(world)||!validTime(now)||before<0||before>1000000000)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto ledger=checkinLedgerRow(db,player,claim);
+        if(!ledger.plan.found||ledger.world!=world||!hexKey(ledger.coreReceipt)||
+           ledger.completedAt<ledger.boundAt||ledger.completedAt>now||
+           ledger.plan.day!=shanghaiCycle(ledger.completedAt).day)
+            return {Status::Conflict};
+        const auto prior=xpAttempt(db,{},player,claim);
+        if(!prior.attempt.empty())return prior; // Never authorize a second native write.
+        if(ledger.settled||ledger.plan.day!=shanghaiCycle(now).day)return {Status::Conflict};
+        Statement source(db,"SELECT x.xp FROM checkinClaims c JOIN checkinSettlementLegs x "
+                            "ON x.player=c.player AND x.day=c.day AND x.kind=2 AND x.xp=c.xp "
+                            "AND x.intentKey='life.checkin.v1/'||c.receipt||'/xp' "
+                            "WHERE c.player=? AND c.receipt=? AND c.day=? AND x.xp BETWEEN 60 AND 120");
+        source.bind(1,player);source.bind(2,claim);source.bind(3,ledger.plan.day);
+        if(!source.row())return {Status::Conflict};
+        const auto amount=source.integer(0);
+        std::random_device rng;
+        const auto id=randomHex(rng);
+        if(!hexKey(id))return {Status::StorageError};
+        Statement add(db,"INSERT INTO nativeCheckinXp(attemptId,player,day,world,claimReceipt,coreReceipt,xp,beforeXp,startedAt) "
+                         "VALUES(?,?,?,?,?,?,?,?,?)");
+        add.bind(1,id);add.bind(2,player);add.bind(3,ledger.plan.day);add.bind(4,world);add.bind(5,claim);
+        add.bind(6,ledger.coreReceipt);add.bind(7,amount);add.bind(8,before);add.bind(9,now);add.done();
+        tx.commit();
+        return {Status::Ok,id,std::string(world),ledger.plan.day,amount,before,now,0,false,true};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::observeCheckinXp(std::string_view attempt,I exactAfter,I now) {
+    if(!hexKey(attempt)||!validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto original=xpAttempt(db,attempt);
+        if(original.attempt.empty()||now<original.startedAt||now-original.startedAt>10000||
+           original.exactLiveAt||exactAfter!=original.before+original.amount)return Status::Conflict;
+        Statement live(db,"UPDATE nativeCheckinXp SET exactLiveAt=? WHERE attemptId=? AND exactLiveAt IS NULL");
+        live.bind(1,now);live.bind(2,attempt);live.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+NativeCheckinXp Life::checkinXpStatus(std::string_view player,std::string_view claim) const {
+    if(!hexKey(player)||!hexKey(claim))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return xpAttempt(impl_->db,{},player,claim);}
+    catch(const std::runtime_error&){return {Status::StorageError};}
+}
+NativeCheckinXp Life::checkinXpReviewTarget(std::string_view attempt) const {
+    if(!hexKey(attempt))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return xpAttempt(impl_->db,attempt);}
+    catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::reviewCheckinXp(std::string_view attempt,std::string_view reviewer,std::string_view traceHash,
+                            std::string_view reloadHash,I now) {
+    if(!hexKey(attempt)||!hexKey(reviewer)||!xpEvidenceHash(traceHash)||!xpEvidenceHash(reloadHash)||
+       traceHash==reloadHash||!validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto target=xpAttempt(db,attempt);
+        if(target.attempt.empty()||!target.exactLiveAt||now<=target.exactLiveAt)return Status::Conflict;
+        Statement prior(db,"SELECT reviewer,traceHash,reloadHash FROM nativeCheckinXpReviews WHERE attemptId=?");
+        prior.bind(1,attempt);
+        if(prior.row())return prior.string(0)==reviewer&&prior.string(1)==traceHash&&prior.string(2)==reloadHash?
+            Status::Ok:Status::Conflict;
+        // Evidence may not be reused in either role. Matching endpoint totals alone are not evidence.
+        Statement seen(db,"SELECT 1 FROM nativeCheckinXpReviews WHERE traceHash IN (?,?) OR reloadHash IN (?,?)");
+        seen.bind(1,traceHash);seen.bind(2,reloadHash);seen.bind(3,traceHash);seen.bind(4,reloadHash);
+        if(seen.row())return Status::Conflict;
+        Statement review(db,"INSERT INTO nativeCheckinXpReviews VALUES(?,?,?,?,?)");
+        review.bind(1,attempt);review.bind(2,reviewer);review.bind(3,traceHash);review.bind(4,reloadHash);
+        review.bind(5,now);review.done();
+        Statement progress(db,"UPDATE profiles SET xpEarned=xpEarned+? "
+                              "WHERE player=(SELECT player FROM nativeCheckinXp WHERE attemptId=?) AND xpEarned<=?");
+        progress.bind(1,target.amount);progress.bind(2,attempt);progress.bind(3,maxCounter-target.amount);progress.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
 }
 Status Life::canRequestMakeup(std::string_view player, unsigned daysAgo, I now) const {
     const auto cycle=shanghaiCycle(now);

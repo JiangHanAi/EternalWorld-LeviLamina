@@ -6,14 +6,16 @@
 
 class Level;
 namespace eternal::host { class Host; }
+namespace ll::event { class ListenerBase; }
 
 namespace eternal::adapter {
 namespace fire { struct Scope; }
 
-// Guards precisely the two positions supplied by the native burn check.
+// Protects the native burn endpoints and the official spread placement target.
 // It must only be enabled after the operator's isolated save is proven.
 class WorldFireValidation final {
     std::shared_ptr<fire::Scope> scope_;
+    std::shared_ptr<ll::event::ListenerBase> spread_;
     bool hooked_{};
 public:
     WorldFireValidation()=default;

@@ -1162,6 +1162,27 @@ EcStatus marketReceiptCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer*
     return replyText(reply,message,EC_OK);
 }
 
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus marketCatalogUi(EcUtf8Buffer* reply,bool approved) {
+    std::string json="{\"v\":1,\"view\":\"market-catalog\",\"rows\":[";
+    bool first=true;
+    if(approved)for(const auto& item:eternal::commerce::marketItems) {
+        const auto offer=systemMarket.quote(item.id,1);
+        if(!offer)continue;
+        // The IDs and display labels come only from the compiled allowlist.
+        // Check JSON delimiters even there so future labels cannot break the wire format.
+        if(item.label.empty()||item.label.size()>72||item.label.find_first_of("\"\\")!=item.label.npos||
+           std::any_of(item.label.begin(),item.label.end(),[](unsigned char c){return c<32||c==127;}))
+            return EC_STORAGE_FAILURE;
+        if(!first)json+=',';
+        first=false;
+        json+="{\"item\":\""+std::string(item.id)+"\",\"label\":\""+std::string(item.label)+
+            "\",\"unitMinor\":"+std::to_string(offer.totalMinor)+"}";
+    }
+    return replyText(reply,json+"]}",EC_OK);
+}
+#endif
+
 EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
                                EcUtf8Buffer *reply) noexcept {
     try {
@@ -1204,7 +1225,11 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
                                         MarketReceiptUse::CloseRejected);
         const auto active=commerce->systemMarketApproval();
         if(active.status!=Status::Ok&&active.status!=Status::NotFound)return domainStatus(active.status);
-        if(marketCandidateDigest.empty()||!active.approved||active.digest!=marketCandidateDigest)
+        const bool approved=!marketCandidateDigest.empty()&&active.approved&&active.digest==marketCandidateDigest;
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        if(args=="ui catalog")return marketCatalogUi(reply,approved);
+#endif
+        if(!approved)
             return replyText(reply,"江湖集市暂无已审核售价",args.empty()?EC_OK:EC_NOT_FOUND);
         if(args.empty()) {
             #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
@@ -1222,18 +1247,34 @@ EcStatus EM_CALL onSystemMarket(void *,const EcPhase2Invocation *invocation,
             if (out.size() == startSize) out += "：暂无已审核的售价";
             return replyText(reply, out, EC_OK);
         }
+        auto input=args;
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        const bool uiQuote=input.starts_with("ui quote ");
+        if(uiQuote)input.remove_prefix(9);
+#endif
         std::int64_t quantity{};
-        const auto split = args.find(' ');
-        if (split == args.npos || !parsePositive(args.substr(split+1),quantity) || quantity > 64)
+        const auto split = input.find(' ');
+        if (split == input.npos || !parsePositive(input.substr(split+1),quantity) || quantity > 64)
             return replyText(reply,"用法：market <itemId> <数量 1–64>",EC_INVALID_ARGUMENT);
-        const auto quote = systemMarket.quote(args.substr(0,split), quantity);
+        const auto quote = systemMarket.quote(input.substr(0,split), quantity);
         if (!quote) return replyText(reply,"无已审核报价",EC_NOT_FOUND);
         auto message=std::string(quote.item->label)+" × "+std::to_string(quantity)
             +"，报价 "+std::to_string(quote.totalMinor)+"（最小货币单位，未扣款）";
 #ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        const auto at=wall();
         const auto order=commerce->quoteSystemOrder(hex128(invocation->subject),quote.item->id,
-            quantity,quote.totalMinor,wall(),marketCandidateDigest);
+            quantity,quote.totalMinor,at,marketCandidateDigest);
         if (!order.order) return replyText(reply,"暂不能创建购买单",domainStatus(order.status));
+        if(uiQuote){
+            const auto& frozen=*order.order;
+            if(frozen.id<=0||frozen.item!=quote.item->id||frozen.quantity!=quantity||
+               frozen.totalMinor!=quote.totalMinor||frozen.deliveryId||frozen.rejectedClosed||
+               frozen.expiresAtMs<=at||frozen.expiresAtMs-at>60000) return EC_CONFLICT;
+            return replyText(reply,"{\"v\":1,\"view\":\"market-quote\",\"id\":"+std::to_string(frozen.id)+
+                ",\"item\":\""+frozen.item+"\",\"quantity\":"+std::to_string(frozen.quantity)+
+                ",\"totalMinor\":"+std::to_string(frozen.totalMinor)+",\"remainingMs\":"+
+                std::to_string(frozen.expiresAtMs-at)+"}",EC_OK);
+        }
         message+="。60 秒内确认：/ecore native invoke commerce market-buy "
             +std::to_string(order.order->id)+" "+std::string(quote.item->id)+" "
             +std::to_string(quantity)+" "+std::to_string(quote.totalMinor);

@@ -79,7 +79,7 @@ struct Runtime::Impl {
     static inline Impl* current{};
     std::filesystem::path configDirectory,dataDirectory;
     TestClock clock;std::string failure;std::unique_ptr<Core> core;
-    bool loaded{},enabled{},devValidation{},validatedAssets{};
+    bool loaded{},enabled{},devValidation{},validatedAssets{},validationTransferIncidents{};
     EmHostContext host{};std::thread::id thread;std::uint64_t epoch{};HANDLE ownerThread{};
     EternalCorePhase2Api shared{};EcNativeIngressApi ingress{};
     EcNativeLifeCheckinLedgerApi lifeCheckinLedger{};
@@ -140,19 +140,26 @@ struct Runtime::Impl {
     std::string diagnostics()const{Json out{{"healthOnly",!core},{"phase2ProductionFeatures",0},{"legacyFeatures",0},{"enabled",enabled},{"developmentValidation",devValidation}};if(core){auto result=core->selfcheck();out["selfcheck"]=name(result.status);if(result.status==Status::Ok){out["players"]=result.value.players;out["transactions"]=result.value.transactions;out["ledgerConsistent"]=result.value.ledgerConsistent;out["receiptsConsistent"]=result.value.receiptsConsistent;}}return out.dump();}
     bool load(){
         if(loaded){failure="Already loaded";return false;}
+        validationTransferIncidents=false;
         try{
             auto filename=configDirectory/"core.json";
             if(std::filesystem::exists(filename)){
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld"))
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents"))
                     throw std::runtime_error("Validation settings are prohibited in a production build");
 #else
+                if(config.contains("validationTransferIncidents")) {
+                    const auto& node=config.at("validationTransferIncidents");
+                    if(!devValidation||!validatedAssets||!node.is_boolean())
+                        throw std::runtime_error("Transfer incidents need isolated validation settings");
+                    validationTransferIncidents=node.get<bool>();
+                }
                 if(config.contains("validationLifeStarterWorld")) {
                     const auto& node=config.at("validationLifeStarterWorld");
                     if(!devValidation||!validatedAssets||!node.is_string())
@@ -180,7 +187,7 @@ struct Runtime::Impl {
                 if(config.contains("roleDisplayNames")){if(!config["roleDisplayNames"].is_object())throw std::runtime_error("Invalid role display names");for(auto it=config["roleDisplayNames"].begin();it!=config["roleDisplayNames"].end();++it)if(!role(it.key())||!it.value().is_string()||!textValid(it.value().get<std::string>(),128))throw std::runtime_error("Invalid role display name");}
                 if(config.contains("ownerXuid")){
                     if(!config["ownerXuid"].is_string())throw std::runtime_error("Owner identifier must be a canonical string");auto owner=config["ownerXuid"].get<std::string>();std::uint64_t numeric=0;auto result=std::from_chars(owner.data(),owner.data()+owner.size(),numeric);if(result.ec!=std::errc{}||result.ptr!=owner.data()+owner.size()||!numeric||std::to_string(numeric)!=owner)throw std::runtime_error("Invalid Owner identifier");
-                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner);
+                    std::filesystem::create_directories(dataDirectory);core=std::make_unique<Core>((dataDirectory/"core.sqlite3").string(),owner,FaultHook{},validationTransferIncidents);
                     if(core->registerConsumer("core.notice")!=Status::Ok)throw std::runtime_error("Core notice consumer unavailable");
                 }
             }
@@ -1010,9 +1017,10 @@ struct Runtime::Impl {
         auto receipt=core->recordRejectedRequest(actor.actor,{},operation,payload,reason,id(keyId(key)),resultCode,meta);
         return result(status(receipt.status),receipt.receipt.empty()?"Player selector missing or ambiguous":receipt.receipt);
     }
-    Cached transferAlerts(const EcNativeCommandRequest& request) {
-        if(!developmentAvailable() || !devValidation || !validatedAssets)
-            return result(EC_UNSUPPORTED,"转账频次预警仅在资产隔离验证模式可用");
+    Cached transferAlerts(const EcNativeCommandRequest& request,bool history=false,std::int64_t before=INT64_MAX) {
+        if(!developmentAvailable() || !devValidation || !validatedAssets ||
+           (history && !validationTransferIncidents))
+            return result(EC_UNSUPPORTED,"转账预警仅在资产隔离验证模式可用；历史需单独启用");
         Session* session=nullptr;
         if(request.origin==EC_NATIVE_ORIGIN_PLAYER) {
             const auto code=extract(request.player,session);
@@ -1020,8 +1028,23 @@ struct Runtime::Impl {
         } else if(request.origin!=EC_NATIVE_ORIGIN_SERVER_CONSOLE) {
             return result(EC_DENIED,"仅支持服主、Core 管理员或专用服务器控制台");
         }
-        const auto page=core->transferFrequencyAlerts(session?&session->actor:nullptr);
         constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
+        const auto* actor=session?&session->actor:nullptr;
+        if(history) {
+            const auto page=core->transferFrequencyHistory(actor,before);
+            if(page.status==Status::PermissionDenied)
+                return result(EC_DENIED,"需要服主或 Core 管理员权限",flags);
+            if(page.status!=Status::Ok)
+                return result(status(page.status),"无法核验预警历史，不代表没有预警",flags);
+            Json rows=Json::array();
+            for(const auto& incident:page.incidents)
+                rows.push_back(Json{{"incidentId",incident.id},{"playerId",incident.playerId},
+                                    {"fromExclusiveUnixMs",incident.fromExclusive},{"throughInclusiveUnixMs",incident.crossedAt},
+                                    {"committedTransfers",transferAlertThreshold+1}});
+            return result(EC_OK,Json{{"type","transfer_frequency_incidents"},{"incidents",std::move(rows)},
+                                     {"nextBefore",page.nextBefore},{"status","recorded_history_only"}}.dump(),flags);
+        }
+        const auto page=core->transferFrequencyAlerts(actor);
         if(page.status==Status::PermissionDenied)
             return result(EC_DENIED,"需要服主或 Core 管理员权限",flags);
         if(page.status==Status::Busy)
@@ -1047,6 +1070,17 @@ struct Runtime::Impl {
             if(command>>extra)return result(EC_INVALID_ARGUMENT,"transfer-alerts 不接受参数");
             // Console only reads the aggregate; it cannot act as a player or acquire a grant.
             return transferAlerts(request);
+        }
+        if(op=="transfer-incidents") {
+            std::int64_t before=INT64_MAX;
+            std::string cursor,extra;
+            if(command>>cursor) {
+                const auto* end=cursor.data()+cursor.size();
+                const auto parsed=std::from_chars(cursor.data(),end,before);
+                if(parsed.ec!=std::errc{}||parsed.ptr!=end||before<=0||command>>extra)
+                    return result(EC_INVALID_ARGUMENT,"transfer-incidents [更早事件游标]");
+            }
+            return transferAlerts(request,true,before);
         }
         if(request.origin!=EC_NATIVE_ORIGIN_PLAYER)return result(EC_DENIED,"Server console cannot mint a player or Owner actor");
         Session* session=nullptr;auto code=extract(request.player,session);if(code!=EC_OK){audit(code,nullptr,"core",op,"");return result(code,"Authenticated live player session required");}
@@ -1153,6 +1187,14 @@ struct Runtime::Impl {
 #endif
     }
     static EcStatus EC_CALL tick(EcNativeBridgeToken nonce,std::uint64_t)noexcept{return call([&](Impl& self)->EcStatus{auto code=self.bridge(nonce);if(code!=EC_OK)return code;if(self.noticePolled&&self.now()-self.lastNoticePoll<1000)return EC_OK;self.noticePolled=true;self.lastNoticePoll=self.now();self.purge();
+        if(self.validationTransferIncidents&&self.host.log) {
+            if(const auto batch=self.core->reserveTransferIncidentNotices();batch && *batch) {
+                // No accounts/transactions in the general log. Reserve once
+                // before emission; it is not a guarantee of console receipt.
+                constexpr std::string_view message="Core transfer frequency incident recorded; authorized operators can use transfer-incidents";
+                self.host.log(self.host.instance,EM_LOG_WARNING,{message.data(),static_cast<uint32_t>(message.size()),0});
+            }
+        }
         const auto giftSweep=self.giftEscrowAvailable()?status(self.core->expireGifts(8)):EC_OK;
         // A malformed gift is fail-closed but must not stop unrelated outbox work.
         if(!self.host.publish_event)return EC_UNSUPPORTED;for(const auto& row:self.core->outboxFor("core.notice",100)){auto notice=dto<EcPhase2OutboxNotice>();notice.event_cursor=static_cast<uint64_t>(row.id);notice.instance_epoch=self.epoch;const std::string topic=EC_PHASE2_OUTBOX_TOPIC;EmEvent event{sizeof(event),1,{topic.data(),static_cast<uint32_t>(topic.size()),0},&notice,sizeof(notice),1,0};auto sent=self.host.publish_event(self.host.instance,&event);

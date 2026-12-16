@@ -1,6 +1,7 @@
 #ifndef ETERNAL_ENCOUNTERS_NATIVE_ABI_H
 #define ETERNAL_ENCOUNTERS_NATIVE_ABI_H
 #include "../Core/phase2_abi.h"
+#include "../Life/native_commission_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -12,6 +13,7 @@ extern "C" {
 #define EE_NATIVE_ISOLATED_SPAWN_SERVICE_ID "encounters.native.isolated-spawn.v1"
 #define EE_NATIVE_OPERATOR_SERVICE_ID "encounters.native.operator.v1"
 #define EE_NATIVE_SCOPED_ROUND_SERVICE_ID "encounters.native.scoped-round.v1"
+#define EE_NATIVE_COMMISSION_SERVICE_ID "encounters.native.commission-handoff.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -113,6 +115,24 @@ typedef struct EeNativeScopedRoundApi {
     EeScopedSpawnFn bind_reserved;
     EeCloseUnmonitoredFn close_unmonitored;
 } EeNativeScopedRoundApi;
+/* Private kill/commission handoff: proof and terminal are one durable write.
+ * Reads disclose a strictly scoped transfer only to the Host, never a player. */
+typedef struct EeNativeCommissionTerminal {
+    EeNativeTerminal event;
+    ElEncounterCommissionFact fact;
+} EeNativeCommissionTerminal;
+typedef struct EeNativeCommissionLookup {
+    uint32_t struct_size,struct_version;
+    EcId128 round_key,world_instance;
+    EcUtf8View canonical_storage;
+} EeNativeCommissionLookup;
+typedef EcStatus (EC_CALL *EeCommissionFinishFn)(const EeNativeCommissionTerminal*,uint64_t*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EeCommissionReadFn)(const EeNativeCommissionLookup*,ElEncounterCommissionFact*) EC_NOEXCEPT;
+typedef struct EeNativeCommissionApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EeCommissionFinishFn finish;
+    EeCommissionReadFn read;
+} EeNativeCommissionApi;
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(EeNativeSpawn)==96, "Boss spawn layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHit)==56, "Boss hit layout");
@@ -127,6 +147,9 @@ EC_STATIC_ASSERT(sizeof(EeNativeIsolatedSpawnApi)==32, "Isolated Boss spawn Host
 EC_STATIC_ASSERT(sizeof(EeNativeScopedRound)==128, "Boss scoped round layout");
 EC_STATIC_ASSERT(sizeof(EeNativeCloseUnmonitored)==144, "Boss close unmonitored layout");
 EC_STATIC_ASSERT(sizeof(EeNativeScopedRoundApi)==40, "Boss scoped round service layout");
+EC_STATIC_ASSERT(sizeof(EeNativeCommissionTerminal)==2840, "Boss typed commission terminal");
+EC_STATIC_ASSERT(sizeof(EeNativeCommissionLookup)==56, "Boss commission read scope");
+EC_STATIC_ASSERT(sizeof(EeNativeCommissionApi)==32, "Boss commission service layout");
 #ifdef __cplusplus
 }
 #endif

@@ -137,12 +137,13 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if ((version<1||version>6) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version<1||version>7) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
             if(version<2)exec(db,detail::isolatedSpawnSchema.data());
             if(version<3)exec(db,detail::operatorAbortSchema.data());
             if(version<4)exec(db,detail::rewardConsentSchema.data());
             if(version<5)exec(db,detail::rewardAuthorizationSchema.data());
             if(version<6)exec(db,detail::scopedRoundSchema.data());
+            if(version<7)exec(db,detail::commissionHandoffSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -169,6 +170,19 @@ bool validSpawn(const Spawn& s) {
 bool validSave(const SaveBinding& save) {
     return id(save.worldKey)&&!save.storagePath.empty()&&save.storagePath.size()<=4096&&
            save.storagePath.find('\0')==save.storagePath.npos;
+}
+bool validCommissionHandoff(const CommissionHandoff& handoff) {
+    return id(handoff.world)&&id(handoff.killer)&&handoff.victim.size()==16&&
+        handoff.victim!="0000000000000000"&&handoff.victim.find_first_not_of("0123456789abcdef")==handoff.victim.npos&&
+        !handoff.pins.empty()&&handoff.pins.size()<=8192&&timeValid(handoff.defeatedAt);
+}
+bool findHandoff(sqlite3* db,std::string_view roundKey,CommissionHandoff& handoff) {
+    Query q(db,"SELECT worldKey,victimKey,killer,pins,defeatedAt FROM encounterCommissionHandoffs WHERE roundKey=?");
+    q.bind(1,roundKey);
+    if(!q.row())return false;
+    handoff={q.text(0),q.text(1),q.text(2),q.text(3),q.integer(4)};
+    if(!validCommissionHandoff(handoff))throw std::runtime_error("Invalid encounter commission handoff");
+    return true;
 }
 bool namespacedClose(const Spawn& selection,std::string_view terminal) {
     return id(terminal)&&selection.roundKey.ends_with("0000")&&selection.spawnKey.ends_with("0001")&&
@@ -279,9 +293,12 @@ Result Encounters::hits(std::string_view roundKey,std::span<const Hit> events) {
         tx.commit();return Result::Ok;
     } catch (const std::runtime_error&) {return Result::StorageError;}
 }
-Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::string_view operatorSpawn) {
+Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::string_view operatorSpawn,
+                          const CommissionHandoff* handoff) {
     if (!id(roundKey)||!id(event.eventKey)||!timeValid(event.observedAt)) return Result::Invalid;
     const auto killed=event.state==TerminalState::Killed;
+    if(handoff&&(!killed||!validCommissionHandoff(*handoff)||handoff->defeatedAt>event.observedAt))
+        return Result::Invalid;
     const bool byOperator=!operatorSpawn.empty();
     if(byOperator&&(killed||!id(operatorSpawn)))return Result::Invalid;
     if ((killed&&!id(event.fatalHit))||(!killed&&(event.state!=TerminalState::Aborted||!event.fatalHit.empty())))
@@ -293,6 +310,9 @@ Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::s
         if (event.observedAt<round.start||(byOperator&&round.spawn!=operatorSpawn))return Result::Conflict;
         if (round.total<0 || round.total>safeDamage) return Result::StorageError;
         if (round.state) {
+            CommissionHandoff stored;
+            const auto hasHandoff=findHandoff(db,roundKey,stored);
+            if(hasHandoff!=(handoff!=nullptr)||(hasHandoff&&stored!=*handoff))return Result::Conflict;
             Query closed(db,"SELECT 1 FROM isolatedRoundClosures WHERE roundKey=?");
             closed.bind(1,roundKey);
             if(closed.row())return Result::Conflict; // Only the same recovery request can replay this disposition.
@@ -312,10 +332,22 @@ Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::s
         if (lastAt>event.observedAt) return Result::Conflict;
         if (killed) {
             const auto policy=loadTemplate(db,round.key,round.rev);
-            Query fatal(db,"SELECT player,observedAt FROM hits WHERE eventKey=? AND roundKey=?");
+            Query fatal(db,"SELECT player,observedAt,source FROM hits WHERE eventKey=? AND roundKey=?");
             fatal.bind(1,event.fatalHit);fatal.bind(2,roundKey);
             if (!fatal.row()||fatal.integer(1)!=lastAt||round.total<=0) return Result::Conflict;
             const auto killer=fatal.text(0);
+            if(handoff) {
+                Query world(db,"SELECT worldKey FROM isolatedRoundWorlds WHERE roundKey=?");
+                world.bind(1,roundKey);
+                if(!world.row()||world.text(0)!=handoff->world||handoff->killer!=killer||
+                   handoff->defeatedAt<round.start||handoff->defeatedAt>fatal.integer(1)||
+                   fatal.integer(2)!=static_cast<I>(DamageSource::Direct))return Result::Denied;
+                Query insert(db,"INSERT INTO encounterCommissionHandoffs VALUES(?,?,?,?,?,?) "
+                                "ON CONFLICT(worldKey,victimKey) DO NOTHING");
+                insert.bind(1,roundKey);insert.bind(2,handoff->world);insert.bind(3,handoff->victim);
+                insert.bind(4,handoff->killer);insert.bind(5,handoff->defeatedAt);insert.bind(6,handoff->pins);insert.done();
+                if(sqlite3_changes(db)!=1)return Result::Conflict;
+            }
             Query rows(db,"SELECT player,damage FROM participants WHERE roundKey=? ORDER BY player");
             rows.bind(1,roundKey);
             while (rows.row()) {
@@ -346,6 +378,26 @@ Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::s
         }
         tx.commit();return Result::Ok;
     } catch (const std::runtime_error&) {return Result::StorageError;}
+}
+Result Encounters::readCommissionHandoff(std::string_view roundKey,const SaveBinding& save,CommissionHandoff& out) const {
+    if(!id(roundKey)||!validSave(save))return Result::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Query q(db,"SELECT r.state,r.endedAt,w.worldKey,w.storagePath,h.player,r.startedAt,h.observedAt,h.source FROM rounds r "
+                   "JOIN isolatedRoundWorlds w USING(roundKey) JOIN hits h ON h.eventKey=r.fatalHit "
+                   "AND h.roundKey=r.roundKey WHERE r.roundKey=?");
+        q.bind(1,roundKey);
+        if(!q.row())return Result::NotFound;
+        if(q.integer(0)!=static_cast<I>(TerminalState::Killed)||q.text(2)!=save.worldKey||
+           q.text(3)!=save.storagePath)return Result::Denied;
+        CommissionHandoff candidate;
+        if(!findHandoff(db,roundKey,candidate))return Result::NotFound;
+        if(candidate.world!=save.worldKey||candidate.killer!=q.text(4)||candidate.defeatedAt<q.integer(5)||
+           candidate.defeatedAt>q.integer(6)||q.integer(6)>q.integer(1)||q.integer(7)!=static_cast<I>(DamageSource::Direct))
+            return Result::StorageError;
+        out=std::move(candidate);return Result::Ok;
+    } catch(const std::runtime_error&) {return Result::StorageError;}
 }
 Result Encounters::closeUnmonitored(const Spawn& selection,const SaveBinding& save,std::string_view terminalKey) {
     if(!validSpawn(selection)||!validSave(save)||save.worldKey==selection.roundKey||

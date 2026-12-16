@@ -89,6 +89,12 @@ struct CheckinLedgerPlan {
     bool found{};
     std::int64_t day{}, baseCoinMinor{}, extraCoinMinor{}, reputation{};
 };
+struct NativeCheckinXp {
+    Status status{Status::StorageError};
+    std::string attempt,world;
+    std::int64_t day{}, amount{}, before{}, startedAt{}, exactLiveAt{};
+    bool verified{}, created{};
+};
 struct PlayerSummary {
     Status status{Status::StorageError};
     bool welcomeAcknowledged{};
@@ -162,6 +168,13 @@ public:
                                            std::int64_t now,CheckinLedgerAccess);
     Status recordCheckinLedger(std::string_view player,std::string_view receipt,std::string_view world,
                                const CheckinLedgerPlan&,std::string_view coreReceipt,std::int64_t completedAt);
+    NativeCheckinXp beginCheckinXp(std::string_view player,std::string_view claim,std::string_view world,
+                                   std::int64_t before,std::int64_t now);
+    Status observeCheckinXp(std::string_view attempt,std::int64_t exactAfter,std::int64_t now);
+    NativeCheckinXp checkinXpStatus(std::string_view player,std::string_view claim) const;
+    NativeCheckinXp checkinXpReviewTarget(std::string_view attempt) const;
+    Status reviewCheckinXp(std::string_view attempt,std::string_view reviewer,std::string_view traceHash,
+                           std::string_view reloadHash,std::int64_t now);
     // Uses days in the server's current UTC+8/04:00 cycle; no deduction or reward.
     Status canRequestMakeup(std::string_view player, unsigned daysAgo, std::int64_t now) const;
     // Only the Core-authenticated route supplies the actor and current, independently

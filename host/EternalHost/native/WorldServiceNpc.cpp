@@ -35,7 +35,7 @@ constexpr auto configName="world-service-npcs-validation.json";
 constexpr auto repeatWindow=std::chrono::milliseconds(800);
 constexpr std::int32_t coordLimit=30000000;
 
-enum class Service { Handbook, Bank, Inn, Station };
+enum class Service { Handbook, Bank, Inn, Station, Commissions };
 struct Binding {
     ActorUniqueID actor{};
     std::string tag;
@@ -117,6 +117,7 @@ std::vector<Binding> settings(const fs::path& directory,std::string_view marker)
         else if (service=="bank") binding.service=Service::Bank;
         else if (service=="inn") binding.service=Service::Inn;
         else if (service=="station") binding.service=Service::Station;
+        else if (service=="commissions") binding.service=Service::Commissions;
         else throw std::runtime_error("Unknown isolated NPC service");
         for (const auto& other:result) {
             if (other.actor==binding.actor || other.tag==binding.tag ||
@@ -143,7 +144,7 @@ struct WorldServiceNpc::Scope {
     std::string storage;
     TravelValidation::Resolve resolve;
     BankText bank;
-    OpenPanel inn,station;
+    OpenPanel inn,station,commissions;
     std::vector<Binding> bindings;
     struct Gesture {
         WorldTravelSession session{};
@@ -213,7 +214,8 @@ struct WorldServiceNpc::Scope {
                 opened=true;
             }
         } else if ((binding->service==Service::Inn && inn) ||
-                   (binding->service==Service::Station && station)) {
+                   (binding->service==Service::Station && station) ||
+                   (binding->service==Service::Commissions && commissions)) {
             const auto service=binding->service;
             auto lease=[weak=std::move(weak),owner=*session,id=binding->actor,service](Player& sender) {
                 const auto current=weak.lock();
@@ -226,7 +228,7 @@ struct WorldServiceNpc::Scope {
                 return attached && attached->actor==id && attached->service==service &&
                     current->near(sender,*actor,*attached);
             };
-            const auto& open=service==Service::Inn?inn:station;
+            const auto& open=service==Service::Inn?inn:service==Service::Station?station:commissions;
             opened=open(player,std::move(lease));
         }
         oldest->handled=opened;
@@ -253,8 +255,9 @@ LL_TYPE_INSTANCE_HOOK(
 } // namespace
 
 WorldServiceNpc::WorldServiceNpc(eternal::host::Host& host,TravelValidation::Resolve resolve,
-                                 BankText bank,OpenPanel inn)
-    :host_(host),resolve_(std::move(resolve)),bank_(std::move(bank)),inn_(std::move(inn)) {}
+                                 BankText bank,OpenPanel inn,OpenPanel commissions)
+    :host_(host),resolve_(std::move(resolve)),bank_(std::move(bank)),inn_(std::move(inn)),
+     commissions_(std::move(commissions)) {}
 WorldServiceNpc::~WorldServiceNpc(){disable();}
 void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world,std::string_view marker,
                              const fs::path& modDirectory,OpenPanel station) {
@@ -263,7 +266,7 @@ void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world
         throw std::runtime_error("NPC service requires an identified isolated save");
     auto bindings=settings(modDirectory,marker);
     if (bindings.empty()) return;
-    auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,inn_,std::move(station),std::move(bindings)});
+    auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,inn_,std::move(station),commissions_,std::move(bindings)});
     std::shared_ptr<Scope> expected;
     if (!activeNpc.compare_exchange_strong(expected,proposed,std::memory_order_acq_rel))
         throw std::runtime_error("NPC service hook is already in use");

@@ -23,9 +23,9 @@ public:
     using ResolveActor = TravelValidation::Resolve;
     using IssueRequest = std::function<EcRequestId()>;
     using ReadNpcBank = std::function<std::optional<std::string>(Player&)>;
-    using OpenNpcInn = std::function<bool(Player&,std::function<bool(Player&)>)>;
+    using OpenNpcPanel = std::function<bool(Player&,std::function<bool(Player&)>)>;
     WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor, IssueRequest,
-                    ReadNpcBank, OpenNpcInn);
+                    ReadNpcBank, OpenNpcPanel inn, OpenNpcPanel commissions);
     ~WorldValidation();
     WorldValidation(const WorldValidation&) = delete;
     WorldValidation& operator=(const WorldValidation&) = delete;

@@ -10,6 +10,7 @@
 #include <string_view>
 
 class Player;
+class Level;
 
 namespace eternal::adapter {
 class EncountersValidation final {
@@ -18,7 +19,9 @@ class EncountersValidation final {
 public:
     struct Session { EcPlayerId id{}; std::uint64_t generation{}; };
     using ResolveActor=std::function<std::optional<Session>(Player&)>;
-    EncountersValidation(eternal::host::Host&,eternal::host::LogSink,ResolveActor);
+    using FreezeCommission=std::function<std::optional<ElEncounterCommissionFact>(Level&,const ElVerifiedHostileDefeat&)>;
+    using CommitCommission=std::function<EcStatus(Level&,const ElEncounterCommissionFact&)>;
+    EncountersValidation(eternal::host::Host&,eternal::host::LogSink,ResolveActor,FreezeCommission,CommitCommission);
     ~EncountersValidation();
     EncountersValidation(const EncountersValidation&)=delete;
     EncountersValidation& operator=(const EncountersValidation&)=delete;
@@ -33,6 +36,7 @@ public:
     bool requestConsoleHalt(std::string_view roundKey);
     bool requestConsoleRecovery(std::string_view confirmedRound);
     void pollConsoleRecovery() noexcept;
+    EcStatus syncConsoleCommission(std::string_view confirmedRound);
     std::string consoleAudit(std::string_view roundKey) const;
 };
 } // namespace eternal::adapter

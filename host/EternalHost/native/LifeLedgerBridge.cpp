@@ -49,14 +49,15 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-enum class LedgerScope { Checkin, StarterItems, StarterSilver };
+enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::StarterItems?"starter-items.json":
+    const auto configName=scope==LedgerScope::CheckinXp?"checkin-xp.json":
+                          scope==LedgerScope::StarterItems?"starter-items.json":
                           scope==LedgerScope::StarterSilver?"starter-silver.json":"checkin-ledger.json";
     const auto config=nlohmann::json::parse(readPrivate(mod/"config"/"life"/configName),
         [&](int,nlohmann::json::parse_event_t event,nlohmann::json& token) {
@@ -79,7 +80,8 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::StarterItems?".eternalworld-starter-items-id":
+    const auto markerName=scope==LedgerScope::CheckinXp?".eternalworld-checkin-xp-id":
+                          scope==LedgerScope::StarterItems?".eternalworld-starter-items-id":
                           scope==LedgerScope::StarterSilver?".eternalworld-starter-silver-id":".eternalworld-life-ledger-id";
     auto observed=readPrivate(actual/markerName);
     if (!observed.empty()&&observed.back()=='\n') {
@@ -131,6 +133,29 @@ EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& 
         if(!current||!same(*current,*world))return EC_DENIED;
         return commerce->pickup(&request,prepare,applyStack,context);
     } catch (...) {return EC_DENIED;}
+}
+EcStatus claimCheckinXp(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
+                        const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
+                        std::string_view receipt,std::int64_t before,ElCheckinXpLiveApply applyXp,void* context) noexcept {
+    try {
+        const auto claim=key(receipt);
+        if(!host.onBoundThread()||!present(player)||!generation||!claim||!applyXp||!context||before<0)
+            return EC_INVALID_ARGUMENT;
+        const auto* xp=service<ElCheckinXpApi>(host,EL_CHECKIN_XP_SERVICE,EL_CHECKIN_XP_VERSION,
+            EL_CHECKIN_XP_MAJOR,EL_CHECKIN_XP_MINOR);
+        if(!xp||!xp->issue)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::CheckinXp);
+        const auto ledgerWorld=isolatedWorld(mod,level);
+        if(!world||!ledgerWorld||!same(*world,*ledgerWorld))return EC_DENIED;
+        // Recover asks Core only for the exact original ledger receipt; it cannot settle any money.
+        const auto proof=apply(host,mod,level,ingress,identity,player,generation,"recover "+std::string(receipt));
+        if(proof!=Outcome::Linked)return EC_CONFLICT;
+        const auto current=isolatedWorld(mod,level,LedgerScope::CheckinXp);
+        const auto currentLedger=isolatedWorld(mod,level);
+        if(!current||!currentLedger||!same(*current,*world)||!same(*currentLedger,*world))return EC_DENIED;
+        const ElCheckinXpRequest request{sizeof(request),EL_CHECKIN_XP_VERSION,*world,player,*claim,before,0};
+        return xp->issue(&request,applyXp,context);
+    }catch(...){return EC_DENIED;}
 }
 Outcome applyStarterSilver(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
                            const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,

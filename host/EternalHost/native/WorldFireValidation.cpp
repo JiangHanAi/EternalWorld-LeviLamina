@@ -1,5 +1,7 @@
 #include "WorldFireValidation.hpp"
 #include "runtime/Host.hpp"
+#include "ll/api/event/EventBus.h"
+#include "ll/api/event/world/FireSpreadEvent.h"
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
@@ -28,27 +30,28 @@ struct Scope {
             live->getLevelStorage().getFullPath().value==raw;
     }
 
-    bool permitted(BlockSource& source,const BlockPos& target,const BlockPos& igniter) const {
+    bool permitted(BlockSource& source,const BlockPos& target,const BlockPos* igniter) const {
+        const auto minor=igniter ? EW_NATIVE_MINOR : EW_NATIVE_FIRE_PLACEMENT_MINOR;
         auto dispatch=host.guardTrustedDispatch();
         if (!dispatch) return false;
         const auto dimension=static_cast<int>(source.getDimensionId());
         if (dimension<0 || dimension>2) return false;
         const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
-            {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,EW_NATIVE_MINOR,0,0};
+            {EW_NATIVE_SERVICE,sizeof(EW_NATIVE_SERVICE)-1,0},EW_NATIVE_MAJOR,minor,0,0};
         EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
         if (host.queryService(request,ref)!=EM_OK || !ref.table || !ref.generation ||
-            ref.api_major!=EW_NATIVE_MAJOR || ref.api_minor<EW_NATIVE_MINOR ||
+            ref.api_major!=EW_NATIVE_MAJOR || ref.api_minor<minor ||
             ref.table_size<sizeof(EwNativeApi)) return false;
         const auto* api=static_cast<const EwNativeApi*>(ref.table);
         if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
             api->struct_version!=EW_NATIVE_STRUCT_VERSION || api->api_major!=EW_NATIVE_MAJOR ||
-            api->api_minor<EW_NATIVE_MINOR || !api->check) return false;
+            api->api_minor<minor || !api->check) return false;
         EwPolicyQuery query{};
         query.struct_size=sizeof(query);
         query.struct_version=EW_NATIVE_STRUCT_VERSION;
-        query.action=EW_FIRE;
+        query.action=igniter ? EW_FIRE : EW_FIRE_PLACEMENT;
         query.at={instance,dimension,target.x,target.y,target.z};
-        query.other={instance,dimension,igniter.x,igniter.y,igniter.z};
+        if (igniter) query.other={instance,dimension,igniter->x,igniter->y,igniter->z};
         return api->check(&query)==EC_OK;
     }
 };
@@ -69,7 +72,7 @@ LL_TYPE_INSTANCE_HOOK(
         if (scope->matches(region)) {
             // Both positions are passed by this engine call, not reconstructed
             // from the triggering tick, neighbors, a player, or a radius.
-            if (!scope->permitted(region,target,igniter) ||
+            if (!scope->permitted(region,target,&igniter) ||
                 activeFire.load(std::memory_order_acquire)!=scope) return;
         }
     } catch (...) {
@@ -94,9 +97,28 @@ void WorldFireValidation::enable(eternal::host::Host& host,Level& live,std::stri
         if (IsolatedWorldFireBoundary::hook()!=0)
             throw std::runtime_error("Could not attach isolated fire boundary");
         hooked_=true;
-        scope_=std::move(scope);
+        scope_=scope;
+        spread_=ll::event::EventBus::getInstance().emplaceListener<ll::event::FireSpreadEvent>(
+            [access=std::weak_ptr<fire::Scope>(scope)](ll::event::FireSpreadEvent& event) {
+                const auto armed=access.lock();
+                if (!armed || event.isCancelled() || activeFire.load(std::memory_order_acquire)!=armed ||
+                    !armed->host.onBoundThread()) return;
+                bool matched=false;
+                try {
+                    auto& source=event.blockSource();
+                    matched=armed->matches(source);
+                    // The pinned event only provides the real placement
+                    // target. Do not infer where the fire came from.
+                    if (matched && (!armed->permitted(source,event.pos(),nullptr) ||
+                                    activeFire.load(std::memory_order_acquire)!=armed)) event.cancel();
+                } catch (...) {
+                    if (matched) event.cancel();
+                }
+            },ll::event::EventPriority::Highest);
+        if (!spread_) throw std::runtime_error("Could not attach isolated fire placement boundary");
     } catch (...) {
         (void)activeFire.compare_exchange_strong(scope,{},std::memory_order_acq_rel);
+        disable();
         throw;
     }
 }
@@ -106,6 +128,12 @@ void WorldFireValidation::disable() noexcept {
         auto previous=scope_;
         (void)activeFire.compare_exchange_strong(previous,{},std::memory_order_acq_rel);
         scope_.reset();
+    }
+    if (spread_) {
+        try {
+            (void)ll::event::EventBus::getInstance().removeListener<ll::event::FireSpreadEvent>(spread_);
+        } catch (...) {} // The captured weak scope is already revoked.
+        spread_.reset();
     }
     if (hooked_) {
         (void)IsolatedWorldFireBoundary::unhook();

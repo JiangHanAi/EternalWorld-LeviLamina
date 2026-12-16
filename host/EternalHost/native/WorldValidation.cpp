@@ -482,10 +482,11 @@ struct WorldValidation::State {
     ll::event::ListenerPtr use;
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_,
-          ReadNpcBank readNpcBank,OpenNpcInn openNpcInn)
+          ReadNpcBank readNpcBank,OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
           travel(host,log,actor,issue),duel(host,actor),explosions(host),
-          serviceNpc(host,actor,std::move(readNpcBank),std::move(openNpcInn)),runtimeMotd(host,log) {}
+          serviceNpc(host,actor,std::move(readNpcBank),std::move(openNpcInn),std::move(openNpcCommissions)),
+          runtimeMotd(host,log) {}
 
     bool isBoundSave(Player& player) const {
         auto& resolved=player.getLevel();
@@ -1130,9 +1131,10 @@ struct WorldValidation::State {
 };
 
 WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor,
-                                 IssueRequest issue,ReadNpcBank readNpcBank,OpenNpcInn openNpcInn)
+                                 IssueRequest issue,ReadNpcBank readNpcBank,
+                                 OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions)
     : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue),
-                                     std::move(readNpcBank),std::move(openNpcInn))) {}
+                                     std::move(readNpcBank),std::move(openNpcInn),std::move(openNpcCommissions))) {}
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
     state_->runtimeMotd.revoke();

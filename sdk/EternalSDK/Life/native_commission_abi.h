@@ -10,6 +10,8 @@ extern "C" {
 #define EL_COMMISSIONS_NATIVE_MAJOR UINT32_C(1)
 #define EL_COMMISSIONS_NATIVE_MINOR UINT32_C(0)
 #define EL_COMMISSIONS_NATIVE_VERSION UINT32_C(1)
+#define EL_ENCOUNTER_COMMISSION_SERVICE "life.native.encounter-commission.v1"
+#define EL_MAX_ENCOUNTER_COMMISSION_PINS UINT32_C(26)
 
 /* Trusted Host only. The caller verifies the non-player hostile Mob died,
  * that it was targeting the authenticated player, and that the player dealt
@@ -34,9 +36,32 @@ typedef struct ElCommissionIngress {
     ElObserveDefeatFn observe_defeat;
     ElFlushDefeatsFn flush;
 } ElCommissionIngress;
+/* Host only: the same verified opted-in save and permanent victim ID as the
+ * ordinary observer. Freeze only on a fresh proven death, commit only an exact
+ * snapshot durably recovered from the encounter's original terminal write. */
+typedef struct ElEncounterCommissionPin {
+    uint32_t key_length,period;
+    int64_t version,target,starts_at_unix_ms,ends_at_unix_ms;
+    char key[64];
+} ElEncounterCommissionPin;
+typedef struct ElEncounterCommissionFact {
+    ElVerifiedHostileDefeat defeat;
+    uint32_t pin_count,reserved;
+    ElEncounterCommissionPin pins[EL_MAX_ENCOUNTER_COMMISSION_PINS];
+} ElEncounterCommissionFact;
+typedef EcStatus (EC_CALL *ElFreezeEncounterDefeatFn)(const ElVerifiedHostileDefeat*,ElEncounterCommissionFact*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *ElCommitEncounterDefeatFn)(const ElEncounterCommissionFact*) EC_NOEXCEPT;
+typedef struct ElEncounterCommissionApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    ElFreezeEncounterDefeatFn freeze;
+    ElCommitEncounterDefeatFn commit;
+} ElEncounterCommissionApi;
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(ElVerifiedHostileDefeat)==56,"Life defeat observation layout");
 EC_STATIC_ASSERT(sizeof(ElCommissionIngress)==40,"Life commission ingress layout");
+EC_STATIC_ASSERT(sizeof(ElEncounterCommissionPin)==104,"Life encounter commission pin");
+EC_STATIC_ASSERT(sizeof(ElEncounterCommissionFact)==2768,"Life encounter commission fact");
+EC_STATIC_ASSERT(sizeof(ElEncounterCommissionApi)==32,"Life encounter commission API");
 #ifdef __cplusplus
 }
 #endif

@@ -135,6 +135,16 @@ struct TransferFrequencyPage {
     bool more{};
 };
 
+struct TransferFrequencyIncident {
+    std::int64_t id{}, fromExclusive{}, crossedAt{};
+    std::string playerId;
+};
+struct TransferIncidentPage {
+    Status status{Status::Invalid};
+    std::vector<TransferFrequencyIncident> incidents;
+    std::int64_t nextBefore{};
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -227,7 +237,8 @@ class Core {
   public:
     // Throws on an unusable DB, unsupported schema, or different persisted owner.
     // FaultHook is for deterministic tests only; production uses the default.
-    explicit Core(std::string dbPath, std::string ownerXuid, FaultHook fault = {});
+    explicit Core(std::string dbPath, std::string ownerXuid, FaultHook fault = {},
+                  bool isolatedTransferIncidents = false);
     ~Core();
     Core(const Core &) = delete;
     Core &operator=(const Core &) = delete;
@@ -248,6 +259,10 @@ class Core {
     // Internal to the trusted native bridge. nullptr is only for its verified
     // dedicated console origin. Non-null subjects are checked against Core roles.
     TransferFrequencyPage transferFrequencyAlerts(const Actor *operatorActor) const;
+    TransferIncidentPage transferFrequencyHistory(const Actor *operatorActor,std::int64_t before) const;
+    // Trusted opt-in runtime tick only. Reserve a bounded console notice
+    // batch before attempting anonymous emission; no replay after restart.
+    std::optional<unsigned> reserveTransferIncidentNotices();
     BalanceResult balance(std::string_view uuid, Asset asset = Asset::Coin) const;
     bool hasRole(const Actor &actor, Role role) const;
     // Action capability only. Runtime must additionally enforce self/target scopes.

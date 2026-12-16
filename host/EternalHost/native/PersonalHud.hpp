@@ -34,6 +34,7 @@ class PersonalHud final {
         Session session{};
         std::uint64_t epoch{};
         Mode mode{Mode::Off};
+        Clock::time_point walletUntil{};
     };
     static constexpr size_t maxPerSlice=8, slices=4;
     static constexpr auto interval=std::chrono::milliseconds(300);
@@ -47,6 +48,14 @@ class PersonalHud final {
     // Budget belongs to the slot, not any person's identity. An off/on
     // pair cannot reset the timer by emptying and reclaiming the same slot.
     std::array<Clock::time_point,maxPerSlice*slices> nextCheckin_{};
+    struct WalletBudget { EcPlayerId player{}; Clock::time_point until{}; };
+    std::array<WalletBudget,64> walletBudget_{};
+    Clock::time_point nextWallet_{};
+
+    void clear() noexcept {
+        slots_={};next_={};phase_=0;cursor_={};nextCheckin_={};
+        walletBudget_={};nextWallet_={};
+    }
 
     // Only the Host controller can discover life.native.* services. Never
     // retain a provider across ticks or pass an account supplied by a command.
@@ -107,14 +116,14 @@ public:
     explicit PersonalHud(eternal::host::Host& host) : host_(host) {}
     void start() {
         std::lock_guard lock(mutex_);
-        slots_={};next_={};phase_=0;cursor_={};nextCheckin_={};
+        clear();
         active_.store(true,std::memory_order_release);
     }
     void revoke() noexcept {
         active_.store(false,std::memory_order_release);
         try {
             std::lock_guard lock(mutex_);
-            slots_={};next_={};phase_=0;cursor_={};nextCheckin_={};
+            clear();
         } catch (...) {}
     }
     void remove(Session session) noexcept {
@@ -152,6 +161,40 @@ public:
         *available={session,epoch,mode};
         return Enable::Ok;
     }
+    // Reserve once for a player-initiated wallet peek only. Budget persists
+    // across sessions and off/on toggles, but stores no financial values.
+    bool permitWallet(Session session) {
+        if (!session.valid() || !host_.onBoundThread() || !host_.isDispatching()) return false;
+        std::lock_guard lock(mutex_);
+        const auto when=Clock::now();
+        if (!active_.load(std::memory_order_acquire) || when<nextWallet_) return false;
+        WalletBudget* available=nullptr;
+        for (auto& row:walletBudget_) {
+            if (row.player.low==session.id.low && row.player.high==session.id.high) {
+                if (when<row.until) return false;
+                available=&row;
+                break;
+            }
+            if (!available && when>=row.until) available=&row;
+        }
+        if (!available) return false;
+        *available={session.id,when+std::chrono::minutes(2)};
+        nextWallet_=when+std::chrono::seconds(10);
+        return true;
+    }
+
+    // No private text is retained. Pause only this existing subscription so
+    // it cannot immediately overwrite the freshly requested wallet pulse.
+    void holdForWallet(Session session,std::uint64_t epoch) {
+        if (!session.valid() || !epoch || !host_.onBoundThread()) return;
+        std::lock_guard lock(mutex_);
+        if (!active_.load(std::memory_order_acquire)) return;
+        for (auto& slot:slots_) if (slot.epoch==epoch && slot.session==session) {
+            slot.walletUntil=Clock::now()+std::chrono::seconds(3);
+            return;
+        }
+    }
+
     // Resolve live players in this event's actual Level. The preliminary
     // engine-session lookup is cheap; only subscribed players get full
     // re-authentication. No engine player pointers are stored across ticks.
@@ -177,7 +220,7 @@ public:
                     const auto index=(first+n)%maxPerSlice;
                     const auto position=slice+index*slices;
                     const auto& slot=slots_[position];
-                    if(slot.epoch!=epoch || !slot.session.valid()) continue;
+                    if(slot.epoch!=epoch || !slot.session.valid() || when<slot.walletUntil) continue;
                     due[count++]=slot.session;
                     if(!sample.valid() && slot.mode==Mode::Checkin && when>=nextCheckin_[position]) {
                         sample=slot.session;

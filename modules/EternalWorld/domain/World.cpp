@@ -301,6 +301,13 @@ EcStatus World::observe(const EwObservation& e) {
 
 EcStatus World::policy(const EwPolicyQuery& q) {
     auto* db=state->db;
+    if (q.action==EW_FIRE_PLACEMENT) {
+        if (q.flags || !valid(q.at) || q.at.dimension>2 || nonzero(q.actor) ||
+            nonzero(q.peer) || nonzero(q.death_event) || q.unix_ms ||
+            nonzero(q.other.world_instance) || q.other.dimension || q.other.x || q.other.y || q.other.z)
+            return EC_DENIED;
+        return findLand(db,q.at).id ? EC_DENIED : EC_OK;
+    }
     if (q.action==EW_HUB_LANDING) {
         if (q.flags || !nonzero(q.actor) || !valid(q.at) || q.at.dimension!=0 ||
             q.at.x<=-blockLimit || q.at.x>=blockLimit-1 ||

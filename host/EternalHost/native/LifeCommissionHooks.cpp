@@ -99,6 +99,18 @@ bool contentEnabled(eternal::host::Host& host) {
     EmServiceReference reference{sizeof(EmServiceReference),EM_STRUCT_VERSION};
     return host.queryService(request,reference)==EM_OK;
 }
+const ElEncounterCommissionApi* encounterApi(eternal::host::Host& host) {
+    const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        {EL_ENCOUNTER_COMMISSION_SERVICE,sizeof(EL_ENCOUNTER_COMMISSION_SERVICE)-1,0},
+        EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(ElEncounterCommissionApi)||
+       ref.api_major!=EL_COMMISSIONS_NATIVE_MAJOR||!ref.generation)return nullptr;
+    const auto* api=static_cast<const ElEncounterCommissionApi*>(ref.table);
+    return api->struct_size>=sizeof(*api)&&api->struct_size<=ref.table_size&&
+        api->struct_version==EL_COMMISSIONS_NATIVE_VERSION&&api->api_major==EL_COMMISSIONS_NATIVE_MAJOR&&
+        api->freeze&&api->commit?api:nullptr;
+}
 } // namespace
 
 struct LifeCommissionHooks::Impl {
@@ -108,7 +120,8 @@ struct LifeCommissionHooks::Impl {
     ll::event::ListenerPtr deaths;
     std::atomic_bool active{false};
     const Level* optedLevel{};
-    std::string rawStorage;
+    std::string rawStorage,optedMarker;
+    fs::path optedStorage;
     EcId128 optedInstance{};
     Steady::time_point lastFlush{Steady::now()}, lastWarning{Steady::now()-std::chrono::minutes(1)};
     struct Candidate {
@@ -130,6 +143,18 @@ struct LifeCommissionHooks::Impl {
     }
     bool inScope(Level& level) const {
         return &level==optedLevel && level.getLevelStorage().getFullPath().value==rawStorage;
+    }
+    bool encounterScope(Level& level,EcId128 world) const {
+        if(!host.onBoundThread()||!active.load(std::memory_order_acquire)||!inScope(level)||
+           world.low!=optedInstance.low||world.high!=optedInstance.high)return false;
+        const auto canonical=fs::canonical(fs::u8path(rawStorage));
+        if(!fs::equivalent(canonical,optedStorage))return false;
+        auto marker=readPrivate(canonical/".eternalworld-commission-id");
+        if(!marker.empty()&&marker.back()=='\n') {
+            marker.pop_back();
+            if(!marker.empty()&&marker.back()=='\r')marker.pop_back();
+        }
+        return marker==optedMarker;
     }
     void observe(ll::event::MobDieEvent& event) {
         if (!active.load(std::memory_order_acquire) || !host.onBoundThread()) return;
@@ -228,6 +253,8 @@ void LifeCommissionHooks::enable(const std::filesystem::path& modDirectory) noex
         impl_->candidates.clear();
         impl_->optedLevel=&*live;
         impl_->rawStorage=raw;
+        impl_->optedStorage=storage;
+        impl_->optedMarker=selection->marker;
         impl_->optedInstance=selection->instance;
         if (!impl_->deaths) {
             const std::weak_ptr<Impl> access=impl_;
@@ -252,6 +279,25 @@ void LifeCommissionHooks::onTick(Level& level) noexcept {
         if (impl_->candidates.empty() && Steady::now()-impl_->lastFlush<std::chrono::minutes(1)) return;
         impl_->poll(level);
     } catch (...) {impl_->warning("Life hostile defeat processing interrupted");}
+}
+std::optional<ElEncounterCommissionFact> LifeCommissionHooks::freezeEncounter(
+    Level& level,const ElVerifiedHostileDefeat& fact) noexcept {
+    try {
+        if(!impl_->encounterScope(level,fact.world_instance))return {};
+        auto guard=impl_->host.guardTrustedDispatch();
+        const auto* api=guard?encounterApi(impl_->host):nullptr;
+        ElEncounterCommissionFact snapshot{};
+        if(!api||api->freeze(&fact,&snapshot)!=EC_OK)return {};
+        return snapshot;
+    } catch(...) {return {};}
+}
+EcStatus LifeCommissionHooks::commitEncounter(Level& level,const ElEncounterCommissionFact& fact) noexcept {
+    try {
+        if(!impl_->encounterScope(level,fact.defeat.world_instance))return EC_DENIED;
+        auto guard=impl_->host.guardTrustedDispatch();
+        const auto* api=guard?encounterApi(impl_->host):nullptr;
+        return api?api->commit(&fact):EC_NOT_READY;
+    } catch(...) {return EC_INTERNAL_ERROR;}
 }
 void LifeCommissionHooks::flush() noexcept {
     if (!impl_->active.load(std::memory_order_acquire) || !impl_->host.onBoundThread()) return;

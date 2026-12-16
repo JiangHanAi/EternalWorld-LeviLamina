@@ -1,9 +1,12 @@
 #include "LLAdapter.hpp"
 #include "LoginPoem.hpp"
 #include "PersonalHud.hpp"
+#include "SelfLedgerHud.hpp"
 #include "DefaultTitle.hpp"
 #include "ContentEditorPanel.hpp"
+#include "CommissionHall.hpp"
 #include "CommerceInbox.hpp"
+#include "CommerceMarket.hpp"
 #include "CommerceAudit.hpp"
 #include "EncountersValidation.hpp"
 #include "ManagementPanel.hpp"
@@ -28,6 +31,7 @@
 #include "ll/api/form/SimpleForm.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/entity/components/UserEntityIdentifierComponent.h"
+#include "mc/network/NetworkIdentifier.h"
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOriginType.h"
 #include "mc/server/commands/CommandOutput.h"
@@ -36,12 +40,15 @@
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/item/ItemStack.h"
 #include "mc/world/item/SaveContext.h"
+#include "mc/world/attribute/AttributeInstance.h"
+#include "mc/world/attribute/AttributeInstanceConstRef.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include <nlohmann/json.hpp>
 #include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -201,6 +208,41 @@ uint32_t EC_CALL prepareClaimStack(void* context,EcUtf8View item,EcUtf8View nbt,
     output->expected_after=view(work.expectedAfter);
     return result;
 }
+// LeviLamina v26.51.6 Player.cpp uses a normalized EXPERIENCE fraction
+// and the LEVEL attribute. Do not confuse native levels with raw XP points.
+std::optional<std::int64_t> nativeXpTotal(Player& player) {
+    const auto level=player.getAttribute(Player::LEVEL());
+    const auto experience=player.getAttribute(Player::EXPERIENCE());
+    const auto* levels=*level.mPtr;
+    const auto* fraction=*experience.mPtr;
+    if(!levels||!fraction)return {};
+    const float lv=*levels->mCurrentValue,progress=*fraction->mCurrentValue;
+    if(!std::isfinite(lv)||lv<0||lv>10000||std::floor(lv)!=lv||
+       !std::isfinite(progress)||progress<0||progress>=1)return {};
+    const auto count=static_cast<int>(lv);
+    const auto need=count<15?2*count+7:count<30?5*count-38:9*count-158;
+    const auto points=static_cast<int>(std::round(progress*static_cast<float>(need)));
+    if(points<0||points>=need)return {};
+    return Player::getXpNeededForLevelRange(0,count)+points;
+}
+struct XpWork {Player* player;Level* level;};
+int64_t EC_CALL applyCheckinXp(void* context,int64_t day,int64_t before,int64_t amount) noexcept {
+    try {
+        if(!context||amount<60||amount>120)return -1;
+        auto& work=*static_cast<XpWork*>(context);
+        auto& player=*work.player;
+        const auto mode=player.getPlayerGameType();
+        if(player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||!player.isAlive()||
+           &player.getLevel()!=work.level||(mode!=GameType::Survival&&mode!=GameType::Adventure))return -1;
+        const auto at=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if(at<259200000||at>253402271999999LL||(at+14400000)/86400000!=day)return -1;
+        const auto current=nativeXpTotal(player);
+        if(!current||*current!=before)return -1;
+        player.addExperience(static_cast<int>(amount));
+        return nativeXpTotal(player).value_or(-1); // Engine memory only. Never flush or infer durable XP.
+    }catch(...){return -1;}
+}
 struct Identity {
     EcNativePlayerIdentity value{sizeof(EcNativePlayerIdentity), EC_NATIVE_INGRESS_STRUCT_VERSION};
     std::string name;
@@ -254,11 +296,18 @@ struct LLAdapter::Impl {
                           [this](Player& player) { return readServiceNpcBank(player); },
                           [this](Player& player,std::function<bool(Player&)> lease) {
                               return openServiceNpcInn(player,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openServiceNpcCommissions(player,std::move(lease));
                           }),
           encountersValidation(host,log,[this](Player& player)->std::optional<EncountersValidation::Session> {
               const auto session=liveSession(player);
               if(!session)return {};
               return EncountersValidation::Session{session->id,session->generation};
+          },[this](Level& level,const ElVerifiedHostileDefeat& fact) {
+              return commissionHooks.freezeEncounter(level,fact);
+          },[this](Level& level,const ElEncounterCommissionFact& fact) {
+              return commissionHooks.commitEncounter(level,fact);
           }),
           commissionHooks(host,log,[this](Player& player) { return liveActor(player); }),
           friendPresence(host,[this](Player& player)->std::optional<PresenceSession> {
@@ -889,6 +938,42 @@ struct LLAdapter::Impl {
             }
         }catch(...){output.error("银两结果未确认。请只用 recover 核对原单。");}
     }
+    void checkinXpCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            const std::string_view action=params.request.mText;
+            if(!action.starts_with("confirm ")||action.size()!=40) {
+                output.error("用 /ecore life-xp confirm <本人今日签到私密回执>。仅用于已启用的隔离服。");return;
+            }
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("隔离签到经验仅限本人已认证的游戏会话。");return;
+            }
+            auto* actor=origin.getEntity();
+            if(!actor||!actor->isPlayer()){output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(actor);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("请从本人客户端确认领取签到经验。");return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            const auto session=liveSession(player);
+            auto identity=authenticated(player);
+            if(!api||!session||!identity||!inventoryMode(player)||!player.isPlayerInitialized()||
+               player.isLoading()||!player.isAlive()) {
+                output.error("当前会话不符合隔离验证要求。");return;
+            }
+            const auto before=nativeXpTotal(player);
+            if(!before) {output.error("无法核对当前经验，未发放。");return;}
+            identity->bindName();
+            XpWork work{&player,&player.getLevel()};
+            const auto status=life_ledger::claimCheckinXp(host,modDirectory,player.getLevel(),*api,
+                identity->value,session->id,session->generation,action.substr(8),*before,applyCheckinXp,&work);
+            if(status==EC_OK)output.success("隔离签到原版经验已核验，不重复发放。未结算整笔签到。");
+            else if(status==EC_PENDING)
+                output.error("经验原单待独立存盘复核，请勿重复领取。可查询 life check-in-xp-status <本人回执>。");
+            else if(status==EC_DENIED)output.error("隔离签到经验未启用或存档未通过核验。");
+            else output.error("经验原单未确认。须核对本人今日账本原单；如已尝试，请勿重新申请。");
+        }catch(...){output.error("经验结果未确认，请先核对原单。");}
+    }
     void lifeLedgerCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             if (!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
@@ -996,6 +1081,39 @@ struct LLAdapter::Impl {
         auto invoke=makeLifeInvoke(player,std::move(lease));
         return invoke && life_panel::checkin(player,std::move(invoke),true);
     }
+    bool openServiceNpcCommissions(Player& player,std::function<bool(Player&)> npc) {
+        const auto session=liveSession(player);
+        const auto* core=ingress();
+        if (!npc || !session || !core || !core->instance_epoch) return false;
+        const auto epoch=core->instance_epoch;
+        const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+        auto invoke=[weak=std::weak_ptr<PanelAccess>{panelAccess},npc=std::move(npc),opened=*session,
+                     epoch,expires,progress=makeLifeInvoke(player)](
+                     Player& sender,const commission_hall::Request& request)->std::optional<commission_hall::Reply> {
+            auto handle=weak.lock();
+            if (!handle) return {};
+            std::lock_guard lock(handle->mutex);
+            auto* self=handle->owner;
+            if (!self || std::chrono::steady_clock::now()>=expires) return {};
+            auto dispatch=self->host.guardTrustedDispatch();
+            if (!dispatch || !self->active) return {};
+            const auto current=self->liveSession(sender);
+            const auto* currentCore=self->ingress();
+            if (!current || current->generation!=opened.generation || current->id.low!=opened.id.low ||
+                current->id.high!=opened.id.high || !currentCore || currentCore->instance_epoch!=epoch ||
+                !npc(sender)) return {};
+            if (request.query!=commission_hall::Query::Progress)
+                return commission_hall::read(self->host,request);
+            // The only personal lookup is the existing self-scoped Life command.
+            // No player's ID or computed eligibility can be supplied by a form.
+            if (!progress || request.period || request.version || !request.key.empty()) return {};
+            const auto reply=progress(sender,{life_panel::Action::Progress});
+            if (!reply || reply->result!=EC_OK || !life_panel::displayable(reply->text))
+                return commission_hall::Reply{{},"当前无法核验本人进度；不表示进度为零。"};
+            return commission_hall::Reply{{},life_panel::formatted(reply->text)};
+        };
+        return commission_hall::open(player,std::move(invoke));
+    }
     void openLife(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -1011,7 +1129,7 @@ struct LLAdapter::Impl {
             else output.error("江湖档案未启用或暂不可用。");
         } catch (...) {output.error("江湖档案暂不可用。");}
     }
-    std::optional<std::string> readCommerceInbox(Player& player,const Session& opened,
+    std::optional<commerce_market::Reply> dispatchCommerceCommand(Player& player,const Session& opened,
         std::uint64_t coreEpoch,std::chrono::steady_clock::time_point deadline,
         std::string_view command) {
         auto dispatch=host.guardTrustedDispatch();
@@ -1035,11 +1153,22 @@ struct LLAdapter::Impl {
         std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
         EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
         EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
-        if(api->native_command(api->bridge_nonce,&request,&response,&text)!=EC_OK||
-           response.result!=EC_OK||(response.flags&~EC_NATIVE_REPLY_DEVELOPMENT_ONLY)||
-           text.data!=storage.data()||!text.required||text.required>storage.size()||
-           storage[text.required-1]!=0)return {};
-        return std::string(storage.data(),text.required-1);
+        const auto status=api->native_command(api->bridge_nonce,&request,&response,&text);
+        if(status!=response.result||response.struct_size!=sizeof(response)||
+           response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION||response.reserved||
+           response.pending_action.low||response.pending_action.high||
+           (response.flags&~EC_NATIVE_REPLY_DEVELOPMENT_ONLY)||
+           text.data!=storage.data()||text.capacity!=storage.size()||!text.required||
+           text.required>storage.size()||storage[text.required-1]!=0||
+           std::memchr(storage.data(),0,text.required-1))return {};
+        return commerce_market::Reply{status,std::string(storage.data(),text.required-1)};
+    }
+    std::optional<std::string> readCommerceInbox(Player& player,const Session& opened,
+        std::uint64_t coreEpoch,std::chrono::steady_clock::time_point deadline,
+        std::string_view command) {
+        auto result=dispatchCommerceCommand(player,opened,coreEpoch,deadline,command);
+        if(!result||result->status!=EC_OK)return {};
+        return std::move(result->body);
     }
     std::optional<std::string> readServiceNpcBank(Player& player) {
         auto dispatch=host.guardTrustedDispatch();
@@ -1130,6 +1259,52 @@ struct LLAdapter::Impl {
             else output.error("个人商贸记录暂不可用。");
         } catch(...) { output.error("个人商贸记录暂不可用。"); }
     }
+    void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("江湖集市需要已认证的在线玩家。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("请在游戏内打开江湖集市。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            {
+                auto dispatch=host.guardTrustedDispatch();
+                if(!dispatch||!(origin.getSourceId()==player.getNetworkIdentifier())||
+                   origin.getSourceSubId()!=player.getClientSubId()){
+                    output.error("请由本人客户端打开江湖集市。");return;
+                }
+                if(!inventoryMode(player)||!player.isPlayerInitialized()||player.isLoading()||
+                   !inventoryService(true)){
+                    output.error("隔离集市暂不可用。请使用生存或冒险模式，并确认交割验证服务已启用。");return;
+                }
+            }
+            const auto* api=ingress();
+            if(!liveActor(player)||!api||!api->instance_epoch) {
+                output.error("玩家会话不可用，请重新连接。");return;
+            }
+            const auto opened=sessions.at(&player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            std::weak_ptr<PanelAccess> weak=panelAccess;
+            auto invoke=[weak,opened,epoch,deadline](Player& sender,std::string_view command)
+                    ->std::optional<commerce_market::Reply> {
+                if(command!="invoke commerce market ui catalog"&&
+                   !command.starts_with("invoke commerce market ui quote ")&&
+                   !command.starts_with("invoke commerce market-buy "))return {};
+                auto lease=weak.lock();
+                if(!lease)return {};
+                const std::lock_guard lock(lease->mutex);
+                auto* self=lease->owner;
+                if(!self||!self->active||!self->host.onBoundThread()||!inventoryMode(sender)||
+                   !sender.isPlayerInitialized()||sender.isLoading()||!self->inventoryService(true))return {};
+                // Re-authenticate the exact session on every dispatch. A stale
+                // form cannot rebind to a reconnected player or restarted Core.
+                return self->dispatchCommerceCommand(sender,opened,epoch,deadline,command);
+            };
+            if(commerce_market::open(player,std::move(invoke)))output.success("江湖集市已打开。");
+            else output.error("江湖集市暂不可用。");
+        } catch(...) {output.error("江湖集市暂不可用。");}
+    }
     void openCommerceAudit(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
@@ -1195,6 +1370,53 @@ struct LLAdapter::Impl {
                 else output.error("浮条暂不可用。");
             }
         } catch (...) {output.error("个人浮条暂不可用。");}
+    }
+
+    void selfLedgerHudCommand(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("随身账本仅限已认证的本人。");return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("此命令需要玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            const auto visible=[&] {
+                return player.isPlayerInitialized() && !player.isLoading() &&
+                       player.isInWorld() && player.isAlive();
+            };
+            auto dispatch=host.guardTrustedDispatch();
+            const auto session=dispatch && visible()?liveSession(player):std::nullopt;
+            const auto* core=session?ingress():nullptr;
+            const auto* renderer=core?presentation::readApi(host):nullptr;
+            auto identity=renderer?authenticated(player):std::nullopt;
+            if (!session || !core || !core->instance_epoch || !identity) {
+                output.error("随身账本暂不可用。");return;
+            }
+            const personal_hud::Session key{session->id,session->generation};
+            const auto epoch=core->instance_epoch;
+            if (!personalHud.permitWallet(key)) {
+                output.error("随身账本查询限流，请稍后再试。");return;
+            }
+            identity->bindName();
+            using self_ledger_hud::Asset;
+            const auto balance=self_ledger_hud::read(*core,identity->value,key.id,requestId(),Asset::Money);
+            const auto reputation=self_ledger_hud::read(*core,identity->value,key.id,requestId(),Asset::Reputation);
+            const auto frame=presentation::now();
+            const auto pulse=self_ledger_hud::render(*renderer,frame,identity->name,balance,reputation);
+            if (pulse.empty()) {output.error("本次没有可核验的本人账本项目。");return;}
+            const auto current=visible()?liveSession(player):std::nullopt;
+            const auto* currentCore=current?ingress():nullptr;
+            if (!active || !current || !currentCore || currentCore->instance_epoch!=epoch ||
+                personal_hud::Session{current->id,current->generation}!=key) {
+                output.error("随身账本会话已失效。");return;
+            }
+            if (!presentation::sendNotice(player,*renderer,frame,EP_NOTICE_ACTIONBAR,pulse)) {
+                output.error("随身账本暂不可用。");return;
+            }
+            personalHud.holdForWallet(key,epoch);
+            // Do not echo private values into command output or server logs.
+            output.success("已向本人屏幕发送本次可读取的账本项目。");
+        } catch (...) {output.error("随身账本暂不可用。");}
     }
 
     void poemDeliveryCommand(CommandOrigin const& origin,CommandOutput& output,
@@ -1304,6 +1526,16 @@ struct LLAdapter::Impl {
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("life-xp").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if(!lease){output.error("隔离签到经验暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->checkinXpCommand(origin,output,params);
+                    else output.error("隔离签到经验暂不可用。");
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("starter-silver").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -1349,6 +1581,14 @@ struct LLAdapter::Impl {
             bindHud("checkin",personal_hud::Mode::Checkin);
             bindHud("off",personal_hud::Mode::Off);
             bindHud("status",personal_hud::Mode::Status);
+            hud.overload().text("hud").text("ledger").execute(
+                [weakHud](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakHud.lock();
+                    if (!lease) {output.error("随身账本暂不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->selfLedgerHudCommand(origin,output);
+                    else output.error("随身账本暂不可用。");
+                });
             const auto bindPoem=[&](const char* text,std::optional<uint32_t> setting) {
                 hud.overload().text("poem-delivery").text(text).execute(
                     [weakHud,setting](CommandOrigin const& origin,CommandOutput& output) {
@@ -1396,6 +1636,17 @@ struct LLAdapter::Impl {
                     std::lock_guard lock(lease->mutex);
                     if(lease->owner)lease->owner->openCommerceInbox(origin,output);
                     else output.error("个人商贸记录暂不可用。");
+                });
+            const std::weak_ptr<PanelAccess> weakMarket=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("market")
+                .execute([weakMarket](CommandOrigin const& origin,CommandOutput& output) {
+                    const auto lease=weakMarket.lock();
+                    if(!lease){output.error("江湖集市暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->openCommerceMarket(origin,output);
+                    else output.error("江湖集市暂不可用。");
                 });
             const std::weak_ptr<PanelAccess> weakAudit=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
@@ -1476,6 +1727,23 @@ struct LLAdapter::Impl {
                             output.success("原回合封存已排队。请用 encounter-audit 核验持久结果；不改动实体，不发奖。");
                         else output.error("仅可封存同一隔离存档、已无监测的原回合：encounter-recover <回合键> confirm。");
                     } catch(...) {output.error("原回合封存请求无效或当前不可用。");}
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("encounter-sync-commission").required("request")
+                .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    if(origin.getOriginType()!=CommandOriginType::DedicatedServer||origin.getEntity()) {
+                        output.error("隔离委托移交仅允许专用服务器控制台。");return;
+                    }
+                    const auto lease=weakEncounter.lock();
+                    if(!lease){output.error("隔离委托移交暂不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    try {
+                        if(self&&self->active&&self->encountersValidation.syncConsoleCommission(params.request.mText)==EC_OK)
+                            output.success("原击败事实已由 Life 接收或去重；未发放任何奖励。");
+                        else output.error("未确认任何移交。仅可提交当前隔离存档原回合已保留的确切委托凭据。");
+                    } catch(...) {output.error("隔离委托移交暂不可用。");}
                 });
             registered = true;
         }

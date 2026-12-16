@@ -51,6 +51,11 @@ struct Terminal {
     std::int64_t observedAt{};
     TerminalState state{};
 };
+struct CommissionHandoff {
+    std::string world,victim,killer,pins;
+    std::int64_t defeatedAt{};
+    bool operator==(const CommissionHandoff&) const = default;
+};
 // Minimal projection for the authenticated player's own pending listing.
 inline constexpr unsigned pendingRewardLimit=8;
 struct PendingRewardView {
@@ -96,7 +101,9 @@ public:
     Result hits(std::string_view roundKey, std::span<const Hit>);
     // expectedOperatorSpawn is reserved for the verified Host console flow.
     // It cannot close an unbound reservation or act as an ordinary abort.
-    Result finish(std::string_view roundKey,const Terminal&,std::string_view expectedOperatorSpawn={});
+    Result finish(std::string_view roundKey,const Terminal&,std::string_view expectedOperatorSpawn={},
+                  const CommissionHandoff* handoff=nullptr);
+    Result readCommissionHandoff(std::string_view roundKey,const SaveBinding&,CommissionHandoff&) const;
     // Console/Host only, after proving no local live monitor and the same private
     // save. This retires the original record without inferring any engine outcome.
     Result closeUnmonitored(const Spawn& selection,const SaveBinding&,std::string_view terminalKey);

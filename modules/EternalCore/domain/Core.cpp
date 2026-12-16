@@ -351,8 +351,10 @@ struct Core::Impl {
     // In-memory traversal only. Never used as payment authority. Reopen restarts
     // the sweep; durable receipts and closedBy still decide whether to refund.
     std::optional<std::pair<std::int64_t,std::string>> giftSweepAfter;
-    Impl(std::string p, std::string o, FaultHook f)
-        : path(std::move(p)), owner(std::move(o)), fault(std::move(f)) {
+    const bool isolatedTransferIncidents;
+    Impl(std::string p, std::string o, FaultHook f,bool transferIncidents)
+        : path(std::move(p)), owner(std::move(o)), fault(std::move(f)),
+          isolatedTransferIncidents(transferIncidents) {
         if (path.empty() || !validXuid(owner))
             throw std::invalid_argument("Invalid DB path or owner XUID");
         const bool existed = std::filesystem::exists(path);
@@ -423,6 +425,11 @@ struct Core::Impl {
                     if (!q.row() || q.string(0) != detail::sha256(detail::schemaV6))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if (version >= 7) {
+                    Statement q(db, "SELECT checksum FROM schema_migration WHERE version=7");
+                    if (!q.row() || q.string(0) != detail::sha256(detail::schemaV7))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -434,7 +441,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -480,9 +487,16 @@ struct Core::Impl {
                     migration.number(2, now());
                     migration.done();
                 }
-                execute(db, detail::schemaV6.data());
-                Statement migration(db, "INSERT INTO schema_migration VALUES(6,?,?)");
-                migration.text(1, detail::sha256(detail::schemaV6));
+                if (version < 6) {
+                    execute(db, detail::schemaV6.data());
+                    Statement migration(db, "INSERT INTO schema_migration VALUES(6,?,?)");
+                    migration.text(1, detail::sha256(detail::schemaV6));
+                    migration.number(2, now());
+                    migration.done();
+                }
+                execute(db, detail::schemaV7.data());
+                Statement migration(db, "INSERT INTO schema_migration VALUES(7,?,?)");
+                migration.text(1, detail::sha256(detail::schemaV7));
                 migration.number(2, now());
                 migration.done();
                 verifyDatabase(db);
@@ -568,6 +582,35 @@ struct Core::Impl {
         checksum.close();
         if (!checksum)
             throw std::runtime_error("Backup checksum write failed");
+    }
+    void recordTransferCrossing(std::string_view txId, std::string_view sender, std::int64_t at) {
+        if (!isolatedTransferIncidents || at<transferAlertWindowMs) return;
+        static_assert(transferAlertWindowMs==300000 && transferAlertThreshold+1==11);
+        const auto from=at-transferAlertWindowMs;
+        // Call only on the new transfer path after both postings. The source
+        // row and incident commit together; replay/refusal paths never reach here.
+        Statement window(db,R"SQL(
+SELECT createdAt FROM transactions INDEXED BY transfer_incident_sender_time
+WHERE actorUuid=? AND operation='transfer' AND status='committed' AND resultCode=0 AND createdAt>?
+ORDER BY createdAt DESC LIMIT ?
+)SQL");
+        window.text(1,sender);
+        window.number(2,from);
+        window.number(3,transferAlertThreshold+2);
+        std::int64_t count=0;
+        while (window.row()) {
+            // No clock math across a backward wall jump for this sender.
+            if (window.integer(0)>at) return;
+            ++count;
+        }
+        if (count!=transferAlertThreshold+1) return;
+        Statement incident(db,"INSERT INTO transfer_frequency_incidents(transactionId,fromExclusive,"
+                              "crossedAt,committedCount) VALUES(?,?,?,?)");
+        incident.text(1,txId);
+        incident.number(2,from);
+        incident.number(3,at);
+        incident.number(4,count);
+        incident.done();
     }
     bool owns(const Actor &actor) const {
         return actor.xuid() == owner && authenticated(db, actor);
@@ -929,8 +972,8 @@ struct Core::Impl {
     }
 };
 
-Core::Core(std::string p, std::string o, FaultHook f)
-    : impl_(std::make_unique<Impl>(std::move(p), std::move(o), std::move(f))) {}
+Core::Core(std::string p, std::string o, FaultHook f,bool isolatedTransferIncidents)
+    : impl_(std::make_unique<Impl>(std::move(p), std::move(o), std::move(f),isolatedTransferIncidents)) {}
 Core::~Core() = default;
 IdentityResult Core::ensurePlayer(const VerifiedIdentity &identity) {
     const auto id = uuid(identity.uuid);
@@ -1182,7 +1225,7 @@ TransferFrequencyPage Core::transferFrequencyAlerts(const Actor *operatorActor) 
         const auto nowMs=now();
         if (nowMs<transferAlertWindowMs) return {Status::StorageError};
 
-        // The existing schema has no (operation,status,createdAt) index.
+        // There is no global time-leading transfer index for this projection.
         // Bound this read on the game thread and do not interpret an interrupted
         // scan as an empty result. This mutex owns the connection and its
         // otherwise unused progress handler until the statement is destroyed.
@@ -1236,6 +1279,73 @@ ORDER BY s.committedCount DESC,p.playerId LIMIT ?
         return {(e.code&255)==SQLITE_INTERRUPT?Status::Busy:sqlStatus(e)};
     }
 }
+TransferIncidentPage Core::transferFrequencyHistory(const Actor *operatorActor,std::int64_t before) const {
+    if (!impl_->isolatedTransferIncidents || before<=0) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if (operatorActor && !impl_->role(*operatorActor,Role::Admin))
+            return {Status::PermissionDenied};
+        Statement q(impl_->db,R"SQL(
+SELECT i.id,i.fromExclusive,i.crossedAt,p.playerId,t.operation,t.status,t.resultCode,t.createdAt
+FROM transfer_frequency_incidents i
+LEFT JOIN transactions t ON t.transactionId=i.transactionId
+LEFT JOIN players p ON p.uuid=t.actorUuid
+WHERE i.id<? ORDER BY i.id DESC LIMIT ?
+)SQL");
+        q.number(1,before);
+        q.number(2,transferAlertPageSize+1);
+        TransferIncidentPage page{Status::Ok};
+        while (q.row()) {
+            if (page.incidents.size()==transferAlertPageSize) {
+                page.nextBefore=page.incidents.back().id;
+                break;
+            }
+            auto id=q.string(3);
+            if (!id.starts_with("player_") || id.size()!=39 ||
+                id.find_first_not_of("0123456789abcdef",7)!=std::string::npos ||
+                id.find_first_not_of('0',7)==std::string::npos ||
+                q.string(4)!="transfer" || q.string(5)!="committed" || q.integer(6)!=0 ||
+                q.integer(7)!=q.integer(2)) return {Status::StorageError};
+            page.incidents.push_back({q.integer(0),q.integer(1),q.integer(2),std::move(id)});
+        }
+        return page;
+    } catch (const SqlError& e) {
+        return {sqlStatus(e)};
+    }
+}
+
+std::optional<unsigned> Core::reserveTransferIncidentNotices() {
+    if (!impl_->isolatedTransferIncidents) return {};
+    std::lock_guard lock(impl_->mutex);
+    auto *db=impl_->db;
+    try {
+        std::int64_t before{};
+        {
+            Statement cursor(db,"SELECT reservedThrough FROM transfer_frequency_console_cursor WHERE id=1");
+            if (!cursor.row()) return {};
+            before=cursor.integer(0);
+        }
+        unsigned count=0;
+        auto last=before;
+        {
+            Statement pending(db,"SELECT id FROM transfer_frequency_incidents WHERE id>? ORDER BY id LIMIT ?");
+            pending.number(1,before);
+            pending.number(2,transferAlertPageSize);
+            while (pending.row()) { ++count; last=pending.integer(0); }
+        }
+        if (!count) return 0u;
+        Transaction tx(db);
+        Statement claim(db,"UPDATE transfer_frequency_console_cursor SET reservedThrough=? "
+                           "WHERE id=1 AND reservedThrough=?");
+        claim.number(1,last);
+        claim.number(2,before);
+        claim.done();
+        if (sqlite3_changes(db)!=1) return {};
+        tx.commit();
+        return count;
+    } catch (const SqlError&) { return {}; }
+}
+
 BalanceResult Core::balance(std::string_view value, Asset asset) const {
     const auto id = uuid(value);
     if (!id || !assetValid(asset))
@@ -1729,6 +1839,7 @@ Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int
         impl_->inject(FaultPoint::AfterDebit);
         writeBalance(impl_->db, *target, Asset::Coin, targetAfter);
         impl_->entry(id, *target, Asset::Coin, net, targetAfter, time);
+        impl_->recordTransferCrossing(id,actor.uuid(),time);
         return impl_->complete(
             tx, id, hash,
             "{\"transactionId\":" + quote(id) + ",\"idempotencyKey\":" + quote(key) +
