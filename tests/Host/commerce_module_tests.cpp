@@ -337,9 +337,18 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
     run.command(run.recipient,approve,false);
     const auto before=scalar(accounts,"SELECT sum(balance) FROM accounts WHERE asset='coin'");
     const EcId128 approval{103,903};
-    run.command(run.owner,approve,true,approval);
-    run.command(run.owner,approve,true,approval);
-    run.command(run.owner,approve,false);
+    constexpr std::string_view salePrefix="收购已结算，Core 回执 ";
+    constexpr std::string_view saleSuffix="；不会重复支付。";
+    const auto paid=run.command(run.owner,approve,true,approval);
+    require(paid.starts_with(salePrefix) && paid.ends_with(saleSuffix) &&
+            paid.size()==salePrefix.size()+32+saleSuffix.size() &&
+            paid.substr(salePrefix.size(),32).find_first_not_of("0123456789abcdef")==std::string::npos,
+            "Acquisition payment did not return a canonical Core receipt");
+    require(run.command(run.owner,approve,true,approval)==paid,
+            "Acquisition transport replay changed the Core receipt");
+    require(run.command(run.owner,approve)==paid,
+            "Fresh request for the same acquisition did not return the original receipt");
+    run.command(run.recipient,approve,false);
     require(scalar(accounts,"SELECT sum(balance) FROM accounts WHERE asset='coin'")==before+3500 &&
         scalar(db,"SELECT count(*) FROM acquisitions WHERE status='fulfilled'")==1,
         "Acquisition payment was not exactly once");
