@@ -95,7 +95,12 @@ std::optional<ItemStack> decodeStack(std::string_view value) {
     if (stack.isNull() || !stack.mCount || stack.mCount > stack.getMaxStackSize()) return {};
     return stack;
 }
-struct InventoryWork { Player* player; int slot{-1}; bool take; };
+struct InventoryWork {
+    Player* player;
+    int slot{-1};
+    bool take;
+    std::string expectedAfter;
+};
 uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUtf8View nbt) noexcept {
     bool touched = false;
     try {
@@ -134,13 +139,20 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                 stack.emplace(*decoded);
             }
             if (stack->getTypeName()!=itemId) return EC_COMMERCE_INVENTORY_UNCHANGED;
-            int slot = -1;
             const int size = inventory.getContainerSize();
-            for (int i=0; i < size && i < 36; ++i) {
-                if (inventory.getItem(i).isNull()) { slot=i; break; }
+            if(!apply){
+                for(int i=0;i<size&&i<36;++i){
+                    if(!inventory.getItem(i).isNull())continue;
+                    work.slot=i;
+                    work.expectedAfter=std::move(expected);
+                    return EC_COMMERCE_INVENTORY_APPLIED;
+                }
+                return EC_COMMERCE_INVENTORY_UNCHANGED;
             }
-            if (slot<0) return EC_COMMERCE_INVENTORY_UNCHANGED;
-            if (!apply) return EC_COMMERCE_INVENTORY_APPLIED;
+            const auto slot=work.slot;
+            if(slot<0||slot>=size||slot>=36||!inventory.getItem(slot).isNull()||
+               work.expectedAfter!=expected)return EC_COMMERCE_INVENTORY_UNCHANGED;
+            // Never choose a different slot after Commerce journals this plan.
             touched = true;
             inventory.setItem(slot,*stack);
             if (encodeStack(inventory.getItem(slot)) != expected) return EC_COMMERCE_INVENTORY_UNKNOWN;
@@ -151,6 +163,18 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
     } catch (...) {
         return touched ? EC_COMMERCE_INVENTORY_UNKNOWN : EC_COMMERCE_INVENTORY_UNCHANGED;
     }
+}
+uint32_t EC_CALL prepareClaimStack(void* context,EcUtf8View item,EcUtf8View nbt,
+                                   EcCommerceClaimPlan* output) noexcept {
+    if(!context||!output||output->struct_size!=sizeof(*output)||output->reserved)
+        return EC_COMMERCE_INVENTORY_UNCHANGED;
+    auto& work=*static_cast<InventoryWork*>(context);
+    if(work.take)return EC_COMMERCE_INVENTORY_UNCHANGED;
+    const auto result=applyStack(context,0,item,nbt);
+    if(result!=EC_COMMERCE_INVENTORY_APPLIED)return result;
+    output->slot=static_cast<uint32_t>(work.slot);
+    output->expected_after=view(work.expectedAfter);
+    return result;
 }
 struct Identity {
     EcNativePlayerIdentity value{sizeof(EcNativePlayerIdentity), EC_NATIVE_INGRESS_STRUCT_VERSION};
@@ -404,11 +428,11 @@ struct LLAdapter::Impl {
         return player.getPlayerGameType()==GameType::Survival||
                player.getPlayerGameType()==GameType::Adventure;
     }
-    const EcCommerceInventoryApi* inventoryService(bool withAttempt=false) {
+    const EcCommerceInventoryApi* inventoryService(bool withPlan=false) {
         if(!active||!host.onBoundThread())return nullptr;
         // Only the isolated Commerce validation build publishes this Host-only service.
-        const auto minor=withAttempt?EC_COMMERCE_INVENTORY_MINOR:EC_COMMERCE_INVENTORY_BASE_MINOR;
-        const auto size=withAttempt?sizeof(EcCommerceInventoryApi):EC_COMMERCE_INVENTORY_V1_1_SIZE;
+        const auto minor=withPlan?EC_COMMERCE_INVENTORY_MINOR:EC_COMMERCE_INVENTORY_BASE_MINOR;
+        const auto size=withPlan?sizeof(EcCommerceInventoryApi):EC_COMMERCE_INVENTORY_V1_1_SIZE;
         const EmServiceRequest request{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
             {EC_COMMERCE_INVENTORY_SERVICE,sizeof(EC_COMMERCE_INVENTORY_SERVICE)-1,0},
             EC_COMMERCE_INVENTORY_MAJOR,minor,0,0};
@@ -417,20 +441,19 @@ struct LLAdapter::Impl {
         const auto* api=static_cast<const EcCommerceInventoryApi*>(reference.table);
         if(!api||api->struct_size<size||api->struct_size>reference.table_size||
            api->api_major!=EC_COMMERCE_INVENTORY_MAJOR||api->api_minor<minor||
-           api->reserved||!api->take||!api->claim||(withAttempt&&!api->claim_if_attempt))
+           api->reserved||!api->take||!api->claim||(withPlan&&(!api->claim_if_attempt||!api->claim_with_plan)))
             return nullptr;
         return api;
     }
     EcStatus claimInventory(Player& player,EcPlayerId actor,std::uint64_t id,
                             std::optional<std::int64_t> expectedAttempt={}) {
         if(!inventoryMode(player))return EC_DENIED;
-        const auto* api=inventoryService(expectedAttempt.has_value());
-        if(!api)return EC_NOT_READY;
+        const auto* api=inventoryService(true);
+        if(!api)return EC_NOT_READY; // Do not bypass the slot plan on an older provider.
         InventoryWork work{&player,-1,false};
-        // Do not capture the provider or the stack callback across form events.
-        if(expectedAttempt)
-            return api->claim_if_attempt(actor,id,static_cast<std::uint64_t>(*expectedAttempt),applyStack,&work);
-        return api->claim(actor,id,applyStack,&work);
+        // Do not capture the provider or the callbacks across form events.
+        const auto attempt=expectedAttempt?static_cast<std::uint64_t>(*expectedAttempt):UINT64_MAX;
+        return api->claim_with_plan(actor,id,attempt,prepareClaimStack,applyStack,&work);
     }
     void inventoryCommand(CommandOrigin const& origin, CommandOutput& output, const NativeParams& params) {
         try {

@@ -15,6 +15,17 @@ Core 的资产、角色变化不是物品。验证构建按 `eventId` 记录不�
 - `/ecore commerce-audit` 只允许经 Core 认证的 Owner 查看待核对记录。证据条目必须绑定当前准确尝试；旧校验码、旧证据条目、临时背包读数或客户端截图不能作为新的持久证据。
 - 迁移隔离旧版未经存档核对的托管或交付。当跨库结果不明，保留原记录等待对账，不再触碰背包或自动补发。
 
+## 原生包裹槽位线索（迁移 019）
+
+仅隔离验证版：发放预检由 Host 锁定一个空背包格，Commerce 在同一 SQLite 事务中写入本次尝试号、槽位、空槽 SHA-256（字面量 `bds-empty-slot-v1`）与预期物品 SHA-256（服务器生成的 `bds-le1:` 编码，包括实际数量和物品内容）。提交前不触碰背包。随后 Host 只允许在同一个槽位仍为空且预期物品相同的情况下应用，不换槽、不自动重试。Owner 只读详情显示此线索；校验码也绑定该计划。没有计划的旧记录保持原状。槽位和两个哈希都**不是**保存回执。
+
 ## 边界与验证
 
 目前是隔离验证构建的源码入口，不是正式服功能。引擎物品栏不与 Commerce 的 SQLite 事务共用提交边界；没有按尝试关联的引擎持久化确认之前，不能承诺自动完成或恰好一次发货。还需同一版本的 REAL_DLL、隔离 REAL_BDS 和真实客户端演练。验收至少覆盖空格/满包、重复输入、离线、意图入库后停机、引擎变更后但未证实保存即停机，以及存档重载后用同一条尝试证据复核。任何不明结果必须保留待核对，不能通过重发来验证。具体命令和保存边界见 [P3 集成说明](PHASE3_PLAN.md#native-inventory-working-batch-isolated-validation-only)。
+
+
+### 保存证据的最低要求
+
+固定 LeviLamina 26.51.6 的 [LevelStorage](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorage.h) 与 [PlayerDataSystem](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/PlayerDataSystem.h) 能映射及读回玩家记录，但未公开逐玩家、逐尝试、带结果的持久化回执。读取接口文档不保证绕过 [DBStorage 待写缓存](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/DBStorage.h)；[保存观察回调](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorageObserver.h) 与[批次刷新](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorageWriteBatch.h) 没有本项目所需的尝试号与持久化成功证明。不得把实时读回、全局刷新、客户端截图或进程内回调升级成证据。
+
+操作员应在隔离世界、专用测试账号及可识别测试物品上，保留同一版本、同一世界和同一认证账号的关联、精确交割单/尝试号与校验码、实际来源/目标槽及独立的前后对照。流程需使用重新打开的同一份世界数据，重启后在任何新背包修改前确认准确槽位、物品指纹和数量；另保留独立证据编号及停机边界。不分享真实玩家记录，只记录必要的去标识摘要。若回放时相同物品可能来自别处、历史记录无可靠前态、存在其他物品移动或重载证据缺失，保持待核验，不做否定判断后重发。

@@ -6,6 +6,7 @@
 #include "WorldHomeSafety.hpp"
 #include "EternalSDK/World/native_home_inspection_abi.h"
 #include "WorldDuelValidation.hpp"
+#include "WorldExplosionValidation.hpp"
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -48,6 +49,7 @@ constexpr std::string_view lecternType = "minecraft:lectern";
 constexpr auto noticeRepeatWindow = std::chrono::milliseconds(650);
 constexpr char containerName[] = "world-container-validation.id";
 constexpr char fixtureName[] = "world-fixture-validation.id";
+constexpr char blastName[] = "world-explosion-validation.id";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
 namespace fs = std::filesystem;
@@ -143,6 +145,17 @@ bool fixtureOptIn(const fs::path& modDirectory,std::string_view id) {
         (!error || error==std::errc::no_such_file_or_directory)) return false;
     if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
         throw std::runtime_error("Fixture-validation opt-in does not match configured save");
+    return true;
+}
+
+bool blastOptIn(const fs::path& modDirectory,std::string_view id) {
+    const auto file=modDirectory/"config"/blastName;
+    std::error_code error;
+    const auto status=fs::symlink_status(file,error);
+    if (status.type()==fs::file_type::not_found &&
+        (!error || error==std::errc::no_such_file_or_directory)) return false;
+    if (error || status.type()!=fs::file_type::regular || !matchesMarkerFile(file,id))
+        throw std::runtime_error("Explosion-validation opt-in does not match configured save");
     return true;
 }
 
@@ -325,6 +338,7 @@ struct WorldValidation::State {
     IssueRequest issue;
     TravelValidation travel;
     WorldDuelValidation duel;
+    WorldExplosionValidation explosions;
     std::atomic_bool active{false};
     // Only written/read on Host's game thread. disable() merely revokes active;
     // the final LL stop callback can run before the server thread exits.
@@ -351,7 +365,7 @@ struct WorldValidation::State {
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
-          travel(host,log,actor,issue),duel(host,actor) {}
+          travel(host,log,actor,issue),duel(host,actor),explosions(host) {}
 
     bool isBoundSave(Player& player) const {
         auto& resolved=player.getLevel();
@@ -709,6 +723,7 @@ WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
     state_->travel.disable();
     state_->duel.disable();
+    state_->explosions.disable();
     state_->active.store(false,std::memory_order_release);
 }
 std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player) noexcept {
@@ -897,6 +912,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             }
         }
         if (identified) state.configureHome(modDirectory,configured->instanceText,access);
+        if (blastOptIn(modDirectory,configured->instanceText))
+            state.explosions.enable(*live,state.rawStorage,state.instance);
         state.duel.enable(modDirectory,configured->instanceText,state.instance,*live,state.rawStorage);
         if (identified && findPolicy(state.host))
             state.log(EM_LOG_INFO,"Isolated World validation: block break and place policies armed");
@@ -907,6 +924,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         return true;
     } catch (...) {
         state.duel.disable();
+        state.explosions.disable();
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");
         // No matching save is known: do not deny play in an unrelated world.
         // Registration failure for an exact opted-in world fails Host Enable.

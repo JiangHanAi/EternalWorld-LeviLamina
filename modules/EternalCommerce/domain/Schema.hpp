@@ -2,7 +2,7 @@
 #include <string_view>
 
 namespace eternal::commerce::detail {
-inline constexpr int schemaVersion = 18;
+inline constexpr int schemaVersion = 19;
 inline constexpr std::string_view schemaV1 = R"SQL(
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,appliedAt INTEGER NOT NULL) STRICT;
@@ -266,5 +266,19 @@ CREATE TABLE acquisition_credit_proofs(
     FOREIGN KEY(actor,settlementKey) REFERENCES settlements(actor,requestId)
 ) STRICT;
 PRAGMA user_version=18;
+)SQL";
+inline constexpr std::string_view schemaV19 = R"SQL(
+-- Expected slot contents, captured before the live write. These are local
+-- corroboration data only, not a persisted BDS save acknowledgement.
+CREATE TABLE native_parcel_slot_plans(
+    deliveryId INTEGER NOT NULL REFERENCES delivery_requests(id),
+    attempt INTEGER NOT NULL CHECK(attempt>0),
+    slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 35),
+    beforeHash TEXT NOT NULL CHECK(length(beforeHash)=64 AND beforeHash NOT GLOB '*[^0-9a-f]*'),
+    afterHash TEXT NOT NULL CHECK(length(afterHash)=64 AND afterHash NOT GLOB '*[^0-9a-f]*'),
+    CHECK(beforeHash<>afterHash),
+    PRIMARY KEY(deliveryId,attempt)
+) STRICT;
+PRAGMA user_version=19;
 )SQL";
 } // namespace eternal::commerce::detail

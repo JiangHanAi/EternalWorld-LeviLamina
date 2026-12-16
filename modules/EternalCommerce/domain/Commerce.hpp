@@ -147,6 +147,13 @@ struct AcquisitionCreditProof {
     std::int64_t completedAtMs{};
 };
 
+struct AcquisitionCreditIntent {
+    Status status{Status::Invalid};
+    std::string seller;
+    std::int64_t amountMinor{}, startedAtMs{};
+    bool custody{}, settled{};
+};
+
 struct QuotedAcquisitionResult {
     Status status{Status::Invalid};
     std::optional<QuotedAcquisition> order;
@@ -207,6 +214,12 @@ struct CustodyAuditDetail {
     std::string reference,item,observation,payloadHash;
     std::int64_t attempt{},slot{-1},quantity{},loggedAtMs{};
     std::string attemptHash; // Current local attempt tag, not a saved-player acknowledgement.
+    std::string beforeHash,afterHash; // Planned native parcel slot hashes, not saved evidence.
+};
+inline constexpr std::string_view parcelEmptySlotCanonical="bds-empty-slot-v1";
+struct ParcelSlotPlan {
+    std::int64_t slot{-1};
+    std::string beforeHash,afterHash;
 };
 enum class DeliveryReview { Delivered, NotDelivered };
 
@@ -322,6 +335,13 @@ class Commerce {
     Status recordAcquisitionCredit(std::int64_t id, std::string_view actor, std::string_view key,
         bool custody, std::string_view receipt, std::string_view originalRequestId, std::int64_t completedAt);
     AcquisitionCreditProof acquisitionCredit(std::int64_t id, std::string_view actor, std::string_view key) const;
+    // Resolve the immutable quote and exact original mode/actor lock. Recovery
+    // consumes already-committed Core proof, never a fresh settlement callback.
+    AcquisitionCreditIntent acquisitionCreditIntent(std::int64_t id,std::string_view actor,
+                                                     std::string_view key) const;
+    Status recoverAcquisitionCredit(std::int64_t id,std::string_view actor,std::string_view key,
+                                    const AcquisitionCreditIntent& original,
+                                    const AcquisitionCreditProof& evidence);
     Status attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
                                     std::string_view reference, std::int64_t at);
     std::int64_t acquisitionCustodyCount(std::int64_t order) const;
@@ -351,7 +371,7 @@ class Commerce {
     DeliveryResult delivery(std::int64_t id) const;
     DeliveryResult deliveryBySource(std::string_view source) const;
     Status beginDelivery(std::int64_t id,std::int64_t nowMs,
-                         std::optional<std::int64_t> expectedAttempt={});
+                         std::optional<std::int64_t> expectedAttempt={},const ParcelSlotPlan* plan=nullptr);
     Status completeDelivery(std::int64_t id, std::int64_t nowMs);
     Status failDelivery(std::int64_t id, std::string_view error, std::int64_t nowMs);
     Status recordCoreEvent(std::uint64_t eventId, std::string_view receiptId, std::int64_t nowMs);

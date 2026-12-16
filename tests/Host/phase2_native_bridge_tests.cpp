@@ -175,6 +175,7 @@ void reset() {
     discovery.submit_coin_gift = [](const EcPhase2CoinGiftRequest*, EcPhase2CoinGiftResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
     discovery.submit_market_debit = [](const EcPhase2MarketDebitRequest*, EcPhase2MarketDebitResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
     discovery.read_market_debit_receipt = [](const EcPhase2MarketReceiptRequest*, EcPhase2MarketReceiptResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
+    discovery.read_acquisition_credit = [](const EcPhase2AcquisitionReceiptRequest*, EcPhase2AcquisitionReceiptResult*) noexcept -> EcStatus { return EC_UNSUPPORTED; };
     native = {};
     native.struct_size = sizeof(native);
     native.struct_version = EC_NATIVE_INGRESS_STRUCT_VERSION;

@@ -102,6 +102,8 @@ In LeviLamina v26.51.6, [LevelStorage](https://github.com/LiteLDev/LeviLamina/bl
 
 ### 收货行原入账回执（仅源代码）
 
-收货审批仍沿用原 Owner、批准方式、库存证据、报价和固定订单键，不扩大发放权限。初次审批或已保留的同键回放，均从该次原键、原调用主体、Commerce 作用域的 Core 入账提交取得回执 ID，再通过同一 Core 主体和模块读取正向银两入账回执，校验原回执、实际卖家、确切报价和入账状态。核验成功后，回执链接、收购已结算与 Commerce 原结算提交标记同一事务落盘。缺回执、证明不符、授权失效或其他结果不明，均不把订单改成已结算；保持原锁待核对，绝不新建替代付款键。
+收货审批仍沿用原 Owner、批准方式、库存证据、报价和固定订单键，不扩大发放权限。新审批只有原请求收到准确的已入账回执，才把回执链接、收购完成和 Commerce 结算标记同一事务写入。原单账务不明时保留原锁，重复批准不会再次走 Core 增发；也不会在回执缺失时释放原锁、换人或换键。
 
-`/ecore native invoke commerce acquire-approve proof <订单号>` 供同一 Core 核验的审批 Owner 只读重核已保存的原回执，不能支付、换人、释放旧锁或盖章历史未联证据。迁移 018 不为旧记录编造引用；没有原回执链接不能推断已付或未付。受 Core 现有正式资产/回执开关和原生库存可信保存约束，仍需隔离 BDS 及客户端验收。
+- `/ecore native invoke commerce acquire-approve proof <订单号>`：原审批 Owner 可只读核验 Core 固定 Commerce 作用域和订单键中的原入账。Core 核对原交易、回执哈希、原请求、实际卖家、银两和分录；原确认方式 `custody` / `items-received` 由 Commerce 原锁的不可变摘要核对，历史 Core 收据没有该字段。
+- `/ecore native invoke commerce acquire-approve recover <订单号>`：只有原单 Core 入账确证、原锁与报价完全一致、现有托管核验仍通过，才原子补记本地结算和回执链接。不调用 Core 扣款、增发或重放，不修改物品库存。
+- 旧版 Core、旧订单键、回执缺失、拒绝或任何不一致都不是此入口可用的付款证明；仍待核对，不据此关闭或重发。复用迁移 018，无新迁移。不打开生产资产或回执开关；仍需隔离 BDS 及客户端验收。

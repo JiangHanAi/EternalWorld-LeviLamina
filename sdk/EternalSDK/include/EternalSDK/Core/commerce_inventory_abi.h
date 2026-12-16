@@ -3,7 +3,7 @@
 
 #define EC_COMMERCE_INVENTORY_SERVICE "commerce.native.inventory"
 #define EC_COMMERCE_INVENTORY_MAJOR 1u
-#define EC_COMMERCE_INVENTORY_MINOR 2u
+#define EC_COMMERCE_INVENTORY_MINOR 3u
 #define EC_COMMERCE_INVENTORY_BASE_MINOR 1u
 #define EC_COMMERCE_INVENTORY_MAX_NBT 1048576u
 #define EC_COMMERCE_INVENTORY_UNCHANGED 0u
@@ -34,6 +34,21 @@ typedef EcStatus (EC_CALL *EcCommerceClaimStack)(
 typedef EcStatus (EC_CALL *EcCommerceClaimIfAttempt)(
     EcPlayerId, uint64_t delivery_id, uint64_t expected_attempt, EcCommerceApplyStack, void*) EC_NOEXCEPT;
 
+/* Validation-only slot corroboration, not an engine save result. The Host
+ * pins the empty slot and canonical expected after-stack in a borrowed plan.
+ * Its mutation callback must recheck that exact plan and never pick another slot.
+ * UINT64_MAX means no UI-specified attempt; Commerce still compares preflight's current attempt. */
+typedef struct EcCommerceClaimPlan {
+    uint32_t struct_size,slot;
+    EcUtf8View expected_after; /* Canonical bds-le1 stack bytes, borrowed during synchronous call. */
+    uint64_t reserved;
+} EcCommerceClaimPlan;
+typedef uint32_t (EC_CALL *EcCommercePrepareClaim)(void*, EcUtf8View item, EcUtf8View nbt,
+                                                  EcCommerceClaimPlan*) EC_NOEXCEPT;
+typedef EcStatus (EC_CALL *EcCommerceClaimWithPlan)(
+    EcPlayerId, uint64_t delivery_id, uint64_t expected_attempt_or_max, EcCommercePrepareClaim,
+    EcCommerceApplyStack, void*) EC_NOEXCEPT;
+
 typedef struct EcCommerceInventoryApi {
     uint32_t struct_size;
     uint32_t api_major;
@@ -42,5 +57,10 @@ typedef struct EcCommerceInventoryApi {
     EcCommerceTakeStack take;
     EcCommerceClaimStack claim;
     EcCommerceClaimIfAttempt claim_if_attempt;
+    EcCommerceClaimWithPlan claim_with_plan;
 } EcCommerceInventoryApi;
 #define EC_COMMERCE_INVENTORY_V1_1_SIZE offsetof(EcCommerceInventoryApi,claim_if_attempt)
+#define EC_COMMERCE_INVENTORY_V1_2_SIZE offsetof(EcCommerceInventoryApi,claim_with_plan)
+EC_STATIC_ASSERT(EC_COMMERCE_INVENTORY_V1_1_SIZE==32, "Commerce inventory v1.1 prefix preserved");
+EC_STATIC_ASSERT(EC_COMMERCE_INVENTORY_V1_2_SIZE==40, "Commerce inventory v1.2 prefix preserved");
+EC_STATIC_ASSERT(sizeof(EcCommerceClaimPlan)==32, "Commerce native claim plan layout");

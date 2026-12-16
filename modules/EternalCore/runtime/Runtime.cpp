@@ -159,6 +159,7 @@ struct Runtime::Impl {
         shared.read_coin_leaders=readCoinLeaders;shared.read_coin_ledger=readCoinLedger;shared.submit_coin_gift=submitCoinGift;
         shared.submit_market_debit=submitMarketDebit;
         shared.read_market_debit_receipt=readMarketDebitReceipt;
+        shared.read_acquisition_credit=readAcquisitionCredit;
         ingress={sizeof(ingress),1,EC_NATIVE_INGRESS_MAJOR,EC_NATIVE_INGRESS_MINOR,randomId(),epoch,bindModule,revokeModule,authenticate,disconnect,command,complete,tick,{}};
     }
     EmStatus enable(const EmHostContext& value){
@@ -678,6 +679,69 @@ struct Runtime::Impl {
                 result.state=committed?EC_RECEIPT_COMMITTED:EC_RECEIPT_REJECTED;
                 result.result=status(lookup.status);
                 result.minor_units=committed?total:0;
+                *out=result;
+                return EC_OK;
+            } catch(const Json::exception&) { return EC_STORAGE_FAILURE; }
+        });
+    }
+    static EcStatus EC_CALL readAcquisitionCredit(const EcPhase2AcquisitionReceiptRequest* request,
+                                                   EcPhase2AcquisitionReceiptResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            if(!valid(request)||!valid(out)||request->reserved||
+               zero(request->expected_seller)||request->expected_minor_units<=0)
+                return EC_INVALID_ARGUMENT;
+            Binding* binding=nullptr;
+            Invocation* ticket=nullptr;
+            Session* session=nullptr;
+            constexpr auto operations=(UINT64_C(1)<<(EC_P2_OP_ROLE_READ-1))|
+                (UINT64_C(1)<<(EC_P2_OP_ASSET_ADD-1))|(UINT64_C(1)<<(EC_P2_OP_RECEIPT_READ-1));
+            const auto access=self.checkedCommerceInvocation(request->caller_context,request->invocation,
+                EC_P2_FEATURE_RECEIPTS,binding,ticket,session,operations);
+            if(access!=EC_OK)return access;
+            if(ticket->route!="acquire-approve"||!(binding->caps&EC_MODULE_CAP_AUDIT)||
+               !self.core->hasRole(session->actor,Role::Owner))return EC_DENIED;
+            std::string_view args=ticket->arguments;
+            if(args.starts_with("proof "))args.remove_prefix(6);
+            else if(args.starts_with("recover "))args.remove_prefix(8);
+            else return EC_DENIED;
+            std::int64_t order{};
+            if(!marketPositive(args,order))return EC_INVALID_ARGUMENT;
+            const auto seller=self.core->player(playerKey(request->expected_seller));
+            if(seller.status!=Status::Ok||!seller.player)
+                return seller.status==Status::Ok?EC_STORAGE_FAILURE:status(seller.status);
+            const auto key=id({static_cast<uint64_t>(order),EC_PHASE2_ACQUISITION_KEY_DOMAIN});
+            // Reconstruct the original signed amount, fields and unchanged reason.
+            // No authorization grant, submit/replay path or wallet query is entered.
+            EcPhase2MutationRequest original{};
+            original.operation=EC_P2_OP_ASSET_ADD;original.asset=EC_P2_ASSET_MONEY;
+            original.target=request->expected_seller;original.minor_units=request->expected_minor_units;
+            const auto expected=self.canonical(original,"Commerce acquisition approved");
+            const auto canonical=expected.dump();
+            const auto proof=self.core->acquisitionCreditReceipt(session->actor,key,seller.player->uuid,
+                                                                original.minor_units,canonical);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            try {
+                const auto receipt=Json::parse(proof.receipt);
+                const auto tx=receipt.at("transactionId").get<std::string>();
+                const auto requestId=receipt.at("requestId").get<std::string>();
+                if(tx.size()!=35||!tx.starts_with("tx_")||receipt.at("operation")!="adjust_asset"||
+                   receipt.at("status")!="committed"||receipt.at("moduleId")!="commerce"||
+                   receipt.at("idempotencyKey")!=key||receipt.at("targetUuid")!=seller.player->uuid||
+                   receipt.at("request")!=expected||receipt.at("requestHash")!=detail::sha256(canonical)||
+                   receipt.at("asset")!="coin"||!receipt.at("amount").is_number_integer()||
+                   receipt.at("amount").get<int64_t>()!=original.minor_units||
+                   !receipt.at("balance").is_number_integer()||!receipt.at("completedAt").is_number_integer()||
+                   !receipt.at("createdAt").is_number_integer())return EC_STORAGE_FAILURE;
+                const auto completed=receipt.at("completedAt").get<int64_t>();
+                if(completed<=0||completed<receipt.at("createdAt").get<int64_t>())return EC_STORAGE_FAILURE;
+                auto result=dto<EcPhase2AcquisitionReceiptResult>();
+                result.receipt_id=parseId(std::string_view(tx).substr(3));
+                result.original_request_id=parseId(requestId);
+                if(zero(result.receipt_id)||zero(result.original_request_id)||
+                   tx!="tx_"+id(result.receipt_id)||requestId!=id(result.original_request_id))
+                    return EC_STORAGE_FAILURE;
+                result.completed_at_unix_ms=static_cast<uint64_t>(completed);
+                result.minor_units=original.minor_units;
                 *out=result;
                 return EC_OK;
             } catch(const Json::exception&) { return EC_STORAGE_FAILURE; }

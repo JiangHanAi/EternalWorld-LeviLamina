@@ -591,12 +591,13 @@ EcStatus custodyAuditReply(EcUtf8Buffer* reply,std::string_view args) {
     }
     if(detail.status!=Status::Ok)
         return replyText(reply,"此交割已不在本次待核验队列",domainStatus(detail.status));
-    return replyText(reply,"{\"v\":2,\"mode\":\"detail\",\"section\":\""+std::string(section)+
+    return replyText(reply,"{\"v\":3,\"mode\":\"detail\",\"section\":\""+std::string(section)+
         "\",\"ref\":\""+detail.reference+"\",\"item\":\""+auditItem(detail.item)+
         "\",\"attempt\":"+std::to_string(detail.attempt)+",\"loggedAtMs\":"+std::to_string(detail.loggedAtMs)+
         ",\"quantity\":"+std::to_string(detail.quantity)+",\"slot\":"+std::to_string(detail.slot)+
         ",\"observation\":\""+detail.observation+"\",\"payloadHash\":\""+detail.payloadHash+
-        "\",\"attemptHash\":\""+detail.attemptHash+"\"}",EC_OK);
+        "\",\"attemptHash\":\""+detail.attemptHash+"\",\"beforeHash\":\""+detail.beforeHash+
+        "\",\"afterHash\":\""+detail.afterHash+"\"}",EC_OK);
 }
 
 std::optional<std::pair<std::string_view,std::string_view>> auditProofFields(std::string_view tail) {
@@ -715,7 +716,7 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
 EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack apply,
-    void* context,std::optional<std::int64_t> expectedAttempt) noexcept {
+    void* context,std::optional<std::int64_t> expectedAttempt,EcCommercePrepareClaim prepare=nullptr) noexcept {
     try {
         if (!enabled || !commerce) return EC_NOT_READY;
         if (!id || id > INT64_MAX || zero(player) || !apply) return EC_INVALID_ARGUMENT;
@@ -732,10 +733,29 @@ EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack appl
                 [&](const auto& item){ return item.id==row.item; });
         if (row.status != "pending" || (!custody && !market) || row.nbt.size() > EC_COMMERCE_INVENTORY_MAX_NBT)
             return EC_CONFLICT;
-        if (apply(context, 0, ecView(row.item), ecView(row.nbt)) != EC_COMMERCE_INVENTORY_APPLIED)
+        std::optional<eternal::commerce::ParcelSlotPlan> slot;
+        if(prepare){
+            EcCommerceClaimPlan plan{sizeof(plan),0,{},0};
+            if(prepare(context,ecView(row.item),ecView(row.nbt),&plan)!=EC_COMMERCE_INVENTORY_APPLIED)
+                return EC_NOT_READY;
+            if(plan.struct_size!=sizeof(plan)||plan.reserved||plan.slot>=36||
+               !plan.expected_after.data||plan.expected_after.reserved||
+               plan.expected_after.length>EC_COMMERCE_INVENTORY_MAX_NBT)
+                return EC_INVALID_ARGUMENT;
+            const std::string_view after(plan.expected_after.data,plan.expected_after.length);
+            if(!after.starts_with("bds-le1:")||after.size()<=8||after.size()%2||
+               after.substr(8).find_first_not_of("0123456789abcdef")!=after.npos||
+               (custody&&after!=row.nbt))return EC_CONFLICT;
+            slot=eternal::commerce::ParcelSlotPlan{plan.slot,
+                eternal::commerce::detail::sha256(eternal::commerce::parcelEmptySlotCanonical),
+                eternal::commerce::detail::sha256(after)};
+        } else if(apply(context,0,ecView(row.item),ecView(row.nbt))!=EC_COMMERCE_INVENTORY_APPLIED) {
             return EC_NOT_READY; // full/offline: no mutation, preserve Pending
+        }
         const auto started = wall();
-        const auto began = commerce->beginDelivery(row.id,started,expectedAttempt);
+        // Pin the observed attempt even when the direct command had no prior form.
+        const auto began = commerce->beginDelivery(row.id,started,
+            prepare?std::optional<std::int64_t>{row.attemptCount}:expectedAttempt,slot?&*slot:nullptr);
         if (began != Status::Ok) return domainStatus(began);
         const auto outcome = apply(context, 1, ecView(row.item), ecView(row.nbt));
         const auto note=outcome==EC_COMMERCE_INVENTORY_APPLIED
@@ -756,9 +776,16 @@ EcStatus EC_CALL nativeClaimIfAttempt(EcPlayerId player,uint64_t id,uint64_t exp
     if(expectedAttempt>INT64_MAX)return EC_INVALID_ARGUMENT;
     return nativeClaimImpl(player,id,apply,context,static_cast<std::int64_t>(expectedAttempt));
 }
+EcStatus EC_CALL nativeClaimWithPlan(EcPlayerId player,uint64_t id,uint64_t expected,
+                                     EcCommercePrepareClaim prepare,EcCommerceApplyStack apply,void* context) noexcept {
+    if(!prepare||(expected!=UINT64_MAX&&expected>INT64_MAX))return EC_INVALID_ARGUMENT;
+    std::optional<std::int64_t> attempt;
+    if(expected!=UINT64_MAX)attempt=static_cast<std::int64_t>(expected);
+    return nativeClaimImpl(player,id,apply,context,attempt,prepare);
+}
 const EcCommerceInventoryApi inventoryApi{sizeof(inventoryApi),
     EC_COMMERCE_INVENTORY_MAJOR, EC_COMMERCE_INVENTORY_MINOR, 0,
-    nativeTake,nativeClaim,nativeClaimIfAttempt};
+    nativeTake,nativeClaim,nativeClaimIfAttempt,nativeClaimWithPlan};
 
 bool inboxSafeToken(std::string_view value) {
     return !value.empty()&&value.size()<=96&&
@@ -1217,8 +1244,7 @@ EcStatus EM_CALL onAcquireCancel(void *,const EcPhase2Invocation *invocation,EcU
     }catch(...){return EC_INTERNAL_ERROR;}
 }
 EcId128 acquisitionSettlementKey(std::int64_t id) noexcept {
-    constexpr uint64_t acquisitionKeyDomain=UINT64_C(0x4557414351563101);
-    return {static_cast<uint64_t>(id),acquisitionKeyDomain};
+    return {static_cast<uint64_t>(id),EC_PHASE2_ACQUISITION_KEY_DOMAIN};
 }
 bool sameAuditId(EcId128 first,EcId128 second) noexcept {
     return first.low==second.low&&first.high==second.high;
@@ -1250,24 +1276,42 @@ EcStatus readAcquisitionCreditReceipt(const EcPhase2Invocation& invocation,EcId1
         return EC_CONFLICT;
     return EC_OK;
 }
-EcStatus acquisitionProofReply(const EcPhase2Invocation& invocation,std::int64_t id,EcUtf8Buffer* reply) {
-    const auto key=acquisitionSettlementKey(id);
-    const auto provenance=commerce->acquisitionCredit(id,hex128(invocation.subject),hex128(key));
-    if(provenance.status==Status::NotFound)
-        return replyText(reply,"原收购单没有本授权主体可核验的回执引用；不据此推断已付或未付。",EC_NOT_FOUND);
-    if(provenance.status!=Status::Ok)return domainStatus(provenance.status);
-    const auto order=commerce->quotedAcquisition(id);
-    if(order.status!=Status::Ok||!order.order)return EC_CONFLICT;
-    const auto receipt=parse128(provenance.receiptId);
-    const auto originalRequest=parse128(provenance.originalRequestId);
-    if(zero(originalRequest))return EC_STORAGE_FAILURE;
-    EcPhase2Receipt proof{};
-    const auto status=readAcquisitionCreditReceipt(invocation,receipt,parse128(order.order->requesterUuid),
-                                                   order.order->amountMinor,originalRequest,proof);
-    if(status!=EC_OK||proof.completed_at_unix_ms!=static_cast<uint64_t>(provenance.completedAtMs))
-        return replyText(reply,"未能重核原收购入账，不会发起任何新付款。",status==EC_OK?EC_CONFLICT:status);
-    return replyText(reply,"原收购入账已核验，回执 "+provenance.receiptId+"，金额 "+
-        std::to_string(proof.minor_units)+"（最小货币单位）。本次只查证，不重复付款。",EC_OK);
+EcStatus acquisitionProofReply(const EcPhase2Invocation& invocation,std::int64_t id,
+                                  EcUtf8Buffer* reply,bool recover) {
+    const auto actor=hex128(invocation.subject),key=hex128(acquisitionSettlementKey(id));
+    const auto original=commerce->acquisitionCreditIntent(id,actor,key);
+    if(original.status!=Status::Ok)
+        return replyText(reply,"未找到同一审批人、原键和确认方式绑定的收购记录；不据此判断款项结果。",
+            original.status==Status::NotFound||original.status==Status::Conflict
+                ?EC_PENDING:domainStatus(original.status));
+    EcPhase2AcquisitionReceiptResult receipt{};
+    const auto status=client.acquisitionCredit(invocation.invocation,parse128(original.seller),
+                                              original.amountMinor,receipt);
+    if(status!=EC_OK||receipt.completed_at_unix_ms<static_cast<uint64_t>(original.startedAtMs))
+        return replyText(reply,"没有可核验的原入账证据；保持原记录，不另发付款、不按拒付关闭。",
+            status==EC_NOT_FOUND||status==EC_CONFLICT||status==EC_OK?EC_PENDING:status);
+    const eternal::commerce::AcquisitionCreditProof evidence{Status::Ok,hex128(receipt.receipt_id),
+        hex128(receipt.original_request_id),static_cast<std::int64_t>(receipt.completed_at_unix_ms)};
+    if(recover) {
+        const auto local=commerce->recoverAcquisitionCredit(id,actor,key,original,evidence);
+        if(local!=Status::Ok)
+            return replyText(reply,"Core 原入账已核验，但本地订单或托管无法安全补记；未重复付款。",
+                local==Status::Conflict||local==Status::NotFound?EC_PENDING:domainStatus(local));
+    } else if(original.settled) {
+        const auto saved=commerce->acquisitionCredit(id,actor,key);
+        if(saved.status==Status::Ok&&(saved.receiptId!=evidence.receiptId||
+           saved.originalRequestId!=evidence.originalRequestId||saved.completedAtMs!=evidence.completedAtMs))
+            return replyText(reply,"Core 原入账与本地引用不符；未修改记录。",EC_CONFLICT);
+        if(saved.status!=Status::Ok&&saved.status!=Status::NotFound)
+            return domainStatus(saved.status);
+    }
+    const auto message="原收购入账已核验，回执 "+evidence.receiptId+"，金额 "+
+        std::to_string(receipt.minor_units)+"（最小货币单位）。";
+    if(recover)return replyText(reply,message+"本地结算已补记或此前已完成；没有重复付款。",EC_OK);
+    if(!original.settled)
+        return replyText(reply,message+"本地仍待补记；原审批人可执行 acquire-approve recover "+
+                         std::to_string(id)+"。此查询未修改记录。",EC_OK);
+    return replyText(reply,message+"本次只查证，没有重复付款。",EC_OK);
 }
 EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
     try {
@@ -1276,16 +1320,20 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         // A player request never supplies a payment amount or grants itself an ADD capability.
         auto access=requireOwner(*invocation);
         if(access!=EC_OK) return access;
-        const std::string_view args(invocation->arguments.data,invocation->arguments.length);
+        if(!invocation->arguments.data&&invocation->arguments.length)return EC_INVALID_ARGUMENT;
+        const std::string_view args(invocation->arguments.data?invocation->arguments.data:"",
+                                    invocation->arguments.length);
         std::int64_t id{};
-        if(args.starts_with("proof ")) {
-            if(!parsePositive(args.substr(6),id))return EC_INVALID_ARGUMENT;
-            return acquisitionProofReply(*invocation,id,reply);
+        if(args.starts_with("proof ")||args.starts_with("recover ")) {
+            const auto recover=args.starts_with("recover ");
+            const auto field=args.substr(recover?8:6);
+            if(field.starts_with("0")||!parsePositive(field,id))return EC_INVALID_ARGUMENT;
+            return acquisitionProofReply(*invocation,id,reply,recover);
         }
         const auto split=args.find(' ');
         if(split==std::string_view::npos||!parsePositive(args.substr(0,split),id)||
             (args.substr(split+1)!="items-received" && args.substr(split+1)!="custody"))
-            return replyText(reply,"usage: acquire-approve <id> custody|items-received; acquire-approve proof <id>",EC_INVALID_ARGUMENT);
+            return replyText(reply,"用法：acquire-approve <id> custody|items-received；acquire-approve proof|recover <id>",EC_INVALID_ARGUMENT);
         const bool requireCustody=args.substr(split+1)=="custody";
         const auto order=commerce->quotedAcquisition(id);
         if(order.status!=Status::Ok||!order.order) return domainStatus(order.status);
@@ -1293,9 +1341,9 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         if(zero(target)) return EC_INVALID_ARGUMENT;
         Charge charge{*invocation};
         // Bedrock allocates a new native request ID on each command. Use a
-        // durable order-scoped key for settlement and Core; retain request_id
-        // for the current authorization and audit. The actor and approval mode
-        // remain bound in Commerce. Existing uncertain legacy rows keep their lock.
+        // durable order-scoped key for settlement and Core. Only a new exact
+        // settlement may submit a credit. Pending rows may use read-only proof
+        // or local recovery, but never another approval/mutation.
         const auto settlementKey=acquisitionSettlementKey(id);
         const auto actor=hex128(invocation->subject),key=hex128(settlementKey);
         const auto outcome=commerce->settle(actor,key,
@@ -1307,17 +1355,20 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
                 const auto paid=charge.submit(EC_P2_OP_ASSET_ADD,{},order.order->amountMinor,
                     "Commerce acquisition approved",0,target,settlementKey,&original);
                 if(paid!=Payment::Committed)return paid;
-                // On a crash-window replay Core echoes this invocation's request
-                // ID in its submission, while its receipt keeps the original.
-                const auto expected=(original.flags&EC_P2_SUBMISSION_REPLAYED)?EcId128{}:invocation->request_id;
+                // A fresh local approval may not silently adopt an old Core
+                // result. Only the proof/recover path reconciles an original key.
+                if(original.flags&EC_P2_SUBMISSION_REPLAYED)return Payment::Unknown;
                 EcPhase2Receipt evidence{};
                 if(readAcquisitionCreditReceipt(*invocation,original.receipt_id,target,
-                       order.order->amountMinor,expected,evidence)!=EC_OK)return Payment::Unknown;
+                       order.order->amountMinor,invocation->request_id,evidence)!=EC_OK)return Payment::Unknown;
                 if(commerce->recordAcquisitionCredit(id,actor,key,requireCustody,hex128(evidence.receipt_id),
                        hex128(evidence.request_id),static_cast<std::int64_t>(evidence.completed_at_unix_ms))!=Status::Ok)
                     return Payment::Unknown;
                 return Payment::Committed;
-            });
+            },eternal::commerce::PendingSettlementReplay::ReconcileOnly);
+        if(outcome==Status::Busy)
+            return replyText(reply,"原收购状态待核验，请用 acquire-approve proof "+std::to_string(id)+
+                " 查询；仅在证据确立后用 recover 补记，不重复审批付款。",EC_PENDING);
         if(outcome!=Status::Ok)return charge.result(reply,outcome,"Acquisition paid");
         const auto recorded=commerce->acquisitionCredit(id,actor,key);
         if(recorded.status==Status::Ok)

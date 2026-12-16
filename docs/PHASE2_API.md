@@ -1,6 +1,6 @@
 # Core Phase 2 服务契约
 
-本页描述当前实现，不代表生产或真实客户端验收已完成。验收记录见 `PHASE2_TEST_REPORT.md`。旧 API 1.0 的 96 字节函数表和 Module ABI 1.0 布局不变，旧资产 feature bits 保持 0。独立 `EternalCore.Phase2Api` 扩展至 1.4：保留完整的 240 字节 1.1、264 字节 1.2 与 296 字节 1.3 前缀，尾部追加两个钱庄只读函数，完整表 312 字节；底层依然是稳定 C ABI。
+本页描述当前实现，不代表生产或真实客户端验收已完成。验收记录见 `PHASE2_TEST_REPORT.md`。旧 API 1.0 的 96 字节函数表和 Module ABI 1.0 布局不变，旧资产 feature bits 保持 0。独立 `EternalCore.Phase2Api` 扩展至 1.8：保留完整的 1.1 至 1.7 前缀，最低发现版本为 1.3，完整表 344 字节；底层依然是稳定 C ABI。
 
 ## 公开服务
 
@@ -80,3 +80,7 @@ Commerce 负责核验并冻结已审核的商品和定价，加上买家本人�
 在 328 字节 1.6 前缀后追加 `read_market_debit_receipt`，合计 336 字节，最低发现版本仍为 1.3。只认已认证本人在 Commerce 发起的 `market receipt <orderId>` 或隔离验证中的 `market recover <orderId>`、`market close-rejected <orderId>`，Core 从当前会话取账号和订单号，以原扣款幂等键查持久事务，核对同一商品、数量、金额及原收据完整性。调用无买家选择、无可写 grant、无重放与无余额扣减。
 
 无事务时返回 `EC_NOT_FOUND`；存在且一致的记录按 `EC_OK` 加 `COMMITTED` / `REJECTED` 返回原回执标识，拒绝状态下扣款额为零。读库失败、缺失回执或原报价不一致与“无事务”不同。仅用现有系统商店隔离门，不增加生产功能位，该 ABI 只读，不负责关闭订单、建立取件单或发货。
+
+## 1.8 原收购入账回执（只读）
+
+在 336 字节 1.7 前缀后追加 `read_acquisition_credit`，只对当前认证 Owner 在 Commerce 的 `acquire-approve proof <id>` 或 `acquire-approve recover <id>` 调用有效。Core 从真实会话获取原审批人和订单号，不接受外部提供的账户主体或幂等键。查询只比较固定 Commerce 作用域下已提交的原银两 ADD、原报价卖家与金额、回执和关联的持久分录；返回原回执编号、原 request ID、完成时间和金额，不返回余额、不发授权、不重放写请求。缺失、原拒绝、内容/哈希冲突均不提供已入账证明；旧接口不降级到付款。原审批方式属于 Commerce 的不可变本地记录，由 Commerce 单独比对。沿用现有 receipts feature 门控，生产位保持为 0。

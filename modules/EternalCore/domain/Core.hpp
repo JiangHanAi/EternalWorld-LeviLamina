@@ -229,6 +229,11 @@ class Core {
     // Canonical request must match the original market transaction byte for byte.
     Result marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
                               std::string_view canonicalRequest) const;
+    // Read an exact, already-committed positive Commerce credit. Runtime derives
+    // the key from its current authenticated invocation, never from an ABI caller.
+    Result acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
+                                    std::string_view sellerUuid,std::int64_t amount,
+                                    std::string_view canonicalRequest) const;
     // Only Runtime's validated Commerce invocation may call the player operations.
     // No caller-supplied debit target, claim beneficiary, payout or expiry amount.
     Result fundGift(const Actor &sender, std::int64_t shareMinor, unsigned slots,

@@ -164,6 +164,26 @@ World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的�
   数据中互相确认另一半，相关区块已加载且状态明确才交给权限判断。如果床跨宅地，能在一侧操作的玩家不因此得到另一侧权限。
 - 此切片只保护明确列出的原版组件和实际接入的点击/破坏路径。前置右键可能在原版选择动作之前拦下整个受保护块的点击；不推定跨界放置、其他门变体、支撑连锁破坏、自动红石传播、活塞、火焰或其他爆炸均已覆盖。未运行构建、BDS 或客户端。
 
+## 隔离宅地：引擎给出的爆炸方块清单
+
+运营者必须在主隔离配置及存档标记均匹配后，另外提供同一世界 ID 的普通文件
+`config/world-explosion-validation.id`。源码不附默认文件。不配置不安装 hook；
+已匹配到隔离存档但此配置无效、标记不可核实或 hook 安装失败时，不通过 Host 启用。
+
+固定版本 [原生可变爆炸事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/events/ExplosionStartedEvent.h)
+由 [BlockEventCoordinator](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/events/BlockEventCoordinator.h)
+传递。[官方 Bedrock 前置脚本接口](https://learn.microsoft.com/en-us/minecraft/creator/scriptapi/minecraft/server/explosionbeforeevent?view=minecraft-bedrock-stable)
+允许取消爆炸或改写受影响方块；支持同一 BDS 版本的
+[Endstone v0.11.13](https://github.com/EndstoneMC/endstone/blob/v0.11.13/src/endstone/runtime/bedrock_hooks/script_block_gameplay_handler.cpp)
+也在同一个原生可变事件上修改方块集合或产生 `CoordinatorResult::Cancel`。
+本实现先保留原有协调器及脚本处理，以调用者实际收到的最终清单调用 World 的
+`EW_EXPLOSION`，不按爆点半径猜测、不归因到玩家、不读取区块。
+任一宅地列拒绝、核验服务不可用，或超出 2,048 格／256 个不同横向坐标的预算，
+均不继续本次受控爆炸；原有取消不变，已知完全未触及宅地的清单保持原决定。
+
+只覆盖这个协调器上的原生爆炸方块改动意图。不替代火焰后续传播、间接战斗、
+连锁通知或其他绕过此事件的修改路径。未运行构建、BDS 或客户端验收。
+
 ## 隔离比武：直接近战、可核验的射箭与驯服狼（仅源码）
 
 当真正匹配克隆存档的 `world-validation.json` 及同一存档标记后，运营者可另行配置 `world-pvp-validation.json`：版本字段 `schema_version` 必须为 1，`world_instance_id` 必须匹配已核验标记；`safe_bounds` 至少有一条已人工核验的主城等安全界线，按 `[dimension,x0,z0,x1,z1]` 表达半开横向边界，覆盖所有高度。`arena_windows` 可留空；每个显式开放的演武场窗口为 `[dimension,x0,z0,x1,z1,opensUnixMs,closesUnixMs]`（开始含、结束不含）。未提供此文件不新增拦截，已明确启用但无法核验的配置不会当作可用授权。仓库不提供默认坐标、时间或生产设置。

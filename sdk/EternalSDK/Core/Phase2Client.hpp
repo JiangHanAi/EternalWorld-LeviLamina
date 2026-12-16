@@ -56,6 +56,8 @@ public:
            !api->submit_market_debit))return EM_ABI_MISMATCH;
         if(api->api_minor>=7&&(reference.api_minor<7||api->struct_size<EC_PHASE2_API_V1_7_SIZE||
            !api->read_market_debit_receipt))return EM_ABI_MISMATCH;
+        if(api->api_minor>=8&&(reference.api_minor<8||api->struct_size<EC_PHASE2_API_V1_8_SIZE||
+           !api->read_acquisition_credit))return EM_ABI_MISMATCH;
         for(auto reserved:api->reserved)if(reserved)return EM_ABI_MISMATCH;
         for(auto reserved:api->v1_0.reserved)if(reserved)return EM_ABI_MISMATCH;
         out.api_=api;return EM_OK;
@@ -215,6 +217,31 @@ public:
         if(out.state==EC_RECEIPT_REJECTED)
             return out.result!=EC_OK&&out.minor_units==0?EC_OK:EC_ABI_MISMATCH;
         return EC_ABI_MISMATCH;
+    }
+    EcStatus acquisitionCredit(EcInvocationToken invocation,EcPlayerId seller,int64_t amount,
+                                EcPhase2AcquisitionReceiptResult& out)const noexcept {
+        if(!api_||!nonzero(api_->caller_context))return EC_NOT_READY;
+        if(api_->api_minor<8)return EC_UNSUPPORTED;
+        if(!nonzero(invocation)||!nonzero(seller)||amount<=0)return EC_INVALID_ARGUMENT;
+        EcPhase2FeatureInfo info{};
+        auto status=features(info);
+        if(status!=EC_OK)return status;
+        if(info.struct_size!=sizeof(info)||info.struct_version!=EC_PHASE2_STRUCT_VERSION||
+           info.instance_epoch!=api_->instance_epoch||info.reserved[0]||info.reserved[1])
+            return EC_ABI_MISMATCH;
+        if(info.lifecycle!=EC_LIFECYCLE_READY)return EC_NOT_READY;
+        constexpr auto feature=EC_P2_FEATURE_RECEIPTS;
+        if(!(info.enabled&feature)&&(!developmentValidation_||!(info.development_only&feature)))
+            return EC_UNSUPPORTED;
+        const EcPhase2AcquisitionReceiptRequest request{sizeof(request),EC_PHASE2_STRUCT_VERSION,
+            api_->caller_context,invocation,seller,amount,0};
+        out=output<EcPhase2AcquisitionReceiptResult>();
+        status=api_->read_acquisition_credit(&request,&out);
+        if(status!=EC_OK)return status;
+        return out.struct_size==sizeof(out)&&out.struct_version==EC_PHASE2_STRUCT_VERSION&&
+               nonzero(out.receipt_id)&&nonzero(out.original_request_id)&&out.completed_at_unix_ms>0&&
+               out.completed_at_unix_ms<=static_cast<uint64_t>(INT64_MAX)&&out.minor_units==amount
+               ?EC_OK:EC_ABI_MISMATCH;
     }
     EcStatus submit(EcPhase2MutationRequest request,EcPhase2Submission& out)const noexcept {
         const auto feature=(request.operation==EC_P2_OP_ROLE_GRANT||request.operation==EC_P2_OP_ROLE_REVOKE)?EC_P2_FEATURE_ROLES:EC_P2_FEATURE_ASSET_MUTATION;

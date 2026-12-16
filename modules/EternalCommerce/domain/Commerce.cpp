@@ -159,6 +159,11 @@ std::string auditAttemptHash(CustodyAuditKind kind,const CustodyAuditDetail& rec
     add(std::to_string(record.quantity));
     add(record.observation);
     add(record.payloadHash);
+    if(!record.beforeHash.empty()){
+        add("planned-slot-v1");
+        add(record.beforeHash);
+        add(record.afterHash);
+    }
     return detail::sha256(message);
 }
 Status bindNativeSaveProof(sqlite3* db,std::string_view evidence,std::string_view hash,
@@ -353,7 +358,7 @@ struct Commerce::Impl {
                                             detail::schemaV4, detail::schemaV5, detail::schemaV6, detail::schemaV7,
                                             detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
-                                            detail::schemaV16, detail::schemaV17, detail::schemaV18};
+                                            detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1175,8 +1180,11 @@ SELECT item,updatedAtMs,
        CASE WHEN lastError='Inventory changed in memory; saved player data not verified' THEN 'memory'
             WHEN lastError='Legacy inventory attempt lacks save evidence' THEN 'legacy'
             ELSE 'uncertain' END,
-       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END,playerUuid,source,createdAtMs
- FROM delivery_requests d WHERE id=? AND attemptCount=? AND status='reconciling'
+       CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END,playerUuid,source,createdAtMs,
+       coalesce(p.slot,-1),coalesce(p.beforeHash,''),coalesce(p.afterHash,'')
+ FROM delivery_requests d LEFT JOIN native_parcel_slot_plans p
+      ON p.deliveryId=d.id AND p.attempt=d.attemptCount
+ WHERE d.id=? AND d.attemptCount=? AND d.status='reconciling'
  AND (((source GLOB 'consignment:*' OR source GLOB 'custody-return:native:*') AND nbt GLOB 'bds-le1:*')
       OR (source GLOB 'market:*' AND nbt GLOB 'market-v1:*'))
  AND NOT EXISTS(SELECT 1 FROM native_parcel_save_reviews v WHERE v.deliveryId=d.id AND v.attempt=d.attemptCount)
@@ -1194,7 +1202,8 @@ SELECT item,updatedAtMs,
         }
         if(payload.empty())return {Status::StorageError};
         CustodyAuditDetail record{Status::Ok,std::to_string(id),q.string(0),q.string(2),
-                                  detail::sha256(payload),attempt,-1,quantity,q.integer(1)};
+                                  detail::sha256(payload),attempt,q.integer(7),quantity,q.integer(1)};
+        record.beforeHash=q.string(8);record.afterHash=q.string(9);
         record.attemptHash=auditAttemptHash(CustodyAuditKind::Parcel,record,q.string(4),q.string(5),q.integer(6));
         return record;
     } catch(const SqlError& e){return {sqlStatus(e)};}
@@ -1819,6 +1828,75 @@ bool acquisitionProofId(std::string_view value) {
            value!="00000000000000000000000000000000";
 }
 }
+
+AcquisitionCreditIntent Commerce::acquisitionCreditIntent(std::int64_t id,std::string_view actor,
+                                                           std::string_view key) const {
+    if(id<=0||!acquisitionProofId(actor)||!acquisitionProofId(key))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        Statement q(impl_->db,R"SQL(
+SELECT a.requesterUuid,a.amountMinor,a.status,s.payloadHash,s.createdAtMs,s.committed
+  FROM settlements s JOIN acquisitions a ON a.id=?
+  JOIN acquisition_details d ON d.acquisitionId=a.id
+ WHERE s.actor=? AND s.requestId=? AND s.resource=?
+)SQL");
+        q.number(1,id);q.text(2,actor);q.text(3,key);q.text(4,"acquisition:"+std::to_string(id));
+        if(!q.row())return {Status::NotFound};
+        const auto order=std::to_string(id);
+        const auto stored=q.string(3);
+        const auto custody=stored==detail::sha256(order+" custody");
+        const auto settled=q.integer(5)==1;
+        auto seller=q.string(0);
+        const auto amount=q.integer(1),started=q.integer(4);
+        if((!custody&&stored!=detail::sha256(order+" items-received"))||
+           q.string(2)!=(settled?"fulfilled":"open")||!acquisitionProofId(seller)||
+           amount<=0||started<0)return {Status::Conflict};
+        return {Status::Ok,std::move(seller),amount,started,custody,settled};
+    } catch(const SqlError& e) {return {sqlStatus(e)};}
+}
+Status Commerce::recoverAcquisitionCredit(std::int64_t id,std::string_view actor,std::string_view key,
+        const AcquisitionCreditIntent& original,const AcquisitionCreditProof& evidence) {
+    if(id<=0||!acquisitionProofId(actor)||!acquisitionProofId(key)||original.status!=Status::Ok||
+       evidence.status!=Status::Ok||!acquisitionProofId(evidence.receiptId)||
+       !acquisitionProofId(evidence.originalRequestId)||evidence.completedAtMs<=0||
+       evidence.completedAtMs<original.startedAtMs)
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return Status::Busy;
+        Transaction tx(db);
+        const auto current=acquisitionCreditIntent(id,actor,key);
+        if(current.status!=Status::Ok)return current.status;
+        if(current.seller!=original.seller||current.amountMinor!=original.amountMinor||
+           current.startedAtMs!=original.startedAtMs||current.custody!=original.custody)
+            return Status::Conflict;
+        if(current.settled) {
+            const auto saved=acquisitionCredit(id,actor,key);
+            if(saved.status!=Status::Ok)return saved.status;
+            if(saved.receiptId!=evidence.receiptId||saved.originalRequestId!=evidence.originalRequestId||
+               saved.completedAtMs!=evidence.completedAtMs)return Status::Conflict;
+            tx.commit();
+            return Status::Ok;
+        }
+        if(original.settled)return Status::Conflict;
+        // Re-run only the local held-custody consistency check and status update.
+        // The exact pending key was confirmed above; nothing can issue a credit.
+        const auto fulfill=fulfillQuotedAcquisition(id,current.custody);
+        if(fulfill!=Status::Ok)return fulfill;
+        const auto saved=recordAcquisitionCredit(id,actor,key,current.custody,evidence.receiptId,
+                                                evidence.originalRequestId,evidence.completedAtMs);
+        if(saved!=Status::Ok)return saved;
+        Statement finish(db,"UPDATE settlements SET committed=1 WHERE actor=? AND requestId=? "
+                            "AND resource=? AND payloadHash=? AND createdAtMs=? AND committed=0");
+        finish.text(1,actor);finish.text(2,key);finish.text(3,"acquisition:"+std::to_string(id));
+        finish.text(4,detail::sha256(std::to_string(id)+(current.custody?" custody":" items-received")));
+        finish.number(5,current.startedAtMs);finish.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch(const SqlError& e) {return sqlStatus(e);}
+}
 Status Commerce::recordAcquisitionCredit(std::int64_t id,std::string_view actor,std::string_view key,
         bool custody,std::string_view receipt,std::string_view originalRequestId,std::int64_t completedAt) {
     if(id<=0||!acquisitionProofId(actor)||!acquisitionProofId(key)||!acquisitionProofId(receipt)||
@@ -2248,15 +2326,21 @@ DeliveryResult Commerce::deliveryBySource(std::string_view source) const {
 }
 
 Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
-                               std::optional<std::int64_t> expectedAttempt) {
+                               std::optional<std::int64_t> expectedAttempt,const ParcelSlotPlan* plan) {
     std::lock_guard lock(impl_->mutex);
     try {
-        if (id<=0||nowMs<0||(expectedAttempt&&*expectedAttempt<0))
+        if (id<=0||nowMs<0||(expectedAttempt&&*expectedAttempt<0)||
+            (plan&&(plan->slot<0||plan->slot>=36||
+                    plan->beforeHash!=detail::sha256(parcelEmptySlotCanonical)||
+                    !attemptHashValid(plan->afterHash)||plan->beforeHash==plan->afterHash)))
             return Status::Invalid;
+        if(plan&&!sqlite3_get_autocommit(impl_->db))return Status::Conflict;
         Transaction tx(impl_->db);
         const auto row=delivery(id);
         if (!row.delivery)return row.status;
-        if (isNativeParcel(row.delivery->source,row.delivery->nbt)) {
+        const bool native=isNativeParcel(row.delivery->source,row.delivery->nbt);
+        if(plan&&!native)return Status::Invalid;
+        if (native) {
             if (!parcelHasVerifiedSource(impl_->db,*row.delivery))return Status::Conflict;
             if (inventoryReviewPending(impl_->db,row.delivery->playerUuid))return Status::Busy;
         }
@@ -2271,6 +2355,13 @@ Status Commerce::beginDelivery(std::int64_t id, std::int64_t nowMs,
         update.done();
         if (sqlite3_changes(impl_->db) != 1)
             return Status::Conflict;
+        if(plan){
+            Statement add(impl_->db,"INSERT INTO native_parcel_slot_plans(deliveryId,attempt,slot,beforeHash,afterHash) "
+                "SELECT id,attemptCount,?,?,? FROM delivery_requests WHERE id=? AND status='delivering'");
+            add.number(1,plan->slot);add.text(2,plan->beforeHash);add.text(3,plan->afterHash);add.number(4,id);
+            add.done();
+            if(sqlite3_changes(impl_->db)!=1)return Status::Conflict;
+        }
         tx.commit();
         return Status::Ok;
     } catch (const SqlError &e) {

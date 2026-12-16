@@ -1206,6 +1206,47 @@ Result Core::marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
         return {sqlStatus(error),{},false,error.what()};
     }
 }
+Result Core::acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
+                                      std::string_view sellerUuid,std::int64_t amount,
+                                      std::string_view canonicalRequest) const {
+    const auto seller=uuid(sellerUuid);
+    if(!seller||amount<=0||orderKey.size()!=32||!textValid(orderKey,32)||
+       !textValid(canonicalRequest,16384))
+        return {Status::Invalid,{},false,"Invalid acquisition credit lookup"};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!impl_->owns(approver)||!impl_->permits(approver,Permission::PermissionRead))
+            return {Status::PermissionDenied,{},false,"Only the original acquisition Owner may read"};
+        // This adjustment writes exactly one ledger entry. In the same Core
+        // transaction its id was snapshotted as ledgerRevision, so verify the
+        // actual coin entry by primary key without scanning ledger history.
+        Statement q(impl_->db,R"SQL(
+SELECT t.operation,t.moduleId,t.status,t.resultCode,t.payload,t.requestHash,t.transactionId,
+       t.requestId,t.createdAt,r.requestHash,r.payload,
+       json_extract(r.payload,'$.transactionId'),json_extract(r.payload,'$.requestId'),
+       json_extract(r.payload,'$.createdAt'),e.transactionId,e.uuid,e.asset,e.delta,e.balanceAfter,
+       json_extract(r.payload,'$.balance')
+  FROM transactions t
+  LEFT JOIN receipts r ON r.transactionId=t.transactionId
+  LEFT JOIN entries e ON e.id=json_extract(r.payload,'$.ledgerRevision')
+ WHERE t.executorScope=? AND t.actorUuid=? AND t.idempotencyKey=?
+)SQL");
+        q.text(1,requestScope({"commerce"}));q.text(2,approver.uuid());q.text(3,orderKey);
+        if(!q.row())return {Status::NotFound,{},false,"No transaction for original acquisition key"};
+        if(q.string(0)!="adjust_asset"||q.string(1)!="commerce"||q.string(4)!=canonicalRequest||
+           q.string(2)!="committed"||q.integer(3)!=static_cast<std::int64_t>(Status::Ok))
+            return {Status::Conflict,{},false,"Original acquisition key lacks matching committed credit"};
+        auto payload=q.string(10);
+        if(payload.empty()||q.string(5)!=detail::sha256(canonicalRequest)||q.string(5)!=q.string(9)||
+           q.string(6)!=q.string(11)||q.string(7)!=q.string(12)||q.integer(8)<=0||
+           q.integer(8)!=q.integer(13)||q.string(14)!=q.string(6)||q.string(15)!=*seller||
+           q.string(16)!="coin"||q.integer(17)!=amount||q.integer(18)!=q.integer(19))
+            return {Status::StorageError,{},false,"Original acquisition receipt or ledger continuity failed"};
+        return {Status::Ok,std::move(payload),true,{}};
+    } catch(const SqlError& e) {
+        return {sqlStatus(e),{},false,e.what()};
+    }
+}
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,
                       std::string_view reason, std::string_view key,
                       const DomainRequestMetadata &metadata, std::int64_t taxMinor) {
