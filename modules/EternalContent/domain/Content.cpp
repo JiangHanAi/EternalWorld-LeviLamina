@@ -395,9 +395,12 @@ Result Content::change(const Write &input) {
                     }
                 }
                 if (definition->period!=CommissionPeriod::Event) {
-                    Statement cap(db,"SELECT count(*) FROM commission_definitions d "
-                                     "JOIN published p USING(kind,key,version) "
-                                     "WHERE d.period=? AND d.startsAt=? AND d.endsAt=? AND d.key<>?");
+                    // A withdrawn contract may already have earned progress or a reward.
+                    // Count distinct released keys, not only today's visible pointers.
+                    // Copy edits to the same key must not consume another slot.
+                    Statement cap(db,"SELECT count(DISTINCT d.key) FROM commission_definitions d "
+                                     "JOIN publication_audit a USING(kind,key,version) "
+                                     "WHERE a.action=2 AND d.period=? AND d.startsAt=? AND d.endsAt=? AND d.key<>?");
                     cap.number(1,static_cast<std::int64_t>(definition->period));
                     cap.number(2,definition->startsAt); cap.number(3,definition->endsAt); cap.text(4,w.key);
                     if (!cap.row() || cap.number(0)>=3)

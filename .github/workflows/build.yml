@@ -106,10 +106,38 @@ jobs:
             dist/validation/validation-manifest.json
           if-no-files-found: error
           retention-days: 14
-      - name: Complete cloud test classification
+      - name: Verify and bind classified test evidence
+        env:
+          BUILD_COMMIT: ${{ steps.identity.outputs.commit }}
         run: |
           $path = 'artifacts/ci/test-manifest.json'
           $report = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-          ($report.suites | Where-Object classification -eq 'CLOUD_CI').result = 'PASS'
+          $definition = Get-Content -LiteralPath 'tools/test-suites.json' -Raw | ConvertFrom-Json
+          foreach ($expected in $definition.suites.PSObject.Properties) {
+            $rows = @($report.suites | Where-Object suite -eq $expected.Name)
+            if ($rows.Count -ne 1 -or $rows[0].classification -ne $expected.Value -or $rows[0].result -ne 'PASS') {
+              throw "Missing, duplicate, misclassified or unsuccessful test: $($expected.Name)"
+            }
+          }
+          foreach ($external in @('BDSLifecycle', 'AuthenticatedMinecraftClient', 'GitHubActions')) {
+            if (@($report.suites | Where-Object suite -eq $external).Count -ne 1) {
+              throw "Missing or duplicate external evidence row: $external"
+            }
+          }
+          if (($report.suites | Where-Object suite -eq 'BDSLifecycle').result -ne 'NOT_RUN' -or
+              ($report.suites | Where-Object suite -eq 'AuthenticatedMinecraftClient').result -ne 'DEFERRED_REAL_CLIENT' -or
+              ($report.suites | Where-Object suite -eq 'GitHubActions').result -ne 'IN_PROGRESS') {
+            throw 'Build must not claim real server/client acceptance or its own final workflow conclusion.'
+          }
+          $report | Add-Member -NotePropertyName source_commit -NotePropertyValue $env:BUILD_COMMIT
+          $report | Add-Member -NotePropertyName workflow_run_id -NotePropertyValue $env:GITHUB_RUN_ID
+          $report | Add-Member -NotePropertyName workflow_run_attempt -NotePropertyValue $env:GITHUB_RUN_ATTEMPT
           $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $path -Encoding utf8
           $report.suites | Select-Object suite,classification,result,groups | Format-Table -AutoSize
+      - name: Upload classified evidence for this candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: EternalWorld-classified-test-evidence
+          path: artifacts/ci/test-manifest.json
+          if-no-files-found: error
+          retention-days: 14
