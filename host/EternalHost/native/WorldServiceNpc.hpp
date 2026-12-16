@@ -19,7 +19,7 @@ public:
     // save, and player session again before applying an offered action.
     using NpcLease = std::function<bool(Player&)>;
     using OpenPanel = std::function<bool(Player&,NpcLease)>;
-    WorldServiceNpc(eternal::host::Host&,TravelValidation::Resolve,OpenPanel bank,OpenPanel inn,OpenPanel commissions);
+    WorldServiceNpc(eternal::host::Host&,TravelValidation::Resolve,OpenPanel bank,OpenPanel inn,OpenPanel commissions,OpenPanel market,OpenPanel stalls);
     ~WorldServiceNpc();
     WorldServiceNpc(const WorldServiceNpc&) = delete;
     WorldServiceNpc& operator=(const WorldServiceNpc&) = delete;
@@ -33,7 +33,7 @@ public:
 private:
     eternal::host::Host& host_;
     TravelValidation::Resolve resolve_;
-    OpenPanel bank_,inn_,commissions_;
+    OpenPanel bank_,inn_,commissions_,market_,stalls_;
     std::shared_ptr<Scope> scope_;
     bool hooked_{};
 };

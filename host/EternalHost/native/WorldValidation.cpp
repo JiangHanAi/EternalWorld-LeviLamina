@@ -649,10 +649,12 @@ struct WorldValidation::State {
     ll::event::ListenerPtr use;
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_,
-          OpenNpcPanel openNpcBank,OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions)
+          OpenNpcPanel openNpcBank,OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions,
+          OpenNpcPanel openNpcMarket,OpenNpcPanel openNpcStalls)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
           travel(host,log,actor,issue),duel(host,actor),explosions(host),
-          serviceNpc(host,actor,std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions)),
+          serviceNpc(host,actor,std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions),
+                     std::move(openNpcMarket),std::move(openNpcStalls)),
           runtimeMotd(host,log) {}
 
     bool isBoundSave(Player& player) const {
@@ -2577,9 +2579,11 @@ struct WorldValidation::State {
 
 WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor,
                                  IssueRequest issue,OpenNpcPanel openNpcBank,
-                                 OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions)
+                                 OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions,
+                                 OpenNpcPanel openNpcMarket,OpenNpcPanel openNpcStalls)
     : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue),
-                                     std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions))) {}
+                                     std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions),
+                                     std::move(openNpcMarket),std::move(openNpcStalls))) {}
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
     state_->runtimeMotd.revoke();

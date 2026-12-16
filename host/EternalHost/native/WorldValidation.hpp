@@ -38,7 +38,8 @@ public:
     using IssueRequest = std::function<EcRequestId()>;
     using OpenNpcPanel = std::function<bool(Player&,std::function<bool(Player&)>)>;
     WorldValidation(eternal::host::Host&, eternal::host::LogSink, ResolveActor, IssueRequest,
-                    OpenNpcPanel bank, OpenNpcPanel inn, OpenNpcPanel commissions);
+                    OpenNpcPanel bank, OpenNpcPanel inn, OpenNpcPanel commissions,
+                    OpenNpcPanel market, OpenNpcPanel stalls);
     ~WorldValidation();
     WorldValidation(const WorldValidation&) = delete;
     WorldValidation& operator=(const WorldValidation&) = delete;

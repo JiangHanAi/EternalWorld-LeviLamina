@@ -415,6 +415,12 @@ struct LLAdapter::Impl {
                           },
                           [this](Player& player,std::function<bool(Player&)> lease) {
                               return openServiceNpcCommissions(player,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openCommerceMarketFor(player,false,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openCommerceMarketFor(player,true,std::move(lease));
                           }),
           encountersValidation(host,log,[this](Player& player)->std::optional<EncountersValidation::Session> {
               const auto session=liveSession(player);
@@ -2580,11 +2586,15 @@ struct LLAdapter::Impl {
                 presentation::styled("选择已有入口，不会直接发放物品或更改账号。",theme.body));
             handbook::button(form,"我的江湖档案",theme.button);
             handbook::button(form,"江湖手册与公告",theme.button,theme.noticeIcon);
+            handbook::button(form,"江湖钱庄",theme.button);
+            handbook::button(form,"悬赏堂",theme.button);
+            handbook::button(form,"江湖集市",theme.button);
+            handbook::button(form,"大侠商铺",theme.button);
             handbook::button(form,"关闭",theme.back);
             const auto used=std::make_shared<std::atomic_bool>(false);
             form.sendTo(player,[weak,mine,used](Player& sender,int choice,ll::form::FormCancelReason reason) {
                 try {
-                    if (reason || choice<0 || choice>1 || used->exchange(true) || !mine(sender)) return;
+                    if (reason || choice<0 || choice>5 || used->exchange(true) || !mine(sender)) return;
                     const auto lease=weak.lock();
                     if (!lease) return;
                     const std::lock_guard lock(lease->mutex);
@@ -2596,7 +2606,10 @@ struct LLAdapter::Impl {
                     if (choice==0) {
                         auto invoke=self->makeLifeInvoke(sender);
                         shown=invoke && life_panel::open(sender,std::move(invoke));
-                    } else shown=handbook::home(self->host,sender,mine);
+                    } else if (choice==1) shown=handbook::home(self->host,sender,mine);
+                    else if (choice==2) shown=self->openCommerceBankFor(sender,mine);
+                    else if (choice==3) shown=self->openServiceNpcCommissions(sender,mine);
+                    else if (choice==4 || choice==5) shown=self->openCommerceMarketFor(sender,choice==5,mine);
                     if (!shown) sender.sendMessage("该入口暂不可用，请稍后重新打开快捷菜单。");
                 } catch (...) {}
             });
@@ -2987,34 +3000,18 @@ struct LLAdapter::Impl {
         if(openCommerceBankFor(player))output.success("江湖钱庄已打开。");
         else output.error("钱庄暂不可用。");
     }
-    void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output,bool stalls=false) {
+    bool openCommerceMarketFor(Player& player,bool stalls,std::function<bool(Player&)> npcValid={}) {
         try {
-            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
-                output.error("江湖集市需要已认证的在线玩家。");return;
-            }
-            auto* entity=origin.getEntity();
-            if(!entity||!entity->isPlayer()){output.error("请在游戏内打开江湖集市。");return;}
-            auto& player=*static_cast<Player*>(entity);
-            {
-                auto dispatch=host.guardTrustedDispatch();
-                if(!dispatch||!(origin.getSourceId()==player.getNetworkIdentifier())||
-                   origin.getSourceSubId()!=player.getClientSubId()){
-                    output.error("请由本人客户端打开江湖集市。");return;
-                }
-                if(!inventoryMode(player)||!player.isPlayerInitialized()||player.isLoading()||
-                   !inventoryService(true)){
-                    output.error("隔离集市暂不可用。请使用生存或冒险模式，并确认交割验证服务已启用。");return;
-                }
-            }
-            const auto* api=ingress();
-            if(!liveActor(player)||!api||!api->instance_epoch) {
-                output.error("玩家会话不可用，请重新连接。");return;
-            }
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            if(!active||!api||!api->instance_epoch||!liveActor(player)||!inventoryMode(player)||
+               !player.isPlayerInitialized()||player.isLoading()||!player.isInWorld()||
+               !inventoryService(true)||(npcValid&&!npcValid(player)))return false;
             const auto opened=sessions.at(&player);
             const auto epoch=api->instance_epoch;
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
             std::weak_ptr<PanelAccess> weak=panelAccess;
-            auto invoke=[weak,opened,epoch,deadline,stalls](Player& sender,std::string_view command)
+            auto invoke=[weak,opened,epoch,deadline,stalls,npcValid](Player& sender,std::string_view command)
                     ->std::optional<commerce_market::Reply> {
                 if(stalls){
                     if(command!="invoke commerce stalls ui catalog"&&
@@ -3027,15 +3024,30 @@ struct LLAdapter::Impl {
                 const std::lock_guard lock(lease->mutex);
                 auto* self=lease->owner;
                 if(!self||!self->active||!self->host.onBoundThread()||!inventoryMode(sender)||
-                   !sender.isPlayerInitialized()||sender.isLoading()||!self->inventoryService(true))return {};
-                // Re-authenticate the exact session on every dispatch. A stale
-                // form cannot rebind to a reconnected player or restarted Core.
+                   !sender.isPlayerInitialized()||sender.isLoading()||!sender.isInWorld()||
+                   !self->inventoryService(true)||(npcValid&&!npcValid(sender)))return {};
+                // Re-authenticate on every dispatch, including NPC proximity
+                // and the exact original isolated save when supplied.
                 return self->dispatchCommerceCommand(sender,opened,epoch,deadline,command);
             };
-            const auto openedPanel=stalls?commerce_consignments::open(player,std::move(invoke)):
-                                         commerce_market::open(player,std::move(invoke));
-            if(openedPanel)output.success(stalls?"大侠商铺已打开。":"江湖集市已打开。");
-            else output.error(stalls?"大侠商铺暂不可用。":"江湖集市暂不可用。");
+            return stalls?commerce_consignments::open(player,std::move(invoke)):
+                          commerce_market::open(player,std::move(invoke));
+        } catch(...) {return false;}
+    }
+    void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output,bool stalls=false) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("江湖集市需要已认证的在线玩家。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("请在游戏内打开江湖集市。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||
+               origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请由本人客户端打开江湖集市。");return;
+            }
+            if(openCommerceMarketFor(player,stalls))output.success(stalls?"大侠商铺已打开。":"江湖集市已打开。");
+            else output.error(stalls?"大侠商铺暂不可用。":"江湖集市暂不可用；请确认隔离交割服务。");
         } catch(...) {output.error("江湖集市暂不可用。");}
     }
     void openCommerceAudit(CommandOrigin const& origin,CommandOutput& output) {
