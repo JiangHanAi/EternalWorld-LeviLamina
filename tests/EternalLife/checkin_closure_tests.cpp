@@ -228,8 +228,17 @@ void friendPrivacyAndReopen() {
         require(action(a,'5',life::FriendAction::Presence,"on").status==life::FriendStatus::Ok,"First consent");
         require(action(b,'6',life::FriendAction::Presence,"on").status==life::FriendStatus::Ok,"Second consent");
         require(store.presenceMatch(a,b).status==life::FriendStatus::Ok,"Mutual consent");
+        require(store.friendDiscoveryAllowed(a,b)==life::FriendStatus::Ok,"Visible identity cannot be selected");
         require(action(b,'7',life::FriendAction::Hide,"on").status==life::FriendStatus::Ok,"Hide");
         require(store.presenceMatch(a,b).status!=life::FriendStatus::Ok,"Hidden member leaked presence");
+        require(store.friendDiscoveryAllowed(a,b)!=life::FriendStatus::Ok,"Hidden identity discoverable");
+        require(action(outsider,'9',life::FriendAction::Request,"player:"+b).status==life::FriendStatus::Unavailable,
+                "Hidden target accepted direct identity invitation");
+        require(action(b,'a',life::FriendAction::Hide,"off").status==life::FriendStatus::Ok,"Reveal");
+        const auto discovered=action(outsider,'b',life::FriendAction::Request,"player:"+b);
+        require(discovered.status==life::FriendStatus::Ok&&discovered.id>0&&discovered.code.empty(),"Discovery failed or leaked code");
+        require(action(outsider,'b',life::FriendAction::Request,"player:"+b).id==discovered.id,"Invitation replay");
+        require(action(outsider,'b',life::FriendAction::Request,"player:"+a).status==life::FriendStatus::Conflict,"Replayed request retargeted");
         require(action(b,'8',life::FriendAction::Block,std::to_string(relation)).status==life::FriendStatus::Ok,"Block");
     }
     life::Life reopened(tmp.file("friends.sqlite3"));

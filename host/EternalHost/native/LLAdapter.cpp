@@ -2460,8 +2460,37 @@ struct LLAdapter::Impl {
             if ((page.action==life_panel::Action::ActiveTitle || page.action==life_panel::Action::TitleWardrobe ||
                  page.action==life_panel::Action::TitleEquip) &&
                 (!sender.isPlayerInitialized() || sender.isLoading())) return {};
-            // Only fixed, self-scoped Life commands and bounded form parameters.
-            const auto command=life_panel::command(page);
+            // Resolve exact online names only on the trusted server thread.
+            std::string command;
+            if(page.action==life_panel::Action::Contacts &&
+                (page.contacts.action==contacts_panel::Action::FindName||page.contacts.action==contacts_panel::Action::InviteName)){
+                const auto& contact=page.contacts;
+                const bool lookup=contact.action==contacts_panel::Action::FindName;
+                if(page.parameter||!page.receipt.empty()||contact.number||!contacts_panel::validName(contact.code)||
+                   (lookup?!contact.target.empty():!contacts_panel::validCode(contact.target))||
+                   !sender.isPlayerInitialized()||sender.isLoading()||!sender.isInWorld()||
+                   self->sessions.size()>256)return {};
+                std::optional<EcPlayerId> found;
+                bool ambiguous=false;
+                sender.getLevel().forEachPlayer([&](Player& candidate){
+                    if(&candidate==&sender||candidate.isSimulated()||!candidate.isPlayerInitialized()||
+                       candidate.isLoading()||!candidate.isInWorld()||candidate.getRealName()!=contact.code)return true;
+                    const auto resolved=self->liveSession(candidate);
+                    if(!resolved)return true;
+                    if(found){ambiguous=true;return false;}
+                    found=resolved->id;return true;
+                });
+                if(!found||ambiguous)return life_panel::Reply{EC_DENIED,"该知己操作当前不可用。"};
+                const auto pinned=commissionIdText(*found);
+                if(!lookup&&pinned!=contact.target)return life_panel::Reply{EC_CONFLICT,"目标已变更，请重新查找。"};
+                if(lookup){
+                    const auto reply=self->dispatchCommerceCommand(sender,session,epoch,expires,
+                        "invoke life friends discover player:"+pinned);
+                    if(!reply||reply->status!=EC_OK)return life_panel::Reply{EC_DENIED,"该知己操作当前不可用。"};
+                    return life_panel::Reply{EC_OK,pinned};
+                }
+                command="invoke life friends request player:"+pinned;
+            }else command=life_panel::command(page);
             if (command.empty()) return {};
             identity->bindName();
             EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
@@ -2476,7 +2505,9 @@ struct LLAdapter::Impl {
             const bool displayableConflict=status==EC_CONFLICT &&
                 ((!inn && page.action==life_panel::Action::TitleEquip) ||
                  (inn && page.action==life_panel::Action::RegisterCheckin));
-            if (status!=response.result || (status!=EC_OK && !displayableConflict) ||
+            const bool contactReply=page.action==life_panel::Action::Contacts&&
+                (status==EC_DENIED||status==EC_INVALID_ARGUMENT||status==EC_CONFLICT||status==EC_LIMIT_EXCEEDED);
+            if (status!=response.result || (status!=EC_OK && !displayableConflict && !contactReply) ||
                 response.struct_size!=sizeof(response) || response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION ||
                 response.reserved || response.pending_action.low || response.pending_action.high ||
                 (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
