@@ -90,6 +90,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const auto nativeResult = host.publish_service(host.instance, &ingress);
         if (nativeResult != EM_OK) { runtime->disable(); return nativeResult; }
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if (const auto* starter=runtime->starterSilverApi()) {
+            const EmServiceOffer offerStarter{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_STARTER_SILVER_SERVICE,sizeof(EC_STARTER_SILVER_SERVICE)-1),
+                EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR,0,starter,sizeof(*starter),0};
+            if(const auto status=host.publish_service(host.instance,&offerStarter);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if (const auto* ledger = runtime->lifeCheckinLedgerApi()) {
             const EmServiceOffer offerLedger{
                 sizeof(EmServiceOffer), EM_STRUCT_VERSION,

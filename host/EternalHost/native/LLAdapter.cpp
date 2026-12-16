@@ -249,7 +249,10 @@ struct LLAdapter::Impl {
         : host(h), log(std::move(sink)), modDirectory(std::move(directory)),
           worldValidation(host,log,[this](Player& player) { return liveSession(player); },
                           [this] { return requestId(); },
-                          [this](Player& player) { return readServiceNpcBank(player); }),
+                          [this](Player& player) { return readServiceNpcBank(player); },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openServiceNpcInn(player,std::move(lease));
+                          }),
           encountersValidation(host,log,[this](Player& player)->std::optional<EncountersValidation::Session> {
               const auto session=liveSession(player);
               if(!session)return {};
@@ -792,6 +795,59 @@ struct LLAdapter::Impl {
             else output.error("无法确认本人原单或尝试号。请核对原单，勿重复登记。");
         } catch (...) {output.error("物品结果未确认，请先核对原单。");}
     }
+    void starterSilverCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            const std::string_view action=params.request.mText;
+            if(action!="confirm"&&action!="recover"){
+                output.error("用 /ecore starter-silver confirm 确认，或 /ecore starter-silver recover 核对原单。");return;
+            }
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("隔离银两仅限本人已认证的游戏会话。");return;
+            }
+            auto* actor=origin.getEntity();
+            if(!actor||!actor->isPlayer()){output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(actor);
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            if(!api||!api->instance_epoch||!liveSession(player)||!inventoryMode(player)||
+               !player.isPlayerInitialized()||player.isLoading()) {
+                output.error("当前会话不符合隔离验证要求。");return;
+            }
+            const auto opened=sessions.at(&player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            // Resolve the private claim server-side via Core's self route, not command arguments.
+            const auto lookup=life_panel::starterStatus(player,[&](Player& sender,life_panel::Request page)
+                    ->std::optional<life_panel::Reply> {
+                if(page.action!=life_panel::Action::StarterView)return {};
+                const auto response=readCommerceInbox(sender,opened,epoch,deadline,life_panel::command(page));
+                if(!response)return {};
+                return life_panel::Reply{EC_OK,*response};
+            });
+            auto identity=authenticated(player);
+            const auto live=liveSession(player);
+            const auto* current=ingress();
+            if(!lookup||lookup->state!=life_panel::StarterState::AwaitingSettlement||!identity||
+               !live||live->generation!=opened.generation||live->id.high!=opened.player.high||
+               live->id.low!=opened.player.low||!current||current->instance_epoch!=epoch||
+               std::chrono::steady_clock::now()>=deadline||!inventoryMode(player)||
+               !player.isPlayerInitialized()||player.isLoading()) {
+                output.error("未核实本人行囊申请，请先在 /ecore life 阅读引导并登记。");return;
+            }
+            identity->bindName();
+            using Outcome=life_ledger::Outcome;
+            const auto outcome=life_ledger::applyStarterSilver(host,modDirectory,player.getLevel(),*current,
+                identity->value,live->id,live->generation,lookup->receipt,action=="confirm");
+            switch(outcome){
+            case Outcome::Linked:output.success("新手银两 300 两的隔离账本原单已核验。未结算整包，不发放物品或手册。");break;
+            case Outcome::OriginalNeedsLink:
+                output.error("找到原始银两单，本地关联未确认。请只用 recover 核对原单。");break;
+            case Outcome::NoMatch:output.error("找不到符合当前存档和申请的原单。未确认任何新入账。");break;
+            case Outcome::Disabled:output.error("隔离新手银两未启用，或当前存档未通过核验。");break;
+            default:output.error("银两结果未确认。请只用 recover 核对原单。");break;
+            }
+        }catch(...){output.error("银两结果未确认。请只用 recover 核对原单。");}
+    }
     void lifeLedgerCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             if (!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
@@ -828,6 +884,71 @@ struct LLAdapter::Impl {
             }
         } catch (...) {output.error("账本结果未确认；仅用 recover 核对原单。");}
     }
+    life_panel::Invoke makeLifeInvoke(Player& player,std::function<bool(Player&)> inn={}) {
+        if (!liveActor(player)) return {};
+        const auto session=sessions.at(&player);
+        const auto* initial=ingress();
+        if (!initial || !initial->instance_epoch) return {};
+        const auto epoch=initial->instance_epoch;
+        const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+        return [weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires,inn=std::move(inn)](Player& sender,life_panel::Request page)
+                ->std::optional<life_panel::Reply> {
+            auto lease=weak.lock();
+            if (!lease) return {};
+            std::lock_guard lock(lease->mutex);
+            auto* self=lease->owner;
+            if (!self) return {};
+            auto dispatch=self->host.guardTrustedDispatch();
+            if (!dispatch || !self->active || std::chrono::steady_clock::now()>=expires) return {};
+            const auto current=self->sessions.find(&sender);
+            if (current==self->sessions.end() || current->second.generation!=session.generation ||
+                current->second.player.low!=session.player.low || current->second.player.high!=session.player.high ||
+                current->second.xuid!=session.xuid ||
+                std::memcmp(&current->second.client,&session.client,sizeof(EcUuid))) return {};
+            auto identity=authenticated(sender);
+            const auto* api=self->ingress();
+            if (!identity || !api || api->instance_epoch!=epoch ||
+                identity->value.trusted_xuid!=session.xuid ||
+                std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
+            // An Inn form can only check or register today's check-in. At
+            // confirmation it must still point to the same verified NPC.
+            if (inn && ((page.action!=life_panel::Action::Status &&
+                        page.action!=life_panel::Action::RegisterCheckin) || !inn(sender))) return {};
+            // A local UI lease verifies the current connection without
+            // submitting a Core command. Actions still use fresh protected
+            // Core invocations; this never confers action authority.
+            if (life_panel::leaseOnly(page)) return life_panel::Reply{EC_OK,{}};
+            // Only fixed, self-scoped Life commands and bounded form parameters.
+            const auto command=life_panel::command(page);
+            if (command.empty()) return {};
+            identity->bindName();
+            EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
+            request.origin=EC_NATIVE_ORIGIN_PLAYER;
+            request.request_id=self->requestId();
+            request.player=identity->value;
+            request.command_text=view(command);
+            std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
+            EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
+            EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
+            const auto status=api->native_command(api->bridge_nonce,&request,&response,&text);
+            if (status!=response.result || (!inn && status!=EC_OK) ||
+                (inn && status!=EC_OK &&
+                    (status!=EC_CONFLICT || page.action!=life_panel::Action::RegisterCheckin)) ||
+                response.struct_size!=sizeof(response) || response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION ||
+                response.reserved || response.pending_action.low || response.pending_action.high ||
+                (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
+                text.data!=storage.data() || text.capacity!=storage.size() ||
+                text.required<2 || text.required>storage.size() || storage[text.required-1]!=0 ||
+                std::memchr(storage.data(),0,text.required-1))
+                return {};
+            return life_panel::Reply{response.result,std::string(storage.data(),text.required-1)};
+        };
+    }
+    bool openServiceNpcInn(Player& player,std::function<bool(Player&)> lease) {
+        if (!lease) return false;
+        auto invoke=makeLifeInvoke(player,std::move(lease));
+        return invoke && life_panel::checkin(player,std::move(invoke),true);
+    }
     void openLife(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -838,62 +959,8 @@ struct LLAdapter::Impl {
                 output.error("江湖档案需要玩家身份。"); return;
             }
             auto& player=*static_cast<Player*>(actor);
-            if (!liveActor(player)) {
-                output.error("玩家会话不可用，请重新连接。"); return;
-            }
-            const auto session=sessions.at(&player);
-            const auto* initial=ingress();
-            if (!initial || !initial->instance_epoch) {
-                output.error("江湖档案尚未启用。"); return;
-            }
-            const auto epoch=initial->instance_epoch;
-            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
-            auto invoke=[weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires](Player& sender,life_panel::Request page)
-                    ->std::optional<life_panel::Reply> {
-                auto lease=weak.lock();
-                if (!lease) return {};
-                std::lock_guard lock(lease->mutex);
-                auto* self=lease->owner;
-                if (!self) return {};
-                auto dispatch=self->host.guardTrustedDispatch();
-                if (!dispatch || !self->active || std::chrono::steady_clock::now()>=expires) return {};
-                const auto current=self->sessions.find(&sender);
-                if (current==self->sessions.end() || current->second.generation!=session.generation ||
-                    current->second.player.low!=session.player.low || current->second.player.high!=session.player.high ||
-                    current->second.xuid!=session.xuid ||
-                    std::memcmp(&current->second.client,&session.client,sizeof(EcUuid))) return {};
-                auto identity=authenticated(sender);
-                const auto* api=self->ingress();
-                if (!identity || !api || api->instance_epoch!=epoch ||
-                    identity->value.trusted_xuid!=session.xuid ||
-                    std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
-                // A local UI lease verifies the current connection without
-                // submitting a Core command. Actions still use fresh protected
-                // Core invocations; this never confers action authority.
-                if (life_panel::leaseOnly(page)) return life_panel::Reply{EC_OK,{}};
-                // Only fixed, self-scoped Life commands and bounded form parameters.
-                const auto command=life_panel::command(page);
-                if (command.empty()) return {};
-                identity->bindName();
-                EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
-                request.origin=EC_NATIVE_ORIGIN_PLAYER;
-                request.request_id=self->requestId();
-                request.player=identity->value;
-                request.command_text=view(command);
-                std::array<char,EC_NATIVE_MAX_REPLY_UTF8_BYTES> storage{};
-                EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
-                EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
-                if (api->native_command(api->bridge_nonce,&request,&response,&text)!=EC_OK ||
-                    response.struct_size!=sizeof(response) || response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION ||
-                    response.reserved || response.pending_action.low || response.pending_action.high ||
-                    (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
-                    text.data!=storage.data() || text.capacity!=storage.size() ||
-                    text.required<2 || text.required>storage.size() || storage[text.required-1]!=0 ||
-                    std::memchr(storage.data(),0,text.required-1))
-                    return {};
-                return life_panel::Reply{response.result,std::string(storage.data(),text.required-1)};
-            };
-            if (life_panel::open(player,std::move(invoke))) output.success("已请求打开江湖档案。");
+            auto invoke=makeLifeInvoke(player);
+            if (invoke && life_panel::open(player,std::move(invoke))) output.success("已请求打开江湖档案。");
             else output.error("江湖档案未启用或暂不可用。");
         } catch (...) {output.error("江湖档案暂不可用。");}
     }
@@ -1156,6 +1223,16 @@ struct LLAdapter::Impl {
                     openLife(origin,output);
                 });
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("starter-silver").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if(!lease){output.error("隔离新手银两暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->starterSilverCommand(origin,output,params);
+                    else output.error("隔离新手银两暂不可用。");
+                });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("starter-items").required("request")

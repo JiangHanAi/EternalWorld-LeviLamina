@@ -16,11 +16,18 @@ struct StarterItemRoute {
     Status status{Status::StorageError};
     std::int64_t deliveryId{};
 };
+enum class StarterSilverAccess { Inspect, FindBound, Bind, Link };
+struct StarterSilverRoute {
+    Status status{Status::StorageError};
+    bool eligible{};
+    bool linked{};
+};
 struct StarterClaim {
     Status status{Status::StorageError};
     StarterState state{StarterState::Unverified};
     std::string receipt; // Private opaque reference, never authority to issue assets.
     std::int64_t submittedAt{};
+    bool silverLinked{};
 };
 enum class FriendAction { Code=1, Rotate, Request, Accept, Reject, Withdraw, Remove, Block, Unblock, Hide, Presence };
 enum class FriendStatus { Ok, Invalid, Unavailable, Conflict, Limit, StorageError };
@@ -127,6 +134,9 @@ public:
     // Zero asks for the original ID; a positive ID pins Commerce's original before pickup.
     StarterItemRoute bindStarterItem(std::string_view player,std::string_view receipt,std::string_view world,
                                      std::int64_t line,std::int64_t deliveryId,std::int64_t now);
+    StarterSilverRoute starterSilverRoute(std::string_view player,std::string_view receipt,std::string_view world,
+                                           StarterSilverAccess,std::int64_t now,
+                                           std::string_view coreReceipt={},std::int64_t committedAt=0);
     StarterClaim starterStatus(std::string_view player, std::int64_t now) const;
     // No caller-supplied receipt, reward, eligibility flag, or settlement state.
     StarterClaim requestStarterClaim(std::string_view player, std::int64_t now);

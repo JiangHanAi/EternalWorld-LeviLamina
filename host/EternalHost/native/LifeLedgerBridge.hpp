@@ -12,6 +12,8 @@ EcStatus pickupStarterItem(eternal::host::Host&,const std::filesystem::path&,Lev
                            std::string_view claim,std::uint32_t line,std::int64_t attempt,
                            EcCommercePrepareClaim,EcCommerceApplyStack,void*) noexcept;
 enum class Outcome { Invalid, Disabled, NoMatch, Unconfirmed, Linked, OriginalNeedsLink };
+Outcome applyStarterSilver(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
+                           const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,bool) noexcept;
 Outcome apply(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
               const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view) noexcept;
 }

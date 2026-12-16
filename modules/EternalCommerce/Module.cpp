@@ -148,7 +148,8 @@ struct Charge {
 
     Payment submit(uint32_t operation, EcPlayerId recipient, std::int64_t amount,
                    std::string_view reason, std::int64_t tax = 0, EcPlayerId target = {},
-                   EcId128 settlementKey = {}, EcPhase2Submission* evidence = nullptr) {
+                   EcId128 settlementKey = {}, EcPhase2Submission* evidence = nullptr,
+                   bool preserveOverflowRejection = false) {
         if(evidence)*evidence={};
         EcPhase2InvocationAuthorization auth{};
         auth.invocation = invocation.invocation;
@@ -191,6 +192,10 @@ struct Charge {
             }
             return Payment::Committed;
         }
+        // Keep custody and the original pending key until the Owner's separate
+        // scoped lookup validates the exact persistent overflow receipt.
+        if(preserveOverflowRejection&&status==EC_LIMIT_EXCEEDED&&!zero(submission.receipt_id))
+            return Payment::Unknown;
         if (status == EC_PENDING || status == EC_STORAGE_FAILURE || status == EC_INTERNAL_ERROR ||
             status == EC_OK)
             return Payment::Unknown;
@@ -1327,6 +1332,8 @@ EcStatus acquisitionProofReply(const EcPhase2Invocation& invocation,std::int64_t
         return replyText(reply,"未找到同一审批人、原键和确认方式绑定的收购记录；不据此判断款项结果。",
             original.status==Status::NotFound||original.status==Status::Conflict
                 ?EC_PENDING:domainStatus(original.status));
+    if(original.rejected)
+        return replyText(reply,"原收购已经关闭，不可补记付款或再次发放。",EC_CONFLICT);
     EcPhase2AcquisitionReceiptResult receipt{};
     const auto status=client.acquisitionCredit(invocation.invocation,parse128(original.seller),
                                               original.amountMinor,receipt);
@@ -1356,6 +1363,29 @@ EcStatus acquisitionProofReply(const EcPhase2Invocation& invocation,std::int64_t
                          std::to_string(id)+"。此查询未修改记录。",EC_OK);
     return replyText(reply,message+"本次只查证，没有重复付款。",EC_OK);
 }
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus closeRejectedAcquisitionReply(const EcPhase2Invocation& invocation,std::int64_t id,
+                                         EcUtf8Buffer* reply) {
+    const auto actor=hex128(invocation.subject),key=hex128(acquisitionSettlementKey(id));
+    const auto original=commerce->acquisitionCreditIntent(id,actor,key);
+    if(original.status!=Status::Ok||!original.custody||original.settled)
+        return replyText(reply,"未找到可关闭的同一审批人原托管单。人工收货或已入账的订单不会被关闭。",
+            original.status==Status::StorageError?EC_STORAGE_FAILURE:EC_CONFLICT);
+    EcPhase2AcquisitionReceiptResult receipt{};
+    const auto status=client.acquisitionCredit(invocation.invocation,parse128(original.seller),
+                                                original.amountMinor,receipt,true);
+    if(status!=EC_OK||receipt.completed_at_unix_ms<static_cast<uint64_t>(original.startedAtMs))
+        return replyText(reply,"原单没有核验通过的零入账拒绝回执，保留原记录和托管。",
+            status==EC_NOT_FOUND||status==EC_CONFLICT||status==EC_OK?EC_PENDING:status);
+    const eternal::commerce::AcquisitionRejectionProof evidence{hex128(receipt.receipt_id),
+        hex128(receipt.original_request_id),static_cast<std::int64_t>(receipt.completed_at_unix_ms)};
+    const auto closed=commerce->closeRejectedAcquisition(id,actor,key,original,evidence,wall());
+    if(closed!=Status::Ok)
+        return replyText(reply,"原拒绝回执已查到，但本地单据或托管不符，不能关闭。",domainStatus(closed));
+    return replyText(reply,"原收购单已按 Core 零入账拒绝回执关闭："+evidence.receiptId+
+        "。未再次付款；卖家可通过原托管撤回流程取回物品，不会自动发货。",EC_OK);
+}
+#endif
 EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
     try {
         if(!invocation||!reply||!commerce) return EC_NOT_READY;
@@ -1367,6 +1397,16 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         const std::string_view args(invocation->arguments.data?invocation->arguments.data:"",
                                     invocation->arguments.length);
         std::int64_t id{};
+        if(args.starts_with("close-rejected ")) {
+#ifndef ETERNAL_COMMERCE_VALIDATION_BUILD
+            return EC_UNSUPPORTED;
+#else
+            if(args.size()<=23||!args.ends_with(" confirm"))return EC_INVALID_ARGUMENT;
+            const auto field=args.substr(15,args.size()-23);
+            if(field.starts_with("0")||!parsePositive(field,id))return EC_INVALID_ARGUMENT;
+            return closeRejectedAcquisitionReply(*invocation,id,reply);
+#endif
+        }
         if(args.starts_with("proof ")||args.starts_with("recover ")) {
             const auto recover=args.starts_with("recover ");
             const auto field=args.substr(recover?8:6);
@@ -1376,10 +1416,18 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         const auto split=args.find(' ');
         if(split==std::string_view::npos||!parsePositive(args.substr(0,split),id)||
             (args.substr(split+1)!="items-received" && args.substr(split+1)!="custody"))
-            return replyText(reply,"用法：acquire-approve <id> custody|items-received；acquire-approve proof|recover <id>",EC_INVALID_ARGUMENT);
+            return replyText(reply,"用法：acquire-approve <id> custody|items-received；acquire-approve proof|recover <id>"
+                "；acquire-approve close-rejected <id> confirm（隔离验证）",EC_INVALID_ARGUMENT);
         const bool requireCustody=args.substr(split+1)=="custody";
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+        const bool preserveOverflowRejection=requireCustody;
+#else
+        constexpr bool preserveOverflowRejection=false;
+#endif
         const auto order=commerce->quotedAcquisition(id);
         if(order.status!=Status::Ok||!order.order) return domainStatus(order.status);
+        if(order.order->status=="cancelled")
+            return replyText(reply,"原收购单已关闭，不可再次付款。",EC_CONFLICT);
         const auto target=parse128(order.order->requesterUuid);
         if(zero(target)) return EC_INVALID_ARGUMENT;
         Charge charge{*invocation};
@@ -1396,7 +1444,7 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
                 if(commerce->fulfillQuotedAcquisition(id,requireCustody)!=Status::Ok) return Payment::Rejected;
                 EcPhase2Submission original{};
                 const auto paid=charge.submit(EC_P2_OP_ASSET_ADD,{},order.order->amountMinor,
-                    "Commerce acquisition approved",0,target,settlementKey,&original);
+                    "Commerce acquisition approved",0,target,settlementKey,&original,preserveOverflowRejection);
                 if(paid!=Payment::Committed)return paid;
                 // A fresh local approval may not silently adopt an old Core
                 // result. Only the proof/recover path reconciles an original key.
@@ -1411,7 +1459,7 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
             },eternal::commerce::PendingSettlementReplay::ReconcileOnly);
         if(outcome==Status::Busy)
             return replyText(reply,"原收购状态待核验，请用 acquire-approve proof "+std::to_string(id)+
-                " 查询；仅在证据确立后用 recover 补记，不重复审批付款。",EC_PENDING);
+                " 查询；仅在证据确立后用 recover 补记；确有原账本限额拒绝的整批托管单才可用 close-rejected 关闭。",EC_PENDING);
         if(outcome!=Status::Ok)return charge.result(reply,outcome,"Acquisition paid");
         const auto recorded=commerce->acquisitionCredit(id,actor,key);
         if(recorded.status==Status::Ok)

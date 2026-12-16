@@ -83,16 +83,29 @@ CheckinState state(sqlite3* db, std::string_view player, I day) {
     if (!q.row()) return CheckinState::Unrequested;
     return q.integer(0) ? CheckinState::Settled : CheckinState::AwaitingSettlement;
 }
+bool starterEligible(sqlite3* db,std::string_view player,std::string_view receipt,I now) {
+    Statement eligible(db,R"SQL(
+SELECT 1 FROM starterPlans s JOIN profiles p ON p.player=s.player
+ JOIN starterClaims c ON c.player=s.player AND c.planVersion=s.planVersion
+ WHERE s.player=? AND c.receipt=? AND s.planVersion=1 AND s.coinMinor=30000 AND s.handbook=1
+ AND s.bread=8 AND s.torches=16 AND s.woodenSword=1 AND s.leatherBoots=1
+ AND s.requestedAt>=259200000 AND s.requestedAt<=p.welcomeAt AND p.welcomeAt<=c.submittedAt
+ AND c.submittedAt<=?
+)SQL");
+    eligible.bind(1,player);eligible.bind(2,receipt);eligible.bind(3,now);
+    return eligible.row();
+}
 StarterClaim starterRecord(sqlite3* db,std::string_view player,I now) {
-    Statement q(db,"SELECT s.requestedAt,COALESCE(p.welcomeAt,0),c.receipt,c.submittedAt "
+    Statement q(db,"SELECT s.requestedAt,COALESCE(p.welcomeAt,0),c.receipt,c.submittedAt,l.coreReceipt IS NOT NULL "
                    "FROM starterPlans s JOIN profiles p ON p.player=s.player "
-                   "LEFT JOIN starterClaims c ON c.player=s.player AND c.planVersion=s.planVersion WHERE s.player=?");
+                   "LEFT JOIN starterClaims c ON c.player=s.player AND c.planVersion=s.planVersion "
+                   "LEFT JOIN starterSilverLinks l ON l.player=c.player WHERE s.player=?");
     q.bind(1,player);
     if (!q.row()) return {Status::Ok,StarterState::Unverified};
     auto receipt=q.string(2);
     if (!receipt.empty()) {
         if (!hexKey(receipt)) throw std::runtime_error("Invalid starter claim receipt");
-        return {Status::Ok,StarterState::AwaitingSettlement,std::move(receipt),q.integer(3)};
+        return {Status::Ok,StarterState::AwaitingSettlement,std::move(receipt),q.integer(3),q.integer(4)!=0};
     }
     const auto welcome=q.integer(1);
     if (q.integer(0)>now || welcome>now) return {Status::Conflict};
@@ -188,7 +201,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 9) || owner != appId) {
+            } else if ((version < 1 || version > 10) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -199,6 +212,7 @@ struct Life::Impl {
             if (version < 7) execute(db,detail::checkinSettlementSchema.data());
             if (version < 8) execute(db,detail::checkinCoreLedgerSchema.data());
             if (version < 9) execute(db,detail::starterItemRouteSchema.data());
+            if (version < 10) execute(db,detail::starterSilverSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -240,17 +254,7 @@ StarterItemRoute Life::bindStarterItem(std::string_view player,std::string_view 
     try {
         auto* db=impl_->db;
         Transaction tx(db);
-        // Recheck the authenticated first-join plan, onboarding and private claim on every attempt.
-        Statement eligible(db,R"SQL(
-SELECT 1 FROM starterPlans s JOIN profiles p ON p.player=s.player
- JOIN starterClaims c ON c.player=s.player AND c.planVersion=s.planVersion
- WHERE s.player=? AND c.receipt=? AND s.planVersion=1 AND s.coinMinor=30000 AND s.handbook=1
- AND s.bread=8 AND s.torches=16 AND s.woodenSword=1 AND s.leatherBoots=1
- AND s.requestedAt>=259200000 AND s.requestedAt<=p.welcomeAt AND p.welcomeAt<=c.submittedAt
- AND c.submittedAt<=?
-)SQL");
-        eligible.bind(1,player);eligible.bind(2,receipt);eligible.bind(3,now);
-        if (!eligible.row()) return {Status::Conflict};
+        if (!starterEligible(db,player,receipt,now)) return {Status::Conflict};
         if (!deliveryId) {
             Statement add(db,"INSERT INTO starterItemRoutes(player,receipt,world,boundAt) VALUES(?,?,?,?) "
                              "ON CONFLICT(player) DO NOTHING");
@@ -271,6 +275,44 @@ SELECT 1 FROM starterPlans s JOIN profiles p ON p.player=s.player
         tx.commit();
         return {Status::Ok,original};
     } catch (const std::runtime_error&) { return {Status::StorageError}; }
+}
+StarterSilverRoute Life::starterSilverRoute(std::string_view player,std::string_view receipt,
+                                            std::string_view world,StarterSilverAccess access,I now,
+                                            std::string_view coreReceipt,I committedAt) {
+    const bool link=access==StarterSilverAccess::Link;
+    if (!hexKey(player)||!hexKey(receipt)||!hexKey(world)||!validTime(now)||
+        (link?(!hexKey(coreReceipt)||!validTime(committedAt)||committedAt>now):
+              (!coreReceipt.empty()||committedAt)))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        if(!starterEligible(db,player,receipt,now))return {Status::Conflict};
+        if(access==StarterSilverAccess::Bind) {
+            Statement add(db,"INSERT INTO starterItemRoutes(player,receipt,world,boundAt) VALUES(?,?,?,?) "
+                             "ON CONFLICT(player) DO NOTHING");
+            add.bind(1,player);add.bind(2,receipt);add.bind(3,world);add.bind(4,now);add.done();
+        }
+        Statement route(db,"SELECT r.receipt,r.world,r.boundAt,c.submittedAt FROM starterItemRoutes r "
+                           "JOIN starterClaims c ON c.player=r.player AND c.receipt=r.receipt WHERE r.player=?");
+        route.bind(1,player);
+        if(!route.row())return {Status::Ok,access==StarterSilverAccess::Inspect};
+        if(route.string(0)!=receipt||route.string(1)!=world||route.integer(2)>now||
+           route.integer(2)<route.integer(3))return {Status::Conflict};
+        if(link){
+            if(committedAt<route.integer(2))return {Status::Conflict};
+            Statement save(db,"INSERT INTO starterSilverLinks(player,coreReceipt,committedAt) VALUES(?,?,?) "
+                              "ON CONFLICT(player) DO NOTHING");
+            save.bind(1,player);save.bind(2,coreReceipt);save.bind(3,committedAt);save.done();
+        }
+        Statement original(db,"SELECT coreReceipt,committedAt FROM starterSilverLinks WHERE player=?");
+        original.bind(1,player);
+        const bool linked=original.row();
+        if(link&&(!linked||original.string(0)!=coreReceipt||original.integer(1)!=committedAt))
+            return {Status::Conflict};
+        tx.commit();
+        return {Status::Ok,true,linked};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
 }
 StarterClaim Life::starterStatus(std::string_view player,I now) const {
     if (!hexKey(player) || !validTime(now)) return {Status::Invalid};

@@ -137,10 +137,11 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if ((version<1||version>4) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version<1||version>5) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
             if(version<2)exec(db,detail::isolatedSpawnSchema.data());
             if(version<3)exec(db,detail::operatorAbortSchema.data());
             if(version<4)exec(db,detail::rewardConsentSchema.data());
+            if(version<5)exec(db,detail::rewardAuthorizationSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -374,7 +375,8 @@ constexpr const char* pendingFacts=
     " p.damage, r.totalDamage, rr.coinMinor, rr.reputation, rr.itemCount,"
     " r.state=1 AND r.templateKey=rr.templateKey AND p.player IS NOT NULL AND h.eventKey IS NOT NULL,"
     " rr.coinMinor=t.coinMinor AND rr.reputation=t.reputation AND rr.itemKey=t.itemKey AND rr.itemCount=t.itemCount,"
-    " h.player=rr.player, refs.claimRef, consent.confirmedAt, rr.roundKey"
+    " h.player=rr.player, refs.claimRef, consent.confirmedAt, rr.roundKey,"
+    " r.spawnKey,r.terminalKey,r.fatalHit,r.templateKey,rr.itemKey,consent.requestKey"
     " FROM rewardRequests rr"
     " LEFT JOIN rounds r ON r.roundKey=rr.roundKey"
     " LEFT JOIN bossTemplates t ON t.templateKey=r.templateKey AND t.revision=r.revision"
@@ -406,6 +408,63 @@ std::optional<PendingRewardView> verifiedReward(Query& rows) {
     } else return {};
     return PendingRewardView{at,revision,damage,mode,coin,rep,items,ref,confirmed};
 }
+struct FrozenReward {
+    PendingRewardView proof;
+    std::string round,spawn,terminal,fatal,templateKey,confirmationKey;
+    Reward amount;
+};
+FrozenReward frozenReward(Query& row,const PendingRewardView& proof) {
+    FrozenReward facts{proof,row.text(16),row.text(17),row.text(18),row.text(19),row.text(20),
+        row.text(22),{proof.coinMinor,proof.reputation,row.text(21),proof.itemCount}};
+    const auto& item=facts.amount;
+    if(!id(facts.round)||!id(facts.spawn)||!id(facts.terminal)||!id(facts.fatal)||
+       !resourceKey(facts.templateKey)||
+       (proof.confirmedAt?!id(facts.confirmationKey):!facts.confirmationKey.empty())||
+       (item.itemCount?(!resourceKey(item.itemKey,true)||item.itemCount>INT32_MAX):!item.itemKey.empty()))
+        throw std::runtime_error("Invalid frozen reward facts");
+    return facts;
+}
+struct FoundReview {
+    RewardReview view;
+    std::string reviewer;
+    I reviewedAt{};
+};
+FoundReview findReview(sqlite3* db,const FrozenReward& f,std::string_view player) {
+    Query plan(db,"SELECT planKey,claimRef,spawnKey,terminalKey,fatalHit,templateKey,revision,coinMinor,reputation,"
+                  "itemKey,itemCount,consentKey,confirmedAt,reviewer,reviewedAt FROM rewardPlans WHERE roundKey=? AND player=?");
+    plan.bind(1,f.round);plan.bind(2,player);
+    FoundReview out;
+    out.view.status=Result::Ok;
+    if(!plan.row())return out;
+    out.view.planKey=plan.text(0);
+    out.reviewer=plan.text(13);
+    out.reviewedAt=plan.integer(14);
+    if(!id(out.view.planKey)||!id(out.reviewer)||!timeValid(out.reviewedAt)||!f.proof.confirmedAt||
+       out.reviewedAt<f.proof.confirmedAt||plan.text(1)!=f.proof.claimRef||plan.text(2)!=f.spawn||
+       plan.text(3)!=f.terminal||plan.text(4)!=f.fatal||plan.text(5)!=f.templateKey||plan.integer(6)!=f.proof.templateRevision||
+       Reward{plan.integer(7),plan.integer(8),plan.text(9),plan.integer(10)}!=f.amount||
+       plan.text(11)!=f.confirmationKey||plan.integer(12)!=f.proof.confirmedAt)
+        throw std::runtime_error("Reviewed reward is not the original confirmed plan");
+    out.view.templateKey=f.templateKey;out.view.revision=f.proof.templateRevision;out.view.reward=f.amount;
+    Query decisions(db,"SELECT decision,reviewer,requestKey,decidedAt,roleRevision FROM rewardDecisions "
+                       "WHERE planKey=? ORDER BY decision");
+    decisions.bind(1,out.view.planKey);
+    auto previous=out.reviewedAt;
+    while(decisions.row()) {
+        const auto decision=decisions.integer(0),at=decisions.integer(3);
+        if(decision!=static_cast<I>(out.view.decision)+1||decision>static_cast<I>(RewardDecision::Revoked)||
+           decisions.text(1)!=out.reviewer||!id(decisions.text(2))||!timeValid(at)||at<previous||decisions.integer(4)<=0)
+            throw std::runtime_error("Invalid reward decision history");
+        out.view.decision=static_cast<RewardDecision>(decision);
+        out.view.decidedAt=previous=at;
+    }
+    return out;
+}
+RewardReview reviewFailure(Result status) {
+    RewardReview result;
+    result.status=status;
+    return result;
+}
 } // namespace
 
 PendingRewards Encounters::pending(std::string_view player) const {
@@ -427,6 +486,7 @@ PendingRewards Encounters::pending(std::string_view player) const {
         while(rows.row()) {
             auto candidate=verifiedReward(rows);
             if(!candidate)return {};
+            candidate->decision=findReview(db,frozenReward(rows,*candidate),player).view.decision;
             result.latest.push_back(std::move(*candidate));
         }
         const auto expected=result.total<static_cast<I>(pendingRewardLimit)?
@@ -475,6 +535,95 @@ RewardConsent Encounters::confirmReward(std::string_view player,std::string_view
         request.bind(1,player);request.bind(2,requestKey);request.bind(3,roundKey);request.done();
         tx.commit();
         return {Result::Ok,confirmed?qualified.confirmedAt:now,confirmed};
+    } catch(const std::runtime_error&) {return {};}
+}
+RewardReview Encounters::reviewReward(std::string_view owner,std::string_view ref,I now) {
+    if(!id(owner)||!id(ref)||!timeValid(now))return reviewFailure(Result::Invalid);
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);
+        std::string player;
+        {
+            Query lookup(db,"SELECT player FROM rewardClaimRefs WHERE claimRef=?");
+            lookup.bind(1,ref);
+            if(!lookup.row())return reviewFailure(Result::NotFound);
+            player=lookup.text(0);
+            if(!id(player))return {};
+        }
+        FrozenReward facts;
+        {
+            Query rows(db,pendingFacts);arguments(rows,player,ref,1);
+            if(!rows.row())return {};
+            const auto proof=verifiedReward(rows);
+            if(!proof||proof->claimRef!=ref)return {};
+            if(!proof->confirmedAt)return reviewFailure(Result::NotFound);
+            if(now<proof->confirmedAt)return reviewFailure(Result::Conflict);
+            facts=frozenReward(rows,*proof);
+        }
+        const auto existing=findReview(db,facts,player);
+        if(!existing.view.planKey.empty()) {
+            if(existing.reviewer!=owner)return reviewFailure(Result::Denied);
+            return existing.view;
+        }
+        Query insert(db,"INSERT INTO rewardPlans(planKey,roundKey,player,claimRef,spawnKey,terminalKey,fatalHit,"
+                        "templateKey,revision,coinMinor,reputation,itemKey,itemCount,consentKey,confirmedAt,reviewer,reviewedAt)"
+                        " VALUES(lower(hex(randomblob(16))),?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)");
+        insert.bind(1,facts.round);insert.bind(2,player);insert.bind(3,ref);insert.bind(4,facts.spawn);
+        insert.bind(5,facts.terminal);insert.bind(6,facts.fatal);insert.bind(7,facts.templateKey);
+        insert.bind(8,facts.proof.templateRevision);insert.bind(9,facts.amount.coinMinor);insert.bind(10,facts.amount.reputation);
+        insert.bind(11,facts.amount.itemKey);insert.bind(12,facts.amount.itemCount);insert.bind(13,facts.confirmationKey);
+        insert.bind(14,facts.proof.confirmedAt);insert.bind(15,owner);insert.bind(16,now);insert.done();
+        const auto saved=findReview(db,facts,player);
+        if(saved.view.planKey.empty()||saved.reviewer!=owner)return {};
+        tx.commit();
+        return saved.view;
+    } catch(const std::runtime_error&) {return {};}
+}
+RewardReview Encounters::decideReward(std::string_view owner,std::string_view planKey,std::string_view requestKey,
+                                      RewardDecision decision,I roleRevision,I now) {
+    if(!id(owner)||!id(planKey)||!id(requestKey)||roleRevision<=0||!timeValid(now)||
+       (decision!=RewardDecision::Approved&&decision!=RewardDecision::Revoked))return reviewFailure(Result::Invalid);
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);
+        std::string player,ref;
+        {
+            Query lookup(db,"SELECT player,claimRef FROM rewardPlans WHERE planKey=? AND reviewer=?");
+            lookup.bind(1,planKey);lookup.bind(2,owner);
+            if(!lookup.row())return reviewFailure(Result::NotFound);
+            player=lookup.text(0);ref=lookup.text(1);
+            if(!id(player)||!id(ref))return {};
+        }
+        FrozenReward facts;
+        {
+            Query rows(db,pendingFacts);arguments(rows,player,ref,1);
+            if(!rows.row())return {};
+            const auto proof=verifiedReward(rows);
+            if(!proof||proof->claimRef!=ref||!proof->confirmedAt)return {};
+            facts=frozenReward(rows,*proof);
+        }
+        const auto review=findReview(db,facts,player);
+        if(review.view.planKey!=planKey||review.reviewer!=owner)return {};
+        {
+            Query replay(db,"SELECT planKey,decision FROM rewardDecisions WHERE reviewer=? AND requestKey=?");
+            replay.bind(1,owner);replay.bind(2,requestKey);
+            if(replay.row()) {
+                if(replay.text(0)!=planKey||replay.integer(1)!=static_cast<I>(decision))
+                    return reviewFailure(Result::Conflict);
+                // Same action returns the current recorded state, even if an
+                // approval was later revoked. Replays never restore approval.
+                return review.view;
+            }
+        }
+        if(static_cast<I>(decision)!=static_cast<I>(review.view.decision)+1||
+           now<review.reviewedAt||now<review.view.decidedAt)return reviewFailure(Result::Conflict);
+        Query save(db,"INSERT INTO rewardDecisions VALUES(?,?,?,?,?,?)");
+        save.bind(1,planKey);save.bind(2,owner);save.bind(3,static_cast<I>(decision));
+        save.bind(4,requestKey);save.bind(5,now);save.bind(6,roleRevision);save.done();
+        auto outcome=findReview(db,facts,player);
+        if(outcome.view.decision!=decision||outcome.view.decidedAt!=now)return {};
+        tx.commit();
+        return outcome.view;
     } catch(const std::runtime_error&) {return {};}
 }
 } // namespace eternal::encounters

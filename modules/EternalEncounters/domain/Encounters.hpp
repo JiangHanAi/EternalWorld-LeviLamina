@@ -12,6 +12,7 @@ enum class Mode { FinalHit=1, DamageShare=2 };
 enum class DamageSource { Direct=1, OwnedProjectile=2 };
 enum class TerminalState { Killed=1, Aborted=2 };
 enum class AuditState { ReservedUnbound=1, Active=2, Killed=3, Aborted=4, OperatorAborted=5 };
+enum class RewardDecision { None=0, Approved=1, Revoked=2 };
 struct EncounterAudit {
     Result status{Result::StorageError};
     AuditState state{};
@@ -55,6 +56,7 @@ struct PendingRewardView {
     std::int64_t coinMinor{},reputation{},itemCount{};
     std::string claimRef; // Opaque caller-scoped selector, not a round ID.
     std::int64_t confirmedAt{};
+    RewardDecision decision{};
 };
 struct RewardConsent {
     Result status{Result::StorageError};
@@ -65,6 +67,14 @@ struct PendingRewards {
     Result status{Result::StorageError};
     std::int64_t total{};
     std::vector<PendingRewardView> latest;
+};
+// Operator-facing projection; deliberately excludes the claimant and combat facts.
+struct RewardReview {
+    Result status{Result::StorageError};
+    std::string planKey,templateKey;
+    std::int64_t revision{},decidedAt{};
+    Reward reward;
+    RewardDecision decision{};
 };
 
 class Encounters final {
@@ -88,6 +98,10 @@ public:
     PendingRewards pending(std::string_view player) const;
     RewardConsent confirmReward(std::string_view authenticatedPlayer,std::string_view claimRef,
                                 std::string_view requestKey,std::int64_t now);
+    // Caller must first prove the current Core-configured Owner on this invocation.
+    RewardReview reviewReward(std::string_view owner,std::string_view claimRef,std::int64_t now);
+    RewardReview decideReward(std::string_view owner,std::string_view planKey,std::string_view requestKey,
+                              RewardDecision,std::int64_t roleRevision,std::int64_t now);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

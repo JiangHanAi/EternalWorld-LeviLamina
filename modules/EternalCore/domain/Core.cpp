@@ -410,6 +410,11 @@ struct Core::Impl {
                     if (!q.row() || q.string(0) != detail::sha256(detail::schemaV4))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if (version >= 5) {
+                    Statement q(db, "SELECT checksum FROM schema_migration WHERE version=5");
+                    if (!q.row() || q.string(0) != detail::sha256(detail::schemaV5))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -453,9 +458,16 @@ struct Core::Impl {
                     migration.number(2, now());
                     migration.done();
                 }
-                execute(db, detail::schemaV4.data());
-                Statement migration(db, "INSERT INTO schema_migration VALUES(4,?,?)");
-                migration.text(1, detail::sha256(detail::schemaV4));
+                if (version < 4) {
+                    execute(db, detail::schemaV4.data());
+                    Statement migration(db, "INSERT INTO schema_migration VALUES(4,?,?)");
+                    migration.text(1, detail::sha256(detail::schemaV4));
+                    migration.number(2, now());
+                    migration.done();
+                }
+                execute(db, detail::schemaV5.data());
+                Statement migration(db, "INSERT INTO schema_migration VALUES(5,?,?)");
+                migration.text(1, detail::sha256(detail::schemaV5));
                 migration.number(2, now());
                 migration.done();
                 verifyDatabase(db);
@@ -1223,7 +1235,7 @@ Result Core::marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
 }
 Result Core::acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
                                       std::string_view sellerUuid,std::int64_t amount,
-                                      std::string_view canonicalRequest) const {
+                                      std::string_view canonicalRequest,bool rejected) const {
     const auto seller=uuid(sellerUuid);
     if(!seller||amount<=0||orderKey.size()!=32||!textValid(orderKey,32)||
        !textValid(canonicalRequest,16384))
@@ -1248,15 +1260,26 @@ SELECT t.operation,t.moduleId,t.status,t.resultCode,t.payload,t.requestHash,t.tr
 )SQL");
         q.text(1,requestScope({"commerce"}));q.text(2,approver.uuid());q.text(3,orderKey);
         if(!q.row())return {Status::NotFound,{},false,"No transaction for original acquisition key"};
+        const auto outcome=rejected?Status::Overflow:Status::Ok;
         if(q.string(0)!="adjust_asset"||q.string(1)!="commerce"||q.string(4)!=canonicalRequest||
-           q.string(2)!="committed"||q.integer(3)!=static_cast<std::int64_t>(Status::Ok))
-            return {Status::Conflict,{},false,"Original acquisition key lacks matching committed credit"};
+           q.string(2)!=(rejected?"rejected":"committed")||q.integer(3)!=static_cast<std::int64_t>(outcome))
+            return {Status::Conflict,{},false,"Original acquisition key lacks the exact expected outcome"};
         auto payload=q.string(10);
         if(payload.empty()||q.string(5)!=detail::sha256(canonicalRequest)||q.string(5)!=q.string(9)||
-           q.string(6)!=q.string(11)||q.string(7)!=q.string(12)||q.integer(8)<=0||
-           q.integer(8)!=q.integer(13)||q.string(14)!=q.string(6)||q.string(15)!=*seller||
-           q.string(16)!="coin"||q.integer(17)!=amount||q.integer(18)!=q.integer(19))
-            return {Status::StorageError,{},false,"Original acquisition receipt or ledger continuity failed"};
+           q.string(6)!=q.string(11)||q.string(7)!=q.string(12)||q.integer(8)<=0||q.integer(8)!=q.integer(13))
+            return {Status::StorageError,{},false,"Original acquisition receipt continuity failed"};
+        if(rejected) {
+            // The receipt's ledgerRevision is a global watermark, not this
+            // request's entry. A refusal must own no entries at all.
+            Statement entries(db,"SELECT 1 FROM entries WHERE transactionId=? LIMIT 1");
+            entries.text(1,q.string(6));
+            if(entries.row())
+                return {Status::StorageError,{},false,"Rejected acquisition owns a ledger entry"};
+        } else if(q.string(14)!=q.string(6)||q.string(15)!=*seller||q.string(16)!="coin"||
+                  q.integer(17)!=amount||q.integer(18)!=q.integer(19)){
+            return {Status::StorageError,{},false,"Original acquisition ledger continuity failed"};
+        }
+        // EC_OK here signifies a proven lookup outcome, never a payment.
         return {Status::Ok,std::move(payload),true,{}};
     } catch(const SqlError& e) {
         return {sqlStatus(e),{},false,e.what()};
@@ -1407,6 +1430,111 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
         if(final.status!=Status::Ok)return {final.status};
         return {Status::Ok,txId,time,false};
     } catch(const SqlError& e) {return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::int64_t starterSilver=30000; // 300 liang, plan v1 only.
+constexpr std::string_view starterSilverOp="life.starter.silver.v1";
+constexpr std::string_view starterSilverModule="core.life-starter-silver";
+constexpr std::string_view starterSilverReason="Verified first-join starter silver";
+std::string starterSilverKey(const StarterSilverIntent& f) {
+    return "life.starter.v1/"+f.claimId+"/silver";
+}
+std::string starterSilverPayload(const Actor& actor,const StarterSilverIntent& f) {
+    return fields({starterSilverOp,actor.uuid(),actor.playerId(),f.worldInstance,f.claimId,"1","30000"});
+}
+std::string starterSilverReceipt(std::string_view txId,std::string_view key,std::string_view hash,
+                                 const Actor& actor,const StarterSilverIntent& f,std::int64_t at) {
+    return "{\"transactionId\":"+quote(txId)+",\"idempotencyKey\":"+quote(key)+
+           ",\"operation\":"+quote(starterSilverOp)+",\"status\":\"committed\",\"requestHash\":"+quote(hash)+
+           ",\"targetUuid\":"+quote(actor.uuid())+",\"worldInstance\":"+quote(f.worldInstance)+
+           ",\"claimId\":"+quote(f.claimId)+",\"planVersion\":1,\"coinMinor\":30000,\"completedAt\":"+std::to_string(at)+"}";
+}
+StarterSilverProof priorStarterSilver(sqlite3* db,const Actor& actor,const StarterSilverIntent& f) {
+    const DomainRequestMetadata meta{std::string(starterSilverModule)};
+    const auto key=starterSilverKey(f);
+    Statement q(db,R"SQL(
+SELECT s.worldInstance,s.claimId,s.transactionId,s.committedAt,t.executorScope,t.actorUuid,t.moduleId,
+       t.operation,t.requestId,t.idempotencyKey,t.status,t.resultCode,t.createdAt,t.payload,t.requestHash,
+       r.requestHash,r.payload,e.transactionId,e.uuid,e.asset,e.delta,
+       (SELECT count(*) FROM entries x WHERE x.transactionId=s.transactionId)
+ FROM life_starter_silver s
+ LEFT JOIN transactions t ON t.transactionId=s.transactionId
+ LEFT JOIN receipts r ON r.transactionId=s.transactionId
+ LEFT JOIN entries e ON e.id=s.entryId WHERE s.playerUuid=?
+)SQL");
+    q.text(1,actor.uuid());
+    if(!q.row()) {
+        Statement existing(db,"SELECT 1 FROM life_starter_silver WHERE claimId=? "
+                              "UNION ALL SELECT 1 FROM transactions WHERE executorScope=? "
+                              "AND (actorUuid=? OR idempotencyKey=?) LIMIT 1");
+        existing.text(1,f.claimId);existing.text(2,requestScope(meta));existing.text(3,actor.uuid());
+        existing.text(4,key);
+        return {existing.row()?Status::Conflict:Status::NotFound};
+    }
+    if(q.string(0)!=f.worldInstance||q.string(1)!=f.claimId)return {Status::Conflict};
+    const auto txId=q.string(2);
+    const auto at=q.integer(3);
+    const auto payload=starterSilverPayload(actor,f),hash=detail::sha256(payload);
+    if(txId.size()!=35||!txId.starts_with("tx_")||!lifeLedgerId(std::string_view(txId).substr(3))||
+       at<=0||q.string(4)!=requestScope(meta)||q.string(5)!=actor.uuid()||
+       q.string(6)!=starterSilverModule||q.string(7)!=starterSilverOp||q.string(8)!=f.claimId||
+       q.string(9)!=key||q.string(10)!="committed"||q.integer(11)!=static_cast<std::int64_t>(Status::Ok)||
+       q.integer(12)!=at||q.string(13)!=payload||q.string(14)!=hash||q.string(15)!=hash||
+       q.string(17)!=txId||q.string(18)!=actor.uuid()||q.string(19)!="coin"||
+       q.integer(20)!=starterSilver||q.integer(21)!=1)return {Status::StorageError};
+    auto receipt=starterSilverReceipt(txId,key,hash,actor,f,at);
+    receipt.pop_back();
+    receipt+=",\"moduleId\":"+quote(starterSilverModule)+",\"requestId\":"+quote(f.claimId)+"}";
+    if(q.string(16)!=receipt)return {Status::StorageError};
+    return {Status::Ok,txId,at,true};
+}
+} // namespace
+
+StarterSilverProof Core::readStarterSilver(const Actor& actor,const StarterSilverIntent& f) const {
+    if(!lifeLedgerId(f.worldInstance)||!lifeLedgerId(f.claimId))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!authenticated(impl_->db,actor))return {Status::PermissionDenied};
+        return priorStarterSilver(impl_->db,actor,f);
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+StarterSilverProof Core::settleStarterSilver(const Actor& actor,const StarterSilverIntent& f) {
+    if(!lifeLedgerId(f.worldInstance)||!lifeLedgerId(f.claimId))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try {
+        Transaction tx(db);
+        if(!authenticated(db,actor))return {Status::PermissionDenied};
+        const auto prior=priorStarterSilver(db,actor,f);
+        if(prior.status!=Status::NotFound)return prior;
+        const auto at=now();
+        const auto old=amount(db,actor.uuid(),Asset::Coin);
+        if(at<=0)return {Status::StorageError};
+        if(old>INT64_MAX-starterSilver||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)
+            return {Status::Overflow};
+        std::uint64_t revision{};
+        {
+            Statement q(db,"SELECT permissionRevision FROM players WHERE uuid=?");
+            q.text(1,actor.uuid());
+            if(!q.row()||q.integer(0)<=0)return {Status::StorageError};
+            revision=static_cast<std::uint64_t>(q.integer(0));
+        }
+        const auto key=starterSilverKey(f),payload=starterSilverPayload(actor,f),hash=detail::sha256(payload);
+        const auto txId=randomId(db);
+        const DomainRequestMetadata meta{std::string(starterSilverModule),std::string(starterSilverOp),f.claimId,revision};
+        impl_->record(txId,key,hash,payload,starterSilverOp,actor,starterSilverReason,at,meta,actor.uuid());
+        writeBalance(db,actor.uuid(),Asset::Coin,old+starterSilver);
+        const auto entry=impl_->entry(txId,actor.uuid(),Asset::Coin,starterSilver,old+starterSilver,at);
+        impl_->inject(FaultPoint::AfterDebit);
+        Statement save(db,"INSERT INTO life_starter_silver(playerUuid,worldInstance,claimId,transactionId,entryId,committedAt) "
+                          "VALUES(?,?,?,?,?,?)");
+        save.text(1,actor.uuid());save.text(2,f.worldInstance);save.text(3,f.claimId);
+        save.text(4,txId);save.number(5,entry);save.number(6,at);save.done();
+        const auto final=impl_->complete(tx,txId,hash,starterSilverReceipt(txId,key,hash,actor,f,at),at,Status::Ok,meta);
+        return final.status==Status::Ok?StarterSilverProof{Status::Ok,txId,at,false}:StarterSilverProof{final.status};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,

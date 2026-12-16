@@ -147,11 +147,16 @@ struct AcquisitionCreditProof {
     std::int64_t completedAtMs{};
 };
 
+struct AcquisitionRejectionProof {
+    std::string receiptId, originalRequestId;
+    std::int64_t completedAtMs{};
+};
+
 struct AcquisitionCreditIntent {
     Status status{Status::Invalid};
     std::string seller;
     std::int64_t amountMinor{}, startedAtMs{};
-    bool custody{}, settled{};
+    bool custody{}, settled{}, rejected{};
 };
 
 struct QuotedAcquisitionResult {
@@ -348,6 +353,11 @@ class Commerce {
     Status recoverAcquisitionCredit(std::int64_t id,std::string_view actor,std::string_view key,
                                     const AcquisitionCreditIntent& original,
                                     const AcquisitionCreditProof& evidence);
+    // Close only a fully held native-custody order after its exact persisted
+    // zero-credit refusal. This never mutates inventory or submits another payment.
+    Status closeRejectedAcquisition(std::int64_t id,std::string_view actor,std::string_view key,
+                                    const AcquisitionCreditIntent& original,
+                                    const AcquisitionRejectionProof& evidence,std::int64_t at);
     Status attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
                                     std::string_view reference, std::int64_t at);
     std::int64_t acquisitionCustodyCount(std::int64_t order) const;

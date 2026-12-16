@@ -142,6 +142,16 @@ struct LifeCheckinLedgerProof {
     bool replayed{};
 };
 
+struct StarterSilverIntent {
+    std::string worldInstance,claimId;
+};
+struct StarterSilverProof {
+    Status status{Status::Invalid};
+    std::string transactionId;
+    std::int64_t committedAt{};
+    bool replayed{};
+};
+
 struct OutboxEvent {
     std::int64_t id{};
     std::string txId;
@@ -243,15 +253,19 @@ class Core {
     // Canonical request must match the original market transaction byte for byte.
     Result marketDebitReceipt(const Actor &buyer,std::int64_t orderId,
                               std::string_view canonicalRequest) const;
-    // Read an exact, already-committed positive Commerce credit. Runtime derives
-    // the key from its current authenticated invocation, never from an ABI caller.
+    // Read an exact original Commerce credit, or its durable zero-entry
+    // overflow refusal. Runtime derives the key and selected proof mode from
+    // the current authenticated invocation, never from arbitrary ABI inputs.
     Result acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
                                     std::string_view sellerUuid,std::int64_t amount,
-                                    std::string_view canonicalRequest) const;
+                                    std::string_view canonicalRequest,bool rejected=false) const;
     // Host-only isolated validation ledger; a single exact durable credit per
     // authenticated player and UTC+8 04:00 service day, regardless of save.
     LifeCheckinLedgerProof readLifeCheckinLedger(const Actor&,const LifeCheckinLedgerIntent&) const;
     LifeCheckinLedgerProof settleLifeCheckinLedger(const Actor&,const LifeCheckinLedgerIntent&);
+    // Isolated Host only. The domain, not the caller, fixes the award at 300 liang.
+    StarterSilverProof readStarterSilver(const Actor&,const StarterSilverIntent&) const;
+    StarterSilverProof settleStarterSilver(const Actor&,const StarterSilverIntent&);
     // Only Runtime's validated Commerce invocation may call the player operations.
     // No caller-supplied debit target, claim beneficiary, payout or expiry amount.
     Result fundGift(const Actor &sender, std::int64_t shareMinor, unsigned slots,

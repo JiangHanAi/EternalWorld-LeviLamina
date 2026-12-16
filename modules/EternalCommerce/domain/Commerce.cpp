@@ -400,7 +400,7 @@ struct Commerce::Impl {
                                             detail::schemaV8, detail::schemaV9, detail::schemaV10, detail::schemaV11,
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
-                                            detail::schemaV20, detail::schemaV21};
+                                            detail::schemaV20, detail::schemaV21, detail::schemaV22};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -1935,9 +1935,12 @@ AcquisitionCreditIntent Commerce::acquisitionCreditIntent(std::int64_t id,std::s
     std::lock_guard lock(impl_->mutex);
     try {
         Statement q(impl_->db,R"SQL(
-SELECT a.requesterUuid,a.amountMinor,a.status,s.payloadHash,s.createdAtMs,s.committed
+SELECT a.requesterUuid,a.amountMinor,a.status,s.payloadHash,s.createdAtMs,s.committed,
+       r.acquisitionId IS NOT NULL
   FROM settlements s JOIN acquisitions a ON a.id=?
   JOIN acquisition_details d ON d.acquisitionId=a.id
+  LEFT JOIN acquisition_rejection_proofs r ON r.acquisitionId=a.id AND r.actor=s.actor
+       AND r.settlementKey=s.requestId
  WHERE s.actor=? AND s.requestId=? AND s.resource=?
 )SQL");
         q.number(1,id);q.text(2,actor);q.text(3,key);q.text(4,"acquisition:"+std::to_string(id));
@@ -1945,13 +1948,14 @@ SELECT a.requesterUuid,a.amountMinor,a.status,s.payloadHash,s.createdAtMs,s.comm
         const auto order=std::to_string(id);
         const auto stored=q.string(3);
         const auto custody=stored==detail::sha256(order+" custody");
-        const auto settled=q.integer(5)==1;
+        const auto settled=q.integer(5)==1,rejected=q.integer(6)==1;
         auto seller=q.string(0);
         const auto amount=q.integer(1),started=q.integer(4);
         if((!custody&&stored!=detail::sha256(order+" items-received"))||
-           q.string(2)!=(settled?"fulfilled":"open")||!acquisitionProofId(seller)||
-           amount<=0||started<0)return {Status::Conflict};
-        return {Status::Ok,std::move(seller),amount,started,custody,settled};
+           (rejected&&(!custody||settled)) ||
+           q.string(2)!=(settled?"fulfilled":rejected?"cancelled":"open")||
+           !acquisitionProofId(seller)||amount<=0||started<0)return {Status::Conflict};
+        return {Status::Ok,std::move(seller),amount,started,custody,settled,rejected};
     } catch(const SqlError& e) {return {sqlStatus(e)};}
 }
 Status Commerce::recoverAcquisitionCredit(std::int64_t id,std::string_view actor,std::string_view key,
@@ -1979,7 +1983,7 @@ Status Commerce::recoverAcquisitionCredit(std::int64_t id,std::string_view actor
             tx.commit();
             return Status::Ok;
         }
-        if(original.settled)return Status::Conflict;
+        if(original.settled||original.rejected||current.rejected)return Status::Conflict;
         // Re-run only the local held-custody consistency check and status update.
         // The exact pending key was confirmed above; nothing can issue a credit.
         const auto fulfill=fulfillQuotedAcquisition(id,current.custody);
@@ -1992,6 +1996,64 @@ Status Commerce::recoverAcquisitionCredit(std::int64_t id,std::string_view actor
         finish.text(1,actor);finish.text(2,key);finish.text(3,"acquisition:"+std::to_string(id));
         finish.text(4,detail::sha256(std::to_string(id)+(current.custody?" custody":" items-received")));
         finish.number(5,current.startedAtMs);finish.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch(const SqlError& e) {return sqlStatus(e);}
+}
+Status Commerce::closeRejectedAcquisition(std::int64_t id,std::string_view actor,std::string_view key,
+        const AcquisitionCreditIntent& original,const AcquisitionRejectionProof& evidence,std::int64_t at) {
+    if(id<=0||!acquisitionProofId(actor)||!acquisitionProofId(key)||original.status!=Status::Ok||
+       !original.custody||original.settled||
+       !acquisitionProofId(evidence.receiptId)||!acquisitionProofId(evidence.originalRequestId)||
+       evidence.completedAtMs<=0||evidence.completedAtMs<original.startedAtMs||at<evidence.completedAtMs)
+        return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return Status::Busy;
+        Transaction tx(db);
+        const auto current=acquisitionCreditIntent(id,actor,key);
+        if(current.status!=Status::Ok)return current.status;
+        if(current.seller!=original.seller||current.amountMinor!=original.amountMinor||
+           current.startedAtMs!=original.startedAtMs||!current.custody||current.settled)
+            return Status::Conflict;
+        if(current.rejected) {
+            Statement prior(db,"SELECT 1 FROM acquisition_rejection_proofs WHERE acquisitionId=? "
+                "AND actor=? AND settlementKey=? AND receiptId=? AND originalRequestId=? AND completedAtMs=?");
+            prior.number(1,id); prior.text(2,actor); prior.text(3,key);
+            prior.text(4,evidence.receiptId); prior.text(5,evidence.originalRequestId);
+            prior.number(6,evidence.completedAtMs);
+            return prior.row()?Status::Ok:Status::Conflict;
+        }
+        if(original.rejected)return Status::Conflict;
+        const auto order=quotedAcquisition(id);
+        if(order.status!=Status::Ok||!order.order)return order.status==Status::Ok?Status::Conflict:order.status;
+        Statement held(db,R"SQL(
+SELECT count(c.reference),count(k.reference),count(v.reference),coalesce(sum(n.stackCount),0)
+  FROM acquisition_custody c
+  JOIN acquisitions a ON a.id=c.acquisitionId
+  LEFT JOIN native_custody_attempts n ON n.reference=c.reference AND n.state='held'
+       AND n.sellerUuid=a.requesterUuid AND n.item=a.item AND n.stackCount BETWEEN 1 AND 64
+  LEFT JOIN consignment_custody k ON k.reference=n.reference AND k.sellerUuid=n.sellerUuid
+       AND k.item=n.item AND k.nbt=n.nbt AND k.consignmentId IS NULL
+  LEFT JOIN native_custody_save_reviews v ON v.reference=n.reference AND v.decision='taken'
+ WHERE c.acquisitionId=?
+)SQL");
+        held.number(1,id);
+        if(!held.row()||held.integer(0)!=held.integer(1)||held.integer(0)!=held.integer(2)||
+           held.integer(3)!=order.order->quantity)return Status::Conflict;
+        Statement credit(db,"SELECT 1 FROM acquisition_credit_proofs WHERE acquisitionId=?");
+        credit.number(1,id);
+        if(credit.row())return Status::Conflict;
+        Statement proof(db,"INSERT INTO acquisition_rejection_proofs VALUES(?,?,?,?,?,?,?)");
+        proof.number(1,id); proof.text(2,actor); proof.text(3,key); proof.text(4,evidence.receiptId);
+        proof.text(5,evidence.originalRequestId); proof.number(6,evidence.completedAtMs); proof.number(7,at);
+        proof.done();
+        // Cancellation makes the existing verified stacks withdrawable. Keep
+        // the settlements row uncommitted; it is a terminal no-replay tombstone.
+        Statement change(db,"UPDATE acquisitions SET status='cancelled' WHERE id=? AND status='open'");
+        change.number(1,id); change.done();
         if(sqlite3_changes(db)!=1)return Status::Conflict;
         tx.commit();
         return Status::Ok;

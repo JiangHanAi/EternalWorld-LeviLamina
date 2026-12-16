@@ -623,6 +623,8 @@ typedef EcStatus (EC_CALL *EcReadMarketDebitReceiptFn)(const EcPhase2MarketRecei
  * This value predates the 1.8 reader; never substitute it for legacy order keys. */
 #define EC_PHASE2_ACQUISITION_KEY_DOMAIN UINT64_C(0x4557414351563101)
 /* 1.8: limited proof of an existing positive Commerce acquisition credit.
+ * Explicit close-rejected invocations in newer providers may instead verify
+ * the original overflow refusal; only that command uses minor_units=0.
  * The authenticated Owner's current Commerce invocation supplies the order and
  * original actor scope. Expected seller and amount only compare against the stored
  * request and ledger; no exposed target balance, replay or money authorization.

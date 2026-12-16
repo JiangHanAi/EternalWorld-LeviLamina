@@ -38,6 +38,7 @@ public:
     Result land(EcPlayerId player, EcRequestId request, std::string_view args, Time now);
     Result homes(EcPlayerId player, std::string_view args);
     EcStatus resolvePrivateHome(const EwPrivateHomeQuery&,EwBlock& candidate);
+    EcStatus resolvePrimaryHome(const EwPrimaryHomeQuery&,EwPrimaryHomeLocation&);
     Result deaths(EcPlayerId player);
 };
 } // namespace eternal::world

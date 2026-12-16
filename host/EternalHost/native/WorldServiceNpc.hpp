@@ -16,7 +16,11 @@ namespace eternal::adapter {
 class WorldServiceNpc final {
 public:
     using BankText = std::function<std::optional<std::string>(Player&)>;
-    WorldServiceNpc(eternal::host::Host&,TravelValidation::Resolve,BankText);
+    // The lease is required on every follow-up: it checks the exact same NPC,
+    // save, and player session again before opening or applying an Inn action.
+    using InnLease = std::function<bool(Player&)>;
+    using OpenInn = std::function<bool(Player&,InnLease)>;
+    WorldServiceNpc(eternal::host::Host&,TravelValidation::Resolve,BankText,OpenInn);
     ~WorldServiceNpc();
     WorldServiceNpc(const WorldServiceNpc&) = delete;
     WorldServiceNpc& operator=(const WorldServiceNpc&) = delete;
@@ -31,6 +35,7 @@ private:
     eternal::host::Host& host_;
     TravelValidation::Resolve resolve_;
     BankText bank_;
+    OpenInn inn_;
     std::shared_ptr<Scope> scope_;
     bool hooked_{};
 };

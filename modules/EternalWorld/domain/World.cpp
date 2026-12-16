@@ -136,6 +136,16 @@ bool duelEnabled(sqlite3* db,Text player) {
     q.put(1,player);
     return q.row() && q.num(0)==1;
 }
+// Caller holds a read snapshot, and the center has a full one-block margin.
+bool permittedHomeFootprint(sqlite3* db,const EwBlock& center,Text owner) {
+    for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
+        const EwBlock foot{center.world_instance,0,center.x+dx,center.y,center.z+dz};
+        if (!valid(foot)) return false;
+        const auto parcel=findLand(db,foot);
+        if (parcel.id && role(db,parcel,owner)==Visitor) return false;
+    }
+    return true;
+}
 // Caller already holds the write transaction. Closed-open rectangles never
 // reject merely touching edges. A 32-cell index allows non-grid-aligned plots.
 EcStatus firstLand(sqlite3* db,const EwBlock& p,Text owner,Text event) {
@@ -604,16 +614,49 @@ EcStatus World::resolvePrivateHome(const EwPrivateHomeQuery& input,EwBlock& cand
             return EC_DENIED;
         x=static_cast<int>(rx); y=static_cast<int>(ry); z=static_cast<int>(rz);
     }
-    // A once-valid marker is not authority for today's parcel permissions.
-    // Resolve the complete safe-walking footprint against current World land.
-    for (int dx=-1;dx<=1;++dx) for (int dz=-1;dz<=1;++dz) {
-        const EwBlock foot{input.world_instance,0,x+dx,y,z+dz};
-        if (!valid(foot)) return EC_DENIED;
-        const auto parcel=findLand(state->db,foot);
-        if (parcel.id && role(state->db,parcel,owner)==Visitor) return EC_DENIED;
-    }
+    const EwBlock point{input.world_instance,0,x,y,z};
+    if (!permittedHomeFootprint(state->db,point,owner)) return EC_DENIED;
     read.commit();
-    candidate=EwBlock{input.world_instance,0,x,y,z};
+    candidate=point;
+    return EC_OK;
+}
+
+EcStatus World::resolvePrimaryHome(const EwPrimaryHomeQuery& input,EwPrimaryHomeLocation& output) {
+    if (input.reserved || !nonzero(input.actor) || !nonzero(input.world_instance))
+        return EC_INVALID_ARGUMENT;
+    const auto owner=key(input.actor);
+    const auto world=key(input.world_instance);
+    auto* db=state->db;
+    Tx read(db,false);
+    EwBlock point{input.world_instance,0,0,0,0};
+    EcRequestId mark{};
+    std::uint32_t slot{};
+    {
+        Query home(db,"SELECT slot,revision,dimension,x,y,z FROM homes "
+                      "WHERE owner=? AND world=? AND main=1 AND shared=0");
+        home.put(1,owner); home.put(2,world);
+        if (!home.row()) return EC_CONFLICT;
+        const auto rowSlot=home.num(0);
+        const auto revision=home.str(1);
+        const auto x=home.num(3), y=home.num(4), z=home.num(5);
+        if (rowSlot<1 || rowSlot>4 || !playerKey(revision) || home.num(2)!=0 ||
+            x<=-blockLimit || x>=blockLimit-1 || z<=-blockLimit || z>=blockLimit-1 ||
+            y<=std::numeric_limits<int32_t>::min() || y>=std::numeric_limits<int32_t>::max())
+            return EC_DENIED;
+        const auto first=revision.data(), mid=first+16, last=first+32;
+        const auto high=std::from_chars(first,mid,mark.high,16);
+        const auto low=std::from_chars(mid,last,mark.low,16);
+        if (high.ec!=std::errc{} || high.ptr!=mid || low.ec!=std::errc{} ||
+            low.ptr!=last || !nonzero(mark) || home.row()) return EC_DENIED;
+        slot=static_cast<std::uint32_t>(rowSlot);
+        point.x=static_cast<int>(x); point.y=static_cast<int>(y); point.z=static_cast<int>(z);
+    }
+    // A historic home marker does not restore access to another parcel.
+    if (!permittedHomeFootprint(db,point,owner)) return EC_DENIED;
+    read.commit();
+    output.candidate=point;
+    output.revision=mark;
+    output.slot=slot;
     return EC_OK;
 }
 

@@ -219,7 +219,7 @@ public:
         return EC_ABI_MISMATCH;
     }
     EcStatus acquisitionCredit(EcInvocationToken invocation,EcPlayerId seller,int64_t amount,
-                                EcPhase2AcquisitionReceiptResult& out)const noexcept {
+                                EcPhase2AcquisitionReceiptResult& out,bool rejected=false)const noexcept {
         if(!api_||!nonzero(api_->caller_context))return EC_NOT_READY;
         if(api_->api_minor<8)return EC_UNSUPPORTED;
         if(!nonzero(invocation)||!nonzero(seller)||amount<=0)return EC_INVALID_ARGUMENT;
@@ -240,7 +240,7 @@ public:
         if(status!=EC_OK)return status;
         return out.struct_size==sizeof(out)&&out.struct_version==EC_PHASE2_STRUCT_VERSION&&
                nonzero(out.receipt_id)&&nonzero(out.original_request_id)&&out.completed_at_unix_ms>0&&
-               out.completed_at_unix_ms<=static_cast<uint64_t>(INT64_MAX)&&out.minor_units==amount
+               out.completed_at_unix_ms<=static_cast<uint64_t>(INT64_MAX)&&out.minor_units==(rejected?0:amount)
                ?EC_OK:EC_ABI_MISMATCH;
     }
     EcStatus submit(EcPhase2MutationRequest request,EcPhase2Submission& out)const noexcept {

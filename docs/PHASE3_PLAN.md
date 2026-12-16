@@ -106,4 +106,10 @@ In LeviLamina v26.51.6, [LevelStorage](https://github.com/LiteLDev/LeviLamina/bl
 
 - `/ecore native invoke commerce acquire-approve proof <订单号>`：原审批 Owner 可只读核验 Core 固定 Commerce 作用域和订单键中的原入账。Core 核对原交易、回执哈希、原请求、实际卖家、银两和分录；原确认方式 `custody` / `items-received` 由 Commerce 原锁的不可变摘要核对，历史 Core 收据没有该字段。
 - `/ecore native invoke commerce acquire-approve recover <订单号>`：只有原单 Core 入账确证、原锁与报价完全一致、现有托管核验仍通过，才原子补记本地结算和回执链接。不调用 Core 扣款、增发或重放，不修改物品库存。
-- 旧版 Core、旧订单键、回执缺失、拒绝或任何不一致都不是此入口可用的付款证明；仍待核对，不据此关闭或重发。复用迁移 018，无新迁移。不打开生产资产或回执开关；仍需隔离 BDS 及客户端验收。
+- 旧版 Core、旧订单键、回执缺失、拒绝或任何不一致都不是付款证明。只有隔离验证版的单独关闭入口接受一种确定的零入账拒绝，见下。不打开生产资产或回执开关；仍需隔离 BDS 及客户端验收。
+
+### 收货行原单拒绝关闭（迁移 022，仅隔离验证）
+
+- 原审批 Owner 执行 `/ecore native invoke commerce acquire-approve close-rejected <订单号> confirm`。只接受原请求为 `custody`、对应已核对且仍持有的完整托管，且 Core 对同一 Owner 和订单键保存了账本限额拒绝回执：原请求、卖家、金额、回执哈希与时间均须吻合，原交易不得有任何账本分录。
+- 在 Commerce 同一事务内记录拒绝回执并关闭原单，保留原待结算键而非标记已付款。此操作不入账、不退钱、不直接改背包；卖家可在原托管流程下主动撤回，仍按包裹核验规则处理。
+- 记录缺失、普通权限拒绝、非托管收货、已付款但未补记、回执矛盾或托管不齐全都不能关闭。不得换人、换键或借关闭重新执行原付款。

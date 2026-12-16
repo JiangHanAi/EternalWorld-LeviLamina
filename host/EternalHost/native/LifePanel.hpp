@@ -113,15 +113,15 @@ inline std::string formatted(std::string text) {
 inline bool open(Player&,Invoke) noexcept;
 inline bool onboarding(Player&,Invoke) noexcept;
 inline bool starter(Player&,Invoke) noexcept;
-inline bool checkin(Player&,Invoke) noexcept;
+inline bool checkin(Player&,Invoke,bool inn=false) noexcept;
 inline bool makeup(Player&,Invoke) noexcept;
 
-inline bool show(Player& player,Invoke invoke,std::string title,std::string content) noexcept {
+inline bool show(Player& player,Invoke invoke,std::string title,std::string content,bool inn=false) noexcept {
     try {
         ll::form::SimpleForm form(std::move(title),std::move(content));
-        form.appendButton("返回江湖档案");
-        form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
-            if (!reason && choice==0 && !open(sender,invoke)) unavailable(sender);
+        form.appendButton(inn?"关闭":"返回江湖档案");
+        form.sendTo(player,[invoke=std::move(invoke),inn](Player& sender,int choice,ll::form::FormCancelReason reason) {
+            if (!inn && !reason && choice==0 && !open(sender,invoke)) unavailable(sender);
         });
         return true;
     } catch (...) {return false;}
@@ -138,27 +138,27 @@ inline bool readPage(Player& player,Invoke invoke,Request request,std::string ti
     } catch (...) {return false;}
 }
 inline bool confirm(Player& player,Invoke invoke,Request request,std::string title,
-                           std::string details,std::string confirmLabel) noexcept {
+                           std::string details,std::string confirmLabel,bool inn=false) noexcept {
     try {
         // Confirmation parameters exist only in this server-owned callback,
         // never in client form JSON, player text, or an invented identity.
         auto used=std::make_shared<std::atomic_bool>(false);
         ll::form::SimpleForm form(title,std::move(details));
         form.appendButton(std::move(confirmLabel));
-        form.appendButton("返回，不登记");
-        form.sendTo(player,[invoke=std::move(invoke),request,title=std::move(title),used=std::move(used)](
+        form.appendButton(inn?"离开，不登记":"返回，不登记");
+        form.sendTo(player,[invoke=std::move(invoke),request,title=std::move(title),used=std::move(used),inn](
                             Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
                 if (reason || (choice!=0&&choice!=1) || used->exchange(true)) return;
                 if (choice==1) {
-                    if (!open(sender,invoke)) unavailable(sender);
+                    if (!inn && !open(sender,invoke)) unavailable(sender);
                     return;
                 }
                 const auto reply=invoke(sender,request);
                 if (!reply || !displayable(reply->text) ||
                     (reply->result!=EC_OK && !(reply->result==EC_CONFLICT &&
                         (request.action==Action::RegisterCheckin || request.action==Action::ClaimStarter))) ||
-                    !show(sender,invoke,title,formatted(reply->text))) unavailable(sender);
+                    !show(sender,invoke,title,formatted(reply->text),inn)) unavailable(sender);
             } catch (...) {unavailable(sender);}
         });
         return true;
@@ -195,24 +195,25 @@ inline bool starter(Player& player,Invoke invoke) noexcept {
                            "确认登记申请");
         case StarterState::AwaitingSettlement:
             return show(player,std::move(invoke),"新手行囊",
-                        "已登记，整包尚未结算。普通物品逐件核验；银两及受保护手册待处理。\n私密回执："+self->receipt);
+                        "已登记，整包尚未结算。普通物品逐件核验；银两以隔离账本原单为准，受保护手册待处理。\n私密回执："+self->receipt);
         }
         return false;
     } catch (...) {return false;}
 }
-inline bool checkin(Player& player,Invoke invoke) noexcept {
+inline bool checkin(Player& player,Invoke invoke,bool inn) noexcept {
     try {
         const auto self=status(player,invoke);
         if (!self) return false;
+        const char* title=inn?"江湖客栈 · 今日签到":"今日签到";
         if (self->checkin==1)
-            return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},"今日签到",
+            return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},title,
                            "当前周期已有签到记录。再次确认只读取或保存同一笔登记的回执，不重抽、不发奖。",
-                           "确认获取今日回执");
+                           "确认获取今日回执",inn);
         if (self->checkin==2)
-            return show(player,std::move(invoke),"今日签到","今日已签到，无需再次登记。");
-        return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},"今日签到",
+            return show(player,std::move(invoke),title,"今日已签到，无需再次登记。",inn);
+        return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},title,
                        "登记本周期签到并保存待结算回执。服务器每天北京时间 04:00 更新。\n这一步不发放银两、经验、声望或物品。",
-                       "确认登记今日签到");
+                       "确认登记今日签到",inn);
     } catch (...) {return false;}
 }
 inline bool makeup(Player& player,Invoke invoke) noexcept {

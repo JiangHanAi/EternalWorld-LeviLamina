@@ -1,5 +1,6 @@
 #include "WorldValidation.hpp"
 #include "ParticlePreview.hpp"
+#include "RuntimeMotd.hpp"
 #include "ContentHandbook.hpp"
 #include "WorldContainerFootprint.hpp"
 #include "WorldFixtureFootprint.hpp"
@@ -48,6 +49,7 @@ constexpr char configName[] = "world-validation.json";
 constexpr char markerName[] = ".eternalworld-validation-id";
 constexpr char claimsName[] = "world-claim-validation.json";
 constexpr char particlePreviewName[] = "presentation-particle-preview.id";
+constexpr char motdName[] = "presentation-motd-validation.id";
 constexpr char noticeBoardName[] = "content-notice-board-validation.json";
 constexpr std::string_view lecternType = "minecraft:lectern";
 constexpr auto noticeRepeatWindow = std::chrono::milliseconds(650);
@@ -55,6 +57,7 @@ constexpr char containerName[] = "world-container-validation.id";
 constexpr char fixtureName[] = "world-fixture-validation.id";
 constexpr char blastName[] = "world-explosion-validation.id";
 constexpr char homeName[] = "world-home-validation.id";
+constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
 // Only the five free, operator-provisioned landmarks. No raw coordinates,
 // target players, arbitrary file names or priced destinations on this route.
 struct FreeLandmark {
@@ -69,7 +72,7 @@ constexpr std::array freeLandmarks{
     FreeLandmark{"arena", "world-warp-arena-validation.json", "已免费抵达演武场。"},
     FreeLandmark{"farm",  "world-warp-farm-validation.json",  "已免费抵达公共农田。"}
 };
-constexpr auto landmarkRepeatWindow = std::chrono::seconds(2);
+constexpr auto freeTravelRepeatWindow = std::chrono::seconds(2);
 constexpr std::int32_t plotHalf = EW_FIRST_LAND_WIDTH / 2;
 namespace fs = std::filesystem;
 
@@ -178,8 +181,8 @@ bool blastOptIn(const fs::path& modDirectory,std::string_view id) {
     return true;
 }
 
-bool homeOptIn(const fs::path& modDirectory,std::string_view id) {
-    const auto file=modDirectory/"config"/homeName;
+bool homeOptIn(const fs::path& modDirectory,std::string_view id,const char* name=homeName) {
+    const auto file=modDirectory/"config"/name;
     std::error_code error;
     const auto status=fs::symlink_status(file,error);
     if (status.type()==fs::file_type::not_found &&
@@ -386,7 +389,7 @@ bool sameTravelSession(const WorldTravelSession& left,const WorldTravelSession& 
     return left.generation && left.generation==right.generation &&
         left.id.low==right.id.low && left.id.high==right.id.high;
 }
-bool readyForLandmark(const Player& player) {
+bool readyForFreeTravel(const Player& player) {
     if (player.isSimulated() || !player.isPlayerInitialized() || player.isLoading() ||
         !player.isInWorld() || !player.isAlive() || player.isDead() ||
         !player.isOnGround() || player.isSleeping() || player.getVehicle() ||
@@ -399,7 +402,7 @@ bool readyForLandmark(const Player& player) {
     const auto x=box.max.x-box.min.x, y=box.max.y-box.min.y, z=box.max.z-box.min.z;
     return x>0 && x<=1.0f && y>0 && y<=1.95f && z>0 && z<=1.0f;
 }
-bool atPublicLanding(const Player& player,const Vec3& requested) {
+bool atFreeTravelLanding(const Player& player,const Vec3& requested) {
     if (static_cast<int>(player.getDimensionId())!=0) return false;
     const auto feet=player.getFeetPos();
     return std::isfinite(feet.x) && std::isfinite(feet.y) && std::isfinite(feet.z) &&
@@ -441,7 +444,9 @@ struct WorldValidation::State {
     bool claimCommandRegistered{};
     std::array<std::optional<PublicLanding>,freeLandmarks.size()> landings{};
     std::array<bool,freeLandmarks.size()> landmarkRegistered{};
-    bool homeMarkEnabled{}, homeMarkRegistered{};
+    bool homeMarkEnabled{}, homeMarkRegistered{}, primaryHomeRegistered{};
+    struct VerifiedSave { fs::path storage; std::string marker; };
+    std::optional<VerifiedSave> primaryHomeSave;
     bool containerProtection{}, fixtureProtection{};
     std::chrono::steady_clock::time_point nextContainerNotice{};
     ll::event::ListenerPtr destroy;
@@ -452,16 +457,19 @@ struct WorldValidation::State {
         WorldTravelSession session{};
         std::chrono::steady_clock::time_point until{};
     };
-    std::array<RecentSessionAction,64> recentNotices{}, recentLandmarks{};
+    std::array<RecentSessionAction,64> recentNotices{}, recentFreeTravel{};
     personal_particle::Preview particlePreview;
+    presentation::RuntimeMotd runtimeMotd;
+    fs::path motdOptIn, motdMarker;
+    std::string motdInstance;
     bool particlePreviewCommandRegistered{};
     ll::event::ListenerPtr use;
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_,
-          ReadNpcBank readNpcBank)
+          ReadNpcBank readNpcBank,OpenNpcInn openNpcInn)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
           travel(host,log,actor,issue),duel(host,actor),explosions(host),
-          serviceNpc(host,actor,std::move(readNpcBank)) {}
+          serviceNpc(host,actor,std::move(readNpcBank),std::move(openNpcInn)),runtimeMotd(host,log) {}
 
     bool isBoundSave(Player& player) const {
         auto& resolved=player.getLevel();
@@ -540,11 +548,164 @@ struct WorldValidation::State {
         }
     }
 
-    bool hasVerifiedLandmarkSave(Player& player,const PublicLanding& approved) const {
+    bool hasVerifiedTravelSave(Player& player,const fs::path& storage,std::string_view marker) const {
         auto current=ll::service::getLevel();
         return current && &*current==level && isBoundSave(player) &&
-            fs::equivalent(approved.storage,fs::canonical(fs::u8path(rawStorage))) &&
-            matchesMarker(approved.storage,approved.marker);
+            fs::equivalent(storage,fs::canonical(fs::u8path(rawStorage))) &&
+            matchesMarker(storage,marker);
+    }
+
+    RecentSessionAction* freeTravelSlot(const WorldTravelSession& who) noexcept {
+        const auto now=std::chrono::steady_clock::now();
+        auto free=std::min_element(recentFreeTravel.begin(),recentFreeTravel.end(),
+            [](const RecentSessionAction& a,const RecentSessionAction& b) { return a.until<b.until; });
+        if (free->until>now ||
+            std::any_of(recentFreeTravel.begin(),recentFreeTravel.end(),[&](const RecentSessionAction& entry) {
+                return entry.until>now && sameTravelSession(entry.session,who);
+            })) return nullptr;
+        return &*free;
+    }
+
+    bool performFreeMove(Player& player,const Vec3& point,const WorldTravelSession& who,
+                         RecentSessionAction& slot,bool& attempted) {
+        auto* original=&player;
+        const auto dimension=player.getDimensionId();
+        slot={who,std::chrono::steady_clock::now()+freeTravelRepeatWindow};
+        attempted=true;
+        player.teleport(point,dimension);
+        // The pinned teleport API returns void. Observe arrival in the live
+        // Level without dereferencing a pre-call Player that may be replaced.
+        bool observed=false;
+        if (auto live=ll::service::getLevel();
+            active.load(std::memory_order_acquire) && live && &*live==level &&
+            live->getLevelStorage().getFullPath().value==rawStorage) {
+            live->forEachPlayer([&](Player& candidate) {
+                if (&candidate!=original) return true;
+                const auto after=actor(candidate);
+                observed=after && sameTravelSession(who,*after) && isBoundSave(candidate) &&
+                    candidate.isInWorld() && candidate.isAlive() && atFreeTravelLanding(candidate,point);
+                return false;
+            });
+        }
+        return observed;
+    }
+
+    static Vec3 centered(const BlockPos& base) noexcept {
+        return Vec3{static_cast<float>(base.x)+0.5f,static_cast<float>(base.y),
+                    static_cast<float>(base.z)+0.5f};
+    }
+
+    std::optional<EwPrimaryHomeLocation> primaryHome(const WorldTravelSession& who,
+                                                      std::uint64_t& generation) {
+        const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+            {EW_HOME_INSPECTION_SERVICE,sizeof(EW_HOME_INSPECTION_SERVICE)-1,0},
+            EW_HOME_INSPECTION_MAJOR,EW_HOME_INSPECTION_PRIMARY_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(request,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.api_minor<EW_HOME_INSPECTION_PRIMARY_MINOR || ref.table_size<sizeof(EwHomeInspectionApiV11)) return {};
+        const auto* api=static_cast<const EwHomeInspectionApiV11*>(ref.table);
+        if (api->base.struct_size<sizeof(*api) || api->base.struct_size>ref.table_size ||
+            api->base.struct_version!=EW_HOME_INSPECTION_VERSION ||
+            api->base.api_major!=EW_HOME_INSPECTION_MAJOR ||
+            api->base.api_minor<EW_HOME_INSPECTION_PRIMARY_MINOR || !api->resolve_primary) return {};
+        const EwPrimaryHomeQuery query{sizeof(query),EW_HOME_INSPECTION_VERSION,who.id,instance,0};
+        EwPrimaryHomeLocation result{sizeof(result),EW_HOME_INSPECTION_VERSION,{}, {},0,0};
+        if (api->resolve_primary(&query,&result)!=EC_OK || result.struct_size!=sizeof(result) ||
+            result.struct_version!=EW_HOME_INSPECTION_VERSION || result.reserved ||
+            result.slot<1 || result.slot>4 || (!result.revision.low && !result.revision.high) ||
+            result.candidate.world_instance.low!=instance.low ||
+            result.candidate.world_instance.high!=instance.high || result.candidate.dimension!=0) return {};
+        generation=ref.generation;
+        return result;
+    }
+
+    void goToPrimaryHome(CommandOrigin const& origin,CommandOutput& output) {
+        bool attempted=false;
+        try {
+            if (!active.load(std::memory_order_acquire) || !host.onBoundThread() || !homeMarkEnabled ||
+                !primaryHomeSave || (!instance.high && !instance.low) ||
+                origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("此处未开放免费返回主居所。");
+                return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            auto* entity=origin.getEntity();
+            if (!dispatch || !entity || !entity->isPlayer()) {
+                output.error("请从当前已认证的玩家会话返回主居所。");
+                return;
+            }
+            auto& player=*static_cast<Player*>(entity);
+            const auto ready=[&] {
+                return active.load(std::memory_order_acquire) && readyForFreeTravel(player) &&
+                    origin.getSourceId()==player.getNetworkIdentifier() &&
+                    origin.getSourceSubId()==player.getClientSubId() &&
+                    hasVerifiedTravelSave(player,primaryHomeSave->storage,primaryHomeSave->marker);
+            };
+            if (!ready()) {
+                output.error("请在已核验的主世界以生存或冒险模式站稳后返回主居所。");
+                return;
+            }
+            const auto who=actor(player);
+            if (!who || !who->generation) {
+                output.error("请从当前已认证的玩家会话返回主居所。");
+                return;
+            }
+            auto* free=freeTravelSlot(*who);
+            if (!free) {output.error("传送操作过于频繁，请稍后再试。"); return;}
+            std::uint64_t provider{};
+            const auto first=primaryHome(*who,provider);
+            if (!first) {
+                output.error("当前无法核验你的私有主居所。可在 /ecore homes 查看或设置。");
+                return;
+            }
+            const auto& pos=first->candidate;
+            const BlockPos base{pos.x,pos.y,pos.z};
+            if (!inspectPrivateHomeLanding(player,pos.dimension,base)) {
+                output.error("主居所落点未加载或不安全，没有发出传送。");
+                return;
+            }
+            const auto fresh=actor(player);
+            std::uint64_t freshProvider{};
+            const auto again=fresh && sameTravelSession(*who,*fresh) ? primaryHome(*fresh,freshProvider) :
+                std::optional<EwPrimaryHomeLocation>{};
+            if (!again || !freshProvider || freshProvider!=provider || again->slot!=first->slot ||
+                again->revision.low!=first->revision.low || again->revision.high!=first->revision.high ||
+                again->candidate.x!=pos.x || again->candidate.y!=pos.y || again->candidate.z!=pos.z ||
+                !ready() || !inspectPrivateHomeLanding(player,pos.dimension,base)) {
+                output.error("主居所核验已失效，没有发出传送。");
+                return;
+            }
+            const auto point=centered(base);
+            if (atFreeTravelLanding(player,point)) {
+                output.success("你已在主居所。");
+                return;
+            }
+            if (performFreeMove(player,point,*fresh,*free,attempted)) output.success("已免费返回主居所。");
+            else output.error("已请求返回主居所，但无法确认抵达；不会重试或扣费。");
+        } catch (...) {
+            output.error(attempted ? "已请求返回主居所，但无法确认抵达；不会重试或扣费。" :
+                                     "主居所核验暂不可用，没有发出传送。");
+        }
+    }
+
+    void configurePrimaryHome(const fs::path& modDirectory,const fs::path& storage,std::string_view id,
+                              const std::weak_ptr<State>& access) {
+        try {
+            if (!homeMarkEnabled || !homeOptIn(modDirectory,id,primaryHomeName)) return;
+            if (!primaryHomeRegistered) {
+                ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                    "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                    .overload().text("home")
+                    .execute([access](CommandOrigin const& origin,CommandOutput& output) {
+                        if (auto owner=access.lock()) owner->goToPrimaryHome(origin,output);
+                        else output.error("此处未开放免费返回主居所。");
+                    });
+                primaryHomeRegistered=true;
+            }
+            primaryHomeSave=VerifiedSave{storage,std::string(id)};
+        } catch (...) {
+            log(EM_LOG_WARNING,"Isolated World primary-home travel inactive");
+        }
     }
 
     void goToLandmark(std::size_t index,CommandOrigin const& origin,CommandOutput& output) {
@@ -567,7 +728,7 @@ struct WorldValidation::State {
             // Direct game connection only. Console, block, execute/virtual
             // origins, a different connection, and another subclient cannot
             // spend the recipient's authority to move.
-            if (!readyForLandmark(player) || !(origin.getSourceId()==player.getNetworkIdentifier()) ||
+            if (!readyForFreeTravel(player) || !(origin.getSourceId()==player.getNetworkIdentifier()) ||
                 origin.getSourceSubId()!=player.getClientSubId()) {
                 output.error("请在隔离主世界以生存或冒险模式站稳后传送。");
                 return;
@@ -577,13 +738,8 @@ struct WorldValidation::State {
                 output.error("传送需要当前已认证的会话。");
                 return;
             }
-            const auto now=std::chrono::steady_clock::now();
-            auto free=std::min_element(recentLandmarks.begin(),recentLandmarks.end(),
-                [](const RecentSessionAction& a,const RecentSessionAction& b) { return a.until<b.until; });
-            if (free->until>now ||
-                std::any_of(recentLandmarks.begin(),recentLandmarks.end(),[&](const RecentSessionAction& entry) {
-                    return entry.until>now && sameTravelSession(entry.session,*who);
-                })) {
+            auto* free=freeTravelSlot(*who);
+            if (!free) {
                 output.error("传送操作过于频繁，请稍后再试。");
                 return;
             }
@@ -593,16 +749,14 @@ struct WorldValidation::State {
             const auto& landing=*landings[index];
             std::uint64_t provider{};
             const auto* policy=findPolicy(host,&provider);
-            if (!policy || !provider || !hasVerifiedLandmarkSave(player,landing) ||
+            if (!policy || !provider || !hasVerifiedTravelSave(player,landing.storage,landing.marker) ||
                 !allowed(*policy,who->id,0,EW_HUB_LANDING,landing.position) ||
                 !inspectLoadedOverworldLanding(player,landing.position)) {
                 output.error("地标落点暂不可用：无法确认载入、安全或权限。");
                 return;
             }
-            const Vec3 point{static_cast<float>(landing.position.x)+0.5f,
-                             static_cast<float>(landing.position.y),
-                             static_cast<float>(landing.position.z)+0.5f};
-            if (atPublicLanding(player,point)) {
+            const auto point=centered(landing.position);
+            if (atFreeTravelLanding(player,point)) {
                 output.success("你已在地标落点。");
                 return;
             }
@@ -614,35 +768,16 @@ struct WorldValidation::State {
             std::uint64_t freshProvider{};
             const auto* freshPolicy=findPolicy(host,&freshProvider);
             if (!current || !sameTravelSession(*who,*current) || !freshPolicy || freshProvider!=provider ||
-                !active.load(std::memory_order_acquire) || !readyForLandmark(player) ||
-                !hasVerifiedLandmarkSave(player,landing) ||
+                !active.load(std::memory_order_acquire) || !readyForFreeTravel(player) ||
+                !hasVerifiedTravelSave(player,landing.storage,landing.marker) ||
                 !allowed(*freshPolicy,current->id,0,EW_HUB_LANDING,landing.position) ||
                 !inspectLoadedOverworldLanding(player,landing.position)) {
                 output.error("传送核验已失效，没有发出传送。");
                 return;
             }
 
-            auto* original=&player;
-            const auto dimension=player.getDimensionId();
-            *free={*current,std::chrono::steady_clock::now()+landmarkRepeatWindow};
-            attempted=true;
-            player.teleport(point,dimension);
-            // The pinned teleport API returns void. Require live engine
-            // observation of arrival; the command return isn't proof. Do not
-            // dereference the pre-call player reference if it was replaced.
-            bool observed=false;
-            if (auto live=ll::service::getLevel();
-                active.load(std::memory_order_acquire) && live && &*live==level &&
-                live->getLevelStorage().getFullPath().value==rawStorage) {
-                live->forEachPlayer([&](Player& candidate) {
-                    if (&candidate!=original) return true;
-                    const auto after=actor(candidate);
-                    observed=after && sameTravelSession(*who,*after) && isBoundSave(candidate) &&
-                        candidate.isInWorld() && candidate.isAlive() && atPublicLanding(candidate,point);
-                    return false;
-                });
-            }
-            if (observed) output.success(freeLandmarks[index].arrived);
+            if (performFreeMove(player,point,*current,*free,attempted))
+                output.success(freeLandmarks[index].arrived);
             else output.error("已请求传送，但暂无法确认抵达；不会自动重试或扣费。");
         } catch (...) {
             output.error(attempted ? "已请求传送，但暂无法确认抵达；不会自动重试或扣费。" :
@@ -925,11 +1060,12 @@ struct WorldValidation::State {
 };
 
 WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor,
-                                 IssueRequest issue,ReadNpcBank readNpcBank)
+                                 IssueRequest issue,ReadNpcBank readNpcBank,OpenNpcInn openNpcInn)
     : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue),
-                                     std::move(readNpcBank))) {}
+                                     std::move(readNpcBank),std::move(openNpcInn))) {}
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
+    state_->runtimeMotd.revoke();
     state_->serviceNpc.disable();
     state_->travel.disable();
     state_->duel.disable();
@@ -999,6 +1135,13 @@ EcStatus WorldValidation::inspectPrivateHomeSlot(Player& player,uint32_t slot,Ec
 void WorldValidation::onTravelTick(Level& level) noexcept {
     auto& state=*state_;
     state.travel.onTick(level);
+    // Always give an off-thread disable an opportunity to restore while a
+    // live bound game thread exists, even when the World gate is now closed.
+    state.runtimeMotd.tick(level,[&] {
+        return state.active.load(std::memory_order_acquire) && state.level==&level &&
+            matchesMarkerFile(state.motdOptIn,state.motdInstance) &&
+            matchesMarkerFile(state.motdMarker,state.motdInstance);
+    });
     try {
         // Reuse the authoritative level tick; never create a timer or send a
         // particle from a tick. Only the exact bound save contributes samples.
@@ -1037,8 +1180,9 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();
         state.landings={};
-        state.recentLandmarks={};
+        state.recentFreeTravel={};
         state.homeMarkEnabled=false;
+        state.primaryHomeSave.reset();
         state.noticeBoard.reset();
         state.recentNotices={};
         state.particlePreview.reset();
@@ -1147,7 +1291,10 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 }
             }
         }
-        if (identified) state.configureHome(modDirectory,configured->instanceText,access);
+        if (identified) {
+            state.configureHome(modDirectory,configured->instanceText,access);
+            state.configurePrimaryHome(modDirectory,storage,configured->instanceText,access);
+        }
         if (blastOptIn(modDirectory,configured->instanceText))
             state.explosions.enable(*live,state.rawStorage,state.instance);
         state.duel.enable(modDirectory,configured->instanceText,state.instance,*live,state.rawStorage);
@@ -1159,6 +1306,22 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         if (identified) state.travel.enable(modDirectory,configured->instanceText,*live,state.rawStorage);
         if (identified) {
             try {
+                const auto path=modDirectory/"config"/motdName;
+                std::error_code error;
+                if (fs::symlink_status(path,error).type()==fs::file_type::regular && !error &&
+                    matchesMarkerFile(path,configured->instanceText)) {
+                    state.motdOptIn=path;
+                    state.motdMarker=storage/markerName;
+                    state.motdInstance=configured->instanceText;
+                    state.runtimeMotd.arm(state.rawStorage);
+                }
+            } catch (...) {
+                state.runtimeMotd.revoke();
+                state.log(EM_LOG_WARNING,"Isolated MOTD inactive: invalid validation opt-in");
+            }
+        }
+        if (identified) {
+            try {
                 state.serviceNpc.enable(*live,state.rawStorage,state.instance,configured->instanceText,modDirectory);
             } catch (...) {
                 state.serviceNpc.disable();
@@ -1167,6 +1330,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         }
         return true;
     } catch (...) {
+        state.runtimeMotd.revoke();
         state.duel.disable();
         state.explosions.disable();
         state.log(EM_LOG_ERROR,"World validation refused to arm: check isolated configuration and listeners");

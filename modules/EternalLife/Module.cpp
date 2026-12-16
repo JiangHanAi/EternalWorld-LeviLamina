@@ -2,6 +2,7 @@
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
+#include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_friend_presence_abi.h"
 #include "EternalSDK/Life/native_hud_abi.h"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
@@ -126,6 +127,36 @@ EcStatus EC_CALL bindStarterItem(const ElStarterItemRequest* request,int64_t* or
 }
 const ElStarterItemsApi starterItemsApi{sizeof(starterItemsApi),EL_STARTER_ITEMS_VERSION,
     EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,bindStarterItem};
+EcStatus EC_CALL verifyStarterSilver(const EcStarterSilverQuery* query,const EcStarterSilverResult* proof,
+                                      uint32_t* linked) noexcept {
+    if(const auto status=checkinLedgerThread();status!=EC_OK)return status;
+    if(!query||!linked||query->struct_size!=sizeof(*query)||query->struct_version!=EC_STARTER_SILVER_VERSION||
+       query->reserved||query->plan_version!=1||query->action<EL_STARTER_SILVER_INSPECT||
+       query->action>EL_STARTER_SILVER_LINK||bool(proof)!=(query->action==EL_STARTER_SILVER_LINK))
+        return EC_INVALID_ARGUMENT;
+    const auto same=[](EcId128 a,EcId128 b){return a.high==b.high&&a.low==b.low;};
+    if(proof&&(proof->struct_size!=sizeof(*proof)||proof->struct_version!=EC_STARTER_SILVER_VERSION||
+              proof->reserved||proof->plan_version!=1||proof->coin_minor!=30000||
+              (proof->flags&~EC_P2_SUBMISSION_REPLAYED)||!same(proof->player_id,query->player_id)||
+              !same(proof->world_instance,query->world_instance)||!same(proof->claim_id,query->claim_id)||
+              proof->completed_at_unix_ms>static_cast<std::uint64_t>(std::numeric_limits<int64_t>::max())))
+        return EC_INVALID_ARGUMENT;
+    try {
+        const auto access=query->action==EL_STARTER_SILVER_LINK?StarterSilverAccess::Link:
+                          query->action==EL_STARTER_SILVER_BIND?StarterSilverAccess::Bind:
+                          query->action==EL_STARTER_SILVER_FIND_BOUND?StarterSilverAccess::FindBound:
+                          StarterSilverAccess::Inspect;
+        const auto result=life->starterSilverRoute(playerKey(query->player_id),playerKey(query->claim_id),
+            playerKey(query->world_instance),access,wall(),proof?playerKey(proof->receipt_id):std::string{},
+            proof?static_cast<int64_t>(proof->completed_at_unix_ms):0);
+        if(result.status!=Status::Ok)return ec(result.status);
+        if(!result.eligible)return EC_NOT_FOUND;
+        *linked=result.linked?1u:0u;
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const ElStarterSilverApi starterSilverApi{sizeof(starterSilverApi),EC_STARTER_SILVER_VERSION,
+    EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR,verifyStarterSilver};
 EcStatus EC_CALL lookupCheckinLedger(const ElNativeCheckinLedgerQuery* request,
                                       ElNativeCheckinLedgerPlan* out) noexcept {
     if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
@@ -309,7 +340,9 @@ std::string starterLabel(const StarterClaim& row) {
     case StarterState::GuideRequired:return "已核验资格；请先阅读并确认入门引导。";
     case StarterState::Ready:return "已核验资格；尚未登记行囊申请。";
     case StarterState::AwaitingSettlement:
-        return "新手行囊申请已登记 ｜ 私密回执 "+row.receipt+" ｜ 回执不等于到账。普通物品逐件核验；银两及受保护手册待处理。";
+        return "新手行囊申请已登记 ｜ 私密回执 "+row.receipt+" ｜ 申请回执不等于到账。"+
+               (row.silverLinked?"300 两隔离账本已核验。":"银两尚无已关联原单。")+
+               "普通物品逐件核验；受保护手册待处理。";
     }
     return "新手行囊状态暂不可用。";
 }
@@ -762,6 +795,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR,0,&starterItemsApi,sizeof(starterItemsApi),0};
         if (const auto status=host.publish_service(host.instance,&starterOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
+        const EmServiceOffer silverOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_STARTER_SILVER_SERVICE),
+            EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR,0,&starterSilverApi,sizeof(starterSilverApi),0};
+        if (const auto status=host.publish_service(host.instance,&silverOffer);status!=EM_OK) {
+            removeRoutes(registered);life.reset();client.reset();return status;
         }
         const EmServiceOffer checkinLedgerOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_NATIVE_CHECKIN_LEDGER_SERVICE),
             EL_NATIVE_CHECKIN_LEDGER_MAJOR,EL_NATIVE_CHECKIN_LEDGER_MINOR,0,&checkinLedgerApi,sizeof(checkinLedgerApi),0};

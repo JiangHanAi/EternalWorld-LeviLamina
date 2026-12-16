@@ -35,7 +35,7 @@ constexpr auto configName="world-service-npcs-validation.json";
 constexpr auto repeatWindow=std::chrono::milliseconds(800);
 constexpr std::int32_t coordLimit=30000000;
 
-enum class Service { Handbook, Bank };
+enum class Service { Handbook, Bank, Inn };
 struct Binding {
     ActorUniqueID actor{};
     std::string tag;
@@ -115,6 +115,7 @@ std::vector<Binding> settings(const fs::path& directory,std::string_view marker)
         const auto& service=row[3].get_ref<const std::string&>();
         if (service=="handbook") binding.service=Service::Handbook;
         else if (service=="bank") binding.service=Service::Bank;
+        else if (service=="inn") binding.service=Service::Inn;
         else throw std::runtime_error("Unknown isolated NPC service");
         for (const auto& other:result) {
             if (other.actor==binding.actor || other.tag==binding.tag ||
@@ -132,6 +133,7 @@ bool same(const WorldTravelSession& a,const WorldTravelSession& b) noexcept {
 bool finite(const Vec3& p) noexcept {
     return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);
 }
+std::atomic<std::shared_ptr<WorldServiceNpc::Scope>> activeNpc{};
 } // namespace
 
 struct WorldServiceNpc::Scope {
@@ -140,6 +142,7 @@ struct WorldServiceNpc::Scope {
     std::string storage;
     TravelValidation::Resolve resolve;
     BankText bank;
+    OpenInn inn;
     std::vector<Binding> bindings;
     struct Gesture {
         WorldTravelSession session{};
@@ -167,19 +170,26 @@ struct WorldServiceNpc::Scope {
         return p.y>=region.getMinHeight()&&p.y<region.getMaxHeight()&&region.getChunkAt(p)?&*binding:nullptr;
     }
 
-    bool handle(Player& player,Actor& target,HandSlot hand) {
-        if (hand!=HandSlot::Mainhand||player.isSimulated()||!player.isPlayerInitialized()||
-            !player.isAlive()||!player.isInWorld()||player.isSneaking()||!player.getCarriedItem().isNull()||
-            &player.getLevel()!=&level||level.getLevelStorage().getFullPath().value!=storage) return false;
+    bool playerReady(Player& player) const {
+        return !player.isSimulated() && player.isPlayerInitialized() && !player.isLoading() &&
+            player.isAlive() && player.isInWorld() && &player.getLevel()==&level &&
+            level.getLevelStorage().getFullPath().value==storage;
+    }
+    bool near(Player& player,Actor& target,const Binding& binding) const {
         const auto mode=player.getPlayerGameType();
         if (mode!=GameType::Survival && mode!=GameType::Adventure) return false;
-        const auto* binding=find(target);
-        if (!binding||static_cast<int>(player.getDimensionId())!=binding->dimension) return false;
+        if (static_cast<int>(player.getDimensionId())!=binding.dimension) return false;
         const auto eye=player.getEyePos(), goal=target.getHeadPos();
         if (!finite(eye)||!finite(goal)) return false;
         const double dx=static_cast<double>(eye.x)-goal.x,dy=static_cast<double>(eye.y)-goal.y,
                      dz=static_cast<double>(eye.z)-goal.z;
-        if (dx*dx+dy*dy+dz*dz>25.0||!player.canSee(goal,ShapeType::Collision)) return false;
+        return dx*dx+dy*dy+dz*dz<=25.0 && player.canSee(goal,ShapeType::Collision);
+    }
+    bool handle(Player& player,Actor& target,HandSlot hand,std::weak_ptr<Scope> weak) {
+        if (hand!=HandSlot::Mainhand || !playerReady(player) || player.isSneaking() ||
+            !player.getCarriedItem().isNull()) return false;
+        const auto* binding=find(target);
+        if (!binding || !near(player,target,*binding)) return false;
         const auto session=resolve(player);
         if (!session||!session->generation) return false;
         const auto now=Clock::now();
@@ -193,7 +203,7 @@ struct WorldServiceNpc::Scope {
         *oldest={*session,binding->actor,now+repeatWindow,false};
         bool opened=false;
         if (binding->service==Service::Handbook) opened=handbook::home(host,player);
-        else if (bank) {
+        else if (binding->service==Service::Bank && bank) {
             const auto text=bank(player);
             if (text&&!text->empty()) {
                 ll::form::SimpleForm form("江湖钱庄",*text);
@@ -201,13 +211,25 @@ struct WorldServiceNpc::Scope {
                 form.sendTo(player,[](Player&,int,ll::form::FormCancelReason){});
                 opened=true;
             }
+        } else if (binding->service==Service::Inn && inn) {
+            auto lease=[weak=std::move(weak),owner=*session,id=binding->actor](Player& sender) {
+                const auto current=weak.lock();
+                if (!current || activeNpc.load(std::memory_order_acquire)!=current ||
+                    !current->host.onBoundThread() || !current->playerReady(sender)) return false;
+                const auto live=current->resolve(sender);
+                if (!live || !same(*live,owner)) return false;
+                auto* actor=current->level.fetchEntity(id,false);
+                const auto* attached=actor?current->find(*actor):nullptr;
+                return attached && attached->actor==id && attached->service==Service::Inn &&
+                    current->near(sender,*actor,*attached);
+            };
+            opened=inn(player,std::move(lease));
         }
         oldest->handled=opened;
         return opened;
     }
 };
 namespace {
-std::atomic<std::shared_ptr<WorldServiceNpc::Scope>> activeNpc{};
 // Hook the actual SurvivalMode override, not the GameMode base thunk.
 // The engine-resolved Actor is the only target; the click vector is not proof.
 LL_TYPE_INSTANCE_HOOK(
@@ -218,7 +240,7 @@ LL_TYPE_INSTANCE_HOOK(
     if (scope && scope->host.onBoundThread()) {
         auto dispatch=scope->host.guardTrustedDispatch();
         if (dispatch && activeNpc.load(std::memory_order_acquire)==scope) {
-            try { if (scope->handle(this->mPlayer,target,hand)) return true; }
+            try { if (scope->handle(this->mPlayer,target,hand,scope)) return true; }
             catch (...) { /* Do not consume unrelated native interaction on error. */ }
         }
     }
@@ -226,8 +248,9 @@ LL_TYPE_INSTANCE_HOOK(
 }
 } // namespace
 
-WorldServiceNpc::WorldServiceNpc(eternal::host::Host& host,TravelValidation::Resolve resolve,BankText bank)
-    :host_(host),resolve_(std::move(resolve)),bank_(std::move(bank)) {}
+WorldServiceNpc::WorldServiceNpc(eternal::host::Host& host,TravelValidation::Resolve resolve,
+                                 BankText bank,OpenInn inn)
+    :host_(host),resolve_(std::move(resolve)),bank_(std::move(bank)),inn_(std::move(inn)) {}
 WorldServiceNpc::~WorldServiceNpc(){disable();}
 void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world,std::string_view marker,
                              const fs::path& modDirectory) {
@@ -236,7 +259,7 @@ void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world
         throw std::runtime_error("NPC service requires an identified isolated save");
     auto bindings=settings(modDirectory,marker);
     if (bindings.empty()) return;
-    auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,std::move(bindings)});
+    auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,inn_,std::move(bindings)});
     std::shared_ptr<Scope> expected;
     if (!activeNpc.compare_exchange_strong(expected,proposed,std::memory_order_acq_rel))
         throw std::runtime_error("NPC service hook is already in use");

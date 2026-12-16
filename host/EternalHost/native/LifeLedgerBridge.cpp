@@ -1,5 +1,6 @@
 #include "LifeLedgerBridge.hpp"
 #include "EternalSDK/Core/native_life_checkin_ledger_abi.h"
+#include "EternalSDK/Core/native_life_starter_silver_abi.h"
 #include "EternalSDK/Life/native_checkin_ledger_abi.h"
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "ll/api/service/Bedrock.h"
@@ -48,12 +49,16 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,bool starter=false) {
+enum class LedgerScope { Checkin, StarterItems, StarterSilver };
+std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
+                                    LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto config=nlohmann::json::parse(readPrivate(mod/"config"/"life"/(starter?"starter-items.json":"checkin-ledger.json")),
+    const auto configName=scope==LedgerScope::StarterItems?"starter-items.json":
+                          scope==LedgerScope::StarterSilver?"starter-silver.json":"checkin-ledger.json";
+    const auto config=nlohmann::json::parse(readPrivate(mod/"config"/"life"/configName),
         [&](int,nlohmann::json::parse_event_t event,nlohmann::json& token) {
             if (event==nlohmann::json::parse_event_t::key) {
                 const auto& name=token.get_ref<const std::string&>();
@@ -74,7 +79,9 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,bool
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    auto observed=readPrivate(actual/(starter?".eternalworld-starter-items-id":".eternalworld-life-ledger-id"));
+    const auto markerName=scope==LedgerScope::StarterItems?".eternalworld-starter-items-id":
+                          scope==LedgerScope::StarterSilver?".eternalworld-starter-silver-id":".eternalworld-life-ledger-id";
+    auto observed=readPrivate(actual/markerName);
     if (!observed.empty()&&observed.back()=='\n') {
         observed.pop_back();
         if (!observed.empty()&&observed.back()=='\r') observed.pop_back();
@@ -106,7 +113,7 @@ EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& 
         const auto* commerce=service<EcStarterItemsApi>(host,EC_STARTER_ITEMS_SERVICE,
             EL_STARTER_ITEMS_VERSION,EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR);
         if(!life||!life->bind||!commerce||!commerce->reserve||!commerce->pickup)return EC_DENIED;
-        const auto world=isolatedWorld(mod,level,true);
+        const auto world=isolatedWorld(mod,level,LedgerScope::StarterItems);
         if(!world)return EC_DENIED;
         ElStarterItemRequest request{sizeof(request),EL_STARTER_ITEMS_VERSION,*world,player,*claim,line,1,0,attempt};
         std::int64_t linked{},reserved{};
@@ -120,10 +127,60 @@ EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& 
         // Crashes before this durable link leave only an inert, recoverable Commerce reservation.
         request.delivery_id=reserved;
         if(life->bind(&request,&linked)!=EC_OK||linked!=reserved)return EC_CONFLICT;
-        const auto current=isolatedWorld(mod,level,true);
+        const auto current=isolatedWorld(mod,level,LedgerScope::StarterItems);
         if(!current||!same(*current,*world))return EC_DENIED;
         return commerce->pickup(&request,prepare,applyStack,context);
     } catch (...) {return EC_DENIED;}
+}
+Outcome applyStarterSilver(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
+                           const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
+                           std::string_view receipt,bool confirm) noexcept {
+    try {
+        const auto claim=key(receipt);
+        if(!claim)return Outcome::Invalid;
+        if(!host.onBoundThread()||!generation||!present(player)||!ingress.instance_epoch)return Outcome::Disabled;
+        const auto* core=service<EcStarterSilverApi>(host,EC_STARTER_SILVER_SERVICE,
+            EC_STARTER_SILVER_VERSION,EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR);
+        const auto* life=service<ElStarterSilverApi>(host,EL_STARTER_SILVER_SERVICE,
+            EC_STARTER_SILVER_VERSION,EC_STARTER_SILVER_MAJOR,EC_STARTER_SILVER_MINOR);
+        if(!core||!core->apply||!life||!life->verify)return Outcome::Disabled;
+        const auto world=isolatedWorld(mod,level,LedgerScope::StarterSilver);
+        if(!world)return Outcome::Disabled;
+        EcStarterSilverQuery query{sizeof(query),EC_STARTER_SILVER_VERSION,player,*world,*claim,1,
+            confirm?EL_STARTER_SILVER_INSPECT:EL_STARTER_SILVER_FIND_BOUND,0};
+        uint32_t linked{};
+        const auto eligible=life->verify(&query,nullptr,&linked);
+        if(eligible==EC_NOT_FOUND||eligible==EC_CONFLICT)return Outcome::NoMatch;
+        if(eligible!=EC_OK||linked>1)return Outcome::Unconfirmed;
+        EcStarterSilverRequest request{sizeof(request),EC_STARTER_SILVER_VERSION,query,identity,generation};
+        // Never pay again on conflict or ambiguous results; READ_NOT_FOUND is the sole eligible branch.
+        request.query.action=EC_STARTER_SILVER_READ;
+        EcStarterSilverResult original{sizeof(original),EC_STARTER_SILVER_VERSION};
+        auto result=core->apply(ingress.bridge_nonce,&request,&original);
+        if(result==EC_NOT_FOUND) {
+            if(linked)return Outcome::Unconfirmed; // A lost/restored Core original is not authorization to replace it.
+            if(!confirm)return Outcome::NoMatch;
+            const auto current=isolatedWorld(mod,level,LedgerScope::StarterSilver);
+            if(!current||!same(*current,*world))return Outcome::Disabled;
+            query.action=EL_STARTER_SILVER_BIND;
+            if(life->verify(&query,nullptr,&linked)!=EC_OK||linked)return Outcome::Unconfirmed;
+            const auto bound=isolatedWorld(mod,level,LedgerScope::StarterSilver);
+            if(!bound||!same(*bound,*world))return Outcome::Disabled;
+            request.query.action=EC_STARTER_SILVER_SETTLE;
+            original={sizeof(original),EC_STARTER_SILVER_VERSION};
+            result=core->apply(ingress.bridge_nonce,&request,&original);
+        } else if(result==EC_CONFLICT) return Outcome::NoMatch;
+        if(result!=EC_OK||original.struct_size!=sizeof(original)||original.struct_version!=EC_STARTER_SILVER_VERSION||
+           original.reserved||original.plan_version!=1||original.coin_minor!=30000||
+           (original.flags&~EC_P2_SUBMISSION_REPLAYED)||!present(original.receipt_id)||
+           !same(original.player_id,player)||!same(original.world_instance,*world)||!same(original.claim_id,*claim)||
+           !original.completed_at_unix_ms||original.completed_at_unix_ms>wall())return Outcome::Unconfirmed;
+        const auto current=isolatedWorld(mod,level,LedgerScope::StarterSilver);
+        if(!current||!same(*current,*world))return Outcome::OriginalNeedsLink;
+        query.action=EL_STARTER_SILVER_LINK;
+        return life->verify(&query,&original,&linked)==EC_OK&&linked==1?Outcome::Linked:Outcome::OriginalNeedsLink;
+    }catch(const std::exception&) {return Outcome::Disabled;}
+      catch(...) {return Outcome::Unconfirmed;}
 }
 Outcome apply(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
               const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +31,10 @@ inline constexpr Number healthCountCap=100;
 struct QueueHealth {
     Number pendingCases{}, warningReviews{}, unmirroredEvents{};
 };
+struct AuditMirrorBatch {
+    Number appended{};
+    bool caughtUp{};
+};
 enum class Fault { Invalid, Forbidden, Missing, Conflict, Busy, Storage };
 enum class Inbox { Personal, Pending, Alerts, Decisions };
 
@@ -50,9 +55,10 @@ public:
     QueueHealth queueHealth() const;
     Change open(const Event& event, std::string_view target, std::string_view kind, Number delta);
     Change transition(const Event& event, Number id, std::string_view expectedState);
-    // The DB decision is authoritative. Events not yet mirrored are retried at
-    // enable and after writes. A crash can repeat a line, never an approval.
-    bool flushAudit() noexcept;
+    // The DB decision is authoritative. Append one bounded batch from the
+    // committed cursor. A crash can repeat a line, never an approval.
+    // Failure reports no progress, while a successful batch can leave backlog.
+    std::optional<AuditMirrorBatch> flushAudit() noexcept;
 };
 
 bool validReason(std::string_view reason);

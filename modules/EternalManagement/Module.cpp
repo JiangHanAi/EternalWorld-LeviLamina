@@ -157,11 +157,27 @@ std::string confirmationCode() {
     return code;
 }
 bool mirrorChange(const Change& result) {
-    const bool mirrored=journal->flushAudit();
-    if (!mirrored) host.log(host.instance,EM_LOG_ERROR,view("Management journal committed; file mirror pending"));
+    const auto batch=journal->flushAudit();
+    if (!batch) host.log(host.instance,EM_LOG_ERROR,view("Management journal committed; file mirror pending"));
     if (!result.replay && (result.state=="unread" || result.state=="appealed"))
         host.log(host.instance,EM_LOG_WARNING,view("Management warning requires review; see management cases alerts"));
-    return mirrored;
+    return batch && batch->caughtUp;
+}
+void flushLifecycleAudit(Journal& source) {
+    const auto batch=source.flushAudit();
+    if (!batch || !batch->caughtUp)
+        host.log(host.instance,EM_LOG_WARNING,view("Management audit mirror pending; Owner may retry batches"));
+}
+EcStatus syncAudit(EcUtf8Buffer* out) {
+    const auto batch=journal->flushAudit();
+    if (!batch) {
+        host.log(host.instance,EM_LOG_WARNING,view("Management audit mirror retry failed; cursor not confirmed advanced"));
+        return reply(out,"审计镜像恢复失败，未确认游标已推进；请检查服务器日志存储后再试。案件未改变。",EC_STORAGE_FAILURE);
+    }
+    if (!batch->appended) return reply(out,"没有待同步的审计事件。案件未改变。");
+    auto result="已补写 "+std::to_string(batch->appended)+" 条审计事件。";
+    result+=batch->caughtUp?"待同步队列已清空。":"仍有待同步事件，可再次运行本命令。";
+    return reply(out,result+"案件未改变。");
 }
 EcStatus changed(const Change& result,EcUtf8Buffer* out) {
     const bool mirrored=mirrorChange(result);
@@ -611,7 +627,7 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
         if (!args.empty()) throw Fault::Invalid;
         std::string menu="我的戒律：mine / ack / appeal";
         if (staff) menu+=" ｜ 管理：warn / request / withdraw / alerts / pending / decisions / show / panel status";
-        if (owner) menu+=" ｜ 服主复核：review / confirm";
+        if (owner) menu+=" ｜ 服主：review / confirm / audit-sync";
         return reply(out,menu);
     }
     if (verb=="mine" || verb=="alerts" || verb=="pending" || verb=="decisions") {
@@ -651,6 +667,10 @@ EcStatus dispatch(const EcPhase2Invocation& inv,EcUtf8Buffer* out) {
     }
     if (verb=="show") return reply(out,details(journal->get(number(args)),actor));
     if (!owner) throw Fault::Forbidden;
+    if (verb=="audit-sync") {
+        if (!args.empty()) throw Fault::Invalid;
+        return syncAudit(out);
+    }
     if (verb=="review") {
         const auto c=beginReview(inv,actor,number(args),ReviewChannel::Command);
         return reply(out,details(c,actor)+" ｜ "+(c.kind=="warning"?"dismiss/uphold":"approve/reject")+
@@ -724,7 +744,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if (raw.find('\0')!=View::npos) return EM_INVALID_ARGUMENT;
         const auto path=std::filesystem::u8path(raw.begin(),raw.end());
         auto opened=std::make_unique<Journal>(path);
-        if (!opened->flushAudit()) host.log(host.instance,EM_LOG_WARNING,view("Management audit mirror pending"));
+        flushLifecycleAudit(*opened);
         EcPhase2CommandRouteRequest route{};
         route.route_id=bytes(routeName);
         route.operation_mask=UINT64_C(1)<<(EC_P2_OP_ROLE_READ-1);
@@ -746,7 +766,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
     review.reset();
     withdrawalReviews.clear();
     filingDrafts.clear();
-    if (journal && !journal->flushAudit()) host.log(host.instance,EM_LOG_WARNING,view("Management audit mirror pending"));
+    if (journal) flushLifecycleAudit(*journal);
     journal.reset(); core.reset();
     return EM_OK;
 }

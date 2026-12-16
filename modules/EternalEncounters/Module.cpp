@@ -277,14 +277,16 @@ std::string registeredAt(I unixMs) {
         pad(tod.minutes().count(),2)+":"+pad(tod.seconds().count(),2);
 }
 std::string pendingDescription(const PendingRewards& pending) {
-    if(!pending.total)return "首领奖励记录：暂无本人已核验的待授权资格。";
+    if(!pending.total)return "首领奖励记录：暂无本人已核验的资格。";
     std::string reply="首领奖励记录 · 本人 "+std::to_string(pending.total)+
         " 笔核验通过（北京时间，均未发放）。";
     for(const auto& row:pending.latest) {
         reply+=" ｜ "+registeredAt(row.queuedAt)+"："+(row.mode==Mode::FinalHit?"末击资格":"伤害贡献资格")+
             "（本人已核验伤害 "+std::to_string(row.damageMilli/1000)+"."+pad(row.damageMilli%1000,3)+
             "，模板版本 "+std::to_string(row.templateRevision)+"）；";
-        if(row.confirmedAt)reply+="已确认申请，仍待授权（"+registeredAt(row.confirmedAt)+"）；";
+        if(row.decision==RewardDecision::Approved)reply+="已记录运营批准，未发放；";
+        else if(row.decision==RewardDecision::Revoked)reply+="运营批准已撤销，未发放；";
+        else if(row.confirmedAt)reply+="已确认申请，待运营审阅（"+registeredAt(row.confirmedAt)+"）；";
         else reply+="可确认申请；";
         reply+="记录号 "+row.claimRef+"；计划：";
         std::string amounts;
@@ -315,6 +317,81 @@ EcStatus selfIdentity(const EcPhase2Invocation& input,EcPhase2InvocationGrant& g
         return EC_DENIED;
     return EC_OK;
 }
+EcStatus ownerIdentity(const EcPhase2Invocation& input,EcPhase2IdentitySnapshot& snapshot) {
+    EcPhase2InvocationGrant grant{};
+    if(const auto status=selfIdentity(input,grant);status!=EC_OK)return status;
+    EcPhase2QueryRequest query{};
+    query.meta.capability=grant.capability;
+    query.target=grant.subject;
+    std::array<char,EC_PHASE2_MAX_NAME_UTF8_BYTES+1> discarded{};
+    EcUtf8Buffer display{discarded.data(),static_cast<uint32_t>(discarded.size()),0};
+    if(const auto status=client.identity(query,snapshot,display);status!=EC_OK)return status;
+    constexpr uint32_t flags=EC_P2_IDENTITY_OWNER|EC_P2_IDENTITY_ONLINE;
+    if(snapshot.struct_size!=sizeof(snapshot)||snapshot.struct_version!=EC_PHASE2_STRUCT_VERSION||
+       snapshot.reserved0||snapshot.reserved1||(snapshot.flags&flags)!=flags||
+       snapshot.player_id.low!=grant.subject.low||snapshot.player_id.high!=grant.subject.high||
+       !snapshot.session_generation||snapshot.session_generation!=input.session_generation||
+       !snapshot.identity_revision||snapshot.identity_revision!=input.identity_revision||
+       !snapshot.role_revision||snapshot.role_revision>INT64_MAX||snapshot.role_revision!=input.permission_revision)
+        return EC_DENIED;
+    return EC_OK;
+}
+bool opaqueId(std::string_view value) {
+    return value.size()==32&&value.find_first_not_of("0123456789abcdef")==value.npos&&
+           value!="00000000000000000000000000000000";
+}
+I currentWall() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+std::string reviewDescription(const RewardReview& review) {
+    std::string reply="首领奖励计划 "+review.planKey+" ｜ "+review.templateKey+
+        " / 版本 "+std::to_string(review.revision)+" ｜ 银两 "+
+        std::to_string(review.reward.coinMinor/100)+"."+pad(review.reward.coinMinor%100,2)+
+        " 两；声望 "+std::to_string(review.reward.reputation)+"；";
+    if(review.reward.itemCount)reply+=review.reward.itemKey+" × "+std::to_string(review.reward.itemCount)+"；";
+    else reply+="无物品；";
+    if(review.decision==RewardDecision::Approved)reply+="运营批准已记录";
+    else if(review.decision==RewardDecision::Revoked)reply+="运营批准已撤销";
+    else reply+="待运营决定";
+    if(review.decidedAt)reply+="（"+registeredAt(review.decidedAt)+" 北京时间）";
+    reply+="。未发放，无资产授权。";
+    return reply;
+}
+EcStatus EM_CALL onReviewReward(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
+    try {
+        if(!input||!reply||!enabled||!repository)return EC_NOT_READY;
+        EcPhase2IdentitySnapshot owner{};
+        if(const auto status=ownerIdentity(*input,owner);status!=EC_OK)
+            return pendingReply(*reply,"仅当前经 Core 核验的服主可审阅。",status);
+        if(!input->arguments.data||input->arguments.length!=32)
+            return pendingReply(*reply,"使用 review-reward <玩家主动提供的申请记录号>。",EC_INVALID_ARGUMENT);
+        const std::string_view ref(input->arguments.data,input->arguments.length);
+        if(!opaqueId(ref))return pendingReply(*reply,"申请记录号无效。",EC_INVALID_ARGUMENT);
+        const auto result=repository->reviewReward(hex128(owner.player_id),ref,currentWall());
+        if(result.status!=Result::Ok)return pendingReply(*reply,"未找到可审阅的已确认申请，或记录暂不可核验。",ec(result.status));
+        return pendingReply(*reply,reviewDescription(result),EC_OK);
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EM_CALL onDecideReward(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
+    try {
+        if(!input||!reply||!enabled||!repository)return EC_NOT_READY;
+        EcPhase2IdentitySnapshot owner{};
+        if(const auto status=ownerIdentity(*input,owner);status!=EC_OK)
+            return pendingReply(*reply,"仅当前经 Core 核验的服主可记录决定。",status);
+        if(!input->arguments.data||(input->arguments.length!=40&&input->arguments.length!=39))
+            return pendingReply(*reply,"使用 reward-decision <审阅计划号> approve|revoke。",EC_INVALID_ARGUMENT);
+        const std::string_view args(input->arguments.data,input->arguments.length),plan=args.substr(0,32);
+        const auto action=args.substr(32);
+        if(!opaqueId(plan)||(action!=" approve"&&action!=" revoke")||zero(input->request_id))
+            return pendingReply(*reply,"审阅计划号或决定无效。",EC_INVALID_ARGUMENT);
+        const auto decision=action==" approve"?RewardDecision::Approved:RewardDecision::Revoked;
+        const auto result=repository->decideReward(hex128(owner.player_id),plan,hex128(input->request_id),decision,
+                                                   static_cast<I>(owner.role_revision),currentWall());
+        if(result.status!=Result::Ok)return pendingReply(*reply,"决定未记录；请重新审阅原计划和当前状态。",ec(result.status));
+        return pendingReply(*reply,reviewDescription(result),EC_OK);
+    } catch(...) {return EC_INTERNAL_ERROR;}
+}
 EcStatus EM_CALL onPending(void*,const EcPhase2Invocation* input,EcUtf8Buffer* reply) noexcept {
     try {
         if(!input||!reply||!enabled||!repository)return EC_NOT_READY;
@@ -339,15 +416,13 @@ EcStatus EM_CALL onRequestReward(void*,const EcPhase2Invocation* input,EcUtf8Buf
         const std::string_view args(input->arguments.data,input->arguments.length),ref=args.substr(0,32);
         if(args.substr(32)!=confirmation||ref.find_first_not_of("0123456789abcdef")!=ref.npos||zero(input->request_id))
             return pendingReply(*reply,"未识别本人记录号及确认指令。",EC_INVALID_ARGUMENT);
-        const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        const auto outcome=repository->confirmReward(hex128(grant.subject),ref,hex128(input->request_id),now);
+        const auto outcome=repository->confirmReward(hex128(grant.subject),ref,hex128(input->request_id),currentWall());
         if(outcome.status==Result::NotFound)
             return pendingReply(*reply,"未找到这笔本人可申请的首领奖励。",EC_NOT_FOUND);
         if(outcome.status!=Result::Ok)
             return pendingReply(*reply,"首领奖励申请确认未保存。",ec(outcome.status));
         const auto text=std::string(outcome.replayed?"已确认过此申请：":"已确认申请：")+
-            registeredAt(outcome.confirmedAt)+"（北京时间）。仍待授权，未发放银两、声望或物品。";
+            registeredAt(outcome.confirmedAt)+"（北京时间）。请用 pending-rewards 查询当前状态；未发放。";
         return pendingReply(*reply,text,EC_OK);
     } catch(...) {return EC_INTERNAL_ERROR;}
 }
@@ -355,6 +430,8 @@ struct RewardRoute {std::string_view name;EcPhase2CommandCallback callback;};
 constexpr RewardRoute rewardRoutes[]{
     {"pending-rewards",onPending},
     {"request-reward",onRequestReward},
+    {"review-reward",onReviewReward},
+    {"reward-decision",onDecideReward},
 };
 void removeRoutes(std::size_t count) noexcept {
     while(count) {
@@ -415,7 +492,7 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             removeRoutes(registered);inbox.reset();repository.reset();client.reset();return status;
         }
         enabled=true;nativeOwner.store(&thisThread,std::memory_order_release);
-        host.log(host.instance,EM_LOG_INFO,view("Encounters ready; rewards require future authorization"));
+        host.log(host.instance,EM_LOG_INFO,view("Encounters ready; no reward settlement authority"));
         return EM_OK;
     } catch (...) {
         removeRoutes(registered);
