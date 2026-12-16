@@ -475,7 +475,7 @@ struct TravelValidation::Impl {
                 ticket.broken=true;return;
             }
             auto& proof=source?ticket.senderStill:ticket.recipientStill;
-            if (!proof.observe(player.getLevel().getCurrentTick().tickID.get(),now)) ticket.broken=true;
+            if (!proof.observe(player.getLevel().getCurrentTick().tickID,now)) ticket.broken=true;
         };
         for (auto& ticket:tickets) record(ticket);
         if (executing) record(*executing);

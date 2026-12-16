@@ -279,7 +279,7 @@ struct Run {
     void tick(Level& levelTick,const WorldRemainsValidation& remains) {
         if(!bound(levelTick))return;
         const auto now=Clock::now();
-        const auto native=level.getCurrentServerTick().tickID.get();
+        const auto native=level.getCurrentServerTick().tickID;
         if(!meter.update(now,native))return;
         reviewOrbOptIn(now);
         if(round.reason==Reason::LowTps&&!meter.slow(now)){

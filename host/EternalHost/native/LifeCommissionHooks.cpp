@@ -624,7 +624,7 @@ struct WalkingScope {
         if (at==routes.end()&&routes.size()>=EL_WALK_MAX_SLICES) return;
         auto& route=routes.try_emplace(&player).first->second;
         if (!sameId(route.player,*current)) {route=Route{};route.player=*current;}
-        const auto tick=level.getCurrentTick().tickID.get();
+        const auto tick=level.getCurrentTick().tickID;
         if (route.primed&&tick<=route.tick) return; // Never credit replay/catch-up steps twice per server tick.
         const bool continuous=route.primed&&tick-route.tick==1&&equal(route.end,start);
         route.primed=true;
