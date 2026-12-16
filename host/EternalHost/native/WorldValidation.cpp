@@ -56,6 +56,9 @@
 #include <vector>
 
 namespace eternal::adapter {
+// LeviLamina reflects command fields via Boost.PFR; these types need linkage.
+struct HomeMarkArgs {CommandRawText slot;};
+struct HomeVisitArgs {CommandRawText name;};
 namespace {
 constexpr char configName[] = "world-validation.json";
 constexpr char markerName[] = ".eternalworld-validation-id";
@@ -228,9 +231,6 @@ bool homeOptIn(const fs::path& modDirectory,std::string_view id,const char* name
         throw std::runtime_error("Home-validation opt-in does not match configured save");
     return true;
 }
-
-struct HomeMarkArgs {CommandRawText slot;};
-struct HomeVisitArgs {CommandRawText name;};
 
 bool particlePreviewOptIn(const fs::path& modDirectory,std::string_view instance) {
     const auto file=modDirectory/"config"/particlePreviewName;

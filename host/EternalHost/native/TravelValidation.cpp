@@ -39,6 +39,8 @@
 #include <vector>
 
 namespace eternal::adapter {
+// LeviLamina reflects command fields via Boost.PFR; these types need linkage.
+struct TravelValidationArgs { CommandRawText request; };
 namespace {
 using Clock=std::chrono::steady_clock;
 using namespace std::chrono_literals;
@@ -47,7 +49,6 @@ constexpr auto answerWindow=60s, warmupWindow=5s, invitationInterval=10s;
 constexpr auto maximumCycleGap=200ms;
 constexpr auto acceptedBudget=7s;
 constexpr std::string_view unavailable="邀约暂不可用或已结束。";
-struct Params { CommandRawText request; };
 bool present(EcId128 id) {return id.high || id.low;}
 bool same(EcId128 a,EcId128 b) {return a.high==b.high && a.low==b.low;}
 bool sameSession(const WorldTravelSession& a,const WorldTravelSession& b) {
@@ -381,7 +382,7 @@ struct TravelValidation::Impl {
         } catch (...) {}
     }
 
-    void command(CommandOrigin const& origin,CommandOutput& output,const Params& params) {
+    void command(CommandOrigin const& origin,CommandOutput& output,const TravelValidationArgs& params) {
         try {
             if (!enabled() || origin.getOriginType()!=CommandOriginType::Player) {
                 output.error(unavailable); return;
@@ -594,8 +595,8 @@ void TravelValidation::enable(const std::filesystem::path& modDirectory,std::str
             const std::weak_ptr<Impl> access=impl_;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
-                .overload<Params>().text("travel").required("request")
-                .execute([access](CommandOrigin const& origin,CommandOutput& output,const Params& params) {
+                .overload<TravelValidationArgs>().text("travel").required("request")
+                .execute([access](CommandOrigin const& origin,CommandOutput& output,const TravelValidationArgs& params) {
                     if (auto live=access.lock()) live->command(origin,output,params);
                     else output.error(unavailable);
                 });
