@@ -36,20 +36,20 @@ inline bool nonzero(EcId128 a) noexcept {return a.low||a.high;}
 inline ResourcePackManager* resourceManager(Level& level) {
     const auto live=ll::service::getLevel();
     const auto minecraft=ll::service::getMinecraft();
-    if(!live||&*live!=&level||!minecraft||!*minecraft->mResourceLoader||
-       !*level.getLevelData().mTexturePacksRequired)return nullptr;
-    return (*minecraft->mResourceLoader).get();
+    if(!live||&*live!=&level||!minecraft||!minecraft->mResourceLoader||
+       !level.getLevelData().mTexturePacksRequired)return nullptr;
+    return minecraft->mResourceLoader.get();
 }
 inline bool exactKit(const PackIdVersion& id) {
-    return *id.mPackType==PackType::Resources && id.mId->asString()==kitUuid && id.mVersion->asString()==kitVersion;
+    return id.mPackType==PackType::Resources && id.mId->asString()==kitUuid && id.mVersion->asString()==kitVersion;
 }
 inline bool mandatoryKit(Level& level) noexcept {
     try {
         auto* loader=resourceManager(level);
         if(!loader)return false;
         std::shared_lock lock(*loader->mFullStackAccess,std::try_to_lock);
-        if(!lock.owns_lock()||!*loader->mFullStack)return false;
-        const auto ids=(*loader->mFullStack)->getStackAsIdentities();
+        if(!lock.owns_lock()||!loader->mFullStack)return false;
+        const auto ids=loader->mFullStack->getStackAsIdentities();
         return ids.size()<=256&&std::count_if(ids.begin(),ids.end(),[](const PackInstanceId& id){
             return exactKit(*id.mPackId);
         })==1;

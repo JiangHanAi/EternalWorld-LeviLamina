@@ -8,6 +8,7 @@
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/legacy/ActorRuntimeID.h"
 #include "mc/world/actor/ActorDamageSource.h"
 #include "mc/world/actor/ActorDefinitionIdentifier.h"
 #include "mc/world/actor/ActorHurtResult.h"
@@ -24,6 +25,7 @@
 #include "mc/world/attribute/AttributeInstanceConstRef.h"
 #include "mc/world/attribute/AttributeModifier.h"
 #include "mc/world/attribute/BaseAttributeMap.h"
+#include "mc/world/attribute/MutableAttributeWithContext.h"
 #include "mc/world/attribute/SharedAttributes.h"
 #include "mc/world/attribute/TemporalAttributeBuff.h"
 #include "mc/world/level/BlockSource.h"
@@ -306,19 +308,19 @@ std::optional<Anchor> anchorInVerifiedSave(const Settings& settings) {
 }
 std::optional<float> health(Actor& mob) {
     const auto ref=mob.getAttribute(SharedAttributes::HEALTH());
-    const auto* value=*ref.mPtr;
+    const auto* value=ref.mPtr;
     if(!value)return {};
-    const auto hp=*value->mCurrentValue;
+    const auto hp=value->mCurrentValue;
     return std::isfinite(hp)&&hp>=0?std::optional<float>{hp}:std::nullopt;
 }
 struct HealthValues {float current{},maximum{},defaultMaximum{},minimum{};};
 std::optional<HealthValues> nativeHealth(Actor& mob,bool verifyNoModifiers=false) {
     const auto& attribute=SharedAttributes::HEALTH();
     const auto ref=mob.getAttribute(attribute);
-    const auto* data=*ref.mPtr;
-    if(!data||data->mAttribute.get()!=&attribute)return {};
+    const auto* data=ref.mPtr;
+    if(!data||data->mAttribute!=&attribute)return {};
     if(verifyNoModifiers&&(!data->mModifierList->empty()||!data->mTemporalBuffs->empty()))return {};
-    const HealthValues out{*data->mCurrentValue,*data->mCurrentMaxValue,*data->mDefaultMaxValue,*data->mCurrentMinValue};
+    const HealthValues out{data->mCurrentValue,data->mCurrentMaxValue,data->mDefaultMaxValue,data->mCurrentMinValue};
     if(!std::isfinite(out.current)||!std::isfinite(out.maximum)||!std::isfinite(out.defaultMaximum)||
        !std::isfinite(out.minimum)||out.minimum<0||out.current<out.minimum||out.current>out.maximum)return {};
     return out;
@@ -366,13 +368,23 @@ bool applyApprovedHealth(Level& level,Actor* spawned,const Settings& settings,ui
     const auto original=observe();
     if(!original||original->current<=0||original->defaultMaximum!=original->maximum||
        current<original->minimum||maximum<original->minimum)return false;
-    const auto setCurrent=[&](float value) {
+    // The server exposes the mutable map through the engine's attribute
+    // context, not the client-only mutable getAttributes() overload.
+    const auto withHealthMap=[&](auto apply) {
         auto* actor=fresh();
-        return actor&&actor->getAttributes()->setCurrentValue(SharedAttributes::HEALTH(),value);
+        if(!actor)return false;
+        const auto& attribute=SharedAttributes::HEALTH();
+        const auto native=actor->getMutableAttribute(attribute);
+        auto* map=native.mContext->mAttributeMap;
+        const auto* instance=native.mInstance->mPtr;
+        return map&&map==actor->getAttributes().get()&&instance&&instance->mAttribute==&attribute&&
+               apply(*map,attribute);
+    };
+    const auto setCurrent=[&](float value) {
+        return withHealthMap([&](auto& map,const auto& attribute){return map.setCurrentValue(attribute,value);});
     };
     const auto setMaximum=[&](float value) {
-        auto* actor=fresh();
-        return actor&&actor->getAttributes()->setMaxValue(SharedAttributes::HEALTH(),value);
+        return withHealthMap([&](auto& map,const auto& attribute){return map.setMaxValue(attribute,value);});
     };
     // The pinned LL setMaxValue does not clamp values down to the new
     // maximum. Lower the actual value first only if decreasing would make
@@ -644,8 +656,8 @@ struct Run final {
         if(!mob.hasDimension()||!source.isEntitySource()||source.getDamagingEntityType()!=ActorType::Player||
            source.getDamagingEntityIsCreative()||source.getDamagingEntityIsWorldBuilder())return {};
         const bool child=source.isChildEntitySource();
-        const bool direct=!child&&*source.mCause==Cause::EntityAttack&&source.getEntityType()==ActorType::Player;
-        const bool arrow=child&&*source.mCause==Cause::Projectile&&source.getEntityType()==ActorType::Arrow;
+        const bool direct=!child&&source.mCause==Cause::EntityAttack&&source.getEntityType()==ActorType::Player;
+        const bool arrow=child&&source.mCause==Cause::Projectile&&source.getEntityType()==ActorType::Arrow;
         if(!direct&&!arrow)return {};
         return prove(source.getEntityUniqueID(),source.getDamagingEntityUniqueID(),
                      static_cast<int>(mob.getDimensionId()),arrow?EE_NATIVE_OWNED_PROJECTILE:EE_NATIVE_DIRECT);

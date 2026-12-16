@@ -16,10 +16,10 @@ inline std::uint64_t directAwardEpoch() noexcept {return directAwardSequence;}
 inline std::optional<std::int64_t> total(Player& player) {
     const auto level=player.getAttribute(Player::LEVEL());
     const auto experience=player.getAttribute(Player::EXPERIENCE());
-    const auto* levels=*level.mPtr;
-    const auto* fraction=*experience.mPtr;
+    const auto* levels=level.mPtr;
+    const auto* fraction=experience.mPtr;
     if(!levels||!fraction)return {};
-    const float lv=*levels->mCurrentValue,progress=*fraction->mCurrentValue;
+    const float lv=levels->mCurrentValue,progress=fraction->mCurrentValue;
     if(!std::isfinite(lv)||lv<0||lv>10000||std::floor(lv)!=lv||
        !std::isfinite(progress)||progress<0||progress>=1)return {};
     const auto count=static_cast<int>(lv);

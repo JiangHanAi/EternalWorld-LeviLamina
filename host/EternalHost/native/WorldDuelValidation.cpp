@@ -172,7 +172,7 @@ struct WorldDuelValidation::State {
             inScope=true;
             const auto& cause=event.source();
             using Damage=SharedTypes::Legacy::ActorDamageCause;
-            const auto type=*cause.mCause;
+            const auto type=cause.mCause;
             const bool entity=cause.isEntitySource();
             const bool child=cause.isChildEntitySource();
             const bool projectile=type==Damage::Projectile;

@@ -298,8 +298,8 @@ struct NativeIronScope {
                     LifeCommissionHooks::LiveActor a)
         : host(h),level(l),raw(std::move(r)),marker(std::move(m)),path(std::move(p)),world(w),liveActor(std::move(a)) {}
     bool inScope(const LevelChunk& chunk) const {
-        return &chunk.mLevel.get()==static_cast<const ILevel*>(&level)&&
-            static_cast<int>(chunk.mDimension.get().getDimensionId())==0;
+        return &chunk.mLevel==static_cast<const ILevel*>(&level)&&
+            static_cast<int>(chunk.mDimension.getDimensionId())==0;
     }
     bool inSave(Player& player) const {
         const auto live=ll::service::getLevel();
@@ -598,10 +598,10 @@ struct WalkingScope {
         const auto hurt=context.tryGetComponent<MobHurtTimeComponent>();
         const auto position=PlayerMovement::getPositionMode(context);
         if ((mode!=GameType::Survival&&mode!=GameType::Adventure)||
-            !settings.mPlayerTickConfig.get().mIsStrictMovement.get()||
-            settings.mReplay.get().mMode.get()==ReplayStateMode::Off||
+            !settings.mPlayerTickConfig.get().mIsStrictMovement||
+            settings.mReplay.get().mMode==ReplayStateMode::Off||
             position!=PlayerPositionModeComponent::PositionMode::Normal||
-            !input||(hurt&&hurt->mValue.get()>0)) {unprime();return;}
+            !input||(hurt&&hurt->mValue>0)) {unprime();return;}
         const auto& desired=input->mMove.get();
         const auto intent=desired.x*desired.x+desired.y*desired.y;
         if (!std::isfinite(intent)||intent<0.0001f||intent>2.01f) {unprime();return;}
@@ -678,7 +678,7 @@ LL_STATIC_HOOK(
     const auto scope=activeWalking.load(std::memory_order_acquire);
     if (scope&&scope->host.onBoundThread()) {
         try {
-            auto* self=owner.mActor.get().get();
+            auto* self=owner.mActor.get();
             // The ECS travel output must be the actual active server
             // actor's state vector, never a detached simulation snapshot.
             if (self&&!self->isClientSide()&&self->isPlayer() && &state.mPos.get()==&self->getPosition())
@@ -841,7 +841,7 @@ struct LifeCommissionHooks::Impl {
         const auto& damage=event.source();
         if (victim.isClientSide() || victim.isPlayer() || !victim.hasCategory(ActorCategory::Monster) ||
             !damage.isEntitySource() || damage.isChildEntitySource() ||
-            damage.mCause.get()!=SharedTypes::Legacy::ActorDamageCause::EntityAttack ||
+            damage.mCause!=SharedTypes::Legacy::ActorDamageCause::EntityAttack ||
             damage.getDamagingEntityIsCreative() || damage.getDamagingEntityIsWorldBuilder()) return;
         const auto attacker=damage.getEntityUniqueID();
         if (attacker==ActorUniqueID::INVALID_ID() || attacker!=damage.getDamagingEntityUniqueID() ||

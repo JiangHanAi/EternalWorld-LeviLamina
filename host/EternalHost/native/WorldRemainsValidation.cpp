@@ -4,6 +4,7 @@
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include "mc/entity/components/ActorUniqueIDComponent.h"
+#include "mc/legacy/ActorRuntimeID.h"
 #include "mc/world/actor/item/ItemActor.h"
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/actor/player/Player.h"

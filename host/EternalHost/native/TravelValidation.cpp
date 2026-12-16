@@ -149,10 +149,10 @@ bool groundedStrict(Player& player) {
     const auto& settings=player.getMovementSettings();
     const auto& context=player.getEntityContext();
     const auto hurt=context.tryGetComponent<MobHurtTimeComponent>();
-    return settings.mPlayerTickConfig.get().mIsStrictMovement.get() &&
-        settings.mReplay.get().mMode.get()!=ReplayStateMode::Off &&
+    return settings.mPlayerTickConfig.get().mIsStrictMovement &&
+        settings.mReplay.get().mMode!=ReplayStateMode::Off &&
         PlayerMovement::getPositionMode(context)==PlayerPositionModeComponent::PositionMode::Normal &&
-        (!hurt || hurt->mValue.get()<=0);
+        (!hurt || hurt->mValue<=0);
 }
 using ObserveCycle = std::function<void(Player&,const Vec3*)>;
 std::atomic<std::shared_ptr<const ObserveCycle>> activeCycle{};
@@ -161,7 +161,7 @@ LL_STATIC_HOOK(ObserveTravelNativeCycle,ll::memory::HookPriority::Normal,
     PlayerPreMobTravelComponent const& pre,StateVectorComponent const& state) {
     if (const auto fn=activeCycle.load(std::memory_order_acquire)) {
         try {
-            auto* who=owner.mActor.get().get();
+            auto* who=owner.mActor.get();
             // Same active server actor state pointer as the pinned Life
             // move observer. A detached simulation/replay cannot sign a cycle.
             if (who && !who->isClientSide() && who->isPlayer() && &state.mPos.get()==&who->getPosition())

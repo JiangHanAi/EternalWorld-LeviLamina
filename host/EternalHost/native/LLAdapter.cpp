@@ -134,12 +134,12 @@ bool registeredCheckinPotion(const eternal::sdk::CheckinNativeStack& plan) {
     const auto type=healing?MobEffectIds::Heal:MobEffectIds::NightVision;
     const auto registered=[&](int aux) -> const MobEffectInstance* {
         const auto& potion=registry[static_cast<std::size_t>(aux)];
-        if (!potion || *potion->mId!=aux || *potion->mVar!=variant || potion->mEffects->size()!=1)
+        if (!potion || potion->mId!=aux || potion->mVar!=variant || potion->mEffects->size()!=1)
             return nullptr;
         const auto byName=nameRegistry.find(*potion->mNameId);
         if (byName==nameRegistry.end() || byName->second!=aux) return nullptr;
         const auto& effect=potion->mEffects->front();
-        return *effect.mId==static_cast<unsigned>(type) && *effect.mAmplifier==0?&effect:nullptr;
+        return effect.mId==static_cast<unsigned>(type) && effect.mAmplifier==0?&effect:nullptr;
     };
     const auto* effect=registered(plan.aux);
     if (!effect) return false;
@@ -147,8 +147,8 @@ bool registeredCheckinPotion(const eternal::sdk::CheckinNativeStack& plan) {
     // Verify that the runtime standard Night Vision is distinct from the
     // extended duration. A missing or remapped registry refuses delivery.
     const auto* longer=registered(6);
-    const auto standardTicks=*effect->mDuration->mValue;
-    return longer && standardTicks>0 && *longer->mDuration->mValue>standardTicks;
+    const auto standardTicks=effect->mDuration->mValue;
+    return longer && standardTicks>0 && longer->mDuration->mValue>standardTicks;
 }
 struct InventoryWork {
     Player* player;

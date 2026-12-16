@@ -91,14 +91,14 @@ WorldContainerFootprint inspectWorldContainer(const BlockSource& source,const Bl
 
     const auto* chest=chestAt(source,at);
     if (!chest || chest->mDeferredPairLoad) return {};
-    const auto* paired=chest->mLargeChestPaired.get();
+    const auto* paired=chest->mLargeChestPaired;
     if (paired) {
         const auto& other=chest->mLargeChestPairedPosition.get();
         if (!neighborOf(at,other) || !loaded(source,other)) return {};
         const auto* actualOther=chestAt(source,other);
         if (!actualOther || actualOther!=paired || actualOther->mDeferredPairLoad ||
             kind(source.getBlock(other),actualOther)!=Kind::Chest ||
-            actualOther->mLargeChestPaired.get()!=chest ||
+            actualOther->mLargeChestPaired!=chest ||
             !equal(actualOther->mLargeChestPairedPosition.get(),at)) return {};
         result.cells[result.count++]=other;
         return result;

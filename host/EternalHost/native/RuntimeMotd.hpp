@@ -40,7 +40,7 @@ class RuntimeMotd final {
         const auto level=ll::service::getLevel();
         const auto server=ll::service::getServerInstance();
         const auto handler=ll::service::getServerNetworkHandler();
-        if(!level || !server || !handler || !*server->mIsDedicatedServer ||
+        if(!level || !server || !handler || !server->mIsDedicatedServer ||
            level->getLevelStorage().getFullPath().value!=storage_) return {};
         return Target{&*level,&*server,&*handler};
     }
@@ -60,7 +60,7 @@ class RuntimeMotd final {
             if(current!=old.written || *live->server->mServerName!=old.baseline)
                 return; // A changed live name or configured baseline belongs to another owner.
             current.swap(old.baseline); // Byte-exact original, no allocation.
-            if(*handler.mAllowIncoming && ll::getGamingStatus()==ll::GamingStatus::Running)
+            if(handler.mAllowIncoming && ll::getGamingStatus()==ll::GamingStatus::Running)
                 handler.updateServerAnnouncement();
         } catch (...) { warning("Isolated MOTD: could not refresh the restored announcement"); }
     }
@@ -91,7 +91,7 @@ public:
             if(!lease_ && ll::getGamingStatus()==ll::GamingStatus::Starting) return;
             const auto live=target();
             if(!live || live->level!=&eventLevel || !authorized() ||
-               ll::getGamingStatus()!=ll::GamingStatus::Running || !*live->handler->mAllowIncoming) {
+               ll::getGamingStatus()!=ll::GamingStatus::Running || !live->handler->mAllowIncoming) {
                 revoke();return;
             }
             auto dispatch=host_.guardTrustedDispatch();
