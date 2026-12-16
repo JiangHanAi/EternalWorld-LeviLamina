@@ -226,6 +226,49 @@ int main() {
                     content.listActiveCommissions(CommissionPeriod::Daily,{},20,start+1).size()==3,
                     "Future publication replaced active tasks");
         });
+        test("released daily and weekly slots cannot be recycled by withdrawal or counted twice by copy edits",[] {
+            constexpr std::int64_t day=86400000;
+            for (const auto period : {CommissionPeriod::Daily,CommissionPeriod::Weekly}) {
+                const auto start=period==CommissionPeriod::Daily?72000000:3*day+72000000;
+                const auto length=period==CommissionPeriod::Daily?day:7*day;
+                Scratch tmp;
+                Content content(tmp.file());
+                for (char suffix='a';suffix<='c';++suffix) {
+                    const auto key=std::string("commission-slot-")+suffix;
+                    auto task=draft(Kind::Activity,key,std::string(31,'1')+suffix);
+                    task.commission=Commission{period,CommissionEvent::NaturalLogBroken,10,start,start+length};
+                    require(content.change(task).status==Status::Ok,"Draft slot");
+                    require(content.change(release(Kind::Activity,key,std::string(31,'2')+suffix,1)).status==
+                            Status::Ok,"Publish slot");
+                }
+                auto copy=draft(Kind::Activity,"commission-slot-a",one,1);
+                copy.commission=Commission{period,CommissionEvent::NaturalLogBroken,10,start,start+length};
+                copy.title="Updated title";
+                require(content.change(copy).version==2,"Draft copy edit");
+                auto republish=release(Kind::Activity,"commission-slot-a",two,2,1);
+                republish.atMs=start+1;
+                require(content.change(republish).status==Status::Ok,"Same-key copy consumed another slot");
+                auto withdraw=release(Kind::Activity,"commission-slot-a",three,2,2);
+                withdraw.action=Action::Withdraw; withdraw.atMs=start+2;
+                require(content.change(withdraw).status==Status::Ok,"Withdraw released slot");
+                auto extra=draft(Kind::Activity,"commission-slot-d",four);
+                extra.commission=Commission{period,CommissionEvent::NaturalLogBroken,10,start,start+length};
+                require(content.change(extra).status==Status::Ok,"Draft extra slot");
+                auto blocked=release(Kind::Activity,"commission-slot-d",five,1);
+                blocked.atMs=start+3;
+                require(content.change(blocked).status==Status::Conflict,"Withdrawal recycled a released slot");
+                require(content.listActiveCommissions(period,{},20,start+3).size()==2 &&
+                        content.releasedCommission("commission-slot-a",2) &&
+                        !content.releasedCommission("commission-slot-d",1),"Historical or active slot mismatch");
+                Content reopened(tmp.file());
+                require(reopened.change(blocked).status==Status::Conflict,"Restart recycled a released slot");
+                auto next=draft(Kind::Activity,"commission-next",six);
+                next.commission=Commission{period,CommissionEvent::NaturalLogBroken,10,start+length,start+2*length};
+                require(reopened.change(next).status==Status::Ok,"Next cycle draft rejected");
+                require(reopened.change(release(Kind::Activity,"commission-next",std::string(32,'7'),1)).status==
+                        Status::Ok,"Previous cycle exhausted next cycle");
+            }
+        });
         test("commission accepts only documented trusted event classes and Shanghai windows",[] {
             constexpr std::int64_t hour=3600000, day=24*hour;
             Commission definition{CommissionPeriod::Daily,CommissionEvent::NaturalLogBroken,

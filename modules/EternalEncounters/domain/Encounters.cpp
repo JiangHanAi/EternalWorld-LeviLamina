@@ -363,6 +363,13 @@ Result Encounters::hits(std::string_view roundKey,std::span<const Hit> events) {
         if (!find(db,roundKey,stored)) return Result::NotFound;
         if (stored.total<0 || stored.total>safeDamage) return Result::StorageError;
         I total=stored.total;
+        I latestAt=stored.start;
+        {
+            Query latest(db,"SELECT max(observedAt) FROM hits WHERE roundKey=?");
+            latest.bind(1,roundKey);
+            if (!latest.row()) return Result::StorageError;
+            if (latest.integer(0)>latestAt) latestAt=latest.integer(0);
+        }
         for (const auto& hit:events) {
             Query replay(db,"SELECT roundKey,player,observedAt,damage,source FROM hits WHERE eventKey=?");
             replay.bind(1,hit.eventKey);
@@ -371,7 +378,10 @@ Result Encounters::hits(std::string_view roundKey,std::span<const Hit> events) {
                     replay.integer(3)!=hit.damage||replay.integer(4)!=static_cast<I>(hit.source))return Result::Conflict;
                 continue;
             }
-            if (stored.state||hit.observedAt<stored.start) return Result::Conflict;
+            // Exact replays above remain legal; a new observation cannot be
+            // inserted before the last committed observation of this round.
+            if (stored.state||hit.observedAt<latestAt) return Result::Conflict;
+            latestAt=hit.observedAt;
             if (hit.damage>safeDamage-total) return Result::Limit;
             Query participant(db,"SELECT 1 FROM participants WHERE roundKey=? AND player=?");
             participant.bind(1,roundKey);participant.bind(2,hit.player);
@@ -428,14 +438,21 @@ Result Encounters::finish(std::string_view roundKey,const Terminal& event,std::s
         }
         Query replay(db,"SELECT 1 FROM rounds WHERE terminalKey=?");
         replay.bind(1,event.eventKey);if(replay.row())return Result::Conflict;
-        Query last(db,"SELECT observedAt FROM hits WHERE roundKey=? ORDER BY observedAt DESC LIMIT 1");
-        last.bind(1,roundKey);const auto lastAt=last.row()?last.integer(0):0;
+        // The worker applies hits in observation order. Equal millisecond
+        // timestamps are ordered by their insertion sequence (SQLite rowid).
+        Query last(db,"SELECT observedAt,eventKey FROM hits WHERE roundKey=? "
+                      "ORDER BY observedAt DESC,rowid DESC LIMIT 1");
+        last.bind(1,roundKey);
+        const bool hasLast=last.row();
+        const auto lastAt=hasLast?last.integer(0):0;
+        const auto lastKey=hasLast?last.text(1):std::string{};
         if (lastAt>event.observedAt) return Result::Conflict;
         if (killed) {
             const auto policy=loadTemplate(db,round.key,round.rev);
             Query fatal(db,"SELECT player,observedAt,source FROM hits WHERE eventKey=? AND roundKey=?");
             fatal.bind(1,event.fatalHit);fatal.bind(2,roundKey);
-            if (!fatal.row()||fatal.integer(1)!=lastAt||round.total<=0) return Result::Conflict;
+            if (!fatal.row()||fatal.integer(1)!=lastAt||lastKey!=event.fatalHit||round.total<=0)
+                return Result::Conflict;
             const auto killer=fatal.text(0);
             if(handoff) {
                 Query world(db,"SELECT worldKey FROM isolatedRoundWorlds WHERE roundKey=?");

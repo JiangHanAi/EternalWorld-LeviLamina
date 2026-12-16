@@ -16,6 +16,11 @@ try {
         }
     }
     Add-TestResult 'SDKLayoutChecks'
+    $marketAuditOutput = @(& $Python 'tools/Audit-MarketRecipes.py' '--self-test' 2>&1)
+    $marketAuditExit = $LASTEXITCODE
+    $marketAuditOutput | Out-Host
+    Add-TestResult 'MarketRecipeCertificateTests' $marketAuditOutput $(if ($marketAuditExit -eq 0) {'PASS'} else {'FAIL'})
+    if ($marketAuditExit -ne 0) { throw 'Market recipe certificate tests failed' }
     $sqlite = Join-Path $dependencyRoot 'sqlite/sqlite-amalgamation-3530400'
     $flags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalCore/domain","/I$projectRoot/modules/EternalCore/api","/I$projectRoot/modules/EternalCore/runtime","/I$projectRoot/host/EternalHost/runtime","/I$projectRoot/host/EternalHost/native")
     $runtimeLibraries = @('msvcrt.lib','msvcprt.lib','vcruntime.lib','ucrt.lib','kernel32.lib')
@@ -24,6 +29,10 @@ try {
         @{name='Phase2DomainTests';sources=@('tests/EternalCore/phase2_domain_tests.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj')},
         @{name='CommerceDomainTests';sources=@('tests/EternalCommerce/commerce_tests.cpp');extra=@('modules_EternalCommerce_domain_Commerce.cpp.obj','modules_EternalCommerce_domain_Sha256.cpp.obj','sqlite3.obj')},
         @{name='ContentDomainTests';sources=@('tests/EternalContent/content_tests.cpp');extra=@('modules_EternalContent_domain_Content.cpp.obj','sqlite3.obj')},
+        @{name='EncountersDomainTests';sources=@('tests/EternalEncounters/encounters_tests.cpp','modules/EternalEncounters/domain/Encounters.cpp');extra=@('sqlite3.obj')},
+        @{name='ManagementDomainTests';sources=@('tests/EternalManagement/management_tests.cpp','modules/EternalManagement/domain/Journal.cpp');extra=@('sqlite3.obj')},
+        @{name='WorldDomainTests';sources=@('tests/EternalWorld/world_tests.cpp','modules/EternalWorld/domain/World.cpp');extra=@('sqlite3.obj')},
+        @{name='LifeCheckinClosureTests';sources=@('tests/EternalLife/checkin_closure_tests.cpp','modules/EternalLife/domain/Life.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj')},
         @{name='Phase2RuntimeTests';sources=@('tests/EternalCore/phase2_runtime_tests.cpp','modules/EternalCore/runtime/Runtime.cpp','modules/EternalCore/api/ApiService.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj');libraries=@('bcrypt.lib')},
         @{name='SyntheticMultiUserTests';sources=@('tests/EternalCore/synthetic_multi_user_tests.cpp','modules/EternalCore/runtime/Runtime.cpp','modules/EternalCore/api/ApiService.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj');libraries=@('bcrypt.lib')},
         @{name='ProductionRuntimeIsolationTests';sources=@('tests/EternalCore/production_runtime_tests.cpp','modules/EternalCore/runtime/Runtime.cpp','modules/EternalCore/api/ApiService.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj');libraries=@('bcrypt.lib')},
@@ -48,6 +57,10 @@ try {
         $caseFlags = $flags
         if ($case.name -eq 'CommerceDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalCommerce/domain") }
         if ($case.name -eq 'ContentDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalContent/domain") }
+        if ($case.name -eq 'EncountersDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalEncounters/domain") }
+        if ($case.name -eq 'ManagementDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalManagement/domain") }
+        if ($case.name -eq 'WorldDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalWorld/domain") }
+        if ($case.name -eq 'LifeCheckinClosureTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalLife/domain","/I$projectRoot/modules/EternalCore/domain") }
         if ($case.name -in @('Phase2RuntimeTests','SyntheticMultiUserTests')) { $caseFlags += @('/DETERNAL_CORE_RUNTIME_TESTING','/DETERNAL_CORE_VALIDATION_BUILD') }
         foreach ($source in $case.sources) {
             $object = Join-Path $build ('test_'+$case.name+'_'+$source.Replace('/','_')+'.obj')
