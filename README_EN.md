@@ -1,71 +1,58 @@
-[English](README_EN.md) | [简体中文](README.md)
+[简体中文](README.md) · [English](README_EN.md)
 
 # EternalWorld · LeviLamina
 
-A native C++ server project for Minecraft Bedrock Dedicated Server and LeviLamina. The target architecture has one thin loader, **EternalHost**, eight internal native modules, and an EternalSDK exposing a versioned C ABI with C++ helpers. Only the Host integrates with the engine; modules own separate business responsibilities and communicate through published interfaces.
+**A martial-arts-inspired world for long-term Minecraft Bedrock survival.**
 
-Phase 1.5 engineering acceptance is complete; its [Windows CI](https://github.com/JiangHanl/EternalWorld-LeviLamina/actions/runs/37199429155) and real BDS records are preserved. Phase 2 is **DEVELOPMENT COMPLETE**: identity, permissions, capabilities, Money/Reputation, durable receipts, audit and public consumer APIs (independent Core API 1.3); see the [report](docs/PHASE2_TEST_REPORT.md). Phase 3 (Commerce: banking/tax/gifts/acquisition/listings/delivery) is in progress with five business domains and an authorized Core write loop; see the [plan](docs/PHASE3_PLAN.md) and [handoff](docs/HANDOFF.md). Production asset feature bits remain zero; `EternalCommerce` is now a real module (still disabled by default), while the other six business modules remain PLANNED. Complete survival gameplay has not been delivered. [Seven test categories](TESTING.md) separate daily automation from [pre-release client gates](PRE_RELEASE_CHECKLIST.md).
+EternalWorld builds on vanilla exploration, construction, and survival, with a bank, homes, commissions, friendships, and boss encounters. The goal is a persistent world where players can earn, trade, build, and travel together at their own pace.
 
-The Phase 2 SDK 1.3 cloud CI passed SDK/domain/synthetic integration, real-DLL consumer/crash-replay and production-isolation checks. Both artifacts were downloaded and hash-verified; cloud DLLs passed two real BDS lifecycle runs. Authenticated-player identity, permission and asset acceptance is recorded separately and cannot be replaced by CI.
+This repository contains the native **C++20 server plugin and SDK for LeviLamina**. It does not provide a public server to join, a world download, or a complete dedicated-server installation.
 
-- [Status](CURRENT_STATUS.md) and [test report](TEST_REPORT.md): verified scope and missing work.
-- [Architecture](ARCHITECTURE.md), [build](BUILD.md) and [dependencies](DEPENDENCY.md): boundaries and pinned toolchain.
-- [API](API.md), [ABI](ABI.md) and [module development](MODULE_DEVELOPMENT.md): public contracts.
-- [Database](DATABASE.md) and [migration](MIGRATION.md): asset authority and recovery.
-- [Contributing](CONTRIBUTING.md) and [security](SECURITY.md): development and reporting practices.
+> **December 16, 2026 · Development snapshot**
+>
+> This page describes work on the [active development branch](https://github.com/JiangHanAi/EternalWorld-LeviLamina/tree/development/phase3-9-functional-20261216). This work has not been merged into the default branch or passed consolidated Windows, real-client, or launch acceptance. The sample configuration enables Core only. Gameplay features require their own permissions and isolated-world settings.
 
-The repository excludes server binaries, worlds, player databases, operator identities, credentials and vanilla assets. Public packages contain only reviewed project outputs, configuration examples and license notices. You must obtain runtime dependencies separately under their own terms.
+## Gameplay and implementation status
 
-Original project code is available under the [MIT License](LICENSE). Upstream components retain their licenses; see [third-party notices](THIRD_PARTY_NOTICES.md). This project is not affiliated with Mojang, Microsoft or LeviMC.
+| Area | Current development source | Still open |
+|---|---|---|
+| **Banking and trade** | Private balances and ledgers, a wealth board, and confirmation that rechecks the online recipient and fee. Authorized isolated-world flows cover original gift records, verified stock acquisition, and a single seller return parcel for eligible expired listings. | Production pricing and recipe review, migration, and physical-item verification through full inventories, disconnects, and restarts. |
+| **Daily check-ins and progression** | An ordinary check-in counts toward its original service day and streak only after coin, reputation, saved XP, and any required item are accounted for. An isolated observer counts positive XP from confirmed vanilla orb pickups. | Historical make-up check-ins can reconcile the original fee, reward components and completed day, but players cannot yet initiate payment. Milestone rewards and other XP sources are unfinished. |
+| **Homes and travel** | Free entry points for the primary home and major landmarks. In an isolated world, a confirmed trip to a secondary private home reserves five liang and settles only on observed arrival. Some native interaction and terrain protection is in place. | Other paid travel, full death-item protection, and indirect interactions such as pistons. Isolated death return can reserve 150 liang for a confirmed original death in the current session and settle on observed arrival. |
+| **Commissions and bosses** | The isolated flow can track verified hostile defeats, ripe wheat, and ground travel in the Overworld. The isolated iron-ore path counts only ore with observed native generation evidence. Authorized originals can reconcile commission coin, reputation and XP, or boss coin, reputation and eligible items. | Other commission sources, production bosses and skills, two-player attribution, and saved-world recovery. |
+| **Administration and presentation** | Versioned notices, selected town NPC interfaces, a personal HUD, the reputation board, and honors backed by finalized check-ins or commissions. Isolated paid titles can be equipped from verified purchase receipts; reputation is an eligibility threshold, not a payment. Private validation policies can temporarily hold new outbound transfers or gift funding. | Real-client acceptance for paid titles, production cosmetics and maintenance admission, other moderation actions, and a verified independent second MOTD field on the pinned runtime. |
 
-## Runtime architecture and modules
+See [feature integration](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/development/phase3-9-functional-20261216/docs/FUNCTIONAL_INTEGRATION.md) and [release closure](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/development/phase3-9-functional-20261216/docs/RELEASE_CLOSURE.md) for detailed scope and unresolved requirements.
+
+## Architecture
 
 ```text
-BDS + LeviLamina
-└─ plugins/Eternal/
-   ├─ manifest.json → EternalHost.dll
-   ├─ modules/ → eight separate DLLs
-   └─ config/ data/ logs/ resources/
+Minecraft BDS + LeviLamina
+└─ EternalHost.dll                 ← the only direct LeviLamina plugin
+   ├─ EternalCore.dll              ← identity, permissions, assets, ledger, receipts
+   ├─ EternalCommerce.dll          ← bank, gifts, market, acquisitions, consignments
+   ├─ EternalLife.dll              ← check-ins, XP, friendships, commission progress
+   ├─ EternalWorld.dll             ← land, homes, travel, protection, death records
+   ├─ EternalContent.dll           ← notices, guides, events, commission definitions
+   ├─ EternalManagement.dll        ← staff roles, cases, approvals, operations audit
+   ├─ EternalPresentation.dll      ← menus, HUD, themes, poems, title display
+   └─ EternalEncounters.dll        ← bosses, attribution, rewards
 ```
 
-Host handles discovery, dependency resolution, ABI/capability checks, lifecycle, Service Registry, EventBus and fault isolation only. Internal DLLs are not independent LeviLamina NativeMods. Runtime dependencies exclude YEssential, LSE, LegacyMoney, LegacyRemoteCall, iListenAttentively and PLand.
+Host owns engine integration, module lifecycle, and service registration. The eight internal DLLs use EternalSDK's versioned C ABI and event bus. They do not share SQLite handles or read each other's private databases. Core owns player identity, permissions, and the wallet ledger. If a cross-module result is unknown, the original stays pending instead of issuing a second payment, delivery, or move.
 
-| Module | Responsibility |
-|---|---|
-| EternalCore | Identity, permissions, authoritative assets, transactions, ledger, audit, receipts and recovery |
-| EternalCommerce | Banking, tax, trading, shops and listings |
-| EternalLife | Sign-in, progression, task progress and eligibility |
-| EternalWorld | Teleportation, protected items, death, PVP, NPCs and land |
-| EternalContent | Announcements, commissions and activity definitions |
-| EternalManagement | Roles, administration, approvals and enforcement |
-| EternalPresentation | UI, themes, HUD, MOTD, poetry and particles |
-| EternalEncounters | Bosses, combat attribution and reward requests |
+[Architecture](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [Module development](MODULE_DEVELOPMENT.md)
 
-Core provides Phase 2 infrastructure and development acceptance entry points; production asset APIs remain gated. `EternalCommerce` has entered Phase 3 (transfer tax, gifts, listings, acquisition and delivery domains), still disabled by default; the other six modules are **PLANNED / NOT IMPLEMENTED**.
+## Build and validate in isolation
 
-## SDK and development
+1. Check the [build guide](BUILD.md) and [toolchain lock](tools/build-lock.json). The pinned target is **Windows x64 / BDS 1.26.51.1 / LeviLamina 26.51.6**, built with xmake and the locked LLVM toolchain.
+2. Use the [Windows Actions artifact](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) for the exact source commit and verify its SHA-256. A successful build from older source does not certify newer development work.
+3. Start with the [sample module configuration](config/modules.example.json) in an isolated world. Provide your own verified operator identity and scoped private policies. Do not enable all modules by default or replace loaded DLLs.
 
-DLL boundaries use a Stable C ABI; development uses modern C++ EternalSDK. Module ABI 1.0, legacy Core API 1.0 and independent Core API 1.3 are versioned separately, retaining complete 1.1/1.2 prefixes. Structures carry size and version; capabilities are queried explicitly. No STL objects, exceptions or SQLite handles cross this boundary. Allocators own corresponding deallocation. Use Service Registry for synchronous calls and EventBus for broadcasts, never another module's private source or database.
+The release gate separates **candidate build and suite results, the same artifact running on isolated BDS, and real-client evidence** for disconnects, reloads, inventories and original receipts. See [testing](TESTING.md), the [pre-release checklist](PRE_RELEASE_CHECKLIST.md), and the [isolated evidence matrix](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/development/phase3-9-functional-20261216/docs/ISOLATED_RELEASE_EVIDENCE.md).
 
-Start with the [template](templates/EternalModule/README.md), [SDK](sdk/EternalSDK/README.md), [MODULE_DEVELOPMENT](MODULE_DEVELOPMENT.md) and Example Module. Extend an existing domain first; add a DLL target only for a distinct business domain.
+## Contributing and licensing
 
-## Installation and configuration
+Include the branch, commit SHA, environment, and observed behavior in reports. Do not post real player information, saves, credentials, or production configuration. See [contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
 
-1. Obtain BDS **1.26.51.1** and LeviLamina **26.51.6** separately under their own terms.
-2. Download `EternalWorld-windows-x64` from a successful [Windows Actions build](https://github.com/JiangHanl/EternalWorld-LeviLamina/actions/workflows/build.yml). Verify the ZIP against its `.sha256`, then place `Eternal/` inside `plugins/`.
-3. Copy `config/modules.example.json` to `config/modules.json`. Core is mandatory; keep the other skeleton modules disabled (including Commerce unless entering Phase 3 acceptance). Fill private `config/core/core.json` only with a verified stable Owner identity. The empty Owner example is not an active configuration. Missing Core configuration allows health diagnostics only and never makes the first player Owner. Development validation and production assets default to disabled.
-4. Verify `ecore status`, `ecore selfcheck`, `eternal status` and `ll list`; the latter should list only Eternal. Stop gracefully before replacing DLLs. Preserve existing configuration and data.
-
-The [deployment helper](tools/Deploy-Host.ps1) copies local products and initializes active configuration only when missing. The [example](config/modules.example.json) contains no operator identity.
-
-## Builds, artifacts and releases
-
-GitHub Actions is the primary environment: Windows x64 / Server / Release, LLVM **22.1.0**, XMake **3.1.1**, C++20 and **MD** runtime. Sources and hashes are in the [build lock](tools/build-lock.json). Each DLL has its own target. CI builds all nine DLLs, runs SDK, Core, Host, configuration and actual DLL tests, then creates `EternalWorld-<commit>-windows-x64.zip` and SHA256.
-
-See [BUILD](BUILD.md) for local reproduction and preserved portable tools. CI never runs BDS; real-server acceptance is recorded separately. Artifacts contain only Eternal, project DLLs, configuration examples, build metadata and licenses, without a server, world, database or logs.
-
-The successful cloud build used source `93dbe05eba4410b73c5c9ce27e16888949e49d58` and produced artifact `11302132760`, containing 39 allowlisted files and nine DLLs. The downloaded products were independently tested on BDS **1.26.51.1** / LL **26.51.6**, without connected players. This does not constitute player-asset or client-gameplay acceptance.
-
-The [release workflow](.github/workflows/release.yml) builds, tests, packages and hashes an existing `v0.x.y-alpha.N` tag, then creates a draft prerelease. Metadata records Eternal, API, ABI, LL and BDS compatibility. No stable 1.0 or published release is claimed yet.
-
-Read [CONTRIBUTING](CONTRIBUTING.md) and include reproduction steps and tests. Follow [SECURITY](SECURITY.md) for sensitive reports; never upload player data or credentials. The private Phase 1 rollback tag is intentionally absent from public history.
+Original code is [MIT licensed](LICENSE). Upstream components keep their own licenses, listed in [third-party notices](THIRD_PARTY_NOTICES.md). This repository does not distribute BDS, LeviLamina binaries, Microsoft tooling, or vanilla game assets. EternalWorld is not affiliated with Mojang, Microsoft, or upstream LeviLamina.
