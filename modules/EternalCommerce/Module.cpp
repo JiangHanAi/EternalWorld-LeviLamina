@@ -1,3 +1,4 @@
+#include "EternalSDK/Commerce/acquisition_wire.hpp"
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
 #include "EternalSDK/Encounters/native_encounter_items_abi.h"
@@ -778,7 +779,8 @@ EcStatus custodyAuditReply(EcUtf8Buffer* reply,std::string_view args) {
         ",\"quantity\":"+std::to_string(detail.quantity)+",\"slot\":"+std::to_string(detail.slot)+
         ",\"observation\":\""+detail.observation+"\",\"payloadHash\":\""+detail.payloadHash+
         "\",\"attemptHash\":\""+detail.attemptHash+"\",\"beforeHash\":\""+detail.beforeHash+
-        "\",\"afterHash\":\""+detail.afterHash+"\"}",EC_OK);
+        "\",\"afterHash\":\""+detail.afterHash+"\""+
+        (detail.sourceWorld.empty()?std::string{}:",\"sourceWorld\":\""+detail.sourceWorld+"\"")+"}",EC_OK);
 }
 
 std::optional<std::pair<std::string_view,std::string_view>> auditProofFields(std::string_view tail) {
@@ -867,7 +869,7 @@ EcStatus EM_CALL onDelivery(void *, const EcPhase2Invocation *invocation,
 
 // No command can inject this payload or call the engine table. Only Host's
 // live authenticated connection can start a take or claim for its Core ID.
-EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slot, uint32_t stackCount,
+EcStatus nativeTakeImpl(EcId128 world,EcPlayerId player, EcRequestId request, uint32_t slot, uint32_t stackCount,
     EcUtf8View item, EcUtf8View nbt, EcUtf8View display, EcCommerceApplyStack apply,
     void* context, EcUtf8Buffer* out) noexcept {
     try {
@@ -882,7 +884,8 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
         const auto started = wall();
         if (apply(context, 0, item, nbt) != EC_COMMERCE_INVENTORY_APPLIED) return EC_NOT_READY;
         const auto saved = commerce->prepareNativeCustody(ref, seller, {item.data,item.length},
-            {nbt.data,nbt.length}, {display.data,display.length}, static_cast<int>(slot), static_cast<int>(stackCount), started);
+            {nbt.data,nbt.length}, {display.data,display.length}, static_cast<int>(slot), static_cast<int>(stackCount), started,
+            zero(world)?std::string{}:hex128(world));
         if (saved != Status::Ok) return domainStatus(saved);
         // The immutable intent survived first. A live inventory update is not a
         // player-data commit; only the explicit saved-record review can promote it.
@@ -897,6 +900,19 @@ EcStatus EC_CALL nativeTake(EcPlayerId player, EcRequestId request, uint32_t slo
         return replyText(out,ref,EC_PENDING);
     } catch (...) { return EC_INTERNAL_ERROR; }
 }
+EcStatus EC_CALL nativeTake(EcPlayerId player,EcRequestId request,uint32_t slot,uint32_t count,
+    EcUtf8View item,EcUtf8View nbt,EcUtf8View display,EcCommerceApplyStack apply,void* ctx,EcUtf8Buffer* out) noexcept {
+    return nativeTakeImpl({},player,request,slot,count,item,nbt,display,apply,ctx,out);
+}
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcStatus EC_CALL nativeAcquisitionTake(EcId128 world,EcPlayerId player,EcRequestId request,uint32_t slot,uint32_t count,
+    EcUtf8View item,EcUtf8View nbt,EcUtf8View display,EcCommerceApplyStack apply,void* ctx,EcUtf8Buffer* out) noexcept {
+    if(zero(world))return EC_DENIED;
+    return nativeTakeImpl(world,player,request,slot,count,item,nbt,display,apply,ctx,out);
+}
+const EcAcquisitionIntakeApi acquisitionIntakeApi{sizeof(acquisitionIntakeApi),
+    EC_ACQUISITION_PAYOUT_VERSION,EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,nativeAcquisitionTake};
+#endif
 EcStatus nativeClaimImpl(EcPlayerId player,uint64_t id,EcCommerceApplyStack apply,
     void* context,std::optional<std::int64_t> expectedAttempt,EcCommercePrepareClaim prepare=nullptr,
     const eternal::commerce::StarterItemKey* starter=nullptr,
@@ -1892,6 +1908,51 @@ EcStatus closeRejectedAcquisitionReply(const EcPhase2Invocation& invocation,std:
         "。未再次付款；卖家可通过原托管撤回流程取回物品，不会自动发货。",EC_OK);
 }
 #endif
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
+EcAcquisitionOrigin acquisitionWire(const eternal::commerce::AcquisitionOrigin& o) {
+    EcAcquisitionOrigin r{parse128(o.world),parse128(o.seller),parse128(o.quote),
+        parse128(std::string_view(o.custody).substr(7)),parse128(o.approval),
+        o.order,o.quantity,o.amount,o.quotedAt,o.approvedAt,{},{}};
+    if(o.item.size()<sizeof(r.item))std::copy(o.item.begin(),o.item.end(),r.item);
+    if(o.seal.size()<sizeof(r.seal))std::copy(o.seal.begin(),o.seal.end(),r.seal);
+    return r;
+}
+EcStatus EM_CALL acquisitionApproval(const EcAcquisitionApprovalRequest* q,const EcAcquisitionEarnReply* core,
+                                      EcAcquisitionApprovalReply* out) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        if(!q||!out||q->struct_size!=sizeof(*q)||q->struct_version!=EC_ACQUISITION_PAYOUT_VERSION||
+           out->struct_size!=sizeof(*out)||out->struct_version!=EC_ACQUISITION_PAYOUT_VERSION||
+           q->reserved||q->action>EC_ACQUISITION_FINISH||q->order_id<=0||zero(q->world)||zero(q->player)||
+           (q->action==EC_ACQUISITION_BEGIN)==zero(q->attempted_request)||
+           (q->action==EC_ACQUISITION_FINISH)!=bool(core))return EC_INVALID_ARGUMENT;
+        auto p=commerce->acquisitionPayout(q->order_id,hex128(q->world),hex128(q->player));
+        if(p.status!=Status::Ok)return domainStatus(p.status);
+        const auto original=acquisitionWire(p.origin);
+        if(!acquisitionOriginValid(original))return EC_STORAGE_FAILURE;
+        if(q->action==EC_ACQUISITION_BEGIN) {
+            p=commerce->stageAcquisitionPayout(p.origin,hex128(q->attempted_request),wall());
+        } else if(q->action==EC_ACQUISITION_FINISH) {
+            if(core->struct_size!=sizeof(*core)||core->struct_version!=EC_ACQUISITION_PAYOUT_VERSION||
+               !acquisitionOriginValid(core->origin)||!sameAcquisitionOrigin(core->origin,original)||
+               zero(core->receipt)||zero(core->original_attempt)||hex128(core->original_attempt)!=p.attempt||
+               core->staged_at_ms!=p.stagedAt||core->completed_at_ms<p.stagedAt||core->completed_at_ms>wall())
+                return EC_CONFLICT;
+            p.receipt=hex128(core->receipt);p.completedAt=core->completed_at_ms;
+            p=commerce->finishAcquisitionPayout(p);
+        }
+        if(p.status!=Status::Ok)return domainStatus(p.status);
+        *out={sizeof(*out),EC_ACQUISITION_PAYOUT_VERSION,
+            p.attempt.empty()?0u:p.receipt.empty()?std::uint32_t(EC_ACQUISITION_STAGED):
+                std::uint32_t(EC_ACQUISITION_STAGED|EC_ACQUISITION_RECORDED),
+            0,original,parse128(p.attempt),parse128(p.receipt),p.stagedAt,p.completedAt};
+        return EC_OK;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const EcAcquisitionApprovalApi acquisitionApprovalApi{sizeof(acquisitionApprovalApi),
+    EC_ACQUISITION_PAYOUT_VERSION,EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,acquisitionApproval};
+#endif
+
 EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,EcUtf8Buffer *reply) noexcept {
     try {
         if(!invocation||!reply||!commerce) return EC_NOT_READY;
@@ -1903,6 +1964,29 @@ EcStatus EM_CALL onAcquireApprove(void *,const EcPhase2Invocation *invocation,Ec
         const std::string_view args(invocation->arguments.data?invocation->arguments.data:"",
                                     invocation->arguments.length);
         std::int64_t id{};
+        if(args.starts_with("authorize ")) {
+#ifndef ETERNAL_COMMERCE_VALIDATION_BUILD
+            return EC_UNSUPPORTED;
+#else
+            std::istringstream parsed{std::string(args.substr(10))};
+            std::string order,world,assessment,confirm,extra;
+            if(!(parsed>>order>>world>>assessment>>confirm)||parsed>>extra||confirm!="confirm"||
+               order.starts_with('0')||!parsePositive(order,id)||!acquisitionHex(world,32)||
+               !acquisitionHex(assessment,64))return EC_INVALID_ARGUMENT;
+            const auto p=commerce->approveAcquisitionPayout(id,world,assessment,hex128(invocation->subject),
+                                                              hex128(invocation->request_id),wall());
+            if(p.status!=Status::Ok)return replyText(reply,
+                "未批准原报价：需要同日、整件托管及独立存档证据；本命令不付款。",domainStatus(p.status));
+            const auto& o=p.origin;
+            return replyText(reply,"审核原件（未付款；此 JSON 仅供单笔私有 Core 校验白名单）："
+                "\n{\"world\":\""+o.world+"\",\"seller\":\""+o.seller+"\",\"quote\":\""+o.quote+
+                "\",\"custody\":\""+o.custody.substr(7)+"\",\"approval\":\""+o.approval+
+                "\",\"order\":"+std::to_string(o.order)+",\"item\":\""+o.item+
+                "\",\"quantity\":"+std::to_string(o.quantity)+",\"amountMinor\":"+std::to_string(o.amount)+
+                ",\"quotedAtMs\":"+std::to_string(o.quotedAt)+",\"approvedAtMs\":"+std::to_string(o.approvedAt)+
+                ",\"seal\":\""+o.seal+"\"}",EC_OK);
+#endif
+        }
         if(args.starts_with("close-rejected ")) {
 #ifndef ETERNAL_COMMERCE_VALIDATION_BUILD
             return EC_UNSUPPORTED;
@@ -2163,6 +2247,18 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         const EmServiceOffer makeupOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_MAKEUP_APPROVAL_SERVICE),
             EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,0,&makeupApprovalApi,sizeof(makeupApprovalApi),0};
         if(host.publish_service(host.instance,&makeupOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer acquisitionIntakeOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_ACQUISITION_INTAKE_SERVICE),EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,
+            0,&acquisitionIntakeApi,sizeof(acquisitionIntakeApi),0};
+        if(host.publish_service(host.instance,&acquisitionIntakeOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer acquisitionOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+            view(EC_ACQUISITION_APPROVAL_SERVICE),EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,
+            0,&acquisitionApprovalApi,sizeof(acquisitionApprovalApi),0};
+        if(host.publish_service(host.instance,&acquisitionOffer)!=EM_OK) {
             removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
         const EmServiceOffer inventoryOffer{sizeof(EmServiceOffer), EM_STRUCT_VERSION,

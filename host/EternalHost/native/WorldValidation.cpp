@@ -509,6 +509,9 @@ struct WorldValidation::State {
     // the final LL stop callback can run before the server thread exits.
     Level* level{};
     std::string rawStorage;
+    fs::path acquisitionStorage,acquisitionOptIn;
+    std::string acquisitionInstance;
+
     EcId128 instance{};
     std::optional<ClaimPolicy> claims;
     public_terrain::Snapshot publicTerrain;
@@ -1323,6 +1326,21 @@ void WorldValidation::disable() noexcept {
     state_->deathLog.disable();
     state_->active.store(false,std::memory_order_release);
 }
+std::optional<EcId128> WorldValidation::acquisitionWorld(Player& player) noexcept {
+    try {
+        auto& s=*state_;
+        if(!s.active.load(std::memory_order_acquire)||!s.host.onBoundThread()||
+           (s.instance.low==0&&s.instance.high==0)||s.acquisitionStorage.empty()||
+           !player.isInWorld()||!player.isAlive()||!s.actor(player)||
+           !s.hasVerifiedTravelSave(player,s.acquisitionStorage,s.acquisitionInstance))return {};
+        const auto marker=s.acquisitionStorage/".eternalworld-acquisition-validation-id";
+        if(fs::symlink_status(marker).type()!=fs::file_type::regular||
+           fs::symlink_status(s.acquisitionOptIn).type()!=fs::file_type::regular||
+           !matchesMarkerFile(marker,s.acquisitionInstance)||
+           !matchesMarkerFile(s.acquisitionOptIn,s.acquisitionInstance))return {};
+        return s.instance;
+    }catch(...){return {};}
+}
 std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player) noexcept {
     try {
         auto& state=*state_;
@@ -1462,6 +1480,9 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         }
         matchedStorage=true;
         state.rawStorage=storageText;
+        state.acquisitionStorage=storage;
+        state.acquisitionInstance=configured->instanceText;
+        state.acquisitionOptIn=modDirectory/"config"/"acquisition-validation-id.txt";
         state.level=&*live;
         state.instance={}; // Exact path opted in, but deny edits until the marker proves the save identity.
         state.claims.reset();

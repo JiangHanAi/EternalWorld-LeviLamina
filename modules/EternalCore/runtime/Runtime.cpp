@@ -1,3 +1,4 @@
+#include "EternalSDK/Commerce/acquisition_wire.hpp"
 #include "Runtime.hpp"
 #include "../domain/Core.hpp"
 #include "../domain/Sha256.hpp"
@@ -84,6 +85,9 @@ struct Runtime::Impl {
     EmHostContext host{};std::thread::id thread;std::uint64_t epoch{};HANDLE ownerThread{};
     EternalCorePhase2Api shared{};EcNativeIngressApi ingress{};
     EcNativeLifeCheckinLedgerApi lifeCheckinLedger{};
+    EcAcquisitionEarningApi acquisitionEarningApi{};
+    EcId128 acquisitionWorld{};
+    std::optional<AcquisitionEarningPolicy> acquisitionPolicy;
     EcFirstJoinApi firstJoin{};
     EcId128 lifeCheckinWorld{};
     EcStarterSilverApi lifeStarterSilver{};
@@ -266,6 +270,65 @@ struct Runtime::Impl {
         worldHomeHoldWorld=world;
 #endif
     }
+#ifdef ETERNAL_CORE_VALIDATION_BUILD
+    void loadAcquisitionEarning(const Json& node) {
+        using eternal::sdk::acquisitionHex;
+        if(!devValidation||!validatedAssets||!node.is_object()||node.size()!=3)
+            throw std::runtime_error("Acquisition requires explicit isolated validation policy");
+        const auto world=node.at("world").get<std::string>();
+        if(!acquisitionHex(world,32))throw std::runtime_error("Invalid isolated acquisition world");
+        acquisitionWorld=parseId(world);
+        const auto numeric=[](const Json& value) -> std::int64_t {
+            if(!value.is_number_integer() ||
+               (value.is_number_unsigned()&&value.get<std::uint64_t>()>static_cast<std::uint64_t>(INT64_MAX)))
+                throw std::runtime_error("Invalid acquisition integer");
+            return value.get<std::int64_t>();
+        };
+        const auto cutoff=numeric(node.at("cutoffMs"));
+        const auto& row=node.at("grant");
+        if(row.is_null()&&cutoff==0)return; // Exact world retained; own existing receipt recovery only.
+        if(!row.is_object()||row.size()!=12)throw std::runtime_error("Invalid exact acquisition grant");
+        AcquisitionEarningPolicy proposed{{row.at("world").get<std::string>(),row.at("seller").get<std::string>(),
+            row.at("quote").get<std::string>(),row.at("custody").get<std::string>(),
+            row.at("approval").get<std::string>(),row.at("item").get<std::string>(),row.at("seal").get<std::string>(),
+            numeric(row.at("order")),numeric(row.at("quantity")),numeric(row.at("amountMinor")),
+            numeric(row.at("quotedAtMs")),numeric(row.at("approvedAtMs"))},cutoff};
+        if(proposed.terms.world!=world||!Core::validAcquisitionEarningPolicy(proposed))
+            throw std::runtime_error("Invalid acquisition terms, digest or cutoff");
+        acquisitionPolicy=std::move(proposed);
+    }
+    static EcStatus EC_CALL executeAcquisitionEarning(EcNativeBridgeToken nonce,const EcAcquisitionEarnRequest* q,
+                                                       EcAcquisitionEarnReply* out) noexcept {
+        return call([&](Impl& self)->EcStatus{
+            using namespace eternal::sdk;
+            auto access=self.bridge(nonce);if(access!=EC_OK)return access;
+            if(!self.acquisitionEarningApi.execute)return EC_UNSUPPORTED;
+            if(!valid(q)||!valid(out)||q->reserved||q->action>EC_ACQUISITION_BEGIN||!q->session_generation||
+               !acquisitionOriginValid(q->origin))return EC_INVALID_ARGUMENT;
+            if(!equal(q->origin.world,self.acquisitionWorld))return EC_DENIED;
+            Session* session=nullptr;
+            access=self.extract(q->player,session);if(access!=EC_OK)return access;
+            const auto& o=q->origin;
+            if(session->generation!=q->session_generation||!equal(playerId(session->actor.playerId()),o.seller))
+                return EC_REVOKED;
+            const bool begin=q->action==EC_ACQUISITION_BEGIN;
+            if(begin&&zero(q->original_attempt))return EC_INVALID_ARGUMENT;
+            const AcquisitionEarningTerms terms{id(o.world),id(o.seller),id(o.quote),id(o.custody),id(o.approval),
+                std::string(acquisitionText(o.item)),std::string(acquisitionText(o.seal)),o.order_id,o.quantity,
+                o.amount_minor,o.quoted_at_ms,o.approved_at_ms};
+            const auto proof=self.core->acquisitionEarning(session->actor,terms,
+                zero(q->original_attempt)?std::string{}:id(q->original_attempt),q->staged_at_ms,
+                self.acquisitionPolicy?&*self.acquisitionPolicy:nullptr,begin);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(proof.transactionId.size()!=35||!proof.transactionId.starts_with("tx_"))return EC_STORAGE_FAILURE;
+            const auto receipt=parseId(std::string_view(proof.transactionId).substr(3)),attempt=parseId(proof.attempt);
+            if(zero(receipt)||zero(attempt)||proof.stagedAt<o.approved_at_ms||proof.completedAt<proof.stagedAt)
+                return EC_STORAGE_FAILURE;
+            *out={sizeof(*out),EC_ACQUISITION_PAYOUT_VERSION,o,attempt,receipt,proof.stagedAt,proof.completedAt};
+            return EC_OK;
+        });
+    }
+#endif
     bool starterSilverAvailable()const noexcept {
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
         return core&&devValidation&&validatedAssets&&!zero(lifeStarterWorld);
@@ -295,13 +358,15 @@ struct Runtime::Impl {
                 std::ifstream input(filename,std::ios::binary);if(!input)throw std::runtime_error("Private Core config unreadable");
                 std::vector<std::vector<std::string>> keys;auto callback=[&](int,Json::parse_event_t event,Json& parsed){if(event==Json::parse_event_t::object_start)keys.emplace_back();else if(event==Json::parse_event_t::object_end)keys.pop_back();else if(event==Json::parse_event_t::key){auto k=parsed.get<std::string>();if(std::find(keys.back().begin(),keys.back().end(),k)!=keys.back().end())throw std::runtime_error("Duplicate Core config key");keys.back().push_back(k);}return true;};
                 auto config=Json::parse(input,callback);if(!config.is_object())throw std::runtime_error("Invalid Core config");
-                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
+                for(auto it=config.begin();it!=config.end();++it)if(it.key()!="ownerXuid"&&it.key()!="developmentValidation"&&it.key()!="validatedAssets"&&it.key()!="validationLifeCheckinWorld"&&it.key()!="validationLifeStarterWorld"&&it.key()!="validationTransferIncidents"&&it.key()!="validationTransferSoftFreeze"&&it.key()!="validationAuthorizedRewards"&&it.key()!="validationCommissionXp"&&it.key()!="validationAcquisitionPayout"&&it.key()!="moduleCapabilities"&&it.key()!="roleDisplayNames")throw std::runtime_error("Unknown Core config field");
                 if(config.contains("developmentValidation")){if(!config["developmentValidation"].is_boolean())throw std::runtime_error("Invalid developmentValidation");devValidation=config["developmentValidation"].get<bool>();}
                 if(config.contains("validatedAssets")){if(!config["validatedAssets"].is_boolean())throw std::runtime_error("Invalid validatedAssets");validatedAssets=config["validatedAssets"].get<bool>();}
 #ifndef ETERNAL_CORE_VALIDATION_BUILD
-                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp"))
+                if(devValidation||validatedAssets||config.contains("validationLifeCheckinWorld")||config.contains("validationLifeStarterWorld")||config.contains("validationTransferIncidents")||config.contains("validationTransferSoftFreeze")||config.contains("validationAuthorizedRewards")||config.contains("validationCommissionXp")||config.contains("validationAcquisitionPayout"))
                     throw std::runtime_error("Validation settings are prohibited in a production build");
 #else
+                if(config.contains("validationAcquisitionPayout"))
+                    loadAcquisitionEarning(config.at("validationAcquisitionPayout"));
                 if(config.contains("validationCommissionXp"))
                     loadCommissionXpPolicies(config.at("validationCommissionXp"));
                 if(config.contains("validationAuthorizedRewards"))
@@ -378,10 +443,15 @@ struct Runtime::Impl {
         authorizedRewardLedger={};
         commissionXpPermitApi={};
         worldHomeHoldApi={};
+        acquisitionEarningApi={};
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
         if(worldHomeHoldAvailable()) {
             worldHomeHoldApi={sizeof(worldHomeHoldApi),EC_WORLD_HOME_HOLD_VERSION,
                 EC_WORLD_HOME_HOLD_MAJOR,EC_WORLD_HOME_HOLD_MINOR,applyWorldHomeHold};
+        }
+        if(core&&devValidation&&validatedAssets&&!zero(acquisitionWorld)) {
+            acquisitionEarningApi={sizeof(acquisitionEarningApi),EC_ACQUISITION_PAYOUT_VERSION,
+                EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,executeAcquisitionEarning};
         }
         if(commissionXpAvailable()){
             commissionXpPermitApi={sizeof(commissionXpPermitApi),EC_COMMISSION_XP_PERMIT_VERSION,
@@ -409,7 +479,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};acquisitionEarningApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -1646,6 +1716,9 @@ EmStatus Runtime::enable(const EmHostContext& host){try{return impl_->enable(hos
 EmStatus Runtime::disable()noexcept{return impl_->disable();}
 const EternalCorePhase2Api* Runtime::phase2Api()const noexcept{return &impl_->shared;}
 const EcNativeIngressApi* Runtime::nativeApi()const noexcept{return &impl_->ingress;}
+const EcAcquisitionEarningApi* Runtime::acquisitionApi()const noexcept {
+    return impl_->acquisitionEarningApi.execute?&impl_->acquisitionEarningApi:nullptr;
+}
 const EcFirstJoinApi* Runtime::firstJoinApi()const noexcept {
     return impl_->core&&impl_->firstJoin.read?&impl_->firstJoin:nullptr;
 }

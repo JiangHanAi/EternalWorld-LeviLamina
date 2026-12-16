@@ -312,6 +312,21 @@ struct DiagnosticResult {
     std::string error;
 };
 
+struct AcquisitionEarningTerms {
+    std::string world,seller,quote,custody,approval,item,seal;
+    std::int64_t order{},quantity{},amount{},quotedAt{},approvedAt{};
+    bool operator==(const AcquisitionEarningTerms&) const = default;
+};
+struct AcquisitionEarningPolicy {
+    AcquisitionEarningTerms terms;
+    std::int64_t cutoff{};
+};
+struct AcquisitionEarningProof {
+    Status status{Status::Invalid};
+    std::string transactionId,attempt;
+    std::int64_t stagedAt{},completedAt{};
+};
+
 class Core {
   public:
     // Throws on an unusable DB, unsupported schema, or different persisted owner.
@@ -391,6 +406,9 @@ class Core {
     CommissionXpPermitProof commissionXpPermit(const Actor&,const CommissionXpPermitIntent&,
                                                const CommissionXpPermitPolicy*,bool admit);
     static bool validCommissionXpPermitPolicy(const CommissionXpPermitPolicy&);
+    static bool validAcquisitionEarningPolicy(const AcquisitionEarningPolicy&);
+    AcquisitionEarningProof acquisitionEarning(const Actor&,const AcquisitionEarningTerms&,
+        std::string_view attempt,std::int64_t stagedAt,const AcquisitionEarningPolicy*,bool begin);
     Result acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
                                     std::string_view sellerUuid,std::int64_t amount,
                                     std::string_view canonicalRequest,bool rejected=false) const;

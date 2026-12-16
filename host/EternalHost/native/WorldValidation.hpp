@@ -31,6 +31,7 @@ public:
     WorldValidation& operator=(const WorldValidation&) = delete;
     bool enable(const std::filesystem::path& modDirectory);
     void disable() noexcept;
+    std::optional<EcId128> acquisitionWorld(Player&) noexcept;
     std::optional<PrivateHomeLease> privateHomeLease(Player&) noexcept;
     EcStatus inspectPrivateHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
     EcStatus publishHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;

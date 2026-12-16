@@ -1,3 +1,4 @@
+#include "EternalSDK/Commerce/acquisition_rules.hpp"
 #include "EternalSDK/Encounters/encounter_item.hpp"
 #include "Commerce.hpp"
 #include "MakeupEconomy.hpp"
@@ -180,6 +181,10 @@ std::string auditAttemptHash(CustodyAuditKind kind,const CustodyAuditDetail& rec
         add("planned-slot-v1");
         add(record.beforeHash);
         add(record.afterHash);
+    }
+    if(!record.sourceWorld.empty()) {
+        add("isolated-acquisition-source-v1");
+        add(record.sourceWorld);
     }
     return detail::sha256(message);
 }
@@ -443,30 +448,7 @@ GiftReceipt giftReceipt(sqlite3 *db, Status status, std::string_view actor, std:
         return {Status::Conflict};
     return {Status::Ok, q.integer(0), q.integer(1), q.integer(2)};
 }
-struct RecyclePrice {
-    std::string_view item, category;
-    std::int64_t batch, priceMinor, quota;
-};
-// v3.3.3 lower end of each reference price range; no player-supplied price.
-// Explicit allowlist: aliases share the same category quota.
-constexpr RecyclePrice recyclePrices[]{
-    {"minecraft:wheat","crop",16,800,320},
-    {"minecraft:carrot","crop",16,800,320},
-    {"minecraft:potato","crop",16,800,320},
-    {"minecraft:sugar_cane","crop",16,1000,320},
-    {"minecraft:reeds","crop",16,1000,320},
-    {"minecraft:oak_log","wood_stone",16,1000,320},
-    {"minecraft:spruce_log","wood_stone",16,1000,320},
-    {"minecraft:birch_log","wood_stone",16,1000,320},
-    {"minecraft:jungle_log","wood_stone",16,1000,320},
-    {"minecraft:acacia_log","wood_stone",16,1000,320},
-    {"minecraft:dark_oak_log","wood_stone",16,1000,320},
-    {"minecraft:cobblestone","wood_stone",64,800,320},
-    {"minecraft:iron_ingot","iron_ingot",8,3500,64},
-    {"minecraft:rotten_flesh","mob_drops",32,500,160},
-    {"minecraft:bone","mob_drops",32,500,160},
-    {"minecraft:gunpowder","mob_drops",16,2000,160},
-};
+using eternal::sdk::recyclePrices;
 } // namespace
 
 std::int64_t computeTieredTax(std::int64_t taxableMinor, std::span<const TaxTier> tiers) {
@@ -525,7 +507,7 @@ struct Commerce::Impl {
                                             detail::schemaV12, detail::schemaV13, detail::schemaV14, detail::schemaV15,
                                             detail::schemaV16, detail::schemaV17, detail::schemaV18, detail::schemaV19,
                                             detail::schemaV20, detail::schemaV21, detail::schemaV22, detail::schemaV23, detail::schemaV24, detail::schemaV25,
-                                            detail::schemaV26, detail::schemaV27, detail::schemaV28};
+                                            detail::schemaV26, detail::schemaV27, detail::schemaV28, detail::schemaV29};
             static_assert(migrations.size() == detail::schemaVersion);
             if (version < 0 || version > detail::schemaVersion)
                 throw std::runtime_error("Unsupported newer Commerce schema");
@@ -594,6 +576,11 @@ Status Commerce::settle(std::string_view actor, std::string_view requestId,
     try {
         if (!sqlite3_get_autocommit(db))
             return Status::Busy;
+        if(resource.starts_with("acquisition:")) {
+            Statement sealed(db,"SELECT 1 FROM acquisition_payout_approvals WHERE orderId="
+                                "CAST(substr(?1,13) AS INTEGER) LIMIT 1");
+            sealed.text(1,resource);if(sealed.row())return Status::Conflict;
+        }
         const auto hash = detail::sha256(payload);
         // Persist the key before Core can commit. Only the same request may resume an
         // uncertain payment, using its original business day and expiry checks.
@@ -1049,12 +1036,15 @@ Status Commerce::recordCustody(std::string_view reference, std::string_view sell
 
 Status Commerce::prepareNativeCustody(std::string_view reference, std::string_view seller,
                                       std::string_view item, std::string_view nbt,
-                                      std::string_view displayName, int slot, int stackCount, std::int64_t at) {
+                                      std::string_view displayName, int slot, int stackCount, std::int64_t at,
+                                      std::string_view sourceWorld) {
     std::lock_guard lock(impl_->mutex);
     if (!nativeAuditReference(reference) || !textValid(seller, 64) ||
         !textValid(item, 256) || !canonicalStack(nbt) ||
         !textValid(displayName, 256) || slot < 0 || slot > 8 || stackCount < 1 || stackCount > 64 || at < 0)
         return Status::Invalid;
+    if(!sourceWorld.empty()&&(!acquisitionProofId(sourceWorld)||!acquisitionProofId(seller)||
+       !eternal::sdk::recyclePrice(item)||nbt.size()>16384))return Status::Invalid;
     try {
         // Native inventory must never be touched on the strength of an
         // uncommitted outer settlement which could subsequently roll back.
@@ -1070,6 +1060,10 @@ Status Commerce::prepareNativeCustody(std::string_view reference, std::string_vi
         add.text(9,detail::sha256(nbt)); add.text(10,detail::sha256(parcelEmptySlotCanonical));
         add.done();
         if (sqlite3_changes(impl_->db) != 1) return Status::Conflict;
+        if(!sourceWorld.empty()) {
+            Statement bind(impl_->db,"INSERT INTO acquisition_payout_intake_worlds VALUES(?,?)");
+            bind.text(1,reference);bind.text(2,sourceWorld);bind.done();
+        }
         tx.commit();
         return Status::Ok;
     } catch (const SqlError &e) { return sqlStatus(e); }
@@ -1536,8 +1530,8 @@ SELECT item,slot,stackCount,startedAtMs,
             WHEN saveObservation='memory-applied' THEN 'memory'
             ELSE 'uncertain' END,
        CASE WHEN length(nbt)<=1048576 THEN nbt ELSE '' END,sellerUuid,
-       beforeHash,afterHash,(beforeHash IS NOT NULL OR afterHash IS NOT NULL)
- FROM native_custody_attempts n
+       beforeHash,afterHash,(beforeHash IS NOT NULL OR afterHash IS NOT NULL),coalesce(w.world,'')
+ FROM native_custody_attempts n LEFT JOIN acquisition_payout_intake_worlds w ON w.reference=n.reference
  WHERE n.reference=? AND n.state IN ('taking','held','returned') AND n.nbt GLOB 'bds-le1:*'
  AND NOT EXISTS(SELECT 1 FROM native_custody_save_reviews v WHERE v.reference=n.reference)
 )SQL");
@@ -1557,6 +1551,9 @@ SELECT item,slot,stackCount,startedAtMs,
                record.afterHash!=detail::sha256(parcelEmptySlotCanonical))
                 return {Status::StorageError};
         }
+        record.sourceWorld=q.string(10);
+        if(!record.sourceWorld.empty()&&(!q.integer(9)||!acquisitionProofId(record.sourceWorld)))
+            return {Status::StorageError};
         record.attemptHash=auditAttemptHash(CustodyAuditKind::Intake,record,q.string(6),{},record.loggedAtMs);
         return record;
     } catch(const SqlError& e){return {sqlStatus(e)};}
@@ -2302,6 +2299,183 @@ QuotedAcquisitionResult Commerce::requestQuotedAcquisition(std::string_view requ
     } catch (const SqlError &e) {return {sqlStatus(e),std::nullopt};}
 }
 
+namespace {
+bool validPayoutOrigin(const AcquisitionOrigin& o) {
+    return acquisitionProofId(o.world)&&acquisitionProofId(o.seller)&&acquisitionProofId(o.quote)&&
+        nativeAuditReference(o.custody)&&acquisitionProofId(o.approval)&&attemptHashValid(o.seal)&&
+        o.order>0&&eternal::sdk::validSingleStackAcquisition(o.item,o.quantity,o.amount)&&
+        eternal::sdk::acquisitionQuoteDay(o.quotedAt)>=0&&o.approvedAt>=o.quotedAt&&
+        eternal::sdk::acquisitionQuoteDay(o.quotedAt)==eternal::sdk::acquisitionQuoteDay(o.approvedAt);
+}
+AcquisitionPayout payout(sqlite3* db,std::int64_t order,std::string_view world,std::string_view seller) {
+    Statement q(db,R"SQL(
+SELECT p.worldId,p.seller,p.quote,p.custody,p.approval,p.item,p.seal,p.quantity,p.amount,p.quotedAt,p.approvedAt,
+       coalesce(a.attempt,''),coalesce(a.stagedAt,0),coalesce(r.receipt,''),coalesce(r.completedAt,0),o.status
+ FROM acquisition_payout_approvals p JOIN acquisitions o ON o.id=p.orderId
+ LEFT JOIN acquisition_payout_attempts a ON a.orderId=p.orderId
+ LEFT JOIN acquisition_payout_receipts r ON r.orderId=p.orderId
+ WHERE p.orderId=? AND p.worldId=? AND p.seller=?
+)SQL");
+    q.number(1,order);q.text(2,world);q.text(3,seller);
+    if(!q.row())return {Status::NotFound};
+    AcquisitionPayout out{Status::Ok,{q.string(0),q.string(1),q.string(2),q.string(3),
+        q.string(4),q.string(5),q.string(6),order,q.integer(7),q.integer(8),q.integer(9),q.integer(10)},
+        q.string(11),q.string(13),q.integer(12),q.integer(14)};
+    if(!validPayoutOrigin(out.origin))return {Status::StorageError};
+    if(q.string(15)=="cancelled"&&out.attempt.empty()&&out.receipt.empty())return {Status::NotFound};
+    if(q.string(15)!=(out.receipt.empty()?"open":"fulfilled")||
+       (out.attempt.empty()?out.stagedAt!=0:(!acquisitionProofId(out.attempt)||out.stagedAt<out.origin.approvedAt||
+          eternal::sdk::acquisitionQuoteDay(out.stagedAt)!=eternal::sdk::acquisitionQuoteDay(out.origin.quotedAt)))||
+       (out.receipt.empty()?out.completedAt!=0:(!acquisitionProofId(out.receipt)||out.attempt.empty()||
+          out.completedAt<out.stagedAt||
+          eternal::sdk::acquisitionQuoteDay(out.completedAt)!=eternal::sdk::acquisitionQuoteDay(out.origin.quotedAt))))
+        return {Status::StorageError};
+    return out;
+}
+// Exact planned selected-slot emptying + independent taken review, one unlisted
+// stack, immutable native payload and one quote from the same seller. Never infer
+// inventory saving from the live slot, result text or an older unattested receipt.
+std::optional<AcquisitionOrigin> buildPayoutOrigin(sqlite3* db,std::int64_t order,std::string_view world,
+    std::string_view assessment,std::string_view reviewer,std::string_view approval,std::int64_t approvedAt) {
+    Statement q(db,R"SQL(
+SELECT a.requesterUuid,a.item,a.idempotencyKey,a.amountMinor,a.createdAtMs,a.day,d.quantity,d.category,
+       n.reference,n.slot,n.startedAtMs,n.finishedAtMs,n.beforeHash,n.afterHash,n.saveObservation,
+       v.reviewer,v.requestId,v.reviewedAtMs,v.evidenceRef,b.attemptHash,c.attachedAtMs,n.nbt
+ FROM acquisitions a JOIN acquisition_details d ON d.acquisitionId=a.id
+ JOIN acquisition_custody c ON c.acquisitionId=a.id
+ JOIN native_custody_attempts n ON n.reference=c.reference AND n.sellerUuid=a.requesterUuid
+      AND n.item=a.item AND n.state='held' AND n.stackCount=d.quantity
+ JOIN acquisition_payout_intake_worlds w ON w.reference=n.reference AND w.world=?2
+ JOIN native_custody_save_reviews v ON v.reference=c.reference AND v.decision='taken'
+ JOIN native_save_proof_bindings b ON b.intakeReference=v.reference AND b.evidenceRef=v.evidenceRef
+ JOIN consignment_custody k ON k.reference=n.reference AND k.sellerUuid=n.sellerUuid AND
+      k.item=n.item AND k.nbt=n.nbt AND k.consignmentId IS NULL
+ WHERE a.id=? AND a.status='open' AND length(n.nbt)<=16384
+   AND (SELECT count(*) FROM acquisition_custody c2 WHERE c2.acquisitionId=a.id)=1
+)SQL");
+    q.number(1,order);q.text(2,world);
+    if(!q.row())return {};
+    AcquisitionOrigin o{std::string(world),q.string(0),q.string(2),q.string(8),std::string(approval),
+                        q.string(1),std::string(64,'0'),order,q.integer(6),q.integer(3),q.integer(4),approvedAt};
+    const auto payload=q.string(21);
+    const auto reviewedAt=q.integer(17),startedAt=q.integer(10),finishedAt=q.integer(11),attachedAt=q.integer(20);
+    const auto observed=q.string(14);
+    const auto* price=eternal::sdk::recyclePrice(o.item);
+    if(!validPayoutOrigin(o)||!price||price->category!=q.string(7)||
+       q.integer(5)!=eternal::sdk::acquisitionQuoteDay(o.quotedAt)||!canonicalStack(payload)||
+       !acquisitionProofId(q.string(15))||!acquisitionProofId(q.string(16))||
+       !saveEvidenceValid(q.string(18))||startedAt<=0||finishedAt!=reviewedAt||
+       reviewedAt<startedAt||attachedAt<reviewedAt||attachedAt<o.quotedAt||attachedAt>approvedAt||
+       q.integer(9)<0||q.integer(9)>8||(observed!="memory-applied"&&observed!="unknown"))return {};
+    CustodyAuditDetail plan{Status::Ok,o.custody,o.item,observed=="memory-applied"?"memory":"uncertain",
+        detail::sha256(payload),0,q.integer(9),o.quantity,startedAt};
+    plan.beforeHash=q.string(12);plan.afterHash=q.string(13);plan.sourceWorld=world;
+    if(plan.payloadHash!=plan.beforeHash||plan.afterHash!=detail::sha256(parcelEmptySlotCanonical)||
+       q.string(19)!=auditAttemptHash(CustodyAuditKind::Intake,plan,o.seller,{},startedAt))return {};
+    std::string seal="isolated-acquisition-exact-v1";
+    const auto add=[&](std::string_view value) {
+        seal+=':';seal+=std::to_string(value.size());seal+=':';seal+=value;
+    };
+    add(o.world);add(o.seller);add(o.quote);add(o.custody);add(o.approval);add(o.item);
+    add(std::to_string(o.order));add(std::to_string(o.quantity));add(std::to_string(o.amount));
+    add(std::to_string(o.quotedAt));add(std::to_string(o.approvedAt));
+    add(reviewer);add(assessment);add(q.string(15));add(q.string(16));add(q.string(18));add(q.string(19));
+    add(std::to_string(reviewedAt));add(std::to_string(attachedAt));
+    o.seal=detail::sha256(seal);
+    return o;
+}
+bool exactPayoutCustody(sqlite3* db,const AcquisitionOrigin& origin) {
+    Statement a(db,"SELECT reviewer,assessment FROM acquisition_payout_approvals WHERE orderId=?");
+    a.number(1,origin.order);if(!a.row())return false;
+    const auto fresh=buildPayoutOrigin(db,origin.order,origin.world,a.string(1),a.string(0),
+                                       origin.approval,origin.approvedAt);
+    return fresh&&*fresh==origin;
+}
+}
+AcquisitionPayout Commerce::approveAcquisitionPayout(std::int64_t order,std::string_view world,
+    std::string_view assessment,std::string_view reviewer,std::string_view approval,std::int64_t at) {
+    if(order<=0||!acquisitionProofId(world)||!attemptHashValid(assessment)||
+       assessment==std::string(64,'0')||!acquisitionProofId(reviewer)||!acquisitionProofId(approval)||at<=0)
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        Statement prior(db,"SELECT p.seller,p.assessment FROM acquisition_payout_approvals p WHERE p.orderId=?");
+        prior.number(1,order);
+        if(prior.row()) {
+            if(prior.string(1)!=assessment)return {Status::Conflict};
+            auto original=payout(db,order,world,prior.string(0));
+            if(original.status==Status::Ok&&original.receipt.empty()&&!exactPayoutCustody(db,original.origin))
+                return {Status::Conflict};
+            return original;
+        }
+        Statement legacy(db,"SELECT 1 FROM settlements WHERE resource=? LIMIT 1");
+        legacy.text(1,"acquisition:"+std::to_string(order));
+        if(legacy.row())return {Status::Conflict};
+        auto o=buildPayoutOrigin(db,order,world,assessment,reviewer,approval,at);
+        if(!o)return {Status::Conflict};
+        Statement pin(db,"INSERT INTO acquisition_payout_approvals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        pin.number(1,order);pin.text(2,world);pin.text(3,o->seller);pin.text(4,o->quote);pin.text(5,o->custody);
+        pin.text(6,approval);pin.text(7,o->item);pin.number(8,o->quantity);pin.number(9,o->amount);
+        pin.number(10,o->quotedAt);pin.number(11,at);pin.text(12,reviewer);pin.text(13,assessment);
+        // See dedicated seal column; bind the exact proof on its original row.
+        pin.text(14,o->seal);pin.done();
+        tx.commit();
+        return {Status::Ok,std::move(*o)};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+AcquisitionPayout Commerce::acquisitionPayout(std::int64_t order,std::string_view world,std::string_view seller) const {
+    if(order<=0||!acquisitionProofId(world)||!acquisitionProofId(seller))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto out=payout(impl_->db,order,world,seller);
+        if(out.status==Status::Ok&&out.receipt.empty()&&!exactPayoutCustody(impl_->db,out.origin))
+            return {Status::Conflict};
+        return out;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+AcquisitionPayout Commerce::stageAcquisitionPayout(const AcquisitionOrigin& origin,std::string_view attempt,std::int64_t at) {
+    if(!validPayoutOrigin(origin)||!acquisitionProofId(attempt)||at<origin.approvedAt||
+       eternal::sdk::acquisitionQuoteDay(at)!=eternal::sdk::acquisitionQuoteDay(origin.quotedAt))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Transaction tx(db);
+        auto out=payout(db,origin.order,origin.world,origin.seller);
+        if(out.status!=Status::Ok)return out;
+        if(out.origin!=origin||!out.attempt.empty()||!exactPayoutCustody(db,origin))return {Status::Conflict};
+        Statement s(db,"INSERT INTO acquisition_payout_attempts VALUES(?,?,?)");
+        s.number(1,origin.order);s.text(2,attempt);s.number(3,at);s.done();
+        tx.commit();
+        out.attempt=attempt;out.stagedAt=at;
+        return out;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+AcquisitionPayout Commerce::finishAcquisitionPayout(const AcquisitionPayout& evidence) {
+    const auto& o=evidence.origin;
+    if(!validPayoutOrigin(o)||!acquisitionProofId(evidence.attempt)||!acquisitionProofId(evidence.receipt)||
+       evidence.stagedAt<o.approvedAt||evidence.completedAt<evidence.stagedAt||
+       eternal::sdk::acquisitionQuoteDay(evidence.completedAt)!=eternal::sdk::acquisitionQuoteDay(o.quotedAt))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Transaction tx(db);
+        auto out=payout(db,o.order,o.world,o.seller);
+        if(out.status!=Status::Ok)return out;
+        if(out.origin!=o||out.attempt!=evidence.attempt||out.stagedAt!=evidence.stagedAt)return {Status::Conflict};
+        if(!out.receipt.empty())return out.receipt==evidence.receipt&&out.completedAt==evidence.completedAt?
+                                       out:AcquisitionPayout{Status::Conflict};
+        if(!exactPayoutCustody(db,o))return {Status::Conflict};
+        Statement r(db,"INSERT INTO acquisition_payout_receipts VALUES(?,?,?)");
+        r.number(1,o.order);r.text(2,evidence.receipt);r.number(3,evidence.completedAt);r.done();
+        Statement f(db,"UPDATE acquisitions SET status='fulfilled' WHERE id=? AND status='open'");
+        f.number(1,o.order);f.done();if(sqlite3_changes(db)!=1)return {Status::Conflict};
+        tx.commit();
+        return evidence;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
 std::int64_t Commerce::acquisitionCustodyCount(std::int64_t order) const {
     std::lock_guard lock(impl_->mutex);
     if (order<=0) return -1;
@@ -2358,6 +2532,9 @@ Status Commerce::fulfillQuotedAcquisition(std::int64_t id, bool requireNativeCus
         // Must be inside settle(), so the business transition rolls back on uncertain/rejected Core payment.
         if (id<=0 || sqlite3_get_autocommit(impl_->db) ||
             !settlementPending(impl_->db,"acquisition:"+std::to_string(id))) return Status::Conflict;
+        Statement exclusive(impl_->db,"SELECT 1 FROM acquisition_payout_approvals WHERE orderId=?");
+        exclusive.number(1,id);
+        if(exclusive.row())return Status::Conflict; // Legacy approval cannot use a sealed auto-payout order.
         const auto order=quotedAcquisition(id);
         const auto held=acquisitionCustodyCount(id);
         if (!order.order || held<0 || ((requireNativeCustody || held>0) && held!=order.order->quantity))

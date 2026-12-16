@@ -174,6 +174,18 @@ struct AcquisitionCreditIntent {
     bool custody{}, settled{}, rejected{};
 };
 
+struct AcquisitionOrigin {
+    std::string world, seller, quote, custody, approval, item, seal;
+    std::int64_t order{}, quantity{}, amount{}, quotedAt{}, approvedAt{};
+    bool operator==(const AcquisitionOrigin&) const = default;
+};
+struct AcquisitionPayout {
+    Status status{Status::Invalid};
+    AcquisitionOrigin origin;
+    std::string attempt, receipt;
+    std::int64_t stagedAt{}, completedAt{};
+};
+
 struct QuotedAcquisitionResult {
     Status status{Status::Invalid};
     std::optional<QuotedAcquisition> order;
@@ -242,6 +254,7 @@ struct CustodyAuditDetail {
     std::int64_t attempt{},slot{-1},quantity{},loggedAtMs{};
     std::string attemptHash; // Current local attempt tag, not a saved-player acknowledgement.
     std::string beforeHash,afterHash; // Planned native intake / parcel slot hashes, not saved evidence.
+    std::string sourceWorld; // Present only on acquisition intake recorded in its verified save.
 };
 inline constexpr std::string_view parcelEmptySlotCanonical="bds-empty-slot-v1";
 struct ParcelSlotPlan {
@@ -331,7 +344,7 @@ class Commerce {
     // remains unavailable for listing until explicitly reviewed.
     Status prepareNativeCustody(std::string_view reference, std::string_view seller,
                                 std::string_view item, std::string_view nbt,
-                                std::string_view displayName, int slot, int stackCount, std::int64_t at);
+                                std::string_view displayName, int slot, int stackCount, std::int64_t at, std::string_view sourceWorld={});
     // The Host can record a no-op or a live-memory observation, never a saved item.
     Status cancelNativeCustody(std::string_view reference, std::string_view seller, std::int64_t at);
     Status observeNativeCustody(std::string_view reference, std::string_view seller, std::int64_t at);
@@ -413,6 +426,12 @@ class Commerce {
                                     const AcquisitionRejectionProof& evidence,std::int64_t at);
     Status attachAcquisitionCustody(std::int64_t order, std::string_view buyer,
                                     std::string_view reference, std::int64_t at);
+    AcquisitionPayout approveAcquisitionPayout(std::int64_t order,std::string_view world,
+        std::string_view assessment,std::string_view reviewer,std::string_view approval,std::int64_t at);
+    AcquisitionPayout acquisitionPayout(std::int64_t order,std::string_view world,
+        std::string_view seller) const;
+    AcquisitionPayout stageAcquisitionPayout(const AcquisitionOrigin&,std::string_view attempt,std::int64_t at);
+    AcquisitionPayout finishAcquisitionPayout(const AcquisitionPayout&);
     std::int64_t acquisitionCustodyCount(std::int64_t order) const;
     MakeupEconomyApproval makeupEconomyApproval(std::string_view world) const;
     MakeupEconomyApproval makeupReservationApproval(const MakeupEconomyPolicy&,std::int64_t at) const;

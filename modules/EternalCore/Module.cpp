@@ -106,6 +106,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
                 runtime->disable();return status;
             }
         }
+        if(const auto* acquisition=runtime->acquisitionApi()){
+            const EmServiceOffer offerAcquisition{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_ACQUISITION_EARNING_SERVICE,sizeof(EC_ACQUISITION_EARNING_SERVICE)-1),
+                EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,0,acquisition,sizeof(*acquisition),0};
+            if(const auto status=host.publish_service(host.instance,&offerAcquisition);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if(const auto* xp=runtime->commissionXpPermitApi()){
             const EmServiceOffer offerXp{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_COMMISSION_XP_PERMIT_SERVICE,sizeof(EC_COMMISSION_XP_PERMIT_SERVICE)-1),

@@ -1,3 +1,4 @@
+#include "EternalSDK/Commerce/acquisition_wire.hpp"
 #include "LLAdapter.hpp"
 #include "LoginPoem.hpp"
 #include "PersonalHud.hpp"
@@ -607,6 +608,10 @@ struct LLAdapter::Impl {
                 auto* entity = origin.getEntity();
                 if (!entity || !entity->isPlayer()) { output.error("Authenticated player origin required"); return; }
                 player = static_cast<Player*>(entity); identity = authenticated(*player);
+                // Do not treat a delegated command as a direct authenticated Owner/player action.
+                if(!(origin.getSourceId()==player->getNetworkIdentifier())||origin.getSourceSubId()!=player->getClientSubId()) {
+                    output.error("Please run this command from your authenticated game client");return;
+                }
                 if (!identity) { output.error("BDS full authentication required"); return; }
                 identity->bindName(); request.player = identity->value; request.origin = EC_NATIVE_ORIGIN_PLAYER;
             } else if (origin.getOriginType() == CommandOriginType::DedicatedServer) request.origin = EC_NATIVE_ORIGIN_SERVER_CONSOLE;
@@ -627,6 +632,126 @@ struct LLAdapter::Impl {
     static bool inventoryMode(Player& player) {
         return player.getPlayerGameType()==GameType::Survival||
                player.getPlayerGameType()==GameType::Adventure;
+    }
+    void acquisitionPayout(CommandOrigin const& origin,CommandOutput& output,std::string_view args) noexcept {
+        using namespace eternal::sdk;
+        const auto pending=[&] {output.error("原收购结果待核验。只用 recover 原单，不要重新交货或提交新报价。");};
+        try {
+            const bool confirm=args.starts_with("confirm ");
+            if(!confirm&&!args.starts_with("recover ")) {
+                output.error("用法：/ecore acquisition confirm|recover <本人原收购单号>。");return;
+            }
+            args.remove_prefix(8);
+            std::int64_t order=0;
+            const auto parsed=std::from_chars(args.data(),args.data()+args.size(),order);
+            if(args.empty()||args.front()<'1'||args.front()>'9'||parsed.ec!=std::errc{}||
+               parsed.ptr!=args.data()+args.size()||order<=0) {
+                output.error("请填写准确原收购单号。");return;
+            }
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player||
+               !origin.getEntity()||!origin.getEntity()->isPlayer()) {
+                output.error("收购到账仅限本人认证游戏会话。");return;
+            }
+            auto& player=*static_cast<Player*>(origin.getEntity());
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()||
+               !inventoryMode(player)||!player.isPlayerInitialized()||player.isLoading()) {
+                output.error("请由本人在生存或冒险模式提交。");return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            auto identity=authenticated(player);
+            const auto session=liveSession(player);
+            const auto world=worldValidation.acquisitionWorld(player);
+            const auto* gate=ingress();
+            if(!dispatch||!identity||!session||!world||!gate||!gate->instance_epoch) {
+                output.error("当前没有可核验的隔离存档或游戏会话，未开始新付款。");return;
+            }
+            identity->bindName();
+            const auto alive=[&] {
+                const auto current=liveSession(player);
+                const auto save=worldValidation.acquisitionWorld(player);
+                return current&&save&&acquisitionIdEqual(current->id,session->id)&&
+                    current->generation==session->generation&&acquisitionIdEqual(*save,*world)&&inventoryMode(player);
+            };
+            const auto service=[&]<class T>(std::string_view name)->const T* {
+                const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+                    {name.data(),static_cast<uint32_t>(name.size()),0},EC_ACQUISITION_PAYOUT_MAJOR,
+                    EC_ACQUISITION_PAYOUT_MINOR,0,0};
+                EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+                if(host.queryService(request,ref)!=EM_OK||!ref.generation||!ref.table||ref.reserved||
+                   ref.table_size<sizeof(T)||ref.api_major!=EC_ACQUISITION_PAYOUT_MAJOR||
+                   ref.api_minor<EC_ACQUISITION_PAYOUT_MINOR)return nullptr;
+                const auto* t=static_cast<const T*>(ref.table);
+                return t->struct_size==sizeof(T)&&t->struct_version==EC_ACQUISITION_PAYOUT_VERSION&&
+                    t->api_major==EC_ACQUISITION_PAYOUT_MAJOR&&t->api_minor==EC_ACQUISITION_PAYOUT_MINOR&&t->execute?
+                    t:nullptr;
+            };
+            const auto* commercial=service.operator()<EcAcquisitionApprovalApi>(EC_ACQUISITION_APPROVAL_SERVICE);
+            const auto* ledger=service.operator()<EcAcquisitionEarningApi>(EC_ACQUISITION_EARNING_SERVICE);
+            if(!commercial||!ledger) {output.error("专用隔离收购政策尚未启用。");return;}
+            EcAcquisitionApprovalRequest q{sizeof(q),EC_ACQUISITION_PAYOUT_VERSION,EC_ACQUISITION_READ,0,
+                *world,session->id,{},order};
+            EcAcquisitionApprovalReply local{sizeof(local),EC_ACQUISITION_PAYOUT_VERSION};
+            const auto validLocal=[&](const EcAcquisitionApprovalReply& x) {
+                return x.struct_size==sizeof(x)&&x.struct_version==EC_ACQUISITION_PAYOUT_VERSION&&!x.reserved&&
+                    (x.flags==0||x.flags==EC_ACQUISITION_STAGED||
+                     x.flags==(EC_ACQUISITION_STAGED|EC_ACQUISITION_RECORDED))&&
+                    acquisitionOriginValid(x.origin)&&x.origin.order_id==order&&
+                    acquisitionIdEqual(x.origin.world,*world)&&acquisitionIdEqual(x.origin.seller,session->id)&&
+                    (x.flags?(acquisitionId(x.original_attempt)&&x.staged_at_ms>=x.origin.approved_at_ms):
+                             (!acquisitionId(x.original_attempt)&&x.staged_at_ms==0))&&
+                    (x.flags&EC_ACQUISITION_RECORDED?(acquisitionId(x.receipt)&&x.completed_at_ms>=x.staged_at_ms):
+                                                     (!acquisitionId(x.receipt)&&x.completed_at_ms==0));
+            };
+            const auto status=commercial->execute(&q,nullptr,&local);
+            if(status==EC_NOT_FOUND) {output.error("没有本人可核验的隔离批准单。");return;}
+            if(status!=EC_OK||!validLocal(local)||!alive())return pending();
+            EcAcquisitionEarnRequest earn{sizeof(earn),EC_ACQUISITION_PAYOUT_VERSION,EC_ACQUISITION_READ,0,
+                identity->value,session->generation,local.origin,local.original_attempt,local.staged_at_ms};
+            EcAcquisitionEarnReply proof{sizeof(proof),EC_ACQUISITION_PAYOUT_VERSION};
+            const auto first=ledger->execute(gate->bridge_nonce,&earn,&proof);
+            if(first!=EC_OK) {
+                if(local.flags||first==EC_CONFLICT||first==EC_STORAGE_FAILURE||first==EC_PENDING)return pending();
+                if(!confirm||first!=EC_NOT_FOUND) {
+                    output.error("未开始新的入账。需要当前原报价和精确的 Core 单笔授权。");return;
+                }
+                if(!alive())return pending();
+                // Stage once, with the original exact quote, before the only write call.
+                q.action=EC_ACQUISITION_BEGIN;q.attempted_request=requestId();
+                EcAcquisitionApprovalReply staged{sizeof(staged),EC_ACQUISITION_PAYOUT_VERSION};
+                if(!acquisitionId(q.attempted_request)||commercial->execute(&q,nullptr,&staged)!=EC_OK||
+                   !validLocal(staged)||staged.flags!=EC_ACQUISITION_STAGED||
+                   !acquisitionIdEqual(staged.original_attempt,q.attempted_request)||
+                   !sameAcquisitionOrigin(staged.origin,local.origin)||!alive())return pending();
+                local=staged;
+                earn.action=EC_ACQUISITION_BEGIN;earn.original_attempt=staged.original_attempt;
+                earn.staged_at_ms=staged.staged_at_ms;
+                proof={sizeof(proof),EC_ACQUISITION_PAYOUT_VERSION};
+                const auto applied=ledger->execute(gate->bridge_nonce,&earn,&proof);
+                // Read the exact original even if the write reply was interrupted;
+                // this can recover only a committed receipt, never execute again.
+                (void)applied;
+                if(!alive())return pending();
+                earn.action=EC_ACQUISITION_READ;
+                proof={sizeof(proof),EC_ACQUISITION_PAYOUT_VERSION};
+                if(ledger->execute(gate->bridge_nonce,&earn,&proof)!=EC_OK)return pending();
+            }
+            if(!local.flags||proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_ACQUISITION_PAYOUT_VERSION||
+               !acquisitionOriginValid(proof.origin)||!sameAcquisitionOrigin(proof.origin,local.origin)||
+               !acquisitionId(proof.receipt)||!acquisitionIdEqual(proof.original_attempt,local.original_attempt)||
+               proof.staged_at_ms!=local.staged_at_ms||proof.completed_at_ms<local.staged_at_ms||
+               !alive())return pending();
+            q.action=EC_ACQUISITION_FINISH;q.attempted_request={};
+            EcAcquisitionApprovalReply closed{sizeof(closed),EC_ACQUISITION_PAYOUT_VERSION};
+            if(commercial->execute(&q,&proof,&closed)!=EC_OK||!validLocal(closed)||
+               closed.flags!=(EC_ACQUISITION_STAGED|EC_ACQUISITION_RECORDED)||
+               !sameAcquisitionOrigin(closed.origin,proof.origin)||
+               !acquisitionIdEqual(closed.original_attempt,proof.original_attempt)||
+               !acquisitionIdEqual(closed.receipt,proof.receipt)||closed.completed_at_ms!=proof.completed_at_ms)
+                return pending();
+            const auto fraction=std::to_string(closed.origin.amount_minor%100);
+            output.success("Core 原收购已入账 "+std::to_string(closed.origin.amount_minor/100)+"."+
+                (fraction.size()==1?"0":"")+fraction+" 两；整批托管已收讫，不会重复付款。");
+        } catch (...) {pending();}
     }
     const EcCommerceInventoryApi* inventoryService(bool withPlan=false) {
         if(!active||!host.onBoundThread())return nullptr;
@@ -672,7 +797,29 @@ struct LLAdapter::Impl {
             const auto* api=inventoryService();
             if(!api){output.error("Commerce inventory is not enabled");return;}
             const std::string_view args(params.request.mText);
-            if (args=="deposit") {
+            if (args=="deposit"||args=="deposit-acquisition") {
+                const bool earning=args=="deposit-acquisition";
+                std::optional<EcId128> world;
+                const EcAcquisitionIntakeApi* intake=nullptr;
+                if(earning) {
+                    if(!(origin.getSourceId()==player->getNetworkIdentifier())||
+                       origin.getSourceSubId()!=player->getClientSubId()||!player->isPlayerInitialized()||player->isLoading()) {
+                        output.error("请从本人客户端进入隔离存档后提交。");return;
+                    }
+                    world=worldValidation.acquisitionWorld(*player);
+                    const EmServiceRequest q{sizeof(q),EM_STRUCT_VERSION,
+                        {EC_ACQUISITION_INTAKE_SERVICE,sizeof(EC_ACQUISITION_INTAKE_SERVICE)-1,0},
+                        EC_ACQUISITION_PAYOUT_MAJOR,EC_ACQUISITION_PAYOUT_MINOR,0,0};
+                    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+                    if(!world||host.queryService(q,ref)!=EM_OK||!ref.generation||ref.reserved||
+                       ref.table_size<sizeof(EcAcquisitionIntakeApi)||!ref.table) {
+                        output.error("当前未绑定专用隔离收购存档，不扣物品。");return;
+                    }
+                    intake=static_cast<const EcAcquisitionIntakeApi*>(ref.table);
+                    if(intake->struct_size!=sizeof(*intake)||intake->struct_version!=EC_ACQUISITION_PAYOUT_VERSION||
+                       intake->api_major!=EC_ACQUISITION_PAYOUT_MAJOR||intake->api_minor!=EC_ACQUISITION_PAYOUT_MINOR||
+                       !intake->take) {output.error("隔离收购托管版本不符，不扣物品。");return;}
+                }
                 InventoryWork work{player,player->getSelectedItemSlot(),true};
                 const auto& stack=player->getSelectedItem();
                 const auto encoded=encodeStack(stack);
@@ -687,9 +834,11 @@ struct LLAdapter::Impl {
                     std::string_view(item) : std::string_view(name);
                 std::array<char,80> storage{};
                 EcUtf8Buffer reply{storage.data(),static_cast<uint32_t>(storage.size()),0};
-                const auto result=api->take(*actor,requestId(),
-                    static_cast<uint32_t>(work.slot),static_cast<uint32_t>(work.sourceCount),
-                    view(item),view(encoded),view(display),applyStack,&work,&reply);
+                const auto submit=requestId();
+                const auto slot=static_cast<uint32_t>(work.slot),count=static_cast<uint32_t>(work.sourceCount);
+                const auto result=earning?
+                    intake->take(*world,*actor,submit,slot,count,view(item),view(encoded),view(display),applyStack,&work,&reply):
+                    api->take(*actor,submit,slot,count,view(item),view(encoded),view(display),applyStack,&work,&reply);
                 if (result==EC_PENDING && reply.required>1 && reply.required<=storage.size()) {
                     const std::string ref(storage.data(),reply.required-1);
                     output.success("Deposit pending saved-inventory review: "+ref+" (not listable yet)");
@@ -2187,6 +2336,17 @@ struct LLAdapter::Impl {
                     const std::lock_guard lock(lease->mutex);
                     if(lease->owner)lease->owner->openCommerceMarket(origin,output,true);
                     else output.error("大侠商铺暂不可用。");
+                });
+            const std::weak_ptr<PanelAccess> weakAcquisition=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("acquisition").required("request")
+                .execute([weakAcquisition](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    const auto lease=weakAcquisition.lock();
+                    if(!lease){output.error("隔离收购不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->acquisitionPayout(origin,output,params.request.mText);
+                    else output.error("隔离收购不可用。");
                 });
             const std::weak_ptr<PanelAccess> weakAudit=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

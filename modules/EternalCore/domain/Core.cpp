@@ -1,3 +1,5 @@
+#include "EternalSDK/Commerce/acquisition_rules.hpp"
+#include <array>
 #include "Core.hpp"
 #include "Schema.hpp"
 #include "Sha256.hpp"
@@ -456,6 +458,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV12))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=13){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=13");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV13))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -555,11 +562,18 @@ struct Core::Impl {
                     holdMigration.number(2,now());
                     holdMigration.done();
                 }
-                execute(db,detail::schemaV12.data());
-                Statement worldHomeMigration(db,"INSERT INTO schema_migration VALUES(12,?,?)");
-                worldHomeMigration.text(1,detail::sha256(detail::schemaV12));
-                worldHomeMigration.number(2,now());
-                worldHomeMigration.done();
+                if(version<12){
+                    execute(db,detail::schemaV12.data());
+                    Statement worldHomeMigration(db,"INSERT INTO schema_migration VALUES(12,?,?)");
+                    worldHomeMigration.text(1,detail::sha256(detail::schemaV12));
+                    worldHomeMigration.number(2,now());
+                    worldHomeMigration.done();
+                }
+                execute(db,detail::schemaV13.data());
+                Statement acquisitionMigration(db,"INSERT INTO schema_migration VALUES(13,?,?)");
+                acquisitionMigration.text(1,detail::sha256(detail::schemaV13));
+                acquisitionMigration.number(2,now());
+                acquisitionMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1035,6 +1049,12 @@ ORDER BY createdAt DESC LIMIT ?
                         {},
                         false,
                         "Caller is not registered in this database"};
+            if(metadata.moduleId=="commerce"&&op=="adjust_asset"&&asset==Asset::Coin&&delta>0&&
+               key.size()==32&&key.starts_with("4557414351563101")) {
+                Statement closed(db,"SELECT 1 FROM isolated_acquisition_earnings WHERE legacyKey=?");
+                closed.text(1,key);
+                if(closed.row())return {Status::Conflict,{},false,"Original acquisition uses isolated earning"};
+            }
             if (auto old = replay(actor, key, hash, requestScope(metadata))) {
                 if (old->replayed)
                     tx.commit();
@@ -2114,6 +2134,133 @@ CommissionXpPermitProof Core::commissionXpPermit(const Actor& actor,const Commis
         const auto replied=now();
         if(replied<issued||replied>=expires)return {Status::Conflict};
         return {Status::Ok,permit,issued,expires,true};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::string_view earningModule="core.isolated-acquisition";
+constexpr std::string_view earningOperation="isolated_acquisition_credit";
+bool earningValid(const AcquisitionEarningTerms& t) {
+    return rewardId(t.world)&&rewardId(t.seller)&&rewardId(t.quote)&&rewardId(t.custody)&&
+        rewardId(t.approval)&&t.seal.size()==64&&t.seal.find_first_not_of("0123456789abcdef")==t.seal.npos&&
+        t.seal.find_first_not_of('0')!=t.seal.npos&&t.order>0&&
+        eternal::sdk::validSingleStackAcquisition(t.item,t.quantity,t.amount)&&
+        eternal::sdk::acquisitionQuoteDay(t.quotedAt)>=0&&t.approvedAt>=t.quotedAt&&
+        eternal::sdk::acquisitionQuoteDay(t.approvedAt)==eternal::sdk::acquisitionQuoteDay(t.quotedAt);
+}
+std::string earningPayload(const Actor& actor,const AcquisitionEarningTerms& t,std::string_view attempt,int64_t staged) {
+    return fields({earningOperation,actor.uuid(),actor.playerId(),t.world,t.seller,t.quote,t.custody,
+        t.approval,t.item,t.seal,std::to_string(t.order),std::to_string(t.quantity),std::to_string(t.amount),
+        std::to_string(t.quotedAt),std::to_string(t.approvedAt),attempt,std::to_string(staged)});
+}
+std::string legacyAcquisitionKey(std::int64_t order) {
+    std::array<char,16> bytes{};
+    const auto result=std::to_chars(bytes.data(),bytes.data()+bytes.size(),order,16);
+    const auto length=static_cast<std::size_t>(result.ptr-bytes.data());
+    return "4557414351563101"+std::string(16-length,'0')+std::string(bytes.data(),length);
+}
+std::string earningReceipt(std::string_view tx,std::string_view key,std::string_view hash,
+    const Actor& actor,int64_t amount,int64_t at) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(key)+",\"requestHash\":"+quote(hash)+
+        ",\"operation\":"+quote(earningOperation)+",\"status\":\"committed\",\"targetUuid\":"+quote(actor.uuid())+
+        ",\"coinMinor\":"+std::to_string(amount)+",\"completedAt\":"+std::to_string(at)+"}";
+}
+AcquisitionEarningProof priorEarning(sqlite3* db,const Actor& actor,const AcquisitionEarningTerms& t,
+    std::string_view key,std::string_view attempt,int64_t staged) {
+    Statement q(db,R"SQL(
+SELECT a.playerUuid,a.transactionId,a.attempt,a.stagedAt,a.completedAt,
+       t.executorScope,t.idempotencyKey,t.operation,t.moduleId,t.actorUuid,t.requestId,t.status,t.resultCode,
+       t.createdAt,t.payload,t.requestHash,r.requestHash,r.payload,e.transactionId,e.uuid,e.asset,e.delta,
+       (SELECT count(*) FROM entries x WHERE x.transactionId=a.transactionId)
+ FROM isolated_acquisition_earnings a
+ LEFT JOIN transactions t ON t.transactionId=a.transactionId
+ LEFT JOIN receipts r ON r.transactionId=a.transactionId
+ LEFT JOIN entries e ON e.id=a.entryId
+ WHERE a.legacyKey=?1
+)SQL");
+    q.text(1,legacyAcquisitionKey(t.order));
+    const DomainRequestMetadata meta{std::string(earningModule)};
+    if(!q.row()) {
+        Statement collision(db,R"SQL(
+SELECT 1 FROM isolated_acquisition_earnings WHERE quote=?1 OR custody=?2 OR approval=?3
+ UNION ALL SELECT 1 FROM transactions WHERE moduleId='commerce' AND operation='adjust_asset' AND idempotencyKey=?4
+ UNION ALL SELECT 1 FROM transactions WHERE executorScope=?5 AND actorUuid=?6 AND idempotencyKey=?7
+ LIMIT 1
+)SQL");
+        collision.text(1,t.quote);collision.text(2,t.custody);collision.text(3,t.approval);
+        collision.text(4,legacyAcquisitionKey(t.order));collision.text(5,requestScope(meta));
+        collision.text(6,actor.uuid());collision.text(7,key);
+        return {collision.row()?Status::Conflict:Status::NotFound};
+    }
+    const auto tx=q.string(1),originalAttempt=q.string(2);
+    const auto stagedAt=q.integer(3),completed=q.integer(4);
+    const auto payload=earningPayload(actor,t,originalAttempt,stagedAt),hash=detail::sha256(payload);
+    if(q.string(0)!=actor.uuid()||q.string(14)!=payload||
+       (!attempt.empty()&&(attempt!=originalAttempt||staged!=stagedAt)))return {Status::Conflict};
+    auto expected=earningReceipt(tx,key,hash,actor,t.amount,completed);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(earningModule)+",\"requestId\":"+quote(originalAttempt)+"}";
+    if(tx.size()!=35||!tx.starts_with("tx_")||!rewardId(std::string_view(tx).substr(3))||
+       !rewardId(originalAttempt)||stagedAt<t.approvedAt||completed<stagedAt||
+       eternal::sdk::acquisitionQuoteDay(completed)!=eternal::sdk::acquisitionQuoteDay(t.quotedAt)||
+       q.string(5)!=requestScope(meta)||q.string(6)!=key||q.string(7)!=earningOperation||q.string(8)!=earningModule||
+       q.string(9)!=actor.uuid()||q.string(10)!=originalAttempt||q.string(11)!="committed"||q.integer(12)!=0||
+       q.integer(13)!=completed||q.string(15)!=hash||q.string(16)!=hash||q.string(17)!=expected||
+       q.string(18)!=tx||q.string(19)!=actor.uuid()||q.string(20)!="coin"||q.integer(21)!=t.amount||q.integer(22)!=1)
+        return {Status::StorageError};
+    return {Status::Ok,tx,originalAttempt,stagedAt,completed};
+}
+}
+bool Core::validAcquisitionEarningPolicy(const AcquisitionEarningPolicy& policy) {
+    return earningValid(policy.terms)&&policy.cutoff>policy.terms.approvedAt&&
+        policy.cutoff-policy.terms.approvedAt<=3600000&&
+        eternal::sdk::acquisitionQuoteDay(policy.cutoff-1)==eternal::sdk::acquisitionQuoteDay(policy.terms.quotedAt);
+}
+AcquisitionEarningProof Core::acquisitionEarning(const Actor& actor,const AcquisitionEarningTerms& t,
+    std::string_view attempt,int64_t staged,const AcquisitionEarningPolicy* policy,bool begin) {
+    if(!earningValid(t)||actor.playerId()!="player_"+t.seller||
+       (attempt.empty()?(staged!=0||begin):(!rewardId(attempt)||staged<t.approvedAt||
+           eternal::sdk::acquisitionQuoteDay(staged)!=eternal::sdk::acquisitionQuoteDay(t.quotedAt))))
+        return {Status::Invalid};
+    const auto key=detail::sha256(fields({earningOperation,t.custody})).substr(0,32);
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        if(!impl_->permits(actor,Permission::MoneyRead))return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto old=priorEarning(db,actor,t,key,attempt,staged);
+        if(old.status!=Status::NotFound)return old;
+        if(!policy||policy->terms!=t||!validAcquisitionEarningPolicy(*policy))return {Status::PermissionDenied};
+        const auto eligible=[&](std::int64_t at) {
+            return at>=t.approvedAt&&at>=staged&&at<policy->cutoff&&
+                eternal::sdk::acquisitionQuoteDay(at)==eternal::sdk::acquisitionQuoteDay(t.quotedAt);
+        };
+        const auto checked=now();if(!eligible(checked))return {Status::PermissionDenied};
+        if(!begin)return {Status::NotFound};
+        Transaction tx(db);
+        const auto prior=priorEarning(db,actor,t,key,attempt,staged);
+        if(prior.status!=Status::NotFound)return prior;
+        const auto at=now();if(at<checked||!eligible(at))return {Status::PermissionDenied};
+        const auto before=amount(db,actor.uuid(),Asset::Coin);
+        if(before>INT64_MAX-t.amount||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX)
+            return {Status::Overflow};
+        const auto payload=earningPayload(actor,t,attempt,staged),hash=detail::sha256(payload);
+        const auto txId=randomId(db);
+        const DomainRequestMetadata meta{std::string(earningModule),"acquisition.isolated.credit",std::string(attempt),0};
+        impl_->record(txId,key,hash,payload,earningOperation,actor,"Exact approved native custody acquisition",
+                      at,meta,actor.uuid());
+        writeBalance(db,actor.uuid(),Asset::Coin,before+t.amount);
+        const auto entry=impl_->entry(txId,actor.uuid(),Asset::Coin,t.amount,before+t.amount,at);
+        if(entry<=0)return {Status::StorageError};
+        impl_->inject(FaultPoint::AfterDebit);
+        Statement add(db,"INSERT INTO isolated_acquisition_earnings VALUES(?,?,?,?,?,?,?,?,?,?)");
+        add.text(1,legacyAcquisitionKey(t.order));add.text(2,t.quote);add.text(3,t.custody);
+        add.text(4,t.approval);add.text(5,actor.uuid());add.text(6,attempt);
+        add.text(7,txId);add.number(8,entry);add.number(9,staged);add.number(10,at);add.done();
+        const auto completed=impl_->complete(tx,txId,hash,earningReceipt(txId,key,hash,actor,t.amount,at),at,Status::Ok,meta);
+        if(completed.status!=Status::Ok)return {completed.status};
+        const auto verified=priorEarning(db,actor,t,key,attempt,staged);
+        return verified.status==Status::NotFound?AcquisitionEarningProof{Status::StorageError}:verified;
     }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 

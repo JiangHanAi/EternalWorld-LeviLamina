@@ -92,7 +92,7 @@ inline bool open(Player&,Read,Page page={}) noexcept;
 inline bool detail(Player& player,Read read,Page page,Request request) noexcept {
     try {
         const auto dto=payload(player,read,request,true);
-        if(!dto||dto->size()!=14||text(*dto,"ref")!=std::string_view(request.reference)||
+        if(!dto||(dto->size()!=14&&dto->size()!=15)||text(*dto,"ref")!=std::string_view(request.reference)||
            integer(*dto,"attempt")!=request.attempt)return false;
         const auto item=text(*dto,"item"),observation=text(*dto,"observation"),hash=text(*dto,"payloadHash");
         const auto attemptHash=text(*dto,"attemptHash");
@@ -105,6 +105,10 @@ inline bool detail(Player& player,Read read,Page page,Request request) noexcept 
         };
         if(!validHash(*hash)||!attemptHash||!validHash(*attemptHash)||!beforeHash||!afterHash)return false;
         const bool intake=request.section==Section::Intake;
+        const auto sourceWorld=text(*dto,"sourceWorld");
+        if(dto->size()==15&&(!intake||!sourceWorld||sourceWorld->size()!=32||
+           sourceWorld->find_first_not_of('0')==sourceWorld->npos||
+           sourceWorld->find_first_not_of("0123456789abcdef")!=sourceWorld->npos))return false;
         const bool plan=intake?(!beforeHash->empty()||!afterHash->empty()):*slot>=0;
         if((request.section==Section::Intake&&(*slot<0||*slot>8))||
            (request.section==Section::Parcel&&(*slot< -1||*slot>35))||
@@ -113,6 +117,7 @@ inline bool detail(Player& player,Read read,Page page,Request request) noexcept 
            (!plan&&(!beforeHash->empty()||!afterHash->empty())))return false;
         std::string content="单号："+request.reference+"\n物品："+std::string(*item);
         if(*count)content+=" × "+std::to_string(*count);
+        if(sourceWorld)content+="\n只核验此隔离存档："+std::string(*sourceWorld);
         if(plan&&!intake)content+="\n计划发放槽位（从 0 计）："+std::to_string(*slot);
         else if(*slot>=0)content+="\n原槽位（从 0 计）："+std::to_string(*slot);
         if(request.attempt)content+="\n发放尝试："+std::to_string(request.attempt);

@@ -1,4 +1,5 @@
 #pragma once
+#include "EternalSDK/Commerce/native_acquisition_payout_abi.h"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/native_world_home_hold_abi.h"
 #include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
@@ -27,6 +28,7 @@ public:
     EmStatus disable() noexcept;
     const EternalCorePhase2Api* phase2Api()const noexcept;
     const EcNativeIngressApi* nativeApi()const noexcept;
+    const EcAcquisitionEarningApi* acquisitionApi()const noexcept;
     const EcFirstJoinApi* firstJoinApi()const noexcept;
     const EcNativeLifeCheckinLedgerApi* lifeCheckinLedgerApi()const noexcept;
     const EcStarterSilverApi* starterSilverApi()const noexcept;
