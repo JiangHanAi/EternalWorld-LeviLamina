@@ -537,6 +537,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV26))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=27){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=27");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV27))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -548,7 +553,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : version == 23 ? "024-" : version == 24 ? "025-" : version == 25 ? "026-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : version == 18 ? "019-" : version == 19 ? "020-" : version == 20 ? "021-" : version == 21 ? "022-" : version == 22 ? "023-" : version == 23 ? "024-" : version == 24 ? "025-" : version == 25 ? "026-" : version == 26 ? "027-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -734,11 +739,20 @@ struct Core::Impl {
                     expandableMigration.number(2,now());
                     expandableMigration.done();
                 }
-                execute(db,detail::schemaV26.data());
-                Statement streak15XpMigration(db,"INSERT INTO schema_migration VALUES(26,?,?)");
-                streak15XpMigration.text(1,detail::sha256(detail::schemaV26));
-                streak15XpMigration.number(2,now());
-                streak15XpMigration.done();
+                if(version<26){
+                    execute(db,detail::schemaV26.data());
+                    Statement streak15XpMigration(db,"INSERT INTO schema_migration VALUES(26,?,?)");
+                    streak15XpMigration.text(1,detail::sha256(detail::schemaV26));
+                    streak15XpMigration.number(2,now());
+                    streak15XpMigration.done();
+                }
+                if(version<27){
+                    execute(db,detail::schemaV27.data());
+                    Statement auditMigration(db,"INSERT INTO schema_migration VALUES(27,?,?)");
+                    auditMigration.text(1,detail::sha256(detail::schemaV27));
+                    auditMigration.number(2,now());
+                    auditMigration.done();
+                }
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1283,10 +1297,57 @@ ORDER BY createdAt DESC LIMIT ?
                             ",\"targetUuid\":" + quote(target) + "}",
                         time, status, metadata);
     }
+    void recordNativeAssetAudit(const Actor& actor,std::string_view target,Asset asset,std::int64_t before,
+            std::int64_t delta,std::int64_t after,std::string_view reason,const DomainRequestMetadata& meta,
+            std::string_view id,std::string_view hash,std::int64_t auditId,std::int64_t entryId,
+            std::int64_t at,NativeAssetAuditOrigin origin) {
+        const auto diagnostic=origin==NativeAssetAuditOrigin::ConfirmedDiagnostic;
+        const auto action=delta>0?"asset.add":"asset.deduct";
+        // This branch can describe an authorized existing operation, never
+        // authorize the operation itself. Its source is private to Core.
+        if((origin!=NativeAssetAuditOrigin::ManualCommand&&!diagnostic)||meta.moduleId!="core"||
+           meta.action!=action||meta.requestId.size()!=32||
+           meta.requestId.find_first_not_of("0123456789abcdef")!=meta.requestId.npos||
+           meta.requestId.find_first_not_of('0')==meta.requestId.npos||!meta.permissionRevision||
+           meta.canonicalRequestPayload.empty()||reason.size()>256||auditId<=0||entryId<=0||
+           (diagnostic&&(actor.uuid()!=target||asset!=Asset::Coin||delta!=100)))
+            throw SqlError(SQLITE_CORRUPT,"Invalid native asset authorization evidence");
+        const auto roleName=owns(actor)?"owner":role(actor,Role::Admin)?"admin":
+            asset==Asset::Coin&&role(actor,Role::EconomyManager)?"economy_manager":
+            asset==Asset::Coin&&role(actor,Role::Economy)?"economy":nullptr;
+        if(!roleName)throw SqlError(SQLITE_CORRUPT,"Missing original native asset role");
+        Statement add(db,R"SQL(
+ INSERT INTO native_asset_admin_audit(transactionId,entryId,originalAuditId,source,actorUuid,actorPlayerId,
+     targetUuid,targetPlayerId,authorizingRole,identityRevision,permissionRevision,action,asset,beforeMinor,
+     deltaMinor,afterMinor,reason,reasonSha256,requestId,originalKey,requestHash,committedAt)
+ SELECT t.transactionId,e.id,a.id,?,p.uuid,p.playerId,q.uuid,q.playerId,?,p.identityVersion,
+        p.permissionRevision,a.operation,e.asset,?,e.delta,e.balanceAfter,a.reason,?,t.requestId,t.idempotencyKey,t.requestHash,t.createdAt
+ FROM transactions t JOIN entries e ON e.transactionId=t.transactionId AND e.id=?
+ JOIN audit a ON a.transactionId=t.transactionId AND a.id=?
+ JOIN players p ON p.uuid=t.actorUuid JOIN players q ON q.uuid=e.uuid
+ WHERE t.transactionId=? AND t.operation='adjust_asset' AND t.status='committed' AND t.resultCode=0
+   AND t.moduleId='core' AND t.executorScope='core.domain.v1' AND t.requestId=? AND t.requestHash=?
+   AND t.createdAt=? AND t.permissionRevision=? AND p.identityVersion=? AND p.permissionRevision=t.permissionRevision
+   AND p.uuid=? AND p.playerId=? AND q.uuid=? AND e.asset=? AND e.delta=? AND e.balanceAfter=?
+   AND a.actorUuid=p.uuid AND a.targetUuid=q.uuid AND a.reason=? AND a.operation=? AND a.resultCode=0
+   AND a.createdAt=t.createdAt AND a.moduleId=t.moduleId AND a.requestId=t.requestId
+   AND a.requestHash=t.requestHash AND a.permissionRevision=t.permissionRevision
+)SQL");
+        add.text(1,diagnostic?"native_confirmed_diagnostic":"native_asset");add.text(2,roleName);
+        add.number(3,before);add.text(4,detail::sha256(reason));add.number(5,entryId);add.number(6,auditId);
+        add.text(7,id);add.text(8,meta.requestId);add.text(9,hash);add.number(10,at);
+        add.number(11,static_cast<std::int64_t>(meta.permissionRevision));
+        add.number(12,static_cast<std::int64_t>(actor.identityVersion()));
+        add.text(13,actor.uuid());add.text(14,actor.playerId());add.text(15,target);add.text(16,name(asset));
+        add.number(17,delta);add.number(18,after);add.text(19,reason);add.text(20,action);add.done();
+        if(sqlite3_changes(db)!=1)throw SqlError(SQLITE_CORRUPT,"Native asset audit does not match its original");
+    }
+
     enum class AssetAuthority { OwnerGrant, Operator, ConfirmedSelfPurchase };
     Result changeAsset(const Actor &actor, std::string_view targetValue, Asset asset,
                        std::int64_t delta, std::string_view reason, std::string_view key,
-                       const DomainRequestMetadata &metadata, AssetAuthority authority) {
+                       const DomainRequestMetadata &metadata, AssetAuthority authority,
+                       NativeAssetAuditOrigin auditOrigin=NativeAssetAuditOrigin::None) {
         const auto target = uuid(targetValue);
         const bool ownerOnly = authority == AssetAuthority::OwnerGrant,
                    market = authority == AssetAuthority::ConfirmedSelfPurchase;
@@ -1343,8 +1404,14 @@ ORDER BY createdAt DESC LIMIT ?
             const auto after = before + delta, time = now();
             const auto id = randomId(db);
             record(id, key, hash, payload, op, actor, reason, time, metadata, *target);
+            // In the successful record path, the last inserted row is the
+            // just-written original audit row. The scoped append verifies it.
+            const auto originalAudit=sqlite3_last_insert_rowid(db);
             writeBalance(db, *target, asset, after);
-            entry(id, *target, asset, delta, after, time);
+            const auto originalEntry=entry(id, *target, asset, delta, after, time);
+            if(auditOrigin!=NativeAssetAuditOrigin::None)
+                recordNativeAssetAudit(actor,*target,asset,before,delta,after,reason,metadata,id,hash,
+                                       originalAudit,originalEntry,time,auditOrigin);
             inject(FaultPoint::AfterDebit);
             return complete(
                 tx, id, hash,
@@ -2151,8 +2218,57 @@ Result Core::ownerGrant(const Actor &actor, std::string_view target, Asset asset
 }
 Result Core::adjustAsset(const Actor &actor, std::string_view target, Asset asset,
                          std::int64_t delta, std::string_view reason, std::string_view key,
-                         const DomainRequestMetadata &metadata) {
-    return impl_->changeAsset(actor, target, asset, delta, reason, key, metadata, Impl::AssetAuthority::Operator);
+                         const DomainRequestMetadata &metadata,NativeAssetAuditOrigin origin) {
+    return impl_->changeAsset(actor, target, asset, delta, reason, key, metadata, Impl::AssetAuthority::Operator,origin);
+}
+NativeAssetAuditPage Core::nativeAssetAudit(const Actor& owner,std::int64_t before) const {
+    if(before<=0)return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if(!impl_->owns(owner))return {Status::PermissionDenied};
+        Statement q(impl_->db,R"SQL(
+SELECT s.id,s.committedAt,s.beforeMinor,s.deltaMinor,s.afterMinor,s.identityRevision,s.permissionRevision,
+       s.actorPlayerId,s.targetPlayerId,s.authorizingRole,s.action,s.asset,s.source,s.reason,s.reasonSha256,
+       s.requestId,s.requestHash,s.transactionId,t.payload,
+       CASE WHEN t.actorUuid=s.actorUuid AND t.operation='adjust_asset' AND t.status='committed' AND t.resultCode=0
+          AND t.moduleId='core' AND t.executorScope='core.domain.v1' AND t.requestId=s.requestId
+          AND t.idempotencyKey=s.originalKey AND t.requestHash=s.requestHash
+          AND t.permissionRevision=s.permissionRevision AND t.createdAt=s.committedAt
+          AND e.transactionId=s.transactionId AND e.uuid=s.targetUuid AND e.asset=s.asset
+          AND e.delta=s.deltaMinor AND e.balanceAfter=s.afterMinor
+          AND a.transactionId=s.transactionId AND a.actorUuid=s.actorUuid AND a.targetUuid=s.targetUuid
+          AND a.moduleId='core' AND a.operation=s.action AND a.reason=s.reason AND a.resultCode=0
+          AND a.requestId=s.requestId AND a.requestHash=s.requestHash AND a.permissionRevision=s.permissionRevision
+          AND a.createdAt=s.committedAt AND pa.playerId=s.actorPlayerId AND pt.playerId=s.targetPlayerId
+          AND r.requestHash=s.requestHash AND json_extract(r.payload,'$.transactionId')=s.transactionId
+          AND json_extract(r.payload,'$.requestId')=s.requestId AND json_extract(r.payload,'$.requestHash')=s.requestHash
+          AND json_extract(r.payload,'$.idempotencyKey')=s.originalKey
+          AND json_extract(r.payload,'$.status')='committed' AND json_extract(r.payload,'$.operation')='adjust_asset'
+          AND json_extract(r.payload,'$.targetUuid')=s.targetUuid AND json_extract(r.payload,'$.asset')=s.asset
+          AND json_extract(r.payload,'$.amount')=s.deltaMinor AND json_extract(r.payload,'$.balance')=s.afterMinor
+          AND json_extract(r.payload,'$.request.reason')=s.reason
+          AND json(json_extract(r.payload,'$.request'))=json(t.payload)
+          AND ('player_'||json_extract(r.payload,'$.request.target'))=s.targetPlayerId
+          THEN 1 ELSE 0 END
+ FROM native_asset_admin_audit s LEFT JOIN transactions t ON t.transactionId=s.transactionId
+ LEFT JOIN entries e ON e.id=s.entryId LEFT JOIN audit a ON a.id=s.originalAuditId
+ LEFT JOIN receipts r ON r.transactionId=s.transactionId
+ LEFT JOIN players pa ON pa.uuid=s.actorUuid LEFT JOIN players pt ON pt.uuid=s.targetUuid
+ WHERE s.id<? ORDER BY s.id DESC LIMIT ?
+)SQL");
+        q.number(1,before);q.number(2,transferAlertPageSize+1);
+        NativeAssetAuditPage page{Status::Ok};
+        while(q.row()){
+            if(page.rows.size()==transferAlertPageSize){page.nextBefore=page.rows.back().id;break;}
+            if(q.integer(19)!=1||!reasonValid(q.string(13))||
+               detail::sha256(q.string(13))!=q.string(14)||detail::sha256(q.string(18))!=q.string(16))
+                return {Status::StorageError};
+            page.rows.push_back({q.integer(0),q.integer(1),q.integer(2),q.integer(3),q.integer(4),
+                q.integer(5),q.integer(6),q.string(7),q.string(8),q.string(9),q.string(10),q.string(11),
+                q.string(12),q.string(13),q.string(14),q.string(15),q.string(16),q.string(17)});
+        }
+        return page;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 Result Core::marketDebit(const Actor &buyer, std::int64_t orderId, std::int64_t totalMinor,
                          const DomainRequestMetadata &metadata) {

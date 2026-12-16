@@ -455,6 +455,16 @@ struct DomainRequestMetadata {
     // legacy internal encoding. This field never authorizes an operation.
     std::string canonicalRequestPayload{};
 };
+enum class NativeAssetAuditOrigin { None, ManualCommand, ConfirmedDiagnostic };
+struct NativeAssetAuditRow {
+    std::int64_t id{},committedAt{},beforeMinor{},deltaMinor{},afterMinor{},identityRevision{},permissionRevision{};
+    std::string actor,target,role,action,asset,source,reason,reasonHash,requestId,requestHash,transactionId;
+};
+struct NativeAssetAuditPage {
+    Status status{Status::Invalid};
+    std::vector<NativeAssetAuditRow> rows;
+    std::int64_t nextBefore{};
+};
 struct DenialRecord {
     std::optional<std::string> actorUuid;
     std::string moduleId, action, targetUuid, reason, requestId, transactionId;
@@ -543,7 +553,9 @@ class Core {
                       const DomainRequestMetadata &metadata = {});
     Result adjustAsset(const Actor &actor, std::string_view targetUuid, Asset asset,
                        std::int64_t delta, std::string_view reason, std::string_view idempotencyKey,
-                       const DomainRequestMetadata &metadata = {});
+                       const DomainRequestMetadata &metadata = {},
+                       NativeAssetAuditOrigin origin = NativeAssetAuditOrigin::None);
+    NativeAssetAuditPage nativeAssetAudit(const Actor& owner,std::int64_t before) const;
     // Coin transfer works for registered offline targets. Reputation is not transferable.
     Result transfer(const Actor &caller, std::string_view targetUuid, std::int64_t amount,
                     std::string_view reason, std::string_view idempotencyKey,

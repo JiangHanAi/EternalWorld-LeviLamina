@@ -825,7 +825,8 @@ struct Runtime::Impl {
     }
     DomainRequestMetadata metadata(const EcPhase2MutationRequest& request,const Capability& cap,const Binding& b,std::string_view reason){return {b.module,operationName(request.operation),id(request.meta.request_id),cap.roleRevision,canonical(request,reason).dump()};}
     void audit(EcStatus result,const Session* actor,std::string_view module,std::string_view action,std::string_view target){if(core)core->auditDenied({actor?std::optional<std::string>{actor->actor.uuid()}:std::nullopt,std::string(module),std::string(action),std::string(target),"Runtime authorization rejected",{}, {},denialStatus(result),actor?core->permissionRevision(actor->actor.uuid()).value_or(0):0});}
-    Result mutate(const EcPhase2MutationRequest& request,bool trustedDevelopment,EcStatus& code){
+    Result mutate(const EcPhase2MutationRequest& request,bool trustedDevelopment,EcStatus& code,
+                  NativeAssetAuditOrigin auditOrigin=NativeAssetAuditOrigin::None){
         Result failed{Status::Invalid,{},false,{}};code=EC_INVALID_ARGUMENT;auto reason=text(request.reason,256);
         bool roleChange=request.operation==EC_P2_OP_ROLE_GRANT||request.operation==EC_P2_OP_ROLE_REVOKE;
         bool moneyChange=request.operation==EC_P2_OP_ASSET_ADD||request.operation==EC_P2_OP_ASSET_DEDUCT||request.operation==EC_P2_OP_TRANSFER;
@@ -846,6 +847,11 @@ struct Runtime::Impl {
         };
         if(code!=EC_OK)return saveRejected(code);
         if(cap->taxMinor!=request.reserved[0]){code=EC_DENIED;return saveRejected(code);}
+        if(auditOrigin!=NativeAssetAuditOrigin::None&&
+           (!trustedDevelopment||b->module!="core"||nativeBinding!=id(request.meta.caller_context)||
+            (request.operation!=EC_P2_OP_ASSET_ADD&&request.operation!=EC_P2_OP_ASSET_DEDUCT))){
+            code=EC_DENIED;return saveRejected(code);
+        }
         auto feature=roleChange?EC_P2_FEATURE_ROLES:EC_P2_FEATURE_ASSET_MUTATION;
         if(!(productionFeatures()&feature)&&!(developmentAvailable()&&(trustedDevelopment||cap->developmentOnly))){code=EC_UNSUPPORTED;return saveRejected(code);}
         if(roleChange&&(request.role_mask&~EC_P2_ROLE_MUTABLE_ALL)){code=EC_DENIED;return saveRejected(code);}
@@ -860,7 +866,7 @@ struct Runtime::Impl {
         Result result;
         if(roleChange)result=core->setRole(session->actor,target.player->uuid,static_cast<Role>(std::countr_zero(request.role_mask)),request.operation==EC_P2_OP_ROLE_GRANT,*reason,id(request.meta.idempotency_key),meta);
         else if(request.operation==EC_P2_OP_TRANSFER)result=core->transfer(session->actor,recipient.player->uuid,request.minor_units,*reason,id(request.meta.idempotency_key),meta,static_cast<std::int64_t>(cap->taxMinor));
-        else result=core->adjustAsset(session->actor,target.player->uuid,asset(request.asset),request.operation==EC_P2_OP_ASSET_DEDUCT?-request.minor_units:request.minor_units,*reason,id(request.meta.idempotency_key),meta);
+        else result=core->adjustAsset(session->actor,target.player->uuid,asset(request.asset),request.operation==EC_P2_OP_ASSET_DEDUCT?-request.minor_units:request.minor_units,*reason,id(request.meta.idempotency_key),meta,auditOrigin);
         code=status(result.status);if(result.status==Status::Conflict)result=core->recordRejectedRequest(session->actor,target.player->uuid,operationName(request.operation),meta.canonicalRequestPayload,*reason,id(request.meta.idempotency_key),Status::Conflict,meta);
         if(result.status==Status::Ok&&!result.replayed&&moneyChange){auto& spent=request.asset==EC_P2_ASSET_REPUTATION?b->repSpent:b->moneySpent;spent+=request.minor_units;}
         return result;
@@ -2563,6 +2569,38 @@ struct Runtime::Impl {
                                  {"alerts",std::move(rows)},{"more",page.more},
                                  {"status","review_only"}}.dump(),flags);
     }
+    Cached nativeAssetAudit(const EcNativeCommandRequest& request,std::istringstream& input) {
+        constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
+        if(!developmentAvailable())return result(EC_UNSUPPORTED,"此入口仅核对 Core 隔离验证资产原账",flags);
+        if(request.origin!=EC_NATIVE_ORIGIN_PLAYER)
+            return result(EC_DENIED,"私有原账仅供当前认证服主，控制台不代查",flags);
+        Session* session=nullptr;
+        const auto code=extract(request.player,session);
+        if(code!=EC_OK||!session)return result(code==EC_OK?EC_DENIED:code,"需要实时认证的服主会话",flags);
+        std::int64_t before=INT64_MAX;
+        std::string cursor,extra;
+        if(input>>cursor){
+            const auto* end=cursor.data()+cursor.size();
+            const auto parsed=std::from_chars(cursor.data(),end,before);
+            if(cursor.empty()||cursor.front()<'1'||cursor.front()>'9'||parsed.ec!=std::errc{}||
+               parsed.ptr!=end||before<=0||input>>extra)
+                return result(EC_INVALID_ARGUMENT,"asset-audit [更早审计游标]",flags);
+        }
+        const auto page=core->nativeAssetAudit(session->actor,before);
+        if(page.status==Status::PermissionDenied)return result(EC_DENIED,"需要当前服主权限",flags);
+        if(page.status!=Status::Ok)return result(status(page.status),"无法核对实际变更原账，不代表没有变更",flags);
+        Json rows=Json::array();
+        for(const auto& row:page.rows)rows.push_back(Json{{"auditId",row.id},{"committedAtUnixMs",row.committedAt},
+            {"actor",row.actor},{"target",row.target},{"roleAtCommit",row.role},{"identityRevision",row.identityRevision},
+            {"permissionRevision",row.permissionRevision},{"source",row.source},{"action",row.action},{"asset",row.asset},
+            {"beforeMinor",std::to_string(row.beforeMinor)},{"deltaMinor",std::to_string(row.deltaMinor)},
+            {"afterMinor",std::to_string(row.afterMinor)},{"reason",row.reason},{"reasonSha256",row.reasonHash},
+            {"originalRequestId",row.requestId},{"originalRequestSha256",row.requestHash},{"transactionId",row.transactionId}});
+        // Escape supplied text as ASCII JSON, never interpreting reason text
+        // as Bedrock color controls, bidi formatting, or command content.
+        return result(EC_OK,Json{{"type","actual_native_asset_audit"},{"rows",std::move(rows)},
+            {"nextBefore",page.nextBefore},{"coverage","signed_native_adjustments_only"}}.dump(-1,' ',true),flags);
+    }
     Cached rapidGainAlerts(const EcNativeCommandRequest& request,std::istringstream& input) {
         constexpr auto flags=EC_NATIVE_REPLY_DEVELOPMENT_ONLY;
         if(!developmentAvailable()||!devValidation||!validatedAssets||!validationRapidCoinGain)
@@ -2650,6 +2688,7 @@ struct Runtime::Impl {
         std::istringstream command{std::string(commandText)};std::string op;command>>op;
         if(op=="status"||op=="selfcheck"){std::string extra;if(command>>extra)return result(EC_INVALID_ARGUMENT,"Unexpected diagnostic arguments");return result(EC_OK,diagnostics());}
         if(!core)return result(EC_UNSUPPORTED,"Core health-only mode: private Owner configuration required");
+        if(op=="asset-audit")return nativeAssetAudit(request,command);
         if(op=="rapid-gain-incidents")return rapidGainAlerts(request,command);
         if(op=="transfer-alerts") {
             std::string extra;
@@ -2742,7 +2781,8 @@ struct Runtime::Impl {
         std::uint32_t which=0,operation=0;std::int64_t amount=0;std::uint64_t roleMask=0;std::optional<PlayerSnapshot> recipient;
         if(op=="role"){auto selected=role(kind);if(!selected||(value!="on"&&value!="off"))return result(EC_INVALID_ARGUMENT,"Unknown role or enabled state");operation=value=="on"?EC_P2_OP_ROLE_GRANT:EC_P2_OP_ROLE_REVOKE;roleMask=UINT64_C(1)<<static_cast<unsigned>(*selected);}
         else{auto end=std::from_chars(value.data(),value.data()+value.size(),amount);if(end.ec!=std::errc{}||end.ptr!=value.data()+value.size()||!amount||amount==INT64_MIN)return result(EC_INVALID_ARGUMENT,"Invalid integer amount");if(op=="transfer"){if(amount<0)return result(EC_INVALID_ARGUMENT,"Transfer amount must be positive");which=EC_P2_ASSET_MONEY;operation=EC_P2_OP_TRANSFER;recipient=*target.player;target=core->player(session->actor.playerId());}else{if(kind!="money"&&kind!="reputation")return result(EC_INVALID_ARGUMENT,"Unknown asset");which=kind=="money"?EC_P2_ASSET_MONEY:EC_P2_ASSET_REPUTATION;operation=amount<0?EC_P2_OP_ASSET_DEDUCT:EC_P2_OP_ASSET_ADD;if(amount<0)amount=-amount;}}
-        auto requestDto=actionRequest(*session,request.request_id,operation,which,*target.player,recipient?&*recipient:nullptr,amount,roleMask,key,reason);auto answer=mutate(requestDto,true,code);
+        auto requestDto=actionRequest(*session,request.request_id,operation,which,*target.player,recipient?&*recipient:nullptr,amount,roleMask,key,reason);auto answer=mutate(requestDto,true,code,
+            op=="asset"?NativeAssetAuditOrigin::ManualCommand:NativeAssetAuditOrigin::None);
         if(operation==EC_P2_OP_TRANSFER&&answer.error=="Outgoing transfers temporarily held")
             return result(code,"新的对外转账暂时暂停，未扣款。",EC_NATIVE_REPLY_DEVELOPMENT_ONLY);
         return result(code,answer.receipt.empty()?"Core request rejected":answer.receipt,which?EC_NATIVE_REPLY_DEVELOPMENT_ONLY:0);
@@ -2787,7 +2827,7 @@ struct Runtime::Impl {
             auto action=std::move(found->second);self.pending.erase(found);if(request->selected_button!=0){self.capabilities.erase(id(action.request.meta.capability));return self.result(EC_OK,"Diagnostic action cancelled");}
             if(action.expires<=self.now()){auto receipt=self.rejectPending(action,EC_EXPIRED);self.capabilities.erase(id(action.request.meta.capability));return self.result(EC_EXPIRED,receipt.receipt.empty()?"Pending action expired":receipt.receipt,EC_NATIVE_REPLY_DEVELOPMENT_ONLY);}
             auto account=self.core->balance(action.actorUuid,asset(action.request.asset));if(account.status!=Status::Ok||account.revision!=action.accountRevision){auto receipt=self.rejectPending(action,EC_CONFLICT);self.capabilities.erase(id(action.request.meta.capability));return self.result(EC_CONFLICT,receipt.receipt.empty()?"Pending account revision changed":receipt.receipt,EC_NATIVE_REPLY_DEVELOPMENT_ONLY);}
-            action.request.reason={action.reason.data(),static_cast<uint32_t>(action.reason.size()),0};auto result=self.mutate(action.request,true,verified);if(verified!=EC_OK&&result.receipt.empty())result=self.rejectPending(action,verified);self.capabilities.erase(id(action.request.meta.capability));return self.result(verified,result.receipt.empty()?"Diagnostic action rejected":result.receipt,EC_NATIVE_REPLY_DEVELOPMENT_ONLY);
+            action.request.reason={action.reason.data(),static_cast<uint32_t>(action.reason.size()),0};auto result=self.mutate(action.request,true,verified,NativeAssetAuditOrigin::ConfirmedDiagnostic);if(verified!=EC_OK&&result.receipt.empty())result=self.rejectPending(action,verified);self.capabilities.erase(id(action.request.meta.capability));return self.result(verified,result.receipt.empty()?"Diagnostic action rejected":result.receipt,EC_NATIVE_REPLY_DEVELOPMENT_ONLY);
         });});
 #endif
     }
