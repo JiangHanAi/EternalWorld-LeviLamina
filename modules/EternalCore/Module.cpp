@@ -98,6 +98,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             }
         }
 #ifdef ETERNAL_CORE_VALIDATION_BUILD
+        if (const auto* rewards=runtime->authorizedRewardLedgerApi()) {
+            const EmServiceOffer offerRewards{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_AUTHORIZED_REWARD_LEDGER_SERVICE,sizeof(EC_AUTHORIZED_REWARD_LEDGER_SERVICE)-1),
+                EC_AUTHORIZED_REWARD_LEDGER_MAJOR,EC_AUTHORIZED_REWARD_LEDGER_MINOR,0,rewards,sizeof(*rewards),0};
+            if(const auto status=host.publish_service(host.instance,&offerRewards);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if (const auto* starter=runtime->starterSilverApi()) {
             const EmServiceOffer offerStarter{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_STARTER_SILVER_SERVICE,sizeof(EC_STARTER_SILVER_SERVICE)-1),

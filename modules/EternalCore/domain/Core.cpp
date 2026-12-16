@@ -430,6 +430,11 @@ struct Core::Impl {
                     if (!q.row() || q.string(0) != detail::sha256(detail::schemaV7))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=8){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=8");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV8))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -441,7 +446,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -494,11 +499,18 @@ struct Core::Impl {
                     migration.number(2, now());
                     migration.done();
                 }
-                execute(db, detail::schemaV7.data());
-                Statement migration(db, "INSERT INTO schema_migration VALUES(7,?,?)");
-                migration.text(1, detail::sha256(detail::schemaV7));
-                migration.number(2, now());
-                migration.done();
+                if(version<7){
+                    execute(db,detail::schemaV7.data());
+                    Statement migration(db,"INSERT INTO schema_migration VALUES(7,?,?)");
+                    migration.text(1,detail::sha256(detail::schemaV7));
+                    migration.number(2,now());
+                    migration.done();
+                }
+                execute(db,detail::schemaV8.data());
+                Statement rewardMigration(db,"INSERT INTO schema_migration VALUES(8,?,?)");
+                rewardMigration.text(1,detail::sha256(detail::schemaV8));
+                rewardMigration.number(2,now());
+                rewardMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -1477,6 +1489,180 @@ SELECT t.transactionId,t.payload,t.requestHash,r.payload,r.requestHash,t.created
             else return {Status::StorageError};
         }
         return debited&&credited?Result{Status::Ok,payload,true,{}}:Result{Status::StorageError};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::string_view authorizedRewardOperation="isolated_reward_pay";
+constexpr std::string_view authorizedRewardModule="core.isolated-reward-ledger";
+constexpr std::int64_t rewardDateLimit=253402271999999LL;
+bool rewardId(std::string_view id){
+    return id.size()==32&&id.find_first_not_of("0123456789abcdef")==id.npos&&id.find_first_not_of('0')!=id.npos;
+}
+bool rewardSpecValid(const AuthorizedRewardSpec& s){
+    return rewardId(s.world)&&!s.definition.empty()&&s.definition.size()<=64&&
+        s.definition.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-")==s.definition.npos&&
+        s.revision>0&&s.coinMinor>=0&&s.coinMinor<=1000000&&s.reputation>=0&&s.reputation<=10000&&
+        (s.coinMinor>0||s.reputation>0)&&
+        ((s.purpose==1&&s.scopeStart>0&&s.scopeEnd>s.scopeStart&&s.scopeEnd<=rewardDateLimit)||
+         (s.purpose==2&&!s.scopeStart&&!s.scopeEnd));
+}
+std::string rewardNaturalScope(const AuthorizedRewardIntent& f) {
+    return f.spec.purpose==1?detail::sha256(fields({"commission-cycle-v1",f.spec.definition,
+        std::to_string(f.spec.scopeStart)})).substr(0,32):f.scope;
+}
+std::string rewardTerms(const Actor& actor,const AuthorizedRewardIntent& f,std::string_view scope){
+    const auto& s=f.spec;
+    return fields({authorizedRewardOperation,actor.uuid(),actor.playerId(),std::to_string(s.purpose),scope,
+        f.origin,f.authorization,s.world,s.definition,std::to_string(s.revision),std::to_string(s.coinMinor),
+        std::to_string(s.reputation),std::to_string(s.scopeStart),std::to_string(s.scopeEnd)});
+}
+std::string rewardRecording(std::string_view txId,std::string_view order,std::string_view hash,
+                            const Actor& actor,std::int64_t time) {
+    return "{\"transactionId\":"+quote(txId)+",\"idempotencyKey\":"+quote(order)+
+        ",\"requestHash\":"+quote(hash)+",\"operation\":"+quote(authorizedRewardOperation)+
+        ",\"status\":\"committed\",\"targetUuid\":"+quote(actor.uuid())+
+        ",\"completedAt\":"+std::to_string(time)+"}";
+}
+AuthorizedRewardProof priorAuthorizedReward(sqlite3* db,const Actor& actor,const AuthorizedRewardIntent& f,
+        const std::string& scope,const std::string& order,const std::string& payload,const std::string& hash) {
+    const DomainRequestMetadata meta{std::string(authorizedRewardModule)};
+    Statement proof(db,R"SQL(
+SELECT a.scopeId,a.originId,a.authorizationId,a.worldId,a.definitionKey,a.definitionRevision,
+       a.scopeStart,a.scopeEnd,a.coinMinor,a.reputation,a.orderId,a.transactionId,a.completedAt,
+       t.actorUuid,t.executorScope,t.moduleId,t.operation,t.status,t.resultCode,
+       t.requestId,t.idempotencyKey,t.createdAt,t.payload,t.requestHash,r.requestHash,r.payload,
+       coalesce(a.coinEntryId,0),coalesce(a.reputationEntryId,0)
+  FROM isolated_authorized_rewards a
+  LEFT JOIN transactions t ON t.transactionId=a.transactionId
+  LEFT JOIN receipts r ON r.transactionId=a.transactionId
+ WHERE a.playerUuid=? AND a.purpose=? AND (a.scopeId=? OR a.originId=? OR a.authorizationId=?)
+ LIMIT 2
+)SQL");
+    proof.text(1,actor.uuid());proof.number(2,f.spec.purpose);proof.text(3,scope);
+    proof.text(4,f.origin);proof.text(5,f.authorization);
+    if(!proof.row()){
+        // A ledger transaction without its original link is inconsistent
+        // storage, not zero. Do not authorize another attempt after a restore.
+        Statement orphan(db,"SELECT 1 FROM transactions WHERE executorScope=? AND actorUuid=? AND idempotencyKey=?");
+        orphan.text(1,requestScope(meta));orphan.text(2,actor.uuid());orphan.text(3,order);
+        return {orphan.row()?Status::StorageError:Status::NotFound};
+    }
+    const auto& s=f.spec;
+    if(proof.string(0)!=scope||proof.string(1)!=f.origin||proof.string(2)!=f.authorization||
+       proof.string(3)!=s.world||proof.string(4)!=s.definition||proof.integer(5)!=s.revision||
+       proof.integer(6)!=s.scopeStart||proof.integer(7)!=s.scopeEnd||
+       proof.integer(8)!=s.coinMinor||proof.integer(9)!=s.reputation)return {Status::Conflict};
+    const auto tx=proof.string(11);
+    const auto completed=proof.integer(12);
+    const auto coinEntry=proof.integer(26),repEntry=proof.integer(27);
+    auto expected=rewardRecording(tx,order,hash,actor,completed);
+    expected.pop_back();
+    expected+=",\"moduleId\":"+quote(authorizedRewardModule)+",\"requestId\":"+quote(order)+"}";
+    if(proof.string(10)!=order||!std::string_view(tx).starts_with("tx_")||!rewardId(std::string_view(tx).substr(3))||
+       completed<=0||completed>rewardDateLimit||proof.string(13)!=actor.uuid()||
+       proof.string(14)!=requestScope(meta)||proof.string(15)!=authorizedRewardModule||
+       proof.string(16)!=authorizedRewardOperation||proof.string(17)!="committed"||proof.integer(18)!=0||
+       proof.string(19)!=order||proof.string(20)!=order||proof.integer(21)!=completed||
+       proof.string(22)!=payload||proof.string(23)!=hash||proof.string(24)!=hash||proof.string(25)!=expected||
+       (coinEntry==0)!=(s.coinMinor==0)||(repEntry==0)!=(s.reputation==0)||proof.row())
+        return {Status::StorageError};
+    Statement entries(db,"SELECT id,uuid,asset,delta FROM entries WHERE transactionId=? LIMIT 3");
+    entries.text(1,tx);
+    bool coin=s.coinMinor==0,rep=s.reputation==0;
+    while(entries.row()){
+        if(entries.string(1)!=actor.uuid())return {Status::StorageError};
+        if(!coin&&entries.integer(0)==coinEntry&&entries.string(2)=="coin"&&entries.integer(3)==s.coinMinor)
+            coin=true;
+        else if(!rep&&entries.integer(0)==repEntry&&entries.string(2)=="reputation"&&entries.integer(3)==s.reputation)
+            rep=true;
+        else return {Status::StorageError};
+    }
+    return coin&&rep?AuthorizedRewardProof{Status::Ok,scope,order,tx,completed,true}:
+                     AuthorizedRewardProof{Status::StorageError};
+}
+}
+
+bool Core::validAuthorizedRewardPolicy(const AuthorizedRewardPolicy& rule) {
+    return rewardSpecValid(rule.spec)&&rule.validFrom>0&&rule.validUntil>rule.validFrom&&
+        rule.validUntil<=rewardDateLimit&&rule.validUntil-rule.validFrom<=366LL*86400000&&
+        rule.maxAwards>0&&rule.maxAwards<=128;
+}
+AuthorizedRewardProof Core::authorizedReward(const Actor& actor,const AuthorizedRewardIntent& f,
+                                              const AuthorizedRewardPolicy* policy,bool settle) {
+    const auto& s=f.spec;
+    if(!rewardSpecValid(s)||!rewardId(f.origin)||!rewardId(f.authorization)||
+       (s.purpose==1?!f.scope.empty():!rewardId(f.scope)))return {Status::Invalid};
+    const auto scope=rewardNaturalScope(f);
+    const auto order=detail::sha256(fields({"core-reward-order-v1",std::to_string(s.purpose),
+                                            actor.playerId(),scope})).substr(0,32);
+    if(!rewardId(scope)||!rewardId(order))return {Status::StorageError};
+    const auto payload=rewardTerms(actor,f,scope),hash=detail::sha256(payload);
+    const DomainRequestMetadata meta{std::string(authorizedRewardModule),"reward.isolated.apply",order,0};
+    std::lock_guard lock(impl_->mutex);
+    try{
+        auto* db=impl_->db;
+        if(!impl_->permits(actor,Permission::MoneyRead))return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto old=priorAuthorizedReward(db,actor,f,scope,order,payload,hash);
+        if(old.status!=Status::NotFound)return old;
+        if(!policy||policy->spec!=s||!validAuthorizedRewardPolicy(*policy))return {Status::PermissionDenied};
+        const auto eligibleAt=[&](std::int64_t at){
+            return at>=policy->validFrom&&at<policy->validUntil&&
+                (s.purpose!=1||(at>=s.scopeStart&&at<s.scopeEnd));
+        };
+        const auto checkedAt=now();
+        if(!eligibleAt(checkedAt))return {Status::PermissionDenied};
+        const auto slotStatus=[&]() {
+            Statement count(db,"SELECT count(*) FROM isolated_authorized_rewards WHERE purpose=?1 AND worldId=?2 "
+                "AND definitionKey=?3 AND scopeStart=?4 AND (?1=1 OR definitionRevision=?5)");
+            count.number(1,s.purpose);count.text(2,s.world);count.text(3,s.definition);
+            count.number(4,s.scopeStart);count.number(5,s.revision);
+            if(!count.row())return Status::StorageError;
+            return count.integer(0)<policy->maxAwards?Status::Ok:Status::Overflow;
+        };
+        if(!settle){
+            const auto available=slotStatus();
+            return {available==Status::Ok?Status::NotFound:available};
+        }
+        Transaction tx(db);
+        const auto locked=priorAuthorizedReward(db,actor,f,scope,order,payload,hash);
+        if(locked.status!=Status::NotFound)return locked;
+        // Waiting for the write lock can cross the exact commission window.
+        // Use one fresh, in-window timestamp for the ledger and proof; never
+        // credit a newly inaccessible original or accept a rolled-back clock.
+        const auto time=now();
+        if(time<checkedAt||!eligibleAt(time))return {Status::PermissionDenied};
+        if(const auto available=slotStatus();available!=Status::Ok)return {available};
+        const auto coin=amount(db,actor.uuid(),Asset::Coin),rep=amount(db,actor.uuid(),Asset::Reputation);
+        if((s.coinMinor&&(coin>INT64_MAX-s.coinMinor||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX))||
+           (s.reputation&&(rep>INT64_MAX-s.reputation||accountRevision(db,actor.uuid(),Asset::Reputation)==INT64_MAX)))
+            return {Status::Overflow};
+        const auto txId=randomId(db);
+        impl_->record(txId,order,hash,payload,authorizedRewardOperation,actor,
+                      "Exact isolated operator-authorized reward",time,meta,actor.uuid());
+        std::int64_t coinEntry=0,repEntry=0;
+        if(s.coinMinor){
+            writeBalance(db,actor.uuid(),Asset::Coin,coin+s.coinMinor);
+            coinEntry=impl_->entry(txId,actor.uuid(),Asset::Coin,s.coinMinor,coin+s.coinMinor,time);
+            if(coinEntry<=0)return {Status::StorageError};
+        }
+        impl_->inject(FaultPoint::AfterDebit);
+        if(s.reputation){
+            writeBalance(db,actor.uuid(),Asset::Reputation,rep+s.reputation);
+            repEntry=impl_->entry(txId,actor.uuid(),Asset::Reputation,s.reputation,rep+s.reputation,time);
+            if(repEntry<=0)return {Status::StorageError};
+        }
+        Statement pin(db,"INSERT INTO isolated_authorized_rewards VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,0),NULLIF(?,0),?)");
+        pin.number(1,s.purpose);pin.text(2,actor.uuid());pin.text(3,scope);pin.text(4,f.origin);pin.text(5,f.authorization);
+        pin.text(6,s.world);pin.text(7,s.definition);pin.number(8,s.revision);pin.number(9,s.scopeStart);pin.number(10,s.scopeEnd);
+        pin.number(11,s.coinMinor);pin.number(12,s.reputation);pin.text(13,order);pin.text(14,txId);
+        pin.number(15,coinEntry);pin.number(16,repEntry);pin.number(17,time);pin.done();
+        const auto committed=impl_->complete(tx,txId,hash,rewardRecording(txId,order,hash,actor,time),time,Status::Ok,meta);
+        if(committed.status!=Status::Ok)return {committed.status};
+        auto proof=priorAuthorizedReward(db,actor,f,scope,order,payload,hash);
+        proof.replayed=false;
+        return proof.status==Status::NotFound?AuthorizedRewardProof{Status::StorageError}:proof;
     }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 

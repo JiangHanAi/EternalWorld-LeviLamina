@@ -5,16 +5,24 @@
 #include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Life/native_checkin_material_abi.h"
 #include "EternalSDK/Life/native_checkin_finalize_abi.h"
+#include "EternalSDK/Life/native_commission_reward_abi.h"
+#include "EternalSDK/Content/commission_rewards_abi.h"
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <array>
+#include <algorithm>
+#include <iterator>
+#include <tuple>
+#include <vector>
 #include <charconv>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 
@@ -52,14 +60,16 @@ std::string readPrivate(const fs::path& path) {
         throw std::runtime_error("Invalid Life ledger configuration");
     return {buffer.data(),static_cast<std::size_t>(used)};
 }
-enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial };
+enum class LedgerScope { Checkin, StarterItems, StarterSilver, CheckinXp, CheckinMaterial, CommissionReward, CommissionXp };
 std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
                                     LedgerScope scope=LedgerScope::Checkin) {
     const auto live=ll::service::getLevel();
     if (!live||&*live!=&callerLevel) return {};
     std::array<bool,3> seen{};
     bool malformed{};
-    const auto configName=scope==LedgerScope::CheckinMaterial?"checkin-items.json":
+    const auto configName=scope==LedgerScope::CommissionReward?"commission-rewards.json":
+                          scope==LedgerScope::CommissionXp?"commission-xp.json":
+                          scope==LedgerScope::CheckinMaterial?"checkin-items.json":
                           scope==LedgerScope::CheckinXp?"checkin-xp.json":
                           scope==LedgerScope::StarterItems?"starter-items.json":
                           scope==LedgerScope::StarterSilver?"starter-silver.json":"checkin-ledger.json";
@@ -84,7 +94,9 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
     if (raw.empty()) return {};
     const auto actual=fs::canonical(fs::u8path(raw));
     if (!fs::equivalent(configured,actual)) return {};
-    const auto markerName=scope==LedgerScope::CheckinMaterial?".eternalworld-checkin-items-id":
+    const auto markerName=scope==LedgerScope::CommissionReward?".eternalworld-commission-rewards-id":
+                          scope==LedgerScope::CommissionXp?".eternalworld-commission-xp-id":
+                          scope==LedgerScope::CheckinMaterial?".eternalworld-checkin-items-id":
                           scope==LedgerScope::CheckinXp?".eternalworld-checkin-xp-id":
                           scope==LedgerScope::StarterItems?".eternalworld-starter-items-id":
                           scope==LedgerScope::StarterSilver?".eternalworld-starter-silver-id":".eternalworld-life-ledger-id";
@@ -94,6 +106,80 @@ std::optional<EcId128> isolatedWorld(const fs::path& mod,Level& callerLevel,
         if (!observed.empty()&&observed.back()=='\r') observed.pop_back();
     }
     return observed==marker?id:std::nullopt;
+}
+std::string_view commissionXpDefinition(const ElCommissionXpPlan& plan) {
+    const auto end=std::find(std::begin(plan.definition_key),std::end(plan.definition_key),'\0');
+    if(end==std::end(plan.definition_key))return {};
+    return {plan.definition_key,static_cast<std::size_t>(end-plan.definition_key)};
+}
+bool commissionXpPolicy(const fs::path& mod,EcId128 world,const ElCommissionXpPlan& plan) {
+    using Rule=std::tuple<std::string,int64_t,int64_t,int64_t>;
+    const auto definition=commissionXpDefinition(plan);
+    if(definition.empty())return false;
+    std::vector<std::vector<std::string>> keys;
+    bool invalid{};
+    const auto json=nlohmann::json::parse(readPrivate(mod/"config"/"life"/"commission-xp-policy.json"),
+        [&](int,nlohmann::json::parse_event_t event,nlohmann::json& token) {
+            if(event==nlohmann::json::parse_event_t::object_start)keys.emplace_back();
+            else if(event==nlohmann::json::parse_event_t::object_end)keys.pop_back();
+            else if(event==nlohmann::json::parse_event_t::key) {
+                const auto& name=token.get_ref<const std::string&>();
+                if(keys.empty()||std::find(keys.back().begin(),keys.back().end(),name)!=keys.back().end())invalid=true;
+                else keys.back().push_back(name);
+            }
+            return true;
+        });
+    if(invalid||!json.is_object()||json.size()!=2)return false;
+    const auto id=key(json.at("world_instance_id").get<std::string>());
+    const auto& rules=json.at("awards");
+    if(!id||!same(*id,world)||!rules.is_array()||rules.empty()||rules.size()>16)return false;
+    const auto number=[](const nlohmann::json& field,int64_t min,int64_t max)->std::optional<int64_t>{
+        if(field.is_number_unsigned()) {
+            const auto value=field.get<uint64_t>();
+            if(value>static_cast<uint64_t>(max)||value<static_cast<uint64_t>(min))return {};
+            return static_cast<int64_t>(value);
+        }
+        if(!field.is_number_integer())return {};
+        const auto value=field.get<int64_t>();
+        return value>=min&&value<=max?std::optional<int64_t>{value}:std::nullopt;
+    };
+    std::vector<Rule> seen;
+    bool exact{};
+    for(const auto& rule:rules) {
+        if(!rule.is_object()||rule.size()!=5)return false;
+        const auto label=rule.at("definition_key").get<std::string>();
+        const auto version=number(rule.at("content_version"),1,INT64_MAX);
+        const auto period=number(rule.at("period"),1,3);
+        const auto starts=number(rule.at("starts_at_unix_ms"),259200000,253402271999999LL);
+        const auto xp=number(rule.at("xp"),1,1000000);
+        if(!label.starts_with("commission-")||label.size()<=11||label.size()>64||
+           label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-")!=label.npos||
+           !version||!period||!starts||!xp)return false;
+        const Rule identity{label,*version,*period,*starts};
+        if(std::find(seen.begin(),seen.end(),identity)!=seen.end())return false;
+        seen.push_back(identity);
+        if(label==definition&&*version==plan.version&&*period==plan.period&&*starts==plan.starts_at&&*xp==plan.xp)
+            exact=true;
+    }
+    return exact;
+}
+struct ScopedCommissionXp {
+    const fs::path& mod;
+    Level& level;
+    EcId128 world;
+    const ElCommissionXpPlan& plan;
+    ElCommissionXpLiveApply apply;
+    void* context;
+};
+int64_t EC_CALL scopedCommissionXpApply(void* context,int64_t closes,int64_t before,int64_t amount) noexcept {
+    try {
+        if(!context)return -1;
+        const auto& work=*static_cast<const ScopedCommissionXp*>(context);
+        const auto world=isolatedWorld(work.mod,work.level,LedgerScope::CommissionXp);
+        if(!world||!same(*world,work.world)||closes!=work.plan.ends_at||amount!=work.plan.xp||
+           !commissionXpPolicy(work.mod,*world,work.plan))return -1;
+        return work.apply(work.context,closes,before,amount);
+    }catch(...){return -1;}
 }
 template<class T>
 const T* service(eternal::host::Host& host,std::string_view name,std::uint32_t version,
@@ -108,6 +194,113 @@ const T* service(eternal::host::Host& host,std::string_view name,std::uint32_t v
            api->api_major==major&&api->api_minor>=minor?api:nullptr;
 }
 }
+CommissionOutcome commissionLedger(eternal::host::Host& host,const fs::path& mod,Level& level,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,EcId128 commissionWorld,std::string_view command,std::string* claimReceipt) noexcept {
+    bool submitted=false;
+    try {
+        if (!host.onBoundThread() || !generation || !present(player) || !present(commissionWorld) ||
+            !ingress.instance_epoch) return CommissionOutcome::Disabled;
+        const auto world=isolatedWorld(mod,level,LedgerScope::CommissionReward);
+        if (!world || !same(*world,commissionWorld)) return CommissionOutcome::Disabled;
+        const auto* life=service<ElCommissionRewardApi>(host,EL_COMMISSION_REWARD_SERVICE,EL_COMMISSION_REWARD_VERSION,
+            EL_COMMISSION_REWARD_MAJOR,EL_COMMISSION_REWARD_MINOR);
+        if (!life || !life->resolve || !life->link_core_original) return CommissionOutcome::Disabled;
+
+        ElCommissionRewardQuery query{sizeof(query),EL_COMMISSION_REWARD_VERSION,EL_COMMISSION_REWARD_READ,0,player,*world};
+        const bool confirm=command.starts_with("confirm ");
+        std::string_view requestedKey;
+        if (confirm) {
+            command.remove_prefix(8);
+            const auto split=command.find(' ');
+            if (split==command.npos) return CommissionOutcome::Invalid;
+            requestedKey=command.substr(0,split);
+            const auto value=command.substr(split+1);
+            if (requestedKey.size()<=11 || requestedKey.size()>=49 || !requestedKey.starts_with("commission-") ||
+                requestedKey.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_")!=requestedKey.npos ||
+                value.empty() || value.size()>19 || value.front()<'1' || value.front()>'9') return CommissionOutcome::Invalid;
+            const auto parsed=std::from_chars(value.data(),value.data()+value.size(),query.definition_revision);
+            if (parsed.ec!=std::errc{} || parsed.ptr!=value.data()+value.size() || query.definition_revision<=0)
+                return CommissionOutcome::Invalid;
+            query.action=EL_COMMISSION_REWARD_PREPARE;
+            query.definition_key={requestedKey.data(),static_cast<std::uint32_t>(requestedKey.size()),0};
+        } else if (command.starts_with("recover ")) {
+            const auto claim=key(command.substr(8));
+            if (!claim) return CommissionOutcome::Invalid;
+            query.claim_id=*claim;
+        } else return CommissionOutcome::Invalid;
+        ElCommissionRewardPlan plan{sizeof(plan),EL_COMMISSION_REWARD_VERSION};
+        const auto resolved=life->resolve(&query,&plan);
+        if (resolved==EC_NOT_FOUND) return CommissionOutcome::NoMatch;
+        if (resolved!=EC_OK) return CommissionOutcome::Unconfirmed;
+
+        const auto end=std::find(std::begin(plan.definition_key),std::end(plan.definition_key),'\0');
+        const auto now=wall();
+        if (end==std::end(plan.definition_key) || !now || now>INT64_MAX ||
+            plan.struct_size!=sizeof(plan) || plan.struct_version!=EL_COMMISSION_REWARD_VERSION ||
+            !same(plan.player_id,player) || !same(plan.world_instance,*world) || !present(plan.claim_id) ||
+            plan.definition_revision<=0 || plan.scope_start_ms<0 || plan.scope_end_ms<=plan.scope_start_ms ||
+            plan.prepared_at_unix_ms<plan.scope_start_ms || plan.prepared_at_unix_ms>=plan.scope_end_ms ||
+            plan.prepared_at_unix_ms>static_cast<int64_t>(now) || plan.target<1 || plan.target>1000000 ||
+            plan.coin_minor<0 || plan.coin_minor>static_cast<int64_t>(ETERNAL_COMMISSION_REWARD_MAX_COIN_MINOR) ||
+            plan.reputation<0 || plan.reputation>static_cast<int64_t>(ETERNAL_COMMISSION_REWARD_MAX_REPUTATION) ||
+            plan.xp<0 || plan.xp>static_cast<int64_t>(ETERNAL_COMMISSION_REWARD_MAX_XP)) return CommissionOutcome::Unconfirmed;
+        for (const auto reserved:plan.reserved) if (reserved) return CommissionOutcome::Unconfirmed;
+        const std::string_view definition(plan.definition_key,static_cast<std::size_t>(end-plan.definition_key));
+        if (definition.size()<=11 || !definition.starts_with("commission-") ||
+            definition.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_")!=definition.npos ||
+            (confirm && (definition!=requestedKey || plan.definition_revision!=query.definition_revision ||
+                        static_cast<int64_t>(now)>=plan.scope_end_ms)) ||
+            (!confirm && !same(plan.claim_id,query.claim_id))) return CommissionOutcome::Unconfirmed;
+
+        if (claimReceipt) {
+            constexpr char digits[]="0123456789abcdef";
+            std::string receipt(32,'0');
+            for (unsigned i=0;i<16;++i) {
+                receipt[i]=digits[(plan.claim_id.high>>((15-i)*4))&15];
+                receipt[i+16]=digits[(plan.claim_id.low>>((15-i)*4))&15];
+            }
+            *claimReceipt=std::move(receipt);
+        }
+        if (!plan.coin_minor && !plan.reputation) return plan.xp?CommissionOutcome::XpOnly:CommissionOutcome::Unconfirmed;
+        const auto getCore=[&] {return service<EcAuthorizedRewardLedgerApi>(host,EC_AUTHORIZED_REWARD_LEDGER_SERVICE,
+            EC_AUTHORIZED_REWARD_LEDGER_VERSION,EC_AUTHORIZED_REWARD_LEDGER_MAJOR,EC_AUTHORIZED_REWARD_LEDGER_MINOR);};
+        const auto* core=getCore();
+        if (!core || !core->apply) return CommissionOutcome::Disabled;
+        EcAuthorizedRewardRequest request{sizeof(request),EC_AUTHORIZED_REWARD_LEDGER_VERSION,
+            EC_AUTHORIZED_REWARD_COMMISSION,EC_AUTHORIZED_REWARD_READ,identity,generation,player,*world,
+            plan.claim_id,plan.claim_id,{},
+            {definition.data(),static_cast<std::uint32_t>(definition.size()),0},
+            plan.definition_revision,plan.coin_minor,plan.reputation,plan.scope_start_ms,plan.scope_end_ms};
+        EcAuthorizedRewardResult receipt{sizeof(receipt),EC_AUTHORIZED_REWARD_LEDGER_VERSION};
+        auto outcome=core->apply(ingress.bridge_nonce,&request,&receipt);
+        if (outcome==EC_NOT_FOUND) {
+            if (!confirm) return CommissionOutcome::NoMatch;
+            const auto current=isolatedWorld(mod,level,LedgerScope::CommissionReward);
+            const auto time=wall();
+            if (!current || !same(*world,*current) || getCore()!=core || !time ||
+                time>=static_cast<std::uint64_t>(plan.scope_end_ms)) return CommissionOutcome::Disabled;
+            request.action=EC_AUTHORIZED_REWARD_SETTLE;
+            receipt={sizeof(receipt),EC_AUTHORIZED_REWARD_LEDGER_VERSION};
+            submitted=true;
+            outcome=core->apply(ingress.bridge_nonce,&request,&receipt);
+        }
+        if (outcome!=EC_OK) return CommissionOutcome::Unconfirmed;
+        if (receipt.struct_size!=sizeof(receipt) || receipt.struct_version!=EC_AUTHORIZED_REWARD_LEDGER_VERSION ||
+            receipt.purpose!=EC_AUTHORIZED_REWARD_COMMISSION || (receipt.flags&~EC_AUTHORIZED_REWARD_REPLAYED) ||
+            (request.action==EC_AUTHORIZED_REWARD_READ && !(receipt.flags&EC_AUTHORIZED_REWARD_REPLAYED)) ||
+            !same(receipt.player_id,player) || !same(receipt.world_instance,*world) ||
+            !same(receipt.origin_id,plan.claim_id) || !same(receipt.authorization_id,plan.claim_id) ||
+            !present(receipt.scope_id) || !present(receipt.order_id) || !present(receipt.receipt_id) ||
+            receipt.definition_revision!=plan.definition_revision || receipt.scope_start_ms!=plan.scope_start_ms ||
+            receipt.scope_end_ms!=plan.scope_end_ms || receipt.coin_minor!=plan.coin_minor ||
+            receipt.reputation!=plan.reputation || receipt.completed_at_unix_ms<static_cast<std::uint64_t>(plan.prepared_at_unix_ms) ||
+            receipt.completed_at_unix_ms>=static_cast<std::uint64_t>(plan.scope_end_ms) ||
+            receipt.completed_at_unix_ms>wall()) return CommissionOutcome::Unconfirmed;
+        return life->link_core_original(&receipt)==EC_OK?CommissionOutcome::Linked:CommissionOutcome::OriginalNeedsLink;
+    } catch (...) {return submitted?CommissionOutcome::Unconfirmed:CommissionOutcome::Disabled;}
+}
+
 EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& level,EcPlayerId player,
                            std::string_view receipt,std::uint32_t line,std::int64_t attempt,
                            EcCommercePrepareClaim prepare,EcCommerceApplyStack applyStack,void* context) noexcept {
@@ -138,6 +331,49 @@ EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& 
         if(!current||!same(*current,*world))return EC_DENIED;
         return commerce->pickup(&request,prepare,applyStack,context);
     } catch (...) {return EC_DENIED;}
+}
+EcStatus claimCommissionXp(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
+                        const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
+                        EcId128 observerWorld,std::string_view receipt,std::int64_t before,ElCommissionXpLiveApply applyXp,void* context,
+                        EcId128& attempt) noexcept {
+    try {
+        const auto claim=key(receipt);
+        if(!host.onBoundThread()||!generation||!present(player)||!claim||!applyXp||!context||before<0)
+            return EC_INVALID_ARGUMENT;
+        const auto* life=service<ElCommissionXpApi>(host,EL_COMMISSION_XP_SERVICE,
+            EL_COMMISSION_XP_VERSION,EL_COMMISSION_XP_MAJOR,EL_COMMISSION_XP_MINOR);
+        if(!life||!life->preview||!life->issue)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::CommissionXp);
+        if(!world||!same(*world,observerWorld))return EC_DENIED;
+        const ElCommissionXpScope scope{sizeof(scope),EL_COMMISSION_XP_VERSION,player,*world,*claim,0};
+        const auto valid=[&](const ElCommissionXpPlan& p){
+            return p.struct_size==sizeof(p)&&p.struct_version==EL_COMMISSION_XP_VERSION&&
+                p.scope.struct_size==sizeof(scope)&&p.scope.struct_version==EL_COMMISSION_XP_VERSION&&!p.scope.reserved&&
+                same(p.scope.player_id,player)&&same(p.scope.world_instance,*world)&&same(p.scope.claim_id,*claim)&&
+                p.version>0&&!p.reserved&&p.period>=1&&p.period<=3&&!commissionXpDefinition(p).empty()&&
+                p.starts_at>0&&p.ends_at>p.starts_at&&p.xp>0&&p.xp<=1000000&&
+                p.coin_minor>=0&&p.reputation>=0&&(p.coin_minor||p.reputation);
+        };
+        ElCommissionXpPlan plan{sizeof(plan),EL_COMMISSION_XP_VERSION};
+        if(const auto found=life->preview(&scope,&plan);found!=EC_OK)return found;
+        if(!valid(plan))return EC_CONFLICT;
+        if(!commissionXpPolicy(mod,*world,plan))return EC_DENIED;
+        // This dedicated commission recovery reads Core's scoped original only; no mint/retry/settle.
+        const auto original=commissionLedger(host,mod,level,ingress,identity,player,generation,
+            *world,"recover "+std::string(receipt));
+        if(original!=CommissionOutcome::Linked)return EC_PENDING;
+        ElCommissionXpPlan pinned{sizeof(pinned),EL_COMMISSION_XP_VERSION};
+        if(life->preview(&scope,&pinned)!=EC_OK||!valid(pinned)||!present(pinned.core_order)||!present(pinned.core_receipt)||
+           pinned.version!=plan.version||pinned.coin_minor!=plan.coin_minor||pinned.reputation!=plan.reputation||
+           pinned.xp!=plan.xp||pinned.starts_at!=plan.starts_at||pinned.ends_at!=plan.ends_at||
+           pinned.period!=plan.period||commissionXpDefinition(pinned)!=commissionXpDefinition(plan)||
+           (present(plan.core_order)&&!same(plan.core_order,pinned.core_order))||
+           (present(plan.core_receipt)&&!same(plan.core_receipt,pinned.core_receipt)))return EC_CONFLICT;
+        const auto current=isolatedWorld(mod,level,LedgerScope::CommissionXp);
+        if(!current||!same(*current,*world)||!commissionXpPolicy(mod,*current,pinned))return EC_DENIED;
+        ScopedCommissionXp work{mod,level,*current,pinned,applyXp,context};
+        return life->issue(&pinned,before,scopedCommissionXpApply,&work,&attempt);
+    }catch(...){return EC_DENIED;}
 }
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
                          const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,

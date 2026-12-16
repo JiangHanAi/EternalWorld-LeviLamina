@@ -20,6 +20,7 @@ public:
     void onTick(Level& level) noexcept;
     std::optional<ElEncounterCommissionFact> freezeEncounter(Level&,const ElVerifiedHostileDefeat&) noexcept;
     EcStatus commitEncounter(Level&,const ElEncounterCommissionFact&) noexcept;
+    std::optional<EcId128> rewardWorld(Level&) noexcept;
     void flush() noexcept;
     void disable() noexcept;
 };

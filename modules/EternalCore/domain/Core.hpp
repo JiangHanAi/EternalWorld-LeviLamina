@@ -145,6 +145,27 @@ struct TransferIncidentPage {
     std::int64_t nextBefore{};
 };
 
+struct AuthorizedRewardSpec {
+    std::uint32_t purpose{};
+    std::string world,definition;
+    std::int64_t revision{},coinMinor{},reputation{},scopeStart{},scopeEnd{};
+    bool operator==(const AuthorizedRewardSpec&) const = default;
+};
+struct AuthorizedRewardIntent {
+    AuthorizedRewardSpec spec;
+    std::string origin,authorization,scope;
+};
+struct AuthorizedRewardPolicy {
+    AuthorizedRewardSpec spec;
+    std::int64_t validFrom{},validUntil{},maxAwards{};
+};
+struct AuthorizedRewardProof {
+    Status status{Status::Invalid};
+    std::string scope,order,transactionId;
+    std::int64_t completedAt{};
+    bool replayed{};
+};
+
 struct Result {
     Status status{Status::Invalid};
     // Exact durable JSON receipt; identical on every successful replay.
@@ -296,6 +317,9 @@ class Core {
     // Read an exact original Commerce credit, or its durable zero-entry
     // overflow refusal. Runtime derives the key and selected proof mode from
     // the current authenticated invocation, never from arbitrary ABI inputs.
+    AuthorizedRewardProof authorizedReward(const Actor&,const AuthorizedRewardIntent&,
+                                            const AuthorizedRewardPolicy*,bool settle);
+    static bool validAuthorizedRewardPolicy(const AuthorizedRewardPolicy&);
     Result acquisitionCreditReceipt(const Actor& approver,std::string_view orderKey,
                                     std::string_view sellerUuid,std::int64_t amount,
                                     std::string_view canonicalRequest,bool rejected=false) const;

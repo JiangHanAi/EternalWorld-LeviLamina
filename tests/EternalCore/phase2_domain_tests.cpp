@@ -8,9 +8,11 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <sqlite3.h>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 using namespace eternal::core;
 namespace fs = std::filesystem;
@@ -86,6 +88,19 @@ std::string canonical(std::initializer_list<std::string_view> values) {
     for (auto v : values)
         out += std::to_string(v.size()) + ":" + std::string(v) + "|";
     return out;
+}
+std::int64_t testWallMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+std::pair<AuthorizedRewardIntent,AuthorizedRewardPolicy> isolatedRewardFixture(
+        std::uint32_t purpose,std::int64_t time) {
+    const bool commission=purpose==1;
+    AuthorizedRewardSpec spec{purpose,std::string(32,'a'),commission?"test.commission":"test.boss",
+        1,commission?125:42,commission?9:7,commission?time-60000:0,commission?time+3600000:0};
+    AuthorizedRewardIntent intent{spec,std::string(32,commission?'b':'c'),
+        std::string(32,commission?'d':'e'),commission?std::string{}:std::string(32,'f')};
+    return {intent,{spec,time-60000,time+3600000,8}};
 }
 std::int64_t balance(Core &core, const Actor &who, Asset asset = Asset::Coin) {
     auto result = core.balance(who.uuid(), asset);
@@ -224,6 +239,208 @@ int main(int argc, char **argv) {
             Db db(path);
             require(db.query("SELECT count(*) FROM transactions WHERE operation='gift_refund' "
                              "AND actorUuid IS NULL")=="1","Refund not attributed to trusted system");
+        });
+        test("008 embedded reward migration equals its checked-in bytes", [&] {
+            const auto sql=fs::path(__FILE__).parent_path().parent_path().parent_path()/
+                           "migrations/EternalCore/008_authorized_isolated_reward_ledger.sql";
+            require(read(sql)==detail::schemaV8,"008 SQL differs from embedded schema");
+        });
+        test("approved Boss and commission payouts conserve exact atomic legs and original receipts", [&] {
+            const auto path=root/"authorized-rewards.sqlite";
+            std::optional<FaultPoint> fault;
+            const auto time=testWallMs();
+            const auto [boss,bossRule]=isolatedRewardFixture(2,time);
+            const auto [commission,commissionRule]=isolatedRewardFixture(1,time);
+            std::string bossTx,commissionTx;
+            {
+                Core core(path.string(),"1000",[&](FaultPoint point) {
+                    if(fault&&point==*fault)throw InjectedFault();
+                });
+                const auto participant=actor(core,aliceIdentity),other=actor(core,bobIdentity);
+                std::int64_t expectedCoin=0,expectedRep=0;
+                for(const auto& [intent,rule]:{std::pair{boss,bossRule},std::pair{commission,commissionRule}}) {
+                    require(Core::validAuthorizedRewardPolicy(rule),"Fixture rule is not valid");
+                    equal(core.authorizedReward(participant,intent,&rule,false).status,Status::NotFound);
+                    fault=FaultPoint::AfterDebit;
+                    bool rolledBack=false;
+                    try{(void)core.authorizedReward(participant,intent,&rule,true);}
+                    catch(const InjectedFault&){rolledBack=true;}
+                    fault.reset();
+                    require(rolledBack,"Between-assets fault was not exercised");
+                    require(balance(core,participant)==expectedCoin&&balance(core,participant,Asset::Reputation)==expectedRep,
+                            "Reward leaked coin/reputation across rollback");
+                    equal(core.authorizedReward(participant,intent,&rule,false).status,Status::NotFound);
+
+                    // Lose the response after SQLite commits; the original must
+                    // be recoverable with no rule and may never pay a second time.
+                    fault=FaultPoint::AfterCommit;
+                    bool lostReply=false;
+                    try{(void)core.authorizedReward(participant,intent,&rule,true);}
+                    catch(const InjectedFault&){lostReply=true;}
+                    fault.reset();
+                    require(lostReply,"After-commit recovery was not exercised");
+                    const auto proof=core.authorizedReward(participant,intent,nullptr,false);
+                    equal(proof.status,Status::Ok);
+                    require(proof.replayed,"Read was not marked as an original receipt");
+                    const auto exactRetry=core.authorizedReward(participant,intent,&rule,true);
+                    equal(exactRetry.status,Status::Ok);
+                    require(exactRetry.replayed&&exactRetry.transactionId==proof.transactionId&&
+                            exactRetry.order==proof.order&&exactRetry.completedAt==proof.completedAt,
+                            "Recovery replaced the original payout");
+                    equal(core.authorizedReward(other,intent,&rule,false).status,Status::NotFound);
+
+                    const auto& spec=intent.spec;
+                    const auto scope=spec.purpose==1?detail::sha256(canonical({"commission-cycle-v1",
+                        spec.definition,std::to_string(spec.scopeStart)})).substr(0,32):intent.scope;
+                    const auto order=detail::sha256(canonical({"core-reward-order-v1",std::to_string(spec.purpose),
+                        participant.playerId(),scope})).substr(0,32);
+                    require(proof.scope==scope&&proof.order==order,"Core did not derive the stable original key");
+                    const auto hash=detail::sha256(canonical({"isolated_reward_pay",participant.uuid(),
+                        participant.playerId(),std::to_string(spec.purpose),scope,intent.origin,intent.authorization,
+                        spec.world,spec.definition,std::to_string(spec.revision),std::to_string(spec.coinMinor),
+                        std::to_string(spec.reputation),std::to_string(spec.scopeStart),std::to_string(spec.scopeEnd)}));
+                    const auto bytes="{\"transactionId\":\""+proof.transactionId+"\",\"idempotencyKey\":\""+order+
+                        "\",\"requestHash\":\""+hash+"\",\"operation\":\"isolated_reward_pay\",\"status\":\"committed\",\"targetUuid\":\""+
+                        participant.uuid()+"\",\"completedAt\":"+std::to_string(proof.completedAt)+
+                        ",\"moduleId\":\"core.isolated-reward-ledger\",\"requestId\":\""+order+"\"}";
+                    const auto receipt=core.receipt(participant,order,{"core.isolated-reward-ledger"});
+                    equal(receipt.status,Status::Ok);
+                    require(receipt.receipt==bytes,"Canonical payout receipt changed or lost durable attribution");
+                    Db db(path);
+                    const auto tx=sqlQuote(proof.transactionId);
+                    require(db.query("SELECT count(*) FROM entries WHERE transactionId="+tx)=="2"&&
+                            db.query("SELECT delta FROM entries WHERE asset='coin' AND transactionId="+tx)==
+                                std::to_string(spec.coinMinor)&&
+                            db.query("SELECT delta FROM entries WHERE asset='reputation' AND transactionId="+tx)==
+                                std::to_string(spec.reputation),"Receipt not backed by exact two ledger legs");
+                    expectedCoin+=spec.coinMinor;expectedRep+=spec.reputation;
+                    require(balance(core,participant)==expectedCoin&&balance(core,participant,Asset::Reputation)==expectedRep,
+                            "Balances diverged or a retry paid twice");
+                    (spec.purpose==1?commissionTx:bossTx)=proof.transactionId;
+
+                    // Restored private module DBs may produce a different
+                    // random plan/preparation. Do not adopt or pay it.
+                    auto replacement=intent;
+                    replacement.origin=std::string(32,'1');
+                    replacement.authorization=std::string(32,'2');
+                    replacement.spec.world=std::string(32,'3');
+                    if(spec.purpose==1){++replacement.spec.revision;replacement.spec.scopeEnd+=60000;}
+                    auto replacementRule=rule;
+                    replacementRule.spec=replacement.spec;
+                    require(Core::validAuthorizedRewardPolicy(replacementRule),"Replacement was not a valid policy");
+                    equal(core.authorizedReward(participant,replacement,&replacementRule,false).status,Status::Conflict);
+                    equal(core.authorizedReward(participant,replacement,&replacementRule,true).status,Status::Conflict);
+                }
+                require(balance(core,other)==0&&balance(core,other,Asset::Reputation)==0,"Cross-player read credited a wallet");
+            }
+            Core reopened(path.string(),"1000");
+            const auto participant=reopened.restoreActor(aliceIdentity.uuid);
+            require(participant.actor.has_value(),"Exact claimant did not survive restart");
+            const auto bossProof=reopened.authorizedReward(*participant.actor,boss,nullptr,false);
+            const auto commissionProof=reopened.authorizedReward(*participant.actor,commission,nullptr,false);
+            equal(bossProof.status,Status::Ok);equal(commissionProof.status,Status::Ok);
+            require(bossProof.transactionId==bossTx&&commissionProof.transactionId==commissionTx,
+                    "Restart did not recover the same two original receipts");
+            Db db(path);
+            require(db.query("SELECT count(*) FROM isolated_authorized_rewards")=="2"&&
+                    db.query("SELECT count(*) FROM entries")=="4","Unexpected extra payout or ledger entry");
+        });
+        test("isolated reward rejects unapproved, zero, malformed, paused and exhausted scopes", [&] {
+            const auto path=root/"authorized-reward-rules.sqlite";
+            Core core(path.string(),"1000");
+            const auto participant=actor(core,aliceIdentity),other=actor(core,bobIdentity);
+            const auto time=testWallMs();
+            auto [intent,rule]=isolatedRewardFixture(2,time);
+            equal(core.authorizedReward(participant,intent,nullptr,false).status,Status::PermissionDenied);
+            equal(core.authorizedReward(participant,intent,nullptr,true).status,Status::PermissionDenied);
+            equal(core.authorizedReward(participant,intent,&rule,false).status,Status::NotFound);
+            auto mismatch=rule;
+            ++mismatch.spec.coinMinor;
+            equal(core.authorizedReward(participant,intent,&mismatch,true).status,Status::PermissionDenied);
+            auto expired=rule;
+            expired.validUntil=time-1;
+            require(Core::validAuthorizedRewardPolicy(expired),"Expired rule shape is invalid rather than expired");
+            equal(core.authorizedReward(participant,intent,&expired,false).status,Status::PermissionDenied);
+            equal(core.authorizedReward(participant,intent,&expired,true).status,Status::PermissionDenied);
+            auto malformed=intent;
+            malformed.scope=std::string(32,'0');
+            equal(core.authorizedReward(participant,malformed,&rule,false).status,Status::Invalid);
+            malformed=intent;
+            malformed.authorization="not-a-bound-original";
+            equal(core.authorizedReward(participant,malformed,&rule,true).status,Status::Invalid);
+            malformed=intent;
+            malformed.spec.coinMinor=malformed.spec.reputation=0;
+            equal(core.authorizedReward(participant,malformed,&rule,true).status,Status::Invalid);
+            require(balance(core,participant)==0&&balance(core,participant,Asset::Reputation)==0,
+                    "Denied or read-only reward wrote funds");
+            rule.maxAwards=1;
+            equal(core.authorizedReward(participant,intent,&rule,true).status,Status::Ok);
+            equal(core.authorizedReward(other,intent,&rule,false).status,Status::Overflow);
+            equal(core.authorizedReward(other,intent,&rule,true).status,Status::Overflow);
+            equal(core.authorizedReward(participant,intent,nullptr,false).status,Status::Ok);
+            require(balance(core,other)==0&&balance(core,other,Asset::Reputation)==0,
+                    "Exhausted policy credited another claimant");
+            auto [single,singleRule]=isolatedRewardFixture(2,time);
+            single.spec.definition="test.boss.reputation-only";
+            single.spec.coinMinor=0;
+            singleRule.spec=single.spec;
+            const auto oneLeg=core.authorizedReward(other,single,&singleRule,true);
+            equal(oneLeg.status,Status::Ok);
+            equal(core.authorizedReward(other,single,nullptr,false).status,Status::Ok);
+            Db db(path);
+            require(db.query("SELECT asset FROM entries WHERE transactionId="+sqlQuote(oneLeg.transactionId))=="reputation"&&
+                    db.query("SELECT count(*) FROM entries WHERE transactionId="+sqlQuote(oneLeg.transactionId))=="1"&&
+                    db.query("SELECT coinEntryId IS NULL FROM isolated_authorized_rewards WHERE transactionId="+
+                             sqlQuote(oneLeg.transactionId))=="1","Zero coin leg was synthesized");
+        });
+        test("new commission stops at its UTC boundaries even under a live private rule", [&] {
+            const auto path=root/"authorized-commission-window.sqlite";
+            Core core(path.string(),"1000");
+            const auto participant=actor(core,aliceIdentity);
+            const auto at=testWallMs();
+            auto [intent,rule]=isolatedRewardFixture(1,at);
+            // The operator's rule remains valid, but the commission ended
+            // exactly at the sampled wall time. At the end is already too late.
+            intent.spec.scopeEnd=at;
+            rule.spec=intent.spec;
+            require(Core::validAuthorizedRewardPolicy(rule),"Ending-period fixture has invalid policy");
+            equal(core.authorizedReward(participant,intent,&rule,false).status,Status::PermissionDenied);
+            equal(core.authorizedReward(participant,intent,&rule,true).status,Status::PermissionDenied);
+            intent.spec.scopeStart=at+60000;
+            intent.spec.scopeEnd=at+120000;
+            rule.spec=intent.spec;
+            equal(core.authorizedReward(participant,intent,&rule,false).status,Status::PermissionDenied);
+            equal(core.authorizedReward(participant,intent,&rule,true).status,Status::PermissionDenied);
+            require(balance(core,participant)==0&&balance(core,participant,Asset::Reputation)==0,
+                    "Out-of-window commission changed an asset");
+            Db db(path);
+            require(db.query("SELECT count(*) FROM isolated_authorized_rewards")=="0",
+                    "Out-of-window commission created a payout");
+        });
+        test("isolated reward receipt or binding inconsistency is never zero or reusable", [&] {
+            const auto path=root/"authorized-reward-proof-mismatch.sqlite";
+            Core core(path.string(),"1000");
+            const auto participant=actor(core,aliceIdentity);
+            const auto [intent,rule]=isolatedRewardFixture(2,testWallMs());
+            const auto posted=core.authorizedReward(participant,intent,&rule,true);
+            equal(posted.status,Status::Ok);
+            {
+                Db fixture(path,true);
+                fixture.exec("UPDATE receipts SET payload=json_set(payload,'$.requestId','wrong-original') "
+                             "WHERE transactionId="+sqlQuote(posted.transactionId));
+            }
+            equal(core.authorizedReward(participant,intent,nullptr,false).status,Status::StorageError);
+            equal(core.authorizedReward(participant,intent,&rule,true).status,Status::StorageError);
+            {
+                Db fixture(path,true);
+                fixture.exec("DROP TRIGGER isolated_authorized_rewards_retained;"
+                             "DELETE FROM isolated_authorized_rewards");
+            }
+            equal(core.authorizedReward(participant,intent,&rule,false).status,Status::StorageError);
+            equal(core.authorizedReward(participant,intent,&rule,true).status,Status::StorageError);
+            require(balance(core,participant)==intent.spec.coinMinor&&
+                    balance(core,participant,Asset::Reputation)==intent.spec.reputation,
+                    "Corrupt or orphan original receipt caused reissue");
         });
         test("stable private identity and display metadata survive restart", [&] {
             const auto path = root / "identity.sqlite";

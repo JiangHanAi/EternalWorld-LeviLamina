@@ -1,5 +1,6 @@
 #include "Life.hpp"
 #include "EternalSDK/Life/checkin_material.hpp"
+#include "EternalSDK/Content/commission_rewards_abi.h"
 #include "Schema.hpp"
 #include <algorithm>
 #include <array>
@@ -212,7 +213,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 14) || owner != appId) {
+            } else if ((version < 1 || version > 16) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -228,6 +229,8 @@ struct Life::Impl {
             if (version < 12) execute(db,detail::checkinNativeXpSchema.data());
             if (version < 13) execute(db,detail::checkinMaterialSchema.data());
             if (version < 14) execute(db,detail::ordinaryFinalizationSchema.data());
+            if (version < 15) execute(db,detail::commissionRewardSchema.data());
+            if (version < 16) execute(db,detail::commissionNativeXpSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -618,6 +621,142 @@ bool xpEvidenceHash(std::string_view value) {
         value.find_first_not_of('0')!=value.npos;
 }
 }
+namespace {
+CommissionXpPlan frozenCommissionXp(sqlite3* db,std::string_view player,std::string_view claim,
+                                     std::string_view world,I now) {
+    Statement q(db,R"SQL(
+SELECT c.version,c.coinMinor,c.reputation,c.xp,c.startsAt,c.endsAt,c.preparedAt,
+       r.orderId,r.receiptId,r.committedAt,r.scopeId,c.key,c.period
+ FROM commission_reward_claims c
+ JOIN commission_runs p ON p.world=c.world AND p.player=c.player AND p.key=c.key AND p.period=c.period
+  AND p.startsAt=c.startsAt AND p.endsAt=c.endsAt AND p.version=c.version AND p.target=c.target AND p.done=p.target
+ LEFT JOIN commission_reward_core_receipts r ON r.claimId=c.claimId
+ WHERE c.claimId=? AND c.player=? AND c.world=? AND c.version>0
+  AND c.preparedAt>=c.startsAt AND c.preparedAt<c.endsAt AND c.preparedAt<=?
+)SQL");
+    q.bind(1,claim);q.bind(2,player);q.bind(3,world);q.bind(4,now);
+    if(!q.row())return {Status::Ok};
+    CommissionXpPlan plan{Status::Ok,true,q.string(7),q.string(8),q.string(11),q.integer(0),q.integer(1),q.integer(2),
+                          q.integer(3),q.integer(4),q.integer(5),q.integer(6),q.integer(9),
+                          static_cast<std::uint32_t>(q.integer(12))};
+    if(plan.xp<0||plan.coinMinor<0||plan.reputation<0||!definition(plan.definitionKey)||
+       !plan.definitionKey.starts_with("commission-")||plan.period<1||plan.period>3)return {Status::Conflict};
+    const bool ledger=plan.coinMinor>0||plan.reputation>0;
+    if(!ledger&&(!plan.orderId.empty()||!plan.coreReceipt.empty()||plan.committedAt))return {Status::Conflict};
+    if(ledger&&(!plan.coreReceipt.empty()||!plan.orderId.empty()||plan.committedAt)&&
+       (!hexKey(plan.orderId)||!hexKey(plan.coreReceipt)||!hexKey(q.string(10))||plan.committedAt<plan.preparedAt||plan.committedAt>now))
+        return {Status::Conflict};
+    return plan;
+}
+NativeCommissionXp commissionXpAttempt(sqlite3* db,std::string_view attempt,std::string_view claim={}) {
+    Statement q(db,R"SQL(
+SELECT a.attemptId,a.world,a.version,a.xp,a.beforeXp,a.startedAt,a.exactLiveAt,r.attemptId IS NOT NULL
+ FROM nativeCommissionXp a
+ JOIN commission_reward_claims c ON c.claimId=a.claimId AND c.world=a.world AND c.player=a.player
+  AND c.version=a.version AND c.xp=a.xp
+ LEFT JOIN commission_reward_core_receipts l ON l.claimId=c.claimId
+ LEFT JOIN nativeCommissionXpReviews r ON r.attemptId=a.attemptId
+ WHERE ((a.attemptId=? AND ?<>'') OR (a.claimId=? AND ?<>'')) AND
+       (c.coinMinor>0 OR c.reputation>0) AND l.orderId=a.coreOrder AND l.receiptId=a.coreReceipt
+)SQL");
+    q.bind(1,attempt);q.bind(2,attempt);q.bind(3,claim);q.bind(4,claim);
+    if(!q.row())return {Status::Ok};
+    return {Status::Ok,q.string(0),q.string(1),q.integer(2),q.integer(3),q.integer(4),
+            q.integer(5),q.integer(6),q.integer(7)!=0};
+}
+bool consumedXpEvidence(sqlite3* db,std::string_view trace,std::string_view reload) {
+    Statement seen(db,R"SQL(
+SELECT 1 FROM nativeCheckinXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
+ UNION ALL
+SELECT 1 FROM nativeCommissionXpReviews WHERE traceHash IN (?1,?2) OR reloadHash IN (?1,?2)
+ LIMIT 1
+)SQL");
+    seen.bind(1,trace);seen.bind(2,reload);
+    return seen.row();
+}
+}
+CommissionXpPlan Life::commissionXpPlan(std::string_view player,std::string_view claim,
+                                        std::string_view world,I now) const {
+    if(!hexKey(player)||!hexKey(claim)||!hexKey(world)||!validTime(now))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return frozenCommissionXp(impl_->db,player,claim,world,now);}
+    catch(const std::runtime_error&){return {Status::StorageError};}
+}
+NativeCommissionXp Life::beginCommissionXp(std::string_view player,std::string_view claim,std::string_view world,
+    std::string_view orderId,std::string_view coreReceipt,I version,I amount,I before,I now) {
+    if(!hexKey(player)||!hexKey(claim)||!hexKey(world)||!validTime(now)||version<=0||amount<1||amount>1000000||
+       before<0||before>1000000000||!hexKey(orderId)||!hexKey(coreReceipt))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto plan=frozenCommissionXp(db,player,claim,world,now);
+        if(plan.status!=Status::Ok)return {plan.status};
+        if(!plan.found||plan.version!=version||plan.xp!=amount||plan.orderId!=orderId||
+           plan.coreReceipt!=coreReceipt||(!plan.coinMinor&&!plan.reputation))
+            return {Status::Conflict};
+        const auto prior=commissionXpAttempt(db,{},claim);
+        if(!prior.attempt.empty())return prior;
+        if(now>=plan.endsAt)return {Status::Conflict}; // No first live handoff outside the approved active contract.
+        std::random_device rng;
+        const auto attempt=randomHex(rng);
+        if(!hexKey(attempt))return {Status::StorageError};
+        Statement add(db,"INSERT INTO nativeCommissionXp(attemptId,claimId,world,player,version,coreOrder,coreReceipt,"
+                         "xp,beforeXp,startedAt) VALUES(?,?,?,?,?,?,?,?,?,?)");
+        add.bind(1,attempt);add.bind(2,claim);add.bind(3,world);add.bind(4,player);add.bind(5,version);
+        add.bind(6,orderId);add.bind(7,coreReceipt);add.bind(8,amount);add.bind(9,before);add.bind(10,now);add.done();
+        tx.commit();
+        return {Status::Ok,attempt,std::string(world),version,amount,before,now,0,false,true};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::observeCommissionXp(std::string_view attempt,I exactAfter,I now) {
+    if(!hexKey(attempt)||!validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto original=commissionXpAttempt(db,attempt);
+        if(original.attempt.empty()||now<original.startedAt||now-original.startedAt>10000||
+           original.exactLiveAt||exactAfter!=original.before+original.amount)return Status::Conflict;
+        Statement live(db,"UPDATE nativeCommissionXp SET exactLiveAt=? WHERE attemptId=? AND exactLiveAt IS NULL");
+        live.bind(1,now);live.bind(2,attempt);live.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+NativeCommissionXp Life::commissionXpReviewTarget(std::string_view attempt) const {
+    if(!hexKey(attempt))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return commissionXpAttempt(impl_->db,attempt);}
+    catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::reviewCommissionXp(std::string_view attempt,std::string_view reviewer,std::string_view traceHash,
+    std::string_view reloadHash,I now) {
+    if(!hexKey(attempt)||!hexKey(reviewer)||!xpEvidenceHash(traceHash)||!xpEvidenceHash(reloadHash)||
+       traceHash==reloadHash||!validTime(now))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto target=commissionXpAttempt(db,attempt);
+        if(target.attempt.empty()||!target.exactLiveAt||now<=target.exactLiveAt)return Status::Conflict;
+        Statement prior(db,"SELECT reviewer,traceHash,reloadHash FROM nativeCommissionXpReviews WHERE attemptId=?");
+        prior.bind(1,attempt);
+        if(prior.row())return prior.string(0)==reviewer&&prior.string(1)==traceHash&&prior.string(2)==reloadHash?
+            Status::Ok:Status::Conflict;
+        if(consumedXpEvidence(db,traceHash,reloadHash))return Status::Conflict;
+        Statement review(db,"INSERT INTO nativeCommissionXpReviews VALUES(?,?,?,?,?)");
+        review.bind(1,attempt);review.bind(2,reviewer);review.bind(3,traceHash);review.bind(4,reloadHash);
+        review.bind(5,now);review.done();
+        Statement progress(db,"UPDATE profiles SET xpEarned=xpEarned+? "
+                              "WHERE player=(SELECT player FROM nativeCommissionXp WHERE attemptId=?) AND xpEarned<=?");
+        progress.bind(1,target.amount);progress.bind(2,attempt);progress.bind(3,maxCounter-target.amount);progress.done();
+        if(sqlite3_changes(db)!=1)return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
 CheckinMaterialRoute Life::checkinMaterialRoute(std::string_view player,std::string_view claim,
     std::string_view world,I now,I originalId,I day,std::string_view coreReceipt,
     std::uint32_t itemCode,std::uint32_t count) {
@@ -851,9 +990,7 @@ Status Life::reviewCheckinXp(std::string_view attempt,std::string_view reviewer,
         if(prior.row())return prior.string(0)==reviewer&&prior.string(1)==traceHash&&prior.string(2)==reloadHash?
             Status::Ok:Status::Conflict;
         // Evidence may not be reused in either role. Matching endpoint totals alone are not evidence.
-        Statement seen(db,"SELECT 1 FROM nativeCheckinXpReviews WHERE traceHash IN (?,?) OR reloadHash IN (?,?)");
-        seen.bind(1,traceHash);seen.bind(2,reloadHash);seen.bind(3,traceHash);seen.bind(4,reloadHash);
-        if(seen.row())return Status::Conflict;
+        if(consumedXpEvidence(db,traceHash,reloadHash))return Status::Conflict;
         Statement review(db,"INSERT INTO nativeCheckinXpReviews VALUES(?,?,?,?,?)");
         review.bind(1,attempt);review.bind(2,reviewer);review.bind(3,traceHash);review.bind(4,reloadHash);
         review.bind(5,now);review.done();
@@ -930,6 +1067,112 @@ bool validCommissionPin(const CommissionPin& def,I observed) {
     return def.period==Period::Event || (def.startsAt%msPerDay==20*hour &&
         def.endsAt-def.startsAt==(def.period==Period::Daily?msPerDay:7*msPerDay) &&
         (def.period!=Period::Weekly || (def.startsAt/msPerDay)%7==3));
+}
+namespace {
+bool sameCommissionPin(const CommissionPin& a,const CommissionPin& b) {
+    return a.key==b.key && a.version==b.version && a.period==b.period &&
+        a.startsAt==b.startsAt && a.endsAt==b.endsAt && a.target==b.target;
+}
+bool validAward(const CommissionAward& a) {
+    return a.coinMinor>=0 && a.coinMinor<=static_cast<I>(ETERNAL_COMMISSION_REWARD_MAX_COIN_MINOR) &&
+        a.reputation>=0 && a.reputation<=static_cast<I>(ETERNAL_COMMISSION_REWARD_MAX_REPUTATION) &&
+        a.xp>=0 && a.xp<=static_cast<I>(ETERNAL_COMMISSION_REWARD_MAX_XP) &&
+        (a.coinMinor || a.reputation || a.xp);
+}
+CommissionRewardClaim readCommissionClaim(sqlite3* db,std::string_view world,std::string_view player,
+        std::string_view claim,const CommissionPin* pin=nullptr) {
+    // Reconfirm this is still the same completed durable run. No user
+    // completion token, preview state, or unsigned client value qualifies.
+    Statement q(db,R"SQL(
+SELECT c.claimId,c.key,c.version,c.target,c.startsAt,c.endsAt,c.period,c.coinMinor,c.reputation,c.xp,c.preparedAt
+ FROM commission_reward_claims c JOIN commission_runs r USING(world,player,key,period,startsAt)
+ WHERE c.world=?1 AND c.player=?2 AND c.version=r.version AND c.endsAt=r.endsAt AND c.target=r.target
+  AND r.done=r.target
+  AND ((?3<>'' AND c.claimId=?3) OR (?3='' AND c.key=?4 AND c.period=?5 AND c.startsAt=?6))
+)SQL");
+    q.bind(1,world);q.bind(2,player);q.bind(3,claim);
+    q.bind(4,pin?std::string_view(pin->key):std::string_view{});
+    q.bind(5,pin?static_cast<I>(pin->period):0);q.bind(6,pin?pin->startsAt:0);
+    if (!q.row()) return {Status::Ok};
+    CommissionRewardClaim result{Status::Ok,q.string(0),
+        {q.string(1),q.integer(2),q.integer(3),q.integer(4),q.integer(5),static_cast<Period>(q.integer(6))},
+        {q.integer(7),q.integer(8),q.integer(9)},q.integer(10)};
+    if (!hexKey(result.claimId) || !validCommissionPin(result.pin,result.preparedAt) || !validAward(result.award))
+        return {Status::StorageError};
+    return result;
+}
+}
+CommissionRewardClaim Life::prepareCommissionReward(std::string_view world,std::string_view player,
+        const CommissionPin& pin,const CommissionAward& award,I now) {
+    if (!hexKey(world)||!hexKey(player)||!validCommissionPin(pin,now)||!validAward(award))
+        return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto prior=readCommissionClaim(db,world,player,{},&pin);
+        if (prior.status!=Status::Ok) return prior;
+        if (!prior.claimId.empty())
+            return sameCommissionPin(prior.pin,pin)&&prior.award==award&&prior.preparedAt<=now?
+                prior:CommissionRewardClaim{Status::Conflict};
+        {
+            Statement run(db,"SELECT 1 FROM commission_runs WHERE world=? AND player=? AND key=? AND period=? "
+                             "AND startsAt=? AND endsAt=? AND version=? AND target=? AND done=target");
+            run.bind(1,world);run.bind(2,player);run.bind(3,pin.key);run.bind(4,static_cast<I>(pin.period));
+            run.bind(5,pin.startsAt);run.bind(6,pin.endsAt);run.bind(7,pin.version);run.bind(8,pin.target);
+            if (!run.row()) return {Status::Ok};
+        }
+        std::random_device rng;
+        for (unsigned i=0;i<4;++i) {
+            auto id=randomHex(rng);
+            if (!hexKey(id)) continue;
+            Statement add(db,"INSERT INTO commission_reward_claims(claimId,world,player,key,period,startsAt,endsAt,"
+                             "version,target,coinMinor,reputation,xp,preparedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                             "ON CONFLICT(claimId) DO NOTHING");
+            add.bind(1,id);add.bind(2,world);add.bind(3,player);add.bind(4,pin.key);add.bind(5,static_cast<I>(pin.period));
+            add.bind(6,pin.startsAt);add.bind(7,pin.endsAt);add.bind(8,pin.version);add.bind(9,pin.target);
+            add.bind(10,award.coinMinor);add.bind(11,award.reputation);add.bind(12,award.xp);add.bind(13,now);add.done();
+            if (!sqlite3_changes(db)) continue;
+            tx.commit();
+            return {Status::Ok,std::move(id),pin,award,now};
+        }
+        return {Status::Conflict};
+    } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+CommissionRewardClaim Life::commissionRewardClaim(std::string_view world,std::string_view player,
+        std::string_view claim) const {
+    if (!hexKey(world)||!hexKey(player)||!hexKey(claim)) return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {return readCommissionClaim(impl_->db,world,player,claim);}
+    catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+Status Life::linkCommissionReward(std::string_view world,std::string_view player,
+        const CommissionCoreOriginal& proof,I now) {
+    if (!hexKey(world)||!hexKey(player)||!hexKey(proof.claimId)||!hexKey(proof.scopeId)||
+        !hexKey(proof.orderId)||!hexKey(proof.receiptId)||!validTime(now)) return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto kept=readCommissionClaim(db,world,player,proof.claimId);
+        if (kept.status!=Status::Ok) return kept.status;
+        if (kept.claimId.empty() || kept.pin.version!=proof.version || kept.pin.startsAt!=proof.startsAt ||
+            kept.pin.endsAt!=proof.endsAt || kept.award.coinMinor!=proof.coinMinor ||
+            kept.award.reputation!=proof.reputation || (!proof.coinMinor&&!proof.reputation) ||
+            proof.committedAt<kept.preparedAt || proof.committedAt>=kept.pin.endsAt || proof.committedAt>now)
+            return Status::Conflict;
+        Statement add(db,"INSERT INTO commission_reward_core_receipts(claimId,scopeId,orderId,receiptId,committedAt) "
+                         "VALUES(?,?,?,?,?) ON CONFLICT(claimId) DO NOTHING");
+        add.bind(1,proof.claimId);add.bind(2,proof.scopeId);add.bind(3,proof.orderId);
+        add.bind(4,proof.receiptId);add.bind(5,proof.committedAt);add.done();
+        Statement checkOriginal(db,"SELECT 1 FROM commission_reward_core_receipts WHERE "
+                                    "claimId=? AND scopeId=? AND orderId=? AND receiptId=? AND committedAt=?");
+        checkOriginal.bind(1,proof.claimId);checkOriginal.bind(2,proof.scopeId);checkOriginal.bind(3,proof.orderId);
+        checkOriginal.bind(4,proof.receiptId);checkOriginal.bind(5,proof.committedAt);
+        if (!checkOriginal.row()) return Status::Conflict;
+        tx.commit();
+        return Status::Ok;
+    } catch (const std::runtime_error&) {return Status::StorageError;}
 }
 Status Life::applyCommissionKills(std::span<const VerifiedCommissionKill> facts) {
     if (facts.empty() || facts.size()>256) return Status::Invalid;

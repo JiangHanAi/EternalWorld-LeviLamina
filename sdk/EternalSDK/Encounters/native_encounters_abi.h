@@ -14,6 +14,7 @@ extern "C" {
 #define EE_NATIVE_OPERATOR_SERVICE_ID "encounters.native.operator.v1"
 #define EE_NATIVE_SCOPED_ROUND_SERVICE_ID "encounters.native.scoped-round.v1"
 #define EE_NATIVE_COMMISSION_SERVICE_ID "encounters.native.commission-handoff.v1"
+#define EE_NATIVE_PAYOUT_SERVICE_ID "encounters.native.reward-payout.v1"
 #define EE_NATIVE_MAJOR UINT32_C(1)
 #define EE_NATIVE_MINOR UINT32_C(0)
 #define EE_NATIVE_VERSION UINT32_C(1)
@@ -133,6 +134,29 @@ typedef struct EeNativeCommissionApi {
     EeCommissionFinishFn finish;
     EeCommissionReadFn read;
 } EeNativeCommissionApi;
+/* Host only, authenticated own claimant and original isolated save.
+ * Lock is irrevocable once opened: read, write and receipt linkage live
+ * in two private stores. A missing receipt never unlocks original approval. */
+enum { EE_PAYOUT_INSPECT=1, EE_PAYOUT_LOCK=2, EE_PAYOUT_LINK=3 };
+enum { EE_PAYOUT_UNPOSTED=1, EE_PAYOUT_LOCKED=3, EE_PAYOUT_POSTED=4 };
+typedef struct EeNativePayoutRequest {
+    uint32_t struct_size,struct_version,action,reserved;
+    EcPlayerId claimant;
+    EcId128 round_key,world_instance,claim_ref,expected_order,core_order,core_receipt;
+    EcUtf8View canonical_storage;
+    int64_t observed_at_unix_ms,coin_minor,reputation;
+} EeNativePayoutRequest;
+typedef struct EeNativePayout {
+    uint32_t struct_size,struct_version,state,template_key_length;
+    EcId128 plan_key,order_key,core_order,core_receipt;
+    int64_t template_revision,coin_minor,reputation,locked_at_unix_ms,posted_at_unix_ms;
+    char template_key[64];
+} EeNativePayout;
+typedef EcStatus (EC_CALL *EePayoutDispatchFn)(const EeNativePayoutRequest*,EeNativePayout*) EC_NOEXCEPT;
+typedef struct EeNativePayoutApi {
+    uint32_t struct_size,struct_version,api_major,api_minor;
+    EePayoutDispatchFn dispatch;
+} EeNativePayoutApi;
 #pragma pack(pop)
 EC_STATIC_ASSERT(sizeof(EeNativeSpawn)==96, "Boss spawn layout");
 EC_STATIC_ASSERT(sizeof(EeNativeHit)==56, "Boss hit layout");
@@ -150,6 +174,9 @@ EC_STATIC_ASSERT(sizeof(EeNativeScopedRoundApi)==40, "Boss scoped round service 
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionTerminal)==2840, "Boss typed commission terminal");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionLookup)==56, "Boss commission read scope");
 EC_STATIC_ASSERT(sizeof(EeNativeCommissionApi)==32, "Boss commission service layout");
+EC_STATIC_ASSERT(sizeof(EeNativePayoutRequest)==168, "Boss payout request layout");
+EC_STATIC_ASSERT(sizeof(EeNativePayout)==184, "Boss payout projection layout");
+EC_STATIC_ASSERT(sizeof(EeNativePayoutApi)==24, "Boss payout service layout");
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,7 @@
     "Phase2DomainTests": "DOMAIN",
     "CommerceDomainTests": "DOMAIN",
     "ContentDomainTests": "DOMAIN",
+    "LifeCheckinClosureTests": "DOMAIN",
     "Phase2RuntimeTests": "SYNTHETIC_INTEGRATION",
     "ProductionRuntimeIsolationTests": "SYNTHETIC_INTEGRATION",
     "HostRuntimeTests": "SYNTHETIC_INTEGRATION",

@@ -137,7 +137,7 @@ struct Encounters::Impl {
             const auto version=scalar("PRAGMA user_version"),owner=scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'"))
                 exec(db,detail::initialSchema.data());
-            else if ((version<1||version>8) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
+            else if ((version<1||version>9) || owner!=appId) throw std::runtime_error("Unsupported Encounters schema");
             if(version<2)exec(db,detail::isolatedSpawnSchema.data());
             if(version<3)exec(db,detail::operatorAbortSchema.data());
             if(version<4)exec(db,detail::rewardConsentSchema.data());
@@ -145,6 +145,7 @@ struct Encounters::Impl {
             if(version<6)exec(db,detail::scopedRoundSchema.data());
             if(version<7)exec(db,detail::commissionHandoffSchema.data());
             if(version<8)exec(db,detail::rewardPreparationSchema.data());
+            if(version<9)exec(db,detail::rewardPayoutSchema.data());
             for (const auto& [key,t]:active) {
                 Query q(db,"INSERT INTO bossTemplates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(templateKey,revision) DO NOTHING");
                 q.bind(1,t.key);q.bind(2,t.revision);q.bind(3,t.entityType);q.bind(4,static_cast<I>(t.mode));
@@ -602,6 +603,25 @@ RewardPreparation preparationFailure(Result status) {
     result.status=status;
     return result;
 }
+RewardDispatch dispatchFailure(Result status) {
+    RewardDispatch out;out.status=status;return out;
+}
+void findDispatchProof(sqlite3* db,std::string_view orderKey,RewardDispatch& d,I preparedAt) {
+    Query q(db,"SELECT l.lockedAt,r.coreOrder,r.coreReceipt,r.postedAt,r.coinMinor,r.reputation "
+               "FROM rewardDispatchLocks l LEFT JOIN rewardDispatchReceipts r USING(orderKey) WHERE l.orderKey=?");
+    q.bind(1,orderKey);
+    if(!q.row())return;
+    d.lockedAt=q.integer(0);
+    if(d.state!=PreparationState::Unposted||!timeValid(d.lockedAt)||d.lockedAt<preparedAt)
+        throw std::runtime_error("Invalid original reward dispatch lock");
+    d.state=PreparationState::Locked;
+    if(q.text(1).empty())return;
+    d.receipt={q.text(1),q.text(2),q.integer(3),q.integer(4),q.integer(5)};
+    if(!id(d.receipt.orderKey)||!id(d.receipt.receiptKey)||!timeValid(d.receipt.postedAt)||
+       d.receipt.postedAt<d.lockedAt||d.receipt.coinMinor!=d.coinMinor||d.receipt.reputation!=d.reputation)
+        throw std::runtime_error("Invalid Core reward receipt");
+    d.state=PreparationState::Posted;
+}
 RewardPreparation findPreparation(sqlite3* db,const FrozenReward& facts,const FoundReview& review,
                                   std::string_view player) {
     auto out=preparationFailure(Result::Ok);
@@ -623,6 +643,32 @@ RewardPreparation findPreparation(sqlite3* db,const FrozenReward& facts,const Fo
     // No independent live flag can outlast a revoked approval.
     out.state=review.view.decision==RewardDecision::Revoked?PreparationState::Voided:PreparationState::Unposted;
     return out;
+}
+bool validSelection(const RewardDispatchSelection& s) {
+    return id(s.player)&&id(s.claimRef)&&id(s.round)&&validSave(s.save);
+}
+RewardDispatch resolveDispatch(sqlite3* db,const RewardDispatchSelection& s) {
+    FrozenReward facts;
+    {
+        Query rows(db,pendingFacts);arguments(rows,s.player,s.claimRef,1);
+        if(!rows.row())return dispatchFailure(Result::NotFound);
+        const auto proof=verifiedReward(rows);
+        if(!proof||proof->claimRef!=s.claimRef)return {};
+        facts=frozenReward(rows,*proof);
+    }
+    if(facts.round!=s.round)return dispatchFailure(Result::Denied);
+    {
+        Query scope(db,"SELECT worldKey,storagePath FROM isolatedRoundWorlds WHERE roundKey=?");
+        scope.bind(1,facts.round);
+        if(!scope.row()||scope.text(0)!=s.save.worldKey||scope.text(1)!=s.save.storagePath)return dispatchFailure(Result::Denied);
+    }
+    const auto review=findReview(db,facts,s.player);
+    const auto prepared=findPreparation(db,facts,review,s.player);
+    if(prepared.state!=PreparationState::Unposted)return dispatchFailure(Result::Denied);
+    RewardDispatch result{Result::Ok,prepared.state,prepared.orderKey,review.view.planKey,facts.templateKey,
+                          facts.proof.templateRevision,facts.amount.coinMinor,facts.amount.reputation,0,{}};
+    findDispatchProof(db,prepared.orderKey,result,prepared.preparedAt);
+    return result;
 }
 } // namespace
 
@@ -648,7 +694,11 @@ PendingRewards Encounters::pending(std::string_view player) const {
             const auto facts=frozenReward(rows,*candidate);
             const auto review=findReview(db,facts,player);
             candidate->decision=review.view.decision;
-            candidate->preparation=findPreparation(db,facts,review,player).state;
+            const auto prepared=findPreparation(db,facts,review,player);
+            RewardDispatch payout;
+            payout.state=prepared.state;payout.coinMinor=facts.amount.coinMinor;payout.reputation=facts.amount.reputation;
+            if(!prepared.orderKey.empty())findDispatchProof(db,prepared.orderKey,payout,prepared.preparedAt);
+            candidate->preparation=payout.state;
             result.latest.push_back(std::move(*candidate));
         }
         const auto expected=result.total<static_cast<I>(pendingRewardLimit)?
@@ -779,6 +829,11 @@ RewardReview Encounters::decideReward(std::string_view owner,std::string_view pl
         }
         if(static_cast<I>(decision)!=static_cast<I>(review.view.decision)+1||
            now<review.reviewedAt||now<review.view.decidedAt)return reviewFailure(Result::Conflict);
+        if(decision==RewardDecision::Revoked) {
+            Query locked(db,"SELECT 1 FROM rewardPreparations p JOIN rewardDispatchLocks l USING(orderKey) WHERE p.planKey=?");
+            locked.bind(1,planKey);
+            if(locked.row())return reviewFailure(Result::Conflict);
+        }
         Query save(db,"INSERT INTO rewardDecisions VALUES(?,?,?,?,?,?)");
         save.bind(1,planKey);save.bind(2,owner);save.bind(3,static_cast<I>(decision));
         save.bind(4,requestKey);save.bind(5,now);save.bind(6,roleRevision);save.done();
@@ -807,8 +862,14 @@ RewardPreparation Encounters::prepareReward(std::string_view player,std::string_
             replay.bind(1,player);replay.bind(2,requestKey);
             if(replay.row()&&replay.text(0)!=review.view.planKey)return preparationFailure(Result::Conflict);
         }
-        const auto prior=findPreparation(db,facts,review,player);
-        if(!prior.orderKey.empty())return prior;
+        auto prior=findPreparation(db,facts,review,player);
+        if(!prior.orderKey.empty()) {
+            RewardDispatch latest;
+            latest.state=prior.state;latest.coinMinor=facts.amount.coinMinor;latest.reputation=facts.amount.reputation;
+            findDispatchProof(db,prior.orderKey,latest,prior.preparedAt);
+            prior.state=latest.state;
+            return prior;
+        }
         if(review.view.decision!=RewardDecision::Approved||!id(review.approvalKey)||
            !timeValid(review.approvedAt)||review.approvalRoleRevision<=0||facts.amount.itemCount||
            !facts.amount.itemKey.empty())return preparationFailure(Result::Denied);
@@ -831,6 +892,50 @@ RewardPreparation Encounters::prepareReward(std::string_view player,std::string_
         if(prepared.orderKey.empty()||prepared.state!=PreparationState::Unposted||prepared.preparedAt!=now)return {};
         tx.commit();
         return prepared;
+    } catch(const std::runtime_error&) {return {};}
+}
+RewardDispatch Encounters::inspectDispatch(const RewardDispatchSelection& selection) const {
+    if(!validSelection(selection))return dispatchFailure(Result::Invalid);
+    std::lock_guard lock(impl_->mutex);
+    try {return resolveDispatch(impl_->db,selection);}
+    catch(const std::runtime_error&) {return {};}
+}
+RewardDispatch Encounters::lockDispatch(const RewardDispatchSelection& selection,std::string_view order,I now) {
+    if(!validSelection(selection)||!id(order)||!timeValid(now))return dispatchFailure(Result::Invalid);
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);
+        auto d=resolveDispatch(db,selection);
+        if(d.status!=Result::Ok)return d;
+        if(d.orderKey!=order||d.state!=PreparationState::Unposted)return dispatchFailure(Result::Conflict);
+        Query q(db,"INSERT INTO rewardDispatchLocks SELECT orderKey,? FROM rewardPreparations "
+                   "WHERE orderKey=? AND preparedAt<=?");
+        q.bind(1,now);q.bind(2,order);q.bind(3,now);q.done();
+        if(sqlite3_changes(db)!=1)return dispatchFailure(Result::Conflict);
+        d=resolveDispatch(db,selection);
+        if(d.status!=Result::Ok||d.state!=PreparationState::Locked||d.lockedAt!=now)return {};
+        tx.commit();return d;
+    } catch(const std::runtime_error&) {return {};}
+}
+RewardDispatch Encounters::linkDispatch(const RewardDispatchSelection& selection,std::string_view order,
+                                        const RewardLedgerReceipt& receipt) {
+    if(!validSelection(selection)||!id(order)||!id(receipt.orderKey)||!id(receipt.receiptKey)||
+       !timeValid(receipt.postedAt))return dispatchFailure(Result::Invalid);
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;Tx tx(db);
+        auto d=resolveDispatch(db,selection);
+        if(d.status!=Result::Ok)return d;
+        if(d.orderKey!=order||receipt.coinMinor!=d.coinMinor||receipt.reputation!=d.reputation||
+           receipt.postedAt<d.lockedAt)return dispatchFailure(Result::Conflict);
+        if(d.state==PreparationState::Posted)return d.receipt==receipt?d:dispatchFailure(Result::Conflict);
+        if(d.state!=PreparationState::Locked)return dispatchFailure(Result::Conflict);
+        Query q(db,"INSERT INTO rewardDispatchReceipts VALUES(?,?,?,?,?,?)");
+        q.bind(1,order);q.bind(2,receipt.orderKey);q.bind(3,receipt.receiptKey);q.bind(4,receipt.postedAt);
+        q.bind(5,receipt.coinMinor);q.bind(6,receipt.reputation);q.done();
+        d=resolveDispatch(db,selection);
+        if(d.status!=Result::Ok||d.state!=PreparationState::Posted||d.receipt!=receipt)return {};
+        tx.commit();return d;
     } catch(const std::runtime_error&) {return {};}
 }
 } // namespace eternal::encounters

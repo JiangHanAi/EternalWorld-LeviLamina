@@ -1,4 +1,5 @@
 #include "EncountersValidation.hpp"
+#include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/entity/MobDieEvent.h"
 #include "ll/api/event/world/ServerLevelTickEvent.h"
@@ -208,6 +209,20 @@ const EeNativeCommissionApi* commissionService(eternal::host::Host& host,uint64_
     const auto* api=static_cast<const EeNativeCommissionApi*>(ref.table);
     if(api->struct_size<sizeof(*api)||api->struct_size>ref.table_size||
        api->struct_version!=EE_NATIVE_VERSION||api->api_major!=EE_NATIVE_MAJOR||!api->finish||!api->read)return nullptr;
+    generation=ref.generation;
+    return api;
+}
+template<class Api>
+const Api* payoutService(eternal::host::Host& host,std::string_view name,uint32_t version,uint32_t major,
+                         uint32_t minor,uint64_t& generation) {
+    const EmServiceRequest query{sizeof(EmServiceRequest),EM_STRUCT_VERSION,
+        {name.data(),static_cast<uint32_t>(name.size()),0},major,minor,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if(host.queryService(query,ref)!=EM_OK||!ref.table||ref.table_size<sizeof(Api)||
+       ref.api_major!=major||ref.api_minor<minor||!ref.generation)return nullptr;
+    const auto* api=static_cast<const Api*>(ref.table);
+    if(api->struct_size<sizeof(Api)||api->struct_size>ref.table_size||api->struct_version!=version||
+       api->api_major!=major||api->api_minor<minor)return nullptr;
     generation=ref.generation;
     return api;
 }
@@ -802,6 +817,122 @@ EcStatus EncountersValidation::syncConsoleCommission(std::string_view confirmedR
     ElEncounterCommissionFact original{};
     if(const auto status=bridge->read(&lookup,&original);status!=EC_OK)return status;
     return self.commitCommission(*live,original);
+}
+EncountersValidation::PayoutResult EncountersValidation::receiveReward(
+    Player& player,const EcNativePlayerIdentity& identity,const Session& session,EcNativeBridgeToken nonce,
+    std::string_view ref,bool confirm) noexcept {
+    bool locked=false;
+    try {
+        auto& self=*impl_;
+        if(!self.host.onBoundThread()||!self.recoverySettings||!session.generation||zero(session.id)||zero(nonce))
+            return {};
+        auto guard=self.host.guardTrustedDispatch();
+        if(!guard)return {};
+        const auto& settings=*self.recoverySettings;
+        auto level=ll::service::getLevel();
+        if(!level||&player.getLevel()!=&*level)return {};
+        const auto path=storageBinding(settings,level->getLevelStorage().getFullPath().value);
+        if(!path)return {};
+        const auto samePlayerAndSave=[&] {
+            const auto current=ll::service::getLevel();
+            if(!current||&*current!=&*level||&player.getLevel()!=&*current||
+               !player.isInWorld()||!player.isAlive()||player.isSimulatedPlayer())return false;
+            const auto live=self.resolve(player);
+            return live&&same(live->id,session.id)&&live->generation==session.generation&&
+                   storageBinding(settings,current->getLevelStorage().getFullPath().value)==path;
+        };
+        const auto encounters=[&](uint64_t& generation) {
+            return payoutService<EeNativePayoutApi>(self.host,EE_NATIVE_PAYOUT_SERVICE_ID,
+                EE_NATIVE_VERSION,EE_NATIVE_MAJOR,EE_NATIVE_MINOR,generation);
+        };
+        const auto coreLedger=[&](uint64_t& generation) {
+            return payoutService<EcAuthorizedRewardLedgerApi>(self.host,EC_AUTHORIZED_REWARD_LEDGER_SERVICE,
+                EC_AUTHORIZED_REWARD_LEDGER_VERSION,EC_AUTHORIZED_REWARD_LEDGER_MAJOR,
+                EC_AUTHORIZED_REWARD_LEDGER_MINOR,generation);
+        };
+        uint64_t encountersGeneration{},coreGeneration{};
+        const auto* enc=encounters(encountersGeneration);
+        if(!enc||!enc->dispatch||!samePlayerAndSave())return {};
+        const auto world=id(settings.marker);
+        EeNativePayoutRequest own{};
+        own.struct_size=sizeof(own);own.struct_version=EE_NATIVE_VERSION;own.action=EE_PAYOUT_INSPECT;
+        own.claimant=session.id;own.round_key=settings.round;own.world_instance=world;
+        own.claim_ref=id(ref);own.canonical_storage=view(*path);
+        EeNativePayout original{sizeof(original),EE_NATIVE_VERSION};
+        const auto found=enc->dispatch(&own,&original);
+        if(found!=EC_OK)return {};
+        locked=original.state!=EE_PAYOUT_UNPOSTED;
+        const auto pending=[&]{return PayoutResult{locked?PayoutState::Pending:PayoutState::Unavailable,0,0};};
+        const auto header=[&](const EeNativePayout& fact) {
+            return fact.struct_size==sizeof(fact)&&fact.struct_version==EE_NATIVE_VERSION&&
+                fact.template_revision==settings.revision&&fact.template_key_length&&
+                fact.template_key_length<=sizeof(fact.template_key)&&
+                std::string_view(fact.template_key,fact.template_key_length)==settings.definition&&
+                !zero(fact.plan_key)&&!zero(fact.order_key)&&fact.coin_minor>=0&&fact.reputation>=0&&
+                (fact.coin_minor||fact.reputation);
+        };
+        if(!header(original)||(original.state!=EE_PAYOUT_UNPOSTED&&original.state!=EE_PAYOUT_LOCKED&&
+                              original.state!=EE_PAYOUT_POSTED))return pending();
+        const auto exact=[&](const EeNativePayout& fact) {
+            return header(fact)&&same(fact.plan_key,original.plan_key)&&same(fact.order_key,original.order_key)&&
+                fact.coin_minor==original.coin_minor&&fact.reputation==original.reputation;
+        };
+        const auto* core=coreLedger(coreGeneration);
+        if(!core||!core->apply)return pending();
+        EcAuthorizedRewardRequest request{};
+        request.struct_size=sizeof(request);request.struct_version=EC_AUTHORIZED_REWARD_LEDGER_VERSION;
+        request.purpose=EC_AUTHORIZED_REWARD_ENCOUNTER;request.action=EC_AUTHORIZED_REWARD_READ;
+        request.player=identity;request.session_generation=session.generation;request.player_id=session.id;
+        request.world_instance=world;request.origin_id=original.plan_key;request.authorization_id=original.order_key;
+        request.scope_id=settings.round;request.definition_key=view(settings.definition);
+        request.definition_revision=original.template_revision;request.coin_minor=original.coin_minor;request.reputation=original.reputation;
+        const auto unchanged=[&] {
+            uint64_t encNow{},coreNow{};
+            return samePlayerAndSave()&&encounters(encNow)==enc&&encNow==encountersGeneration&&
+                   coreLedger(coreNow)==core&&coreNow==coreGeneration;
+        };
+        if(!unchanged())return pending();
+        EcAuthorizedRewardResult proof{sizeof(proof),EC_AUTHORIZED_REWARD_LEDGER_VERSION};
+        auto read=core->apply(nonce,&request,&proof);
+        if(read==EC_NOT_FOUND&&original.state==EE_PAYOUT_UNPOSTED&&confirm) {
+            // A fresh authorized no-original result is only sufficient before
+            // the immutable lock is created. Never SETTLE from an old lock.
+            if(!unchanged())return pending();
+            own.action=EE_PAYOUT_LOCK;own.expected_order=original.order_key;own.observed_at_unix_ms=unixMs();
+            EeNativePayout committedLock{sizeof(committedLock),EE_NATIVE_VERSION};
+            locked=true; // An ambiguous local write is not permission to issue a credit.
+            if(enc->dispatch(&own,&committedLock)!=EC_OK||!exact(committedLock)||
+               committedLock.state!=EE_PAYOUT_LOCKED||committedLock.locked_at_unix_ms!=own.observed_at_unix_ms||
+               !unchanged())return pending();
+            original.locked_at_unix_ms=committedLock.locked_at_unix_ms;
+            request.action=EC_AUTHORIZED_REWARD_SETTLE;
+            EcAuthorizedRewardResult applied{sizeof(applied),EC_AUTHORIZED_REWARD_LEDGER_VERSION};
+            (void)core->apply(nonce,&request,&applied); // Only authoritative exact READ below may prove success.
+            if(!unchanged())return pending();
+            request.action=EC_AUTHORIZED_REWARD_READ;
+            proof={sizeof(proof),EC_AUTHORIZED_REWARD_LEDGER_VERSION};
+            read=core->apply(nonce,&request,&proof);
+        }
+        if(read==EC_OK&&!locked)return {PayoutState::Pending,0,0}; // No local lock for an apparent external credit.
+        if(read!=EC_OK||!locked||!unchanged())return pending();
+        if(proof.struct_size!=sizeof(proof)||proof.struct_version!=EC_AUTHORIZED_REWARD_LEDGER_VERSION||
+           proof.purpose!=request.purpose||proof.flags!=EC_AUTHORIZED_REWARD_REPLAYED||
+           !same(proof.player_id,session.id)||!same(proof.world_instance,world)||
+           !same(proof.origin_id,original.plan_key)||!same(proof.authorization_id,original.order_key)||
+           !same(proof.scope_id,settings.round)||zero(proof.order_id)||zero(proof.receipt_id)||
+           proof.definition_revision!=original.template_revision||proof.coin_minor!=original.coin_minor||
+           proof.reputation!=original.reputation||proof.scope_start_ms||proof.scope_end_ms||
+           original.locked_at_unix_ms<=0||proof.completed_at_unix_ms<static_cast<uint64_t>(original.locked_at_unix_ms)||
+           proof.completed_at_unix_ms>INT64_MAX)return pending();
+        own.action=EE_PAYOUT_LINK;own.expected_order=original.order_key;own.core_order=proof.order_id;
+        own.core_receipt=proof.receipt_id;own.observed_at_unix_ms=static_cast<int64_t>(proof.completed_at_unix_ms);
+        own.coin_minor=proof.coin_minor;own.reputation=proof.reputation;
+        EeNativePayout linked{sizeof(linked),EE_NATIVE_VERSION};
+        if(enc->dispatch(&own,&linked)!=EC_OK||!exact(linked)||linked.state!=EE_PAYOUT_POSTED||
+           !same(linked.core_order,proof.order_id)||!same(linked.core_receipt,proof.receipt_id)||
+           linked.posted_at_unix_ms!=own.observed_at_unix_ms)return pending();
+        return {PayoutState::Posted,linked.coin_minor,linked.reputation};
+    } catch(...) {return {locked?PayoutState::Pending:PayoutState::Unavailable,0,0};}
 }
 bool EncountersValidation::requestConsoleRecovery(std::string_view confirmedRound) {
     auto& self=*impl_;

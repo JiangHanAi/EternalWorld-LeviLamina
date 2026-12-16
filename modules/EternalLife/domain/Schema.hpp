@@ -394,4 +394,74 @@ CREATE TRIGGER native_checkin_xp_review_retained BEFORE DELETE ON nativeCheckinX
 BEGIN SELECT RAISE(ABORT,'native check-in XP review must be retained'); END;
 PRAGMA user_version=14;
 )SQL";
+inline constexpr std::string_view commissionRewardSchema=R"SQL(
+CREATE TABLE commission_reward_claims(
+ claimId TEXT PRIMARY KEY CHECK(length(claimId)=32 AND claimId NOT GLOB '*[^0-9a-f]*' AND
+  claimId<>'00000000000000000000000000000000'),
+ world TEXT NOT NULL, player TEXT NOT NULL, key TEXT NOT NULL, period INTEGER NOT NULL,
+ startsAt INTEGER NOT NULL, endsAt INTEGER NOT NULL CHECK(endsAt>startsAt),
+ version INTEGER NOT NULL CHECK(version>0), target INTEGER NOT NULL CHECK(target BETWEEN 1 AND 1000000),
+ coinMinor INTEGER NOT NULL CHECK(coinMinor BETWEEN 0 AND 1000000),
+ reputation INTEGER NOT NULL CHECK(reputation BETWEEN 0 AND 10000),
+ xp INTEGER NOT NULL CHECK(xp BETWEEN 0 AND 2147483647),
+ preparedAt INTEGER NOT NULL CHECK(preparedAt>=startsAt AND preparedAt<endsAt),
+ FOREIGN KEY(world,player,key,period,startsAt) REFERENCES commission_runs(world,player,key,period,startsAt),
+ UNIQUE(world,player,key,period,startsAt),
+ CHECK(coinMinor>0 OR reputation>0 OR xp>0)
+) STRICT;
+CREATE TRIGGER commission_reward_claim_fixed BEFORE UPDATE ON commission_reward_claims
+BEGIN SELECT RAISE(ABORT,'commission reward claim is immutable'); END;
+CREATE TRIGGER commission_reward_claim_retained BEFORE DELETE ON commission_reward_claims
+BEGIN SELECT RAISE(ABORT,'commission reward claim must be retained'); END;
+CREATE TABLE commission_reward_core_receipts(
+ claimId TEXT PRIMARY KEY REFERENCES commission_reward_claims(claimId),
+ scopeId TEXT NOT NULL CHECK(length(scopeId)=32 AND scopeId NOT GLOB '*[^0-9a-f]*'),
+ orderId TEXT NOT NULL UNIQUE CHECK(length(orderId)=32 AND orderId NOT GLOB '*[^0-9a-f]*'),
+ receiptId TEXT NOT NULL UNIQUE CHECK(length(receiptId)=32 AND receiptId NOT GLOB '*[^0-9a-f]*'),
+ committedAt INTEGER NOT NULL CHECK(committedAt>0)
+) STRICT;
+CREATE TRIGGER commission_reward_core_fixed BEFORE UPDATE ON commission_reward_core_receipts
+BEGIN SELECT RAISE(ABORT,'commission reward Core receipt is immutable'); END;
+CREATE TRIGGER commission_reward_core_retained BEFORE DELETE ON commission_reward_core_receipts
+BEGIN SELECT RAISE(ABORT,'commission reward Core receipt must be retained'); END;
+PRAGMA user_version=15;
+)SQL";
+inline constexpr std::string_view commissionNativeXpSchema = R"SQL(
+-- Distinct from ordinary check-in. A claim admits exactly one engine write.
+-- XP-only contracts remain pending; there is no fabricated zero ledger order.
+CREATE TABLE nativeCommissionXp(
+    attemptId TEXT PRIMARY KEY CHECK(length(attemptId)=32),
+    claimId TEXT NOT NULL UNIQUE REFERENCES commission_reward_claims(claimId),
+    world TEXT NOT NULL CHECK(length(world)=32),
+    player TEXT NOT NULL CHECK(length(player)=32),
+    version INTEGER NOT NULL CHECK(version>0),
+    coreOrder TEXT NOT NULL CHECK(length(coreOrder)=32),
+    coreReceipt TEXT NOT NULL UNIQUE REFERENCES commission_reward_core_receipts(receiptId),
+    xp INTEGER NOT NULL CHECK(xp BETWEEN 1 AND 1000000),
+    beforeXp INTEGER NOT NULL CHECK(beforeXp BETWEEN 0 AND 1000000000),
+    startedAt INTEGER NOT NULL CHECK(startedAt>0),
+    exactLiveAt INTEGER CHECK(exactLiveAt>=startedAt)
+) STRICT;
+CREATE TRIGGER native_commission_xp_pinned BEFORE UPDATE ON nativeCommissionXp
+WHEN NEW.attemptId<>OLD.attemptId OR NEW.claimId<>OLD.claimId OR NEW.world<>OLD.world OR
+     NEW.player<>OLD.player OR NEW.version<>OLD.version OR NEW.coreOrder IS NOT OLD.coreOrder OR
+     NEW.coreReceipt IS NOT OLD.coreReceipt OR NEW.xp<>OLD.xp OR NEW.beforeXp<>OLD.beforeXp OR
+     NEW.startedAt<>OLD.startedAt OR OLD.exactLiveAt IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'native commission XP attempt is immutable'); END;
+CREATE TABLE nativeCommissionXpReviews(
+    attemptId TEXT PRIMARY KEY REFERENCES nativeCommissionXp(attemptId),
+    reviewer TEXT NOT NULL CHECK(length(reviewer)=32),
+    traceHash TEXT NOT NULL UNIQUE CHECK(length(traceHash)=64),
+    reloadHash TEXT NOT NULL UNIQUE CHECK(length(reloadHash)=64),
+    reviewedAt INTEGER NOT NULL CHECK(reviewedAt>0),
+    CHECK(traceHash<>reloadHash)
+) STRICT;
+CREATE TRIGGER native_commission_xp_retained BEFORE DELETE ON nativeCommissionXp
+BEGIN SELECT RAISE(ABORT,'native commission XP attempt must be retained'); END;
+CREATE TRIGGER native_commission_xp_review_fixed BEFORE UPDATE ON nativeCommissionXpReviews
+BEGIN SELECT RAISE(ABORT,'native commission XP review is immutable'); END;
+CREATE TRIGGER native_commission_xp_review_retained BEFORE DELETE ON nativeCommissionXpReviews
+BEGIN SELECT RAISE(ABORT,'native commission XP review must be retained'); END;
+PRAGMA user_version=16;
+)SQL";
 }

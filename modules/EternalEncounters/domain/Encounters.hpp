@@ -13,7 +13,7 @@ enum class DamageSource { Direct=1, OwnedProjectile=2 };
 enum class TerminalState { Killed=1, Aborted=2 };
 enum class AuditState { ReservedUnbound=1, Active=2, Killed=3, Aborted=4, OperatorAborted=5, OperatorClosedUnmonitored=6 };
 enum class RewardDecision { None=0, Approved=1, Revoked=2 };
-enum class PreparationState { None=0, Unposted=1, Voided=2 };
+enum class PreparationState { None=0, Unposted=1, Voided=2, Locked=3, Posted=4 };
 struct EncounterAudit {
     Result status{Result::StorageError};
     AuditState state{};
@@ -92,6 +92,22 @@ struct RewardPreparation {
     std::int64_t preparedAt{};
     PreparationState state{};
 };
+struct RewardDispatchSelection {
+    std::string_view player,claimRef,round;
+    SaveBinding save;
+};
+struct RewardLedgerReceipt {
+    std::string orderKey,receiptKey;
+    std::int64_t postedAt{},coinMinor{},reputation{};
+    bool operator==(const RewardLedgerReceipt&) const = default;
+};
+struct RewardDispatch {
+    Result status{Result::StorageError};
+    PreparationState state{};
+    std::string orderKey,planKey,templateKey;
+    std::int64_t revision{},coinMinor{},reputation{},lockedAt{};
+    RewardLedgerReceipt receipt;
+};
 
 class Encounters final {
 public:
@@ -127,6 +143,10 @@ public:
     // a settlement lease, issuing permission, or calling the Core wallet.
     RewardPreparation prepareReward(std::string_view authenticatedPlayer,std::string_view claimRef,
                                     std::string_view requestKey,std::int64_t now);
+    RewardDispatch inspectDispatch(const RewardDispatchSelection&) const;
+    RewardDispatch lockDispatch(const RewardDispatchSelection&,std::string_view expectedOrder,std::int64_t now);
+    RewardDispatch linkDispatch(const RewardDispatchSelection&,std::string_view expectedOrder,
+                                const RewardLedgerReceipt&);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

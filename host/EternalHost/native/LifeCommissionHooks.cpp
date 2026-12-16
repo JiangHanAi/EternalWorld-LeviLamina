@@ -299,6 +299,13 @@ EcStatus LifeCommissionHooks::commitEncounter(Level& level,const ElEncounterComm
         return api?api->commit(&fact):EC_NOT_READY;
     } catch(...) {return EC_INTERNAL_ERROR;}
 }
+std::optional<EcId128> LifeCommissionHooks::rewardWorld(Level& level) noexcept {
+    try {
+        const auto live=ll::service::getLevel();
+        if (!live || &*live!=&level || !impl_->encounterScope(level,impl_->optedInstance)) return {};
+        return impl_->optedInstance;
+    } catch (...) {return {};}
+}
 void LifeCommissionHooks::flush() noexcept {
     if (!impl_->active.load(std::memory_order_acquire) || !impl_->host.onBoundThread()) return;
     try {

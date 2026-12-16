@@ -1,5 +1,6 @@
 #pragma once
 #include "EternalSDK/Encounters/native_encounters_abi.h"
+#include "EternalSDK/Core/native_ingress_abi.h"
 #include "runtime/Host.hpp"
 #include <cstdint>
 #include <filesystem>
@@ -38,5 +39,9 @@ public:
     void pollConsoleRecovery() noexcept;
     EcStatus syncConsoleCommission(std::string_view confirmedRound);
     std::string consoleAudit(std::string_view roundKey) const;
+    enum class PayoutState { Unavailable, Pending, Posted };
+    struct PayoutResult { PayoutState state{}; std::int64_t coinMinor{},reputation{}; };
+    PayoutResult receiveReward(Player&,const EcNativePlayerIdentity&,const Session&,EcNativeBridgeToken,
+                               std::string_view, bool confirm) noexcept;
 };
 } // namespace eternal::adapter

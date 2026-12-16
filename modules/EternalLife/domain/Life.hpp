@@ -107,6 +107,19 @@ struct CheckinSavedMaterial {
     std::uint32_t code{},count{},slot{};
     std::string beforeHash,afterHash,proofHash;
 };
+struct CommissionXpPlan {
+    Status status{Status::StorageError};
+    bool found{};
+    std::string orderId,coreReceipt,definitionKey;
+    std::int64_t version{},coinMinor{},reputation{},xp{},startsAt{},endsAt{},preparedAt{},committedAt{};
+    std::uint32_t period{};
+};
+struct NativeCommissionXp {
+    Status status{Status::StorageError};
+    std::string attempt,world;
+    std::int64_t version{},amount{},before{},startedAt{},exactLiveAt{};
+    bool verified{},created{};
+};
 struct NativeCheckinXp {
     Status status{Status::StorageError};
     std::string attempt,world;
@@ -147,6 +160,21 @@ struct CommissionPin {
     Period period{};
 };
 bool validCommissionPin(const CommissionPin& pin, std::int64_t observedAt);
+struct CommissionAward {
+    std::int64_t coinMinor{},reputation{},xp{};
+    bool operator==(const CommissionAward&) const=default;
+};
+struct CommissionRewardClaim {
+    Status status{Status::StorageError};
+    std::string claimId;
+    CommissionPin pin;
+    CommissionAward award;
+    std::int64_t preparedAt{};
+};
+struct CommissionCoreOriginal {
+    std::string claimId,scopeId,orderId,receiptId;
+    std::int64_t version{},startsAt{},endsAt{},coinMinor{},reputation{},committedAt{};
+};
 struct VerifiedCommissionKill {
     std::string factKey, player;
     std::int64_t observedAt{};
@@ -194,6 +222,15 @@ public:
                                             std::int64_t now) const;
     OrdinaryClosurePlan finalizeOrdinaryCheckin(std::string_view player,std::string_view claim,std::string_view world,
         std::string_view provenCoreReceipt,const CheckinSavedMaterial* material,std::int64_t now);
+    CommissionXpPlan commissionXpPlan(std::string_view player,std::string_view claim,
+                                      std::string_view world,std::int64_t now) const;
+    NativeCommissionXp beginCommissionXp(std::string_view player,std::string_view claim,std::string_view world,
+        std::string_view orderId,std::string_view coreReceipt,std::int64_t version,std::int64_t amount,
+        std::int64_t before,std::int64_t now);
+    Status observeCommissionXp(std::string_view attempt,std::int64_t exactAfter,std::int64_t now);
+    NativeCommissionXp commissionXpReviewTarget(std::string_view attempt) const;
+    Status reviewCommissionXp(std::string_view attempt,std::string_view reviewer,std::string_view traceHash,
+                               std::string_view reloadHash,std::int64_t now);
     NativeCheckinXp beginCheckinXp(std::string_view player,std::string_view claim,std::string_view world,
                                    std::int64_t before,std::int64_t now);
     Status observeCheckinXp(std::string_view attempt,std::int64_t exactAfter,std::int64_t now);
@@ -213,6 +250,10 @@ public:
     // Only the game-thread trusted Host asks this for its already-verified live actors.
     FriendStatus presenceReady(std::string_view actor) const;
     FriendResult presenceMatch(std::string_view subject,std::string_view receiver) const;
+    CommissionRewardClaim prepareCommissionReward(std::string_view world,std::string_view player,
+        const CommissionPin&,const CommissionAward&,std::int64_t now);
+    CommissionRewardClaim commissionRewardClaim(std::string_view world,std::string_view player,std::string_view claim) const;
+    Status linkCommissionReward(std::string_view world,std::string_view player,const CommissionCoreOriginal&,std::int64_t now);
     ProgressPage currentTasks(std::string_view world,std::string_view player,std::int64_t now) const;
     // Worker commits a bounded verified batch, not one write per game action.
     // The same key + bytes replays; a changed payload is a permanent conflict.

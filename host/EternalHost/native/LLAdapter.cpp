@@ -15,6 +15,7 @@
 #include "ManagementPanel.hpp"
 #include "LifePanel.hpp"
 #include "LifeLedgerBridge.hpp"
+#include "NativePlayerXp.hpp"
 #include "WorldValidation.hpp"
 #include "WorldHomePanel.hpp"
 #include "LifeCommissionHooks.hpp"
@@ -48,8 +49,6 @@
 #include "mc/world/item/alchemy/Potion.h"
 #include "mc/world/effect/MobEffectIds.h"
 #include "mc/world/item/SaveContext.h"
-#include "mc/world/attribute/AttributeInstance.h"
-#include "mc/world/attribute/AttributeInstanceConstRef.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include <nlohmann/json.hpp>
 #include <array>
@@ -274,40 +273,37 @@ uint32_t EC_CALL prepareClaimStack(void* context,EcUtf8View item,EcUtf8View nbt,
     output->expected_after=view(work.expectedAfter);
     return result;
 }
-// LeviLamina v26.51.6 Player.cpp uses a normalized EXPERIENCE fraction
-// and the LEVEL attribute. Do not confuse native levels with raw XP points.
-std::optional<std::int64_t> nativeXpTotal(Player& player) {
-    const auto level=player.getAttribute(Player::LEVEL());
-    const auto experience=player.getAttribute(Player::EXPERIENCE());
-    const auto* levels=*level.mPtr;
-    const auto* fraction=*experience.mPtr;
-    if(!levels||!fraction)return {};
-    const float lv=*levels->mCurrentValue,progress=*fraction->mCurrentValue;
-    if(!std::isfinite(lv)||lv<0||lv>10000||std::floor(lv)!=lv||
-       !std::isfinite(progress)||progress<0||progress>=1)return {};
-    const auto count=static_cast<int>(lv);
-    const auto need=count<15?2*count+7:count<30?5*count-38:9*count-158;
-    const auto points=static_cast<int>(std::round(progress*static_cast<float>(need)));
-    if(points<0||points>=need)return {};
-    return Player::getXpNeededForLevelRange(0,count)+points;
-}
 struct XpWork {Player* player;Level* level;};
 int64_t EC_CALL applyCheckinXp(void* context,int64_t day,int64_t before,int64_t amount) noexcept {
     try {
         if(!context||amount<60||amount>120)return -1;
         auto& work=*static_cast<XpWork*>(context);
         auto& player=*work.player;
-        const auto mode=player.getPlayerGameType();
-        if(player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||!player.isAlive()||
-           &player.getLevel()!=work.level||(mode!=GameType::Survival&&mode!=GameType::Adventure))return -1;
         const auto at=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         if(at<259200000||at>253402271999999LL||(at+14400000)/86400000!=day)return -1;
-        const auto current=nativeXpTotal(player);
-        if(!current||*current!=before)return -1;
-        player.addExperience(static_cast<int>(amount));
-        return nativeXpTotal(player).value_or(-1); // Engine memory only. Never flush or infer durable XP.
+        return native_player_xp::applyExact(player,*work.level,before,amount);
     }catch(...){return -1;}
+}
+int64_t EC_CALL applyCommissionXp(void* context,int64_t closes,int64_t before,int64_t amount) noexcept {
+    try {
+        if(!context||amount<1||amount>1000000)return -1;
+        auto& work=*static_cast<XpWork*>(context);
+        const auto at=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if(at<=0||at>=closes||!work.player||!work.level)return -1;
+        return native_player_xp::applyExact(*work.player,*work.level,before,amount);
+    }catch(...){return -1;}
+}
+std::string commissionXpAttemptText(EcId128 id) {
+    if(!id.high&&!id.low)return {};
+    constexpr char hex[]="0123456789abcdef";
+    std::string text(32,'0');
+    for(unsigned i=0;i<16;++i) {
+        text[i]=hex[(id.high>>((15-i)*4))&15];
+        text[16+i]=hex[(id.low>>((15-i)*4))&15];
+    }
+    return " 尝试号 "+text+"。";
 }
 struct Identity {
     EcNativePlayerIdentity value{sizeof(EcNativePlayerIdentity), EC_NATIVE_INGRESS_STRUCT_VERSION};
@@ -1005,6 +1001,43 @@ struct LLAdapter::Impl {
             }
         }catch(...){output.error("银两结果未确认。请只用 recover 核对原单。");}
     }
+    void claimCommissionXpCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            const std::string_view action=params.request.mText;
+            if(!action.starts_with("confirm ")||action.size()!=40) {
+                output.error("用 /ecore bounty-xp confirm <本人悬赏奖励私密回执>。");return;
+            }
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("悬赏经验仅限本人已认证的隔离游戏会话。");return;
+            }
+            auto* actor=origin.getEntity();
+            if(!actor||!actor->isPlayer()){output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(actor);
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            const auto session=liveSession(player);
+            auto identity=authenticated(player);
+            if(!api||!session||!identity||!inventoryMode(player)||!player.isPlayerInitialized()||
+               player.isLoading()||!player.isAlive()) {
+                output.error("当前会话不符合隔离验证要求。");return;
+            }
+            const auto observed=commissionHooks.rewardWorld(player.getLevel());
+            if(!observed){output.error("悬赏观察未绑定当前隔离存档。");return;}
+            const auto before=native_player_xp::total(player);
+            if(!before){output.error("无法核对当前经验，未发放。");return;}
+            identity->bindName();
+            XpWork work{&player,&player.getLevel()};
+            EcId128 attempt{};
+            const auto status=life_ledger::claimCommissionXp(host,modDirectory,player.getLevel(),*api,
+                identity->value,session->id,session->generation,*observed,action.substr(8),*before,applyCommissionXp,&work,attempt);
+            const auto ref=commissionXpAttemptText(attempt);
+            if(status==EC_OK)output.success("悬赏原版经验已核验，不重复发放。仅核验经验。"+ref);
+            else if(status==EC_PENDING)output.error("原账或独立存盘复核尚未确认，勿重复领取。"+ref);
+            else if(status==EC_UNSUPPORTED)output.error("该冻单无可由本入口交接的悬赏经验。原计划未改动。");
+            else if(status==EC_DENIED)output.error("悬赏经验未启用，或当前隔离存档不匹配。");
+            else output.error("悬赏经验原单未确认；请核对本人回执与存档。"+ref);
+        }catch(...){output.error("悬赏经验结果未确认，请核对原单。");}
+    }
     void finalizeCheckinCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
             const std::string_view action=params.request.mText;
@@ -1110,7 +1143,7 @@ struct LLAdapter::Impl {
                player.isLoading()||!player.isAlive()) {
                 output.error("当前会话不符合隔离验证要求。");return;
             }
-            const auto before=nativeXpTotal(player);
+            const auto before=native_player_xp::total(player);
             if(!before) {output.error("无法核对当前经验，未发放。");return;}
             identity->bindName();
             XpWork work{&player,&player.getLevel()};
@@ -1122,6 +1155,49 @@ struct LLAdapter::Impl {
             else if(status==EC_DENIED)output.error("隔离签到经验未启用或存档未通过核验。");
             else output.error("经验原单未确认。须核对本人今日账本原单；如已尝试，请勿重新申请。");
         }catch(...){output.error("经验结果未确认，请先核对原单。");}
+    }
+    void commissionRewardCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        try {
+            if (!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("悬赏原单仅限本人游戏会话。");return;
+            }
+            auto* entity=origin.getEntity();
+            if (!entity || !entity->isPlayer()) {output.error("需要真人玩家会话。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if (!(origin.getSourceId()==player.getNetworkIdentifier()) || origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("请用本人直接游戏连接操作。");return;
+            }
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            const auto session=liveSession(player);
+            auto identity=authenticated(player);
+            if (!api || !session || !identity || !player.isPlayerInitialized() || player.isLoading() ||
+                !player.isAlive() || !inventoryMode(player)) {output.error("当前会话不可用。");return;}
+            const auto world=commissionHooks.rewardWorld(player.getLevel());
+            if (!world) {output.error("此存档未核实悬赏奖励权限。");return;}
+            identity->bindName();
+            std::string claim;
+            using Reward=life_ledger::CommissionOutcome;
+            const auto result=life_ledger::commissionLedger(host,modDirectory,player.getLevel(),*api,
+                identity->value,session->id,session->generation,*world,params.request.mText,&claim);
+            const auto ref=claim.empty()?std::string{}:" 私密原单："+claim+"。";
+            switch (result) {
+            case Reward::Linked:
+                output.success("已核验本人原单的银两／声望入账。未发放经验，也不表示整笔奖励已结算。"+ref);break;
+            case Reward::XpOnly:
+                output.success("已冻结仅含经验的本人原单，无银两或声望可入账。此步没有发奖。"+ref);break;
+            case Reward::OriginalNeedsLink:
+                output.error("Core 原账已核验，但本地尚未关联。只用 recover 核对原单。"+ref);break;
+            case Reward::Invalid:
+                output.error("用 /ecore commission-reward confirm <悬赏ID> <本人锁定版本> 或 recover <本人原单>。");break;
+            case Reward::NoMatch:
+                output.error("未找到符合条件的本人已完成记录或原账。未确认任何新入账。"+ref);break;
+            case Reward::Disabled:
+                output.error("悬赏奖励隔离开关或原账服务不可用。"+ref);break;
+            default:
+                output.error("结果未确认。已有原单时只用 recover 核对，勿重复申请。"+ref);break;
+            }
+        } catch (...) {output.error("悬赏账本结果未确认，请核对本人原单。");}
     }
     void lifeLedgerCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
@@ -1784,6 +1860,25 @@ struct LLAdapter::Impl {
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("commission-reward").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if (!lease) return;
+                    std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->commissionRewardCommand(origin,output,params);
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("bounty-xp").required("request")
+                .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
+                    const auto lease=weakLifeLedger.lock();
+                    if(!lease){output.error("悬赏经验暂不可用。");return;}
+                    const std::lock_guard lock(lease->mutex);
+                    if(lease->owner)lease->owner->claimCommissionXpCommand(origin,output,params);
+                    else output.error("悬赏经验暂不可用。");
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-finalize").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -2032,6 +2127,49 @@ struct LLAdapter::Impl {
                             output.success("原击败事实已由 Life 接收或去重；未发放任何奖励。");
                         else output.error("未确认任何移交。仅可提交当前隔离存档原回合已保留的确切委托凭据。");
                     } catch(...) {output.error("隔离委托移交暂不可用。");}
+                });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload<NativeParams>().text("encounter-payout").required("request")
+                .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+                    if(origin.getOriginType()!=CommandOriginType::Player||!origin.getEntity()||!origin.getEntity()->isPlayer()) {
+                        output.error("首领奖励仅限本人已认证的游戏会话。");return;
+                    }
+                    const std::string_view args=params.request.mText;
+                    if(args.size()!=40||(!args.starts_with("confirm ")&&!args.starts_with("recover "))) {
+                        output.error("使用 /ecore encounter-payout confirm <本人记录号>，或 recover <本人记录号> 只查原账。");return;
+                    }
+                    const auto lease=weakEncounter.lock();
+                    if(!lease){output.error("原单结算暂不可用。");return;}
+                    std::lock_guard lock(lease->mutex);
+                    auto* self=lease->owner;
+                    try {
+                        if(!self||!self->active||!self->host.onBoundThread()) {
+                            output.error("原单结算暂不可用。");return;
+                        }
+                        auto& player=*static_cast<Player*>(origin.getEntity());
+                        if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()) {
+                            output.error("请从本人客户端核验或确认领取首领奖励。");return;
+                        }
+                        auto identity=authenticated(player);
+                        const auto session=self->liveSession(player);
+                        const auto* core=self->ingress();
+                        if(!identity||!session||!core||!core->instance_epoch||!player.isPlayerInitialized()||player.isLoading()) {
+                            output.error("请以原申请人重新连接游戏；未发起新入账。");return;
+                        }
+                        identity->bindName();
+                        using State=EncountersValidation::PayoutState;
+                        const auto result=self->encountersValidation.receiveReward(player,identity->value,
+                            {session->id,session->generation},core->bridge_nonce,args.substr(8),args.starts_with("confirm "));
+                        if(result.state==State::Posted) {
+                            const auto fraction=std::to_string(result.coinMinor%100);
+                            output.success("Core 原账已核验：银两 "+std::to_string(result.coinMinor/100)+"."+
+                                (fraction.size()==1?"0":"")+fraction+" 两；声望 "+std::to_string(result.reputation)+
+                                "。不会重复发放；未交付物品。");
+                        } else if(result.state==State::Pending)
+                            output.error("原单结果仍待核验，不会重发；只用 recover 核对 Core 原账。");
+                        else output.error("未发起新入账。请确认是当前隔离存档、本人获准的原准备单，且 Core 专用政策已启用。");
+                    } catch(...) {output.error("未能确认原账；请只用 recover 核对。");}
                 });
             registered = true;
         }
