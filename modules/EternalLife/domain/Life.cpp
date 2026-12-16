@@ -4,6 +4,8 @@
 #include "EternalSDK/Life/checkin_material.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "EternalSDK/Content/commission_rewards_abi.h"
+#include "EternalSDK/Content/commissions_abi.h"
+#include "CommissionAllClearSchema.hpp"
 #include "MakeupDrawV1.hpp"
 #include "MakeupXpSchema.hpp"
 #include "MakeupStartSchema.hpp"
@@ -437,7 +439,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 32) || owner != appId) {
+            } else if ((version < 1 || version > 33) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -514,6 +516,11 @@ struct Life::Impl {
                 execute(db,detail::streakMilestoneSchema.data());
                 if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
                     throw std::runtime_error("Invalid check-in streak milestone proof relationships");
+            }
+            if (version < 33) {
+                execute(db,detail::commissionAllClearSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid current-period commission all-clear proof relationships");
             }
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
@@ -2261,6 +2268,152 @@ SELECT a.attemptId,a.world,a.player,a.version,a.xp,a.startedAt,a.exactLiveAt,
         return {Status::Conflict};
     } catch (const std::runtime_error&) {return {Status::StorageError};}
 }
+namespace {
+struct AllClearLeg {Status status{Status::StorageError};std::string close;I time{};};
+// The original closure has already validated the wallet against Core and the
+// real XP save review. Read the same exact persisted correlations again;
+// never infer "paid/final" from r.done or c.claimId alone.
+AllClearLeg verifiedAllClearLeg(sqlite3* db,std::string_view world,std::string_view player,
+    const ActiveCommissionAuthority& a,I observed) {
+    const auto prior=readCommissionClaim(db,world,player,{},&a.pin);
+    if(prior.status!=Status::Ok)return {prior.status};
+    if(prior.claimId.empty())return {Status::Ok};
+    if(!sameCommissionPin(prior.pin,a.pin)||prior.award!=a.individualAward||
+       prior.preparedAt<a.publishedAt||prior.preparedAt>observed)return {Status::Conflict};
+    Statement q(db,R"SQL(
+SELECT f.closeId,f.finalizedAt,coalesce(f.walletScope,''),coalesce(f.walletOrder,''),coalesce(f.walletReceipt,''),
+       coalesce(f.walletAt,0),coalesce(f.xpAttempt,''),coalesce(f.xpProtocol,0),coalesce(f.xpPermit,''),
+       coalesce(f.xpTraceHash,''),coalesce(f.xpReloadHash,''),coalesce(f.xpReviewedAt,0),
+       coalesce(w.scopeId,''),coalesce(w.orderId,''),coalesce(w.receiptId,''),coalesce(w.committedAt,0),
+       coalesce(x.attemptId,''),coalesce(x.world,''),coalesce(x.player,''),coalesce(x.version,0),
+       coalesce(x.xp,0),coalesce(x.startedAt,0),coalesce(x.exactLiveAt,0),coalesce(x.protocol,0),
+       coalesce(x.permitId,''),coalesce(x.permitIssuedAt,0),coalesce(x.permitExpiresAt,0),
+       coalesce(x.coreOrder,''),coalesce(x.coreReceipt,''),coalesce(r.reviewer,''),
+       coalesce(r.traceHash,''),coalesce(r.reloadHash,''),coalesce(r.reviewedAt,0)
+ FROM commission_reward_finalizations f
+ LEFT JOIN commission_reward_core_receipts w ON w.claimId=f.claimId
+ LEFT JOIN nativeCommissionXp x ON x.claimId=f.claimId
+ LEFT JOIN nativeCommissionXpReviews r ON r.attemptId=x.attemptId
+ WHERE f.claimId=?
+)SQL");
+    q.bind(1,prior.claimId);
+    if(!q.row())return {Status::Ok};
+    const auto close=q.string(0);const auto finalizedAt=q.integer(1);
+    if(!hexKey(close)||finalizedAt<prior.preparedAt||finalizedAt>=a.pin.endsAt||finalizedAt>observed)
+        return {Status::Conflict};
+    const bool wallet=prior.award.coinMinor>0||prior.award.reputation>0;
+    if(wallet){
+        if(!hexKey(q.string(2))||!hexKey(q.string(3))||!hexKey(q.string(4))||
+           q.integer(5)<prior.preparedAt||q.integer(5)>finalizedAt||
+           q.string(2)!=q.string(12)||q.string(3)!=q.string(13)||q.string(4)!=q.string(14)||
+           q.integer(5)!=q.integer(15))return {Status::Conflict};
+    }else if(!q.string(2).empty()||!q.string(3).empty()||!q.string(4).empty()||
+             q.integer(5)||!q.string(12).empty()||!q.string(13).empty()||!q.string(14).empty()||q.integer(15))
+        return {Status::Conflict};
+    if(prior.award.xp){
+        const auto protocol=q.integer(7);
+        const auto started=q.integer(21),live=q.integer(22),admitted=q.integer(25),expires=q.integer(26);
+        if(!hexKey(q.string(6))||q.string(6)!=q.string(16)||q.string(17)!=world||q.string(18)!=player||
+           q.integer(19)!=a.pin.version||q.integer(20)!=prior.award.xp||
+           started<prior.preparedAt||(wallet&&started<q.integer(5))||live<started||q.integer(11)<=live||
+           q.integer(11)>finalizedAt||protocol!=q.integer(23)||q.string(8)!=q.string(24)||
+           q.string(27)!=q.string(3)||q.string(28)!=q.string(4)||!hexKey(q.string(29))||
+           !xpEvidenceHash(q.string(9))||!xpEvidenceHash(q.string(10))||q.string(9)==q.string(10)||
+           q.string(9)!=q.string(30)||q.string(10)!=q.string(31)||q.integer(11)!=q.integer(32))
+            return {Status::Conflict};
+        if(protocol==2){
+            if(!hexKey(q.string(8))||admitted<started||expires<=admitted||expires>a.pin.endsAt||
+               live<admitted||live>expires)return {Status::Conflict};
+        }else if(protocol!=1||!wallet||!q.string(8).empty()||admitted||expires||live-started>10000)
+            return {Status::Conflict};
+    }else if(!q.string(6).empty()||q.integer(7)||!q.string(8).empty()||!q.string(9).empty()||
+             !q.string(10).empty()||q.integer(11)||!q.string(16).empty())
+        return {Status::Conflict};
+    return {Status::Ok,close,finalizedAt};
+}
+std::string allClearTerms(const std::array<ActiveCommissionAuthority,3>& authorities) {
+    std::string out="life-commission-all-clear-v1";
+    for(const auto& a:authorities) {
+        for(const auto& field:{a.pin.key,std::to_string(a.pin.version),std::to_string(a.pin.target),
+            std::to_string(a.pin.startsAt),std::to_string(a.pin.endsAt),std::to_string(a.eventKind),
+            std::to_string(a.publishedAt),std::to_string(a.individualAward.coinMinor),
+            std::to_string(a.individualAward.reputation),std::to_string(a.individualAward.xp)}) {
+            out+=':';out+=std::to_string(field.size());out+=':';out+=field;
+        }
+    }
+    return out;
+}
+}
+CommissionAllClear Life::recordCommissionAllClear(std::string_view world,std::string_view player,Period period,
+    const std::array<ActiveCommissionAuthority,3>& authorities,I observed,I (*clock)()) {
+    if(!hexKey(world)||!hexKey(player)||!validTime(observed)||!clock||
+       (period!=Period::Daily&&period!=Period::Weekly))return {Status::Invalid};
+    const auto cycle=shanghaiCycle(observed);
+    const I start=(period==Period::Daily?cycle.day:cycle.week)*msPerDay-cutoffOffset;
+    const I end=start+(period==Period::Daily?1:7)*msPerDay;
+    if(start<=0||end>maxTime)return {Status::Invalid};
+    for(std::size_t i=0;i<authorities.size();++i) {
+        const auto& a=authorities[i];
+        if(a.pin.period!=period||a.pin.startsAt!=start||a.pin.endsAt!=end||
+           !validCommissionPin(a.pin,observed)||!validAward(a.individualAward)||
+           a.publishedAt<=0||a.publishedAt>observed||
+           (a.eventKind!=ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED&&
+            a.eventKind!=ETERNAL_COMMISSION_MATURE_CROP_HARVESTED&&
+            a.eventKind!=ETERNAL_COMMISSION_OVERWORLD_DISTANCE_TRAVELLED&&
+            a.eventKind!=ETERNAL_COMMISSION_NATURAL_IRON_ORE_MINED)||
+           (i&&authorities[i-1].pin.key>=a.pin.key))return {Status::Invalid};
+    }
+    const auto terms=allClearTerms(authorities);
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        const auto time=clock();
+        if(time<observed||time>=end)return {Status::Conflict};
+        CommissionAllClear out{Status::Ok};
+        std::array<AllClearLeg,3> verified{};
+        for(std::size_t i=0;i<authorities.size();++i) {
+            auto leg=verifiedAllClearLeg(db,world,player,authorities[i],time);
+            if(leg.status!=Status::Ok)return {leg.status};
+            if(!leg.close.empty())++out.proven;
+            verified[i]=std::move(leg);
+        }
+        Statement saved(db,"SELECT world,endsAt,entitlementId,terms,firstClose,secondClose,thirdClose,recordedAt "
+                           "FROM commissionAllClearEntitlements WHERE player=? AND period=? AND startsAt=?");
+        saved.bind(1,player);saved.bind(2,static_cast<I>(period));saved.bind(3,start);
+        if(saved.row()) {
+            const auto original=saved.string(2);
+            const auto at=saved.integer(7);
+            if(saved.string(0)!=world||saved.integer(1)!=end||!hexKey(original)||saved.string(3)!=terms||
+               out.proven!=3||at<start||at>=end||at>time)return {Status::Conflict};
+            for(std::size_t i=0;i<verified.size();++i)
+                if(saved.string(4+static_cast<int>(i))!=verified[i].close||verified[i].time>at)
+                    return {Status::Conflict};
+            out.entitlementId=original;out.recordedAt=at;
+            return out;
+        }
+        if(out.proven!=3)return out;
+        std::random_device rng;
+        for(unsigned i=0;i<4;++i) {
+            auto id=randomHex(rng);
+            if(!hexKey(id))continue;
+            const auto at=clock();
+            if(at<time||at>=end)return {Status::Conflict};
+            Statement pin(db,"INSERT INTO commissionAllClearEntitlements VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                             "ON CONFLICT(entitlementId) DO NOTHING");
+            pin.bind(1,player);pin.bind(2,world);pin.bind(3,static_cast<I>(period));pin.bind(4,start);
+            pin.bind(5,end);pin.bind(6,id);pin.bind(7,terms);
+            pin.bind(8,verified[0].close);pin.bind(9,verified[1].close);pin.bind(10,verified[2].close);
+            pin.bind(11,at);pin.done();
+            if(!sqlite3_changes(db))continue;
+            tx.commit();
+            out.entitlementId=std::move(id);out.created=true;out.recordedAt=at;
+            return out;
+        }
+        return {Status::StorageError};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+
 WalkRemaining Life::commissionWalkRemaining(std::string_view world,std::string_view player,const CommissionPin& pin) {
     if (!hexKey(world)||!hexKey(player)||!validCommissionPin(pin,pin.startsAt)) return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);

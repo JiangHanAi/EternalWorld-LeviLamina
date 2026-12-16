@@ -1,6 +1,7 @@
 #pragma once
 #include "EternalSDK/Life/makeup_material.hpp"
 #include "EternalSDK/Life/honorary_titles.hpp"
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -255,6 +256,20 @@ struct CommissionAward {
     std::int64_t coinMinor{},reputation{},xp{};
     bool operator==(const CommissionAward&) const=default;
 };
+// Supplied only by the bound module after checking the current Content release.
+struct ActiveCommissionAuthority {
+    CommissionPin pin;
+    CommissionAward individualAward;
+    std::int64_t publishedAt{};
+    std::uint32_t eventKind{};
+};
+struct CommissionAllClear {
+    Status status{Status::StorageError};
+    std::string entitlementId;
+    std::uint32_t proven{};
+    bool created{};
+    std::int64_t recordedAt{};
+};
 struct CommissionRewardClaim {
     Status status{Status::StorageError};
     std::string claimId;
@@ -418,6 +433,8 @@ public:
     Status linkCommissionReward(std::string_view world,std::string_view player,const CommissionCoreOriginal&,std::int64_t now);
     CommissionClosure finalizeCommissionReward(std::string_view world,std::string_view player,std::string_view claim,
         const CommissionCoreOriginal* freshWalletProof,std::int64_t now);
+    CommissionAllClear recordCommissionAllClear(std::string_view world,std::string_view player,Period,
+        const std::array<ActiveCommissionAuthority,3>&,std::int64_t observedAt,std::int64_t (*clock)());
     ProgressPage currentTasks(std::string_view world,std::string_view player,std::int64_t now) const;
     // Worker commits a bounded verified batch, not one write per game action.
     // The same key + bytes replays; a changed payload is a permanent conflict.

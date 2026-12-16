@@ -37,6 +37,7 @@
 #include <charconv>
 #include <limits>
 #include <iterator>
+#include <utility>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -893,6 +894,66 @@ std::optional<CommissionAward> readCommissionAward(const EternalCommissionReward
     return CommissionAward{static_cast<int64_t>(terms.coin_minor),static_cast<int64_t>(terms.reputation),
                            static_cast<int64_t>(terms.xp)};
 }
+struct CurrentAllClear {
+    EcStatus status{EC_NOT_READY};
+    CommissionAllClear eligibility;
+};
+// The caller supplies only a daily/weekly selector and an already verified own
+// identity. Select from current Content, never from a user list or archived rows.
+CurrentAllClear currentCommissionAllClear(std::string_view player,Period period) {
+    if((!commissionWorld.high&&!commissionWorld.low)||!life)return {EC_NOT_READY};
+    const auto* catalog=publishedCommissions();
+    const auto* rewards=publishedCommissionRewards();
+    if(!catalog||!rewards)return {EC_NOT_READY};
+    if(period!=Period::Daily&&period!=Period::Weekly)return {EC_INVALID_ARGUMENT};
+    const auto before=wall();
+    const auto cycle=shanghaiCycle(before);
+    if(cycle.day<0)return {EC_NOT_READY};
+    const auto start=(period==Period::Daily?cycle.day:cycle.week)*msPerDay-14400000;
+    const auto end=start+(period==Period::Daily?1:7)*msPerDay;
+    if(start<=0)return {EC_NOT_READY};
+    std::array<EwCommissionDefinition,4> current{};
+    std::uint32_t count=0;
+    const auto raw=static_cast<std::uint32_t>(period);
+    if(catalog->list_active(raw,{},current.data(),static_cast<std::uint32_t>(current.size()),&count)!=EM_OK)
+        return {EC_NOT_READY};
+    if(count<3)return {EC_NOT_FOUND};
+    if(count!=3)return {EC_CONFLICT}; // Never choose three out of four.
+    std::array<ActiveCommissionAuthority,3> pins{};
+    constexpr auto max=static_cast<std::uint64_t>(INT64_MAX);
+    for(std::size_t i=0;i<pins.size();++i) {
+        const auto& row=current[i];
+        const auto key=bounded(row.content.key);
+        if(!commissionName(key)||(i&&pins[i-1].pin.key>=key)||row.period!=raw||
+           !verifiedCommissionEvent(row.event_kind)||!row.content.version||row.content.version>max||
+           !row.content.published_at_unix_ms||row.content.published_at_unix_ms>static_cast<std::uint64_t>(before)||
+           !row.goal||row.goal>1000000||row.starts_at_unix_ms!=static_cast<std::uint64_t>(start)||
+           row.ends_at_unix_ms!=static_cast<std::uint64_t>(end)||
+           std::any_of(std::begin(row.content.reserved),std::end(row.content.reserved),[](auto x){return x!=0;}))
+            return {EC_CONFLICT};
+        const auto exact=[&](const EwCommissionDefinition& item) {
+            return bounded(item.content.key)==key&&item.content.version==row.content.version&&
+                item.content.published_at_unix_ms==row.content.published_at_unix_ms&&
+                item.period==row.period&&item.event_kind==row.event_kind&&item.goal==row.goal&&
+                item.starts_at_unix_ms==row.starts_at_unix_ms&&item.ends_at_unix_ms==row.ends_at_unix_ms&&
+                std::none_of(std::begin(item.content.reserved),std::end(item.content.reserved),[](auto x){return x!=0;});
+        };
+        EwCommissionDefinition active{},released{};
+        if(catalog->read_active(view(key),&active)!=EM_OK||
+           catalog->read_released(view(key),row.content.version,&released)!=EM_OK||
+           !exact(active)||!exact(released))return {EC_CONFLICT};
+        const auto award=readCommissionAward(*rewards,key,row.content.version);
+        if(!award)return {EC_NOT_READY};
+        pins[i]={{std::string(key),static_cast<std::int64_t>(row.content.version),
+                   static_cast<std::int64_t>(row.goal),start,end,period},
+                 *award,static_cast<std::int64_t>(row.content.published_at_unix_ms),row.event_kind};
+    }
+    const auto after=wall();
+    if(after<before||after>=end)return {EC_EXPIRED};
+    auto eligibility=life->recordCommissionAllClear(playerKey(commissionWorld),player,period,pins,after,wall);
+    return {ec(eligibility.status),std::move(eligibility)};
+}
+
 EcStatus EC_CALL resolveCommissionReward(const ElCommissionRewardQuery* query,ElCommissionRewardPlan* out) noexcept {
     if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
     if (!query || !out || query->struct_size!=sizeof(*query) || query->struct_version!=EL_COMMISSION_REWARD_VERSION ||
@@ -1006,6 +1067,15 @@ EcStatus EC_CALL closeCommissionReward(const ElCommissionFinalizeQuery* query,
             (!id.high&&!id.low)) return EC_STORAGE_FAILURE;
         *out={sizeof(*out),EL_COMMISSION_FINALIZE_VERSION,query->player_id,commissionWorld,query->claim_id,id,
               result.finalizedAt,result.award.coinMinor,result.award.reputation,result.award.xp};
+        // An all-clear latch cannot block or alter this original finalization.
+        // A current self check can recover an interrupted eligibility write.
+        try {
+            const auto leg=life->commissionRewardClaim(playerKey(commissionWorld),playerKey(query->player_id),claim);
+            const auto now=wall();
+            if(leg.status==Status::Ok&&!leg.claimId.empty()&&leg.pin.startsAt<=now&&now<leg.pin.endsAt&&
+               (leg.pin.period==Period::Daily||leg.pin.period==Period::Weekly))
+                (void)currentCommissionAllClear(playerKey(query->player_id),leg.pin.period);
+        }catch(...){}
         return EC_OK;
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
@@ -1521,7 +1591,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             return EC_INVALID_ARGUMENT;
         if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin &&
                      action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan &&
-                     action!=Action::StarterHandbook && action!=Action::Titles)
+                     action!=Action::StarterHandbook && action!=Action::Titles && action!=Action::Progress)
             if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
@@ -1668,6 +1738,23 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             if (status==EC_CONFLICT) return replyText(output,"该日已有签到或补签预留，不可重复登记。",status);
             return replyText(output,status==EC_OK?"该日尚未签到；补签结算尚未开放，未扣除 150 两。":"补签资格暂不可用",status);
         } else if constexpr(action==Action::Progress) {
+            const auto args=input->arguments.length?
+                std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
+            if(!args.empty()) {
+                if(args!="all-clear daily"&&args!="all-clear weekly")
+                    return replyText(output,"用法：progress all-clear daily|weekly",EC_INVALID_ARGUMENT);
+                const auto period=args=="all-clear daily"?Period::Daily:Period::Weekly;
+                const auto checked=currentCommissionAllClear(player,period);
+                if(checked.status==EC_NOT_FOUND)
+                    return replyText(output,"本周期尚未有恰好三项当前已发布的悬赏，未登记全清资格。",EC_NOT_FOUND);
+                if(checked.status!=EC_OK)
+                    return replyText(output,"当前三项悬赏或原结案未能与已发布版本吻合，未新登记全清资格。",checked.status);
+                if(checked.eligibility.entitlementId.empty())
+                    return replyText(output,"本周期原始奖励已完整核验结案 "+
+                        std::to_string(checked.eligibility.proven)+"/3；未发放全清奖励。",EC_OK);
+                return replyText(output,"本周期三项原始奖励均已核验结案，已登记全清资格 "+
+                    checked.eligibility.entitlementId+"。独立全清奖未授权，未发放任何额外奖励。",EC_OK);
+            }
             const auto* published=publishedCommissions();
             if (!published) return replyText(output,"悬赏内容尚未启用。",EC_NOT_READY);
             if (!commissionWorld.low&&!commissionWorld.high)
