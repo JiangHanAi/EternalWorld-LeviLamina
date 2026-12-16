@@ -138,6 +138,14 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
                 runtime->disable();return status;
             }
         }
+        if(const auto* wallet=runtime->makeupWalletApi()){
+            const EmServiceOffer offerWallet{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
+                view(EC_MAKEUP_WALLET_SERVICE,sizeof(EC_MAKEUP_WALLET_SERVICE)-1),
+                EC_MAKEUP_WALLET_MAJOR,EC_MAKEUP_WALLET_MINOR,0,wallet,sizeof(*wallet),0};
+            if(const auto status=host.publish_service(host.instance,&offerWallet);status!=EM_OK) {
+                runtime->disable();return status;
+            }
+        }
         if(const auto* fee=runtime->makeupFeeApi()){
             const EmServiceOffer offerFee{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_MAKEUP_FEE_SERVICE,sizeof(EC_MAKEUP_FEE_SERVICE)-1),

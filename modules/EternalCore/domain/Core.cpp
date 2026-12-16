@@ -4,6 +4,7 @@
 #include "Schema.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "Sha256.hpp"
+#include "EternalSDK/Life/makeup_draw_v1.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -486,6 +487,11 @@ struct Core::Impl {
                     if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV17))
                         throw std::runtime_error("Schema migration checksum mismatch");
                 }
+                if(version>=18){
+                    Statement q(db,"SELECT checksum FROM schema_migration WHERE version=18");
+                    if(!q.row()||q.string(0)!=detail::sha256(detail::schemaV18))
+                        throw std::runtime_error("Schema migration checksum mismatch");
+                }
                 verifyDatabase(db);
             }
             {
@@ -497,7 +503,7 @@ struct Core::Impl {
             if (version < detail::schemaVersion) {
                 if (existed)
                     onlineBackup(path + ".pre-migration-" + (version == 0 ? "001-" : version == 1 ? "002-" :
-                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : "004-") +
+                                                         version == 2 ? "003-" : version == 6 ? "007-" : version == 7 ? "008-" : version == 8 ? "009-" : version == 9 ? "010-" : version == 10 ? "011-" : version == 11 ? "012-" : version == 12 ? "013-" : version == 13 ? "014-" : version == 14 ? "015-" : version == 15 ? "016-" : version == 16 ? "017-" : version == 17 ? "018-" : "004-") +
                                  std::to_string(now()) + ".sqlite");
                 // Rebuild CHECK constraints without cascading existing child rows.
                 // This connection is not exposed before migration has finished.
@@ -620,11 +626,18 @@ struct Core::Impl {
                     deathFareMigration.number(2,now());
                     deathFareMigration.done();
                 }
-                execute(db,detail::schemaV17.data());
-                Statement paidTitleMigration(db,"INSERT INTO schema_migration VALUES(17,?,?)");
-                paidTitleMigration.text(1,detail::sha256(detail::schemaV17));
-                paidTitleMigration.number(2,now());
-                paidTitleMigration.done();
+                if(version<17){
+                    execute(db,detail::schemaV17.data());
+                    Statement paidTitleMigration(db,"INSERT INTO schema_migration VALUES(17,?,?)");
+                    paidTitleMigration.text(1,detail::sha256(detail::schemaV17));
+                    paidTitleMigration.number(2,now());
+                    paidTitleMigration.done();
+                }
+                execute(db,detail::schemaV18.data());
+                Statement makeupWalletMigration(db,"INSERT INTO schema_migration VALUES(18,?,?)");
+                makeupWalletMigration.text(1,detail::sha256(detail::schemaV18));
+                makeupWalletMigration.number(2,now());
+                makeupWalletMigration.done();
                 verifyDatabase(db);
                 inject(FaultPoint::DuringMigration);
                 tx.commit();
@@ -2885,6 +2898,153 @@ PaidTitleProof Core::paidTitle(const Actor& actor,std::string_view world,std::ui
                                         at,Status::Ok,meta);
         return done.status==Status::Ok?PaidTitleProof{Status::Ok,order,txId,at,false}:PaidTitleProof{done.status};
     } catch(const SqlError& e){return {sqlStatus(e)};}
+}
+
+namespace {
+constexpr std::string_view makeupWalletOperation="life.makeup.wallet.v1";
+constexpr std::string_view makeupWalletModule="core.life-makeup-wallet";
+std::string makeupWalletTerms(const Actor& actor,const MakeupWalletIntent& f,const eternal::sdk::MakeupDrawV1& d) {
+    return fields({makeupWalletOperation,actor.uuid(),actor.playerId(),f.fee.world,f.fee.reservation,
+        std::to_string(f.fee.missedDay),f.feeOrder,f.feeTransaction,std::to_string(f.chargedDay),
+        std::to_string(f.feeCommittedAt),detail::sha256(makeupFeeTerms(actor,f.fee)),"1",
+        std::to_string(d.baseCoinMinor),std::to_string(d.extraCoinMinor),std::to_string(d.xp),
+        std::to_string(d.reputation),d.item,std::to_string(d.itemCount)});
+}
+std::string makeupWalletReceipt(std::string_view tx,std::string_view order,std::string_view hash,
+            const Actor& actor,const MakeupWalletIntent& f,const eternal::sdk::MakeupDrawV1& d,
+            std::int64_t sourceFrozenAt,std::int64_t at,std::int64_t coinAfter,std::int64_t reputationAfter) {
+    return "{\"transactionId\":"+quote(tx)+",\"idempotencyKey\":"+quote(order)+
+        ",\"operation\":"+quote(makeupWalletOperation)+",\"status\":\"committed\",\"requestHash\":"+quote(hash)+
+        ",\"targetUuid\":"+quote(actor.uuid())+",\"reservationId\":"+quote(f.fee.reservation)+
+        ",\"feeTransactionId\":"+quote(f.feeTransaction)+",\"missedDay\":"+std::to_string(f.fee.missedDay)+
+        ",\"baseCoinMinor\":"+std::to_string(d.baseCoinMinor)+",\"extraCoinMinor\":"+std::to_string(d.extraCoinMinor)+
+        ",\"reputation\":"+std::to_string(d.reputation)+",\"coinAfter\":"+std::to_string(coinAfter)+
+        ",\"reputationAfter\":"+std::to_string(reputationAfter)+",\"sourceFrozenAt\":"+std::to_string(sourceFrozenAt)+
+        ",\"completedAt\":"+std::to_string(at)+"}";
+}
+MakeupWalletProof priorMakeupWallet(sqlite3* db,const Actor& actor,const MakeupWalletIntent& f,
+        const eternal::sdk::MakeupDrawV1& d,std::string_view order,std::string_view payload,std::string_view hash) {
+    const DomainRequestMetadata meta{std::string(makeupWalletModule)};
+    Statement q(db,R"SQL(
+SELECT h.playerUuid,h.missedDay,h.reservationId,h.feeTransactionId,h.orderId,h.transactionId,
+       h.coinEntryId,h.reputationEntryId,h.termsHash,h.coinMinor,h.reputation,h.coinAfter,h.reputationAfter,
+       h.sourceFrozenAt,h.committedAt,t.executorScope,t.actorUuid,t.moduleId,t.operation,t.requestId,
+       t.idempotencyKey,t.status,t.resultCode,t.createdAt,t.updatedAt,t.payload,t.requestHash,r.requestHash,r.payload
+  FROM life_makeup_wallet h LEFT JOIN transactions t ON t.transactionId=h.transactionId
+  LEFT JOIN receipts r ON r.transactionId=h.transactionId
+ WHERE (h.playerUuid=? AND h.missedDay=?) OR h.feeTransactionId=? OR h.reservationId=? LIMIT 2
+)SQL");
+    q.text(1,actor.uuid());q.number(2,f.fee.missedDay);q.text(3,f.feeTransaction);q.text(4,f.fee.reservation);
+    if(!q.row()){
+        Statement orphan(db,"SELECT 1 FROM transactions WHERE executorScope=? AND actorUuid=? AND idempotencyKey=?");
+        orphan.text(1,requestScope(meta));orphan.text(2,actor.uuid());orphan.text(3,order);
+        return {orphan.row()?Status::StorageError:Status::NotFound};
+    }
+    if(q.string(0)!=actor.uuid()||q.integer(1)!=f.fee.missedDay||q.string(2)!=f.fee.reservation||
+       q.string(3)!=f.feeTransaction||q.string(8)!=hash)return {Status::Conflict};
+    const auto tx=q.string(5);
+    const auto entryCoin=q.integer(6),entryRep=q.integer(7),coin=d.baseCoinMinor+d.extraCoinMinor;
+    const auto coinAfter=q.integer(11),reputationAfter=q.integer(12),sourceFrozenAt=q.integer(13),at=q.integer(14);
+    auto receipt=makeupWalletReceipt(tx,order,hash,actor,f,d,sourceFrozenAt,at,coinAfter,reputationAfter);
+    receipt.pop_back();
+    receipt+=",\"moduleId\":"+quote(makeupWalletModule)+",\"requestId\":"+quote(order)+"}";
+    if(q.string(4)!=order||!std::string_view(tx).starts_with("tx_")||!rewardId(std::string_view(tx).substr(3))||
+       tx==f.feeTransaction||entryCoin<=0||entryRep<=0||entryCoin==entryRep||q.integer(9)!=coin||
+       q.integer(10)!=d.reputation||coinAfter<coin||reputationAfter<d.reputation||
+       sourceFrozenAt<f.feeCommittedAt||sourceFrozenAt>at||at>rewardDateLimit||
+       q.string(15)!=requestScope(meta)||q.string(16)!=actor.uuid()||q.string(17)!=makeupWalletModule||
+       q.string(18)!=makeupWalletOperation||q.string(19)!=order||q.string(20)!=order||
+       q.string(21)!="committed"||q.integer(22)!=static_cast<std::int64_t>(Status::Ok)||
+       q.integer(23)!=at||q.integer(24)!=at||q.string(25)!=payload||q.string(26)!=hash||
+       q.string(27)!=hash||q.string(28)!=receipt||q.row())return {Status::StorageError};
+    Statement legs(db,"SELECT id,uuid,asset,delta,balanceAfter FROM entries WHERE transactionId=? LIMIT 3");
+    legs.text(1,tx);
+    bool savedCoin=false,savedRep=false;
+    while(legs.row()){
+        if(legs.string(1)!=actor.uuid())return {Status::StorageError};
+        if(!savedCoin&&legs.integer(0)==entryCoin&&legs.string(2)=="coin"&&legs.integer(3)==coin&&legs.integer(4)==coinAfter)
+            savedCoin=true;
+        else if(!savedRep&&legs.integer(0)==entryRep&&legs.string(2)=="reputation"&&legs.integer(3)==d.reputation&&
+                legs.integer(4)==reputationAfter)savedRep=true;
+        else return {Status::StorageError};
+    }
+    return savedCoin&&savedRep?MakeupWalletProof{Status::Ok,std::string(order),tx,sourceFrozenAt,at,coin,d.reputation,
+        coinAfter,reputationAfter,true}:MakeupWalletProof{Status::StorageError};
+}
+}
+MakeupWalletProof Core::makeupWallet(const Actor& actor,const MakeupWalletIntent& f,bool settle) {
+    if(!validMakeupFeeIntent(f.fee)||!rewardId(f.feeOrder)||
+       !std::string_view(f.feeTransaction).starts_with("tx_")||!rewardId(std::string_view(f.feeTransaction).substr(3))||
+       !makeupFeeEligible(f.fee,f.chargedDay)||f.drawFrozenAt<f.feeCommittedAt||
+       f.drawFrozenAt>rewardDateLimit||f.feeCommittedAt<f.fee.reservedAt||
+       makeupServiceDay(f.feeCommittedAt)!=f.chargedDay||f.feeBalanceAfter<0||f.item.size()>31)
+        return {Status::Invalid};
+    const auto feeOrder=detail::sha256(fields({makeupFeeOperation,actor.playerId(),std::to_string(f.fee.missedDay)})).substr(0,32);
+    if(feeOrder!=f.feeOrder)return {Status::Conflict};
+    const auto order=detail::sha256(fields({makeupWalletOperation,actor.playerId(),std::to_string(f.fee.missedDay)})).substr(0,32);
+    if(!rewardId(order)||order==feeOrder)return {Status::StorageError};
+    const auto feeTerms=makeupFeeTerms(actor,f.fee),feeHash=detail::sha256(feeTerms);
+    std::lock_guard lock(impl_->mutex);
+    auto* db=impl_->db;
+    try{
+        if(!authenticated(db,actor)||!impl_->permits(actor,Permission::MoneyRead)||
+           !impl_->permits(actor,Permission::ReputationRead))return {Status::PermissionDenied};
+        if(!sqlite3_get_autocommit(db))return {Status::Busy};
+        const auto paid=[&] {
+            const auto original=priorMakeupFee(db,actor,f.fee,feeOrder,feeTerms,feeHash);
+            if(original.status!=Status::Ok)return original.status;
+            return original.transaction==f.feeTransaction&&original.committedAt==f.feeCommittedAt&&
+                original.chargedDay==f.chargedDay&&original.balanceAfter==f.feeBalanceAfter?Status::Ok:Status::Conflict;
+        };
+        if(const auto fee=paid();fee!=Status::Ok)return {fee};
+        // Derive only AFTER re-verifying the actual original debit, not an externally
+        // supplied fee DTO or fabricated amounts. No path to pay a different draw.
+        const auto d=eternal::sdk::decodeOriginalMakeupV1(std::string_view(f.feeTransaction).substr(3));
+        if(!d||d->baseCoinMinor!=f.baseCoinMinor||d->extraCoinMinor!=f.extraCoinMinor||
+           d->reputation!=f.reputation||d->xp!=f.xp||d->item!=f.item||d->itemCount!=f.itemCount)
+            return {Status::Conflict};
+        const auto payload=makeupWalletTerms(actor,f,*d),hash=detail::sha256(payload);
+        const auto prior=priorMakeupWallet(db,actor,f,*d,order,payload,hash);
+        if(prior.status!=Status::NotFound||!settle)return prior;
+        Transaction tx(db);
+        if(const auto fee=paid();fee!=Status::Ok)return {fee};
+        const auto locked=priorMakeupWallet(db,actor,f,*d,order,payload,hash);
+        if(locked.status!=Status::NotFound)return locked;
+        const auto at=now();
+        if(at<f.drawFrozenAt||at>rewardDateLimit)return {Status::Conflict};
+        const auto coin=d->baseCoinMinor+d->extraCoinMinor,rep=d->reputation;
+        const auto oldCoin=amount(db,actor.uuid(),Asset::Coin),oldRep=amount(db,actor.uuid(),Asset::Reputation);
+        if(oldCoin>INT64_MAX-coin||oldRep>INT64_MAX-rep||accountRevision(db,actor.uuid(),Asset::Coin)==INT64_MAX||
+           accountRevision(db,actor.uuid(),Asset::Reputation)==INT64_MAX)return {Status::Overflow};
+        const auto afterCoin=oldCoin+coin,afterRep=oldRep+rep;
+        std::uint64_t revision{};
+        {
+            Statement q(db,"SELECT permissionRevision FROM players WHERE uuid=?");
+            q.text(1,actor.uuid());
+            if(!q.row()||q.integer(0)<=0)return {Status::StorageError};
+            revision=static_cast<std::uint64_t>(q.integer(0));
+        }
+        const auto payout=randomId(db);
+        const DomainRequestMetadata meta{std::string(makeupWalletModule),std::string(makeupWalletOperation),order,revision};
+        impl_->record(payout,order,hash,payload,makeupWalletOperation,actor,"Exact original historical makeup wallet reward",at,meta,actor.uuid());
+        writeBalance(db,actor.uuid(),Asset::Coin,afterCoin);
+        const auto coinEntry=impl_->entry(payout,actor.uuid(),Asset::Coin,coin,afterCoin,at);
+        impl_->inject(FaultPoint::AfterDebit); // Fault injection between the two legs must roll the credit back.
+        writeBalance(db,actor.uuid(),Asset::Reputation,afterRep);
+        const auto repEntry=impl_->entry(payout,actor.uuid(),Asset::Reputation,rep,afterRep,at);
+        if(coinEntry<=0||repEntry<=0||coinEntry==repEntry)return {Status::StorageError};
+        Statement add(db,"INSERT INTO life_makeup_wallet(playerUuid,missedDay,reservationId,feeTransactionId,orderId,"
+                         "transactionId,coinEntryId,reputationEntryId,termsHash,coinMinor,reputation,coinAfter,"
+                         "reputationAfter,sourceFrozenAt,committedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        add.text(1,actor.uuid());add.number(2,f.fee.missedDay);add.text(3,f.fee.reservation);add.text(4,f.feeTransaction);
+        add.text(5,order);add.text(6,payout);add.number(7,coinEntry);add.number(8,repEntry);add.text(9,hash);
+        add.number(10,coin);add.number(11,rep);add.number(12,afterCoin);add.number(13,afterRep);
+        add.number(14,f.drawFrozenAt);add.number(15,at);add.done();
+        const auto final=impl_->complete(tx,payout,hash,makeupWalletReceipt(payout,order,hash,actor,f,*d,f.drawFrozenAt,at,
+            afterCoin,afterRep),at,Status::Ok,meta);
+        return final.status==Status::Ok?MakeupWalletProof{Status::Ok,order,payout,f.drawFrozenAt,at,coin,rep,
+            afterCoin,afterRep,false}:MakeupWalletProof{final.status};
+    }catch(const SqlError& e){return {sqlStatus(e)};}
 }
 
 Result Core::transfer(const Actor &actor, std::string_view targetValue, std::int64_t value,

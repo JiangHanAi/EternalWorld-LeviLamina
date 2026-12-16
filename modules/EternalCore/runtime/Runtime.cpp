@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <sstream>
@@ -102,6 +103,7 @@ struct Runtime::Impl {
     EcId128 worldDeathFareWorld{};
     std::uint64_t worldDeathEpochStart{};
     EcMakeupFeeApi makeupFeeApi{};
+    EcMakeupWalletApi makeupWalletApi{};
     EcPaidTitleApi paidTitleApi{};
     EcId128 paidTitleWorld{};
     EcId128 makeupFeeWorld{};
@@ -531,6 +533,7 @@ struct Runtime::Impl {
         authorizedRewardLedger={};
         commissionXpPermitApi={};
         makeupFeeApi={};
+        makeupWalletApi={};
         paidTitleApi={};
         worldHomeHoldApi={};
         worldDeathFareApi={};
@@ -554,6 +557,8 @@ struct Runtime::Impl {
         }
         if(makeupFeeAvailable()){
             makeupFeeApi={sizeof(makeupFeeApi),EC_MAKEUP_FEE_VERSION,EC_MAKEUP_FEE_MAJOR,EC_MAKEUP_FEE_MINOR,applyMakeupFee};
+            makeupWalletApi={sizeof(makeupWalletApi),EC_MAKEUP_WALLET_VERSION,EC_MAKEUP_WALLET_MAJOR,
+                EC_MAKEUP_WALLET_MINOR,applyMakeupWallet};
         }
         if(commissionXpAvailable()){
             commissionXpPermitApi={sizeof(commissionXpPermitApi),EC_COMMISSION_XP_PERMIT_VERSION,
@@ -581,7 +586,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};makeupFeeApi={};paidTitleApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};makeupFeeApi={};makeupWalletApi={};paidTitleApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -1331,6 +1336,72 @@ struct Runtime::Impl {
             result.reputation_required=rank->reputation;
             result.coin_minor=rank->coinMinor;
             result.committed_at_unix_ms=proof.committedAt;
+            *out=result;
+            return EC_OK;
+        });
+    }
+    static EcStatus EC_CALL applyMakeupWallet(EcNativeBridgeToken nonce,const EcMakeupWalletRequest* request,
+                                             EcMakeupWalletResult* out) noexcept {
+        return call([&](Impl& self)->EcStatus {
+            const auto bridge=self.bridge(nonce);
+            if(bridge!=EC_OK)return bridge;
+            if(!self.makeupFeeAvailable())return EC_UNSUPPORTED;
+            if(!valid(request)||!valid(out)||!request->session_generation||request->reserved||
+               (request->action!=EC_MAKEUP_WALLET_READ&&request->action!=EC_MAKEUP_WALLET_SETTLE)||
+               !valid(&request->original)||!valid(&request->fee)||!valid(&request->draw))
+                return EC_INVALID_ARGUMENT;
+            const auto& original=request->original;
+            const auto& stored=original.original_approval;
+            const auto& fee=request->fee;
+            const auto& draw=request->draw;
+            const bool settle=request->action==EC_MAKEUP_WALLET_SETTLE;
+            if(!equal(self.makeupFeeWorld,original.world_instance))return EC_DENIED;
+            if(!valid(&stored)||stored.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS||
+               !equal(stored.world_instance,original.world_instance)||zero(original.player_id)||
+               zero(original.reservation_id)||original.ordinary_conflict>1||
+               (settle&&original.ordinary_conflict)||fee.flags!=EC_MAKEUP_FEE_ORIGINAL||fee.reserved||
+               fee.fee_minor!=EC_MAKEUP_FEE_MINOR_UNITS||zero(fee.order_id)||zero(fee.receipt_id)||
+               !equal(fee.player_id,original.player_id)||!equal(fee.world_instance,original.world_instance)||
+               !equal(fee.reservation_id,original.reservation_id)||fee.missed_day!=original.missed_day||
+               draw.flags||draw.reserved||draw.plan_version!=original.plan_version||
+               !equal(draw.player_id,original.player_id)||!equal(draw.world_instance,original.world_instance)||
+               !equal(draw.reservation_id,original.reservation_id)||!equal(draw.fee_order_id,fee.order_id)||
+               !equal(draw.fee_receipt_id,fee.receipt_id)||draw.missed_day!=fee.missed_day||
+               draw.charged_day!=fee.charged_day||draw.fee_committed_at_unix_ms!=fee.committed_at_unix_ms||
+               draw.frozen_at_unix_ms<fee.committed_at_unix_ms||draw.frozen_at_unix_ms<=0||
+               static_cast<std::uint64_t>(draw.frozen_at_unix_ms)>wall())return EC_CONFLICT;
+            const auto end=std::end(draw.item_key),start=std::begin(draw.item_key);
+            const auto nul=std::find(start,end,'\0');
+            if(nul==end||!std::all_of(nul,end,[](char c){return c=='\0';}))return EC_INVALID_ARGUMENT;
+            Session* session{};
+            const auto verified=self.extract(request->player,session);
+            if(verified!=EC_OK)return verified;
+            if(session->generation!=request->session_generation||
+               !equal(playerId(session->actor.playerId()),original.player_id))return EC_REVOKED;
+            const MakeupWalletIntent intent{{id(original.world_instance),id(original.reservation_id),
+                std::string(stored.scope_digest,64),std::string(stored.system_snapshot,64),std::string(stored.assessment_hash,64),
+                original.missed_day,original.reserved_at_unix_ms,stored.execution_day,stored.review_id,stored.approved_at,
+                stored.first_day,stored.end_day,stored.expected_upper_numerator,original.plan_version},
+                id(fee.order_id),"tx_"+id(fee.receipt_id),std::string(start,nul),fee.charged_day,fee.committed_at_unix_ms,
+                fee.coin_after,draw.frozen_at_unix_ms,draw.base_coin_minor,draw.extra_coin_minor,draw.xp,draw.reputation,
+                draw.item_count};
+            // The immutable fee hash and its actual persisted wallet debit retain the
+            // economic authority present when the player paid. Expiry does not erase
+            // a funded obligation, but cannot authorize a new historical original.
+            const auto proof=self.core->makeupWallet(session->actor,intent,settle);
+            if(proof.status!=Status::Ok)return status(proof.status);
+            if(!std::string_view(proof.transaction).starts_with("tx_")||(!settle&&!proof.replayed))return EC_STORAGE_FAILURE;
+            auto result=dto<EcMakeupWalletResult>();
+            result.flags=proof.replayed?EC_MAKEUP_WALLET_ORIGINAL:EC_MAKEUP_WALLET_POSTED;
+            result.player_id=original.player_id;result.world_instance=original.world_instance;
+            result.reservation_id=original.reservation_id;result.fee_order_id=fee.order_id;result.fee_receipt_id=fee.receipt_id;
+            result.order_id=parseId(proof.order);result.receipt_id=parseId(std::string_view(proof.transaction).substr(3));
+            if(zero(result.order_id)||zero(result.receipt_id)||equal(result.receipt_id,fee.receipt_id)||
+               equal(result.order_id,fee.order_id))return EC_STORAGE_FAILURE;
+            result.missed_day=original.missed_day;result.charged_day=fee.charged_day;
+            result.fee_committed_at_unix_ms=fee.committed_at_unix_ms;result.source_frozen_at_unix_ms=proof.sourceFrozenAt;
+            result.committed_at_unix_ms=proof.committedAt;result.coin_minor=proof.coinMinor;
+            result.reputation=proof.reputation;result.coin_after=proof.coinAfter;result.reputation_after=proof.reputationAfter;
             *out=result;
             return EC_OK;
         });
@@ -2095,6 +2166,9 @@ const EcAuthorizedRewardLedgerApi* Runtime::authorizedRewardLedgerApi()const noe
 }
 const EcPaidTitleApi* Runtime::paidTitleApi()const noexcept {
     return impl_->paidTitleApi.apply?&impl_->paidTitleApi:nullptr;
+}
+const EcMakeupWalletApi* Runtime::makeupWalletApi()const noexcept {
+    return impl_->makeupWalletApi.apply?&impl_->makeupWalletApi:nullptr;
 }
 const EcMakeupFeeApi* Runtime::makeupFeeApi()const noexcept {
     return impl_->makeupFeeApi.apply?&impl_->makeupFeeApi:nullptr;

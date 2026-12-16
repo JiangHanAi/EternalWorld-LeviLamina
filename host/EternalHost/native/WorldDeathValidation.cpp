@@ -76,6 +76,19 @@ struct WorldDeathValidation::Impl {
     TravelValidation::Issue issue;
     ll::event::ListenerPtr death;
     std::array<Entry,maxObservations> entries{};
+    struct Proof { WorldTravelSession session{}; EcRequestId original{}; };
+    std::array<Proof,maxObservations> confirmed{};
+
+    void revokeOriginal(WorldTravelSession who) noexcept {
+        for (auto& proof:confirmed) if (same(proof.session,who)) proof={};
+    }
+    void commitOriginal(WorldTravelSession who,EcRequestId original) noexcept {
+        revokeOriginal(who);
+        for (auto& proof:confirmed) if (!proof.session.generation) {
+            proof={who,original};
+            return;
+        }
+    }
 
     bool bound() const noexcept {
         return active.load(std::memory_order_acquire) && host && host->onBoundThread();
@@ -88,12 +101,14 @@ struct WorldDeathValidation::Impl {
         return std::find_if(entries.begin(),entries.end(),[&](const Entry& e){return same(e.session,who);});
     }
     void capture(Player& player) {
-        if (!bound() || player.isSimulated() || !player.isPlayerInitialized() ||
-            !player.isInWorld() || !inScope(player.getLevel())) return;
-        auto guard=host->guardTrustedDispatch();
-        if (!guard) return;
+        if (!bound() || player.isSimulated() || !inScope(player.getLevel())) return;
+        // Even a new event that cannot be recorded must not leave a prior
+        // death available for a charged return in this session.
         const auto who=resolve(player);
-        if (!who || !present(who->id) || !who->generation || find(*who)!=entries.end()) return;
+        if (!who || !present(who->id) || !who->generation) {confirmed={};return;}
+        revokeOriginal(*who);
+        auto guard=host->guardTrustedDispatch();
+        if (!guard || !player.isPlayerInitialized() || !player.isInWorld() || find(*who)!=entries.end()) return;
         const auto free=std::find_if(entries.begin(),entries.end(),
             [](const Entry& e){return !e.session.generation;});
         if (free==entries.end()) return; // No eviction that could log a death twice.
@@ -122,7 +137,7 @@ struct WorldDeathValidation::Impl {
         if (std::none_of(entries.begin(),entries.end(),[](const Entry& e){return e.session.generation;})) return;
         if (!inScope(current)) {
             const auto live=ll::service::getLevel();
-            if (!live || !inScope(*live)) entries={};
+            if (!live || !inScope(*live)) {entries={};confirmed={};}
             return;
         }
         auto guard=host->guardTrustedDispatch();
@@ -156,6 +171,7 @@ struct WorldDeathValidation::Impl {
                 !player.isInWorld() || !player.isDead() || player.isAlive()) return true;
             --remaining;
             const auto result=module.api->observe(&e.observation);
+            if (result==EC_OK) commitOriginal(e.session,e.observation.event_id);
             if (result==EC_STORAGE_FAILURE) {
                 // Retry only the same event key, coordinates and timestamp.
                 // An uncertain write is never retried as a new death.
@@ -184,6 +200,7 @@ void WorldDeathValidation::enable(eternal::host::Host& host,Level& level,std::st
     impl_->raw.assign(storage);
     impl_->world=instance;
     impl_->entries={};
+    impl_->confirmed={};
     impl_->resolve=std::move(resolve);
     impl_->issue=std::move(issue);
     if (!impl_->death) {
@@ -191,7 +208,10 @@ void WorldDeathValidation::enable(eternal::host::Host& host,Level& level,std::st
         impl_->death=ll::event::EventBus::getInstance().emplaceListener<ll::event::PlayerDieEvent>(
             [access](ll::event::PlayerDieEvent& event) {
                 if (const auto live=access.lock()) {
-                    try {live->capture(event.self());} catch (...) {}
+                    try {live->capture(event.self());}
+                    catch (...) {
+                        if (live->bound()) live->confirmed={};
+                    }
                 }
             },ll::event::EventPriority::Highest);
     }
@@ -207,5 +227,12 @@ void WorldDeathValidation::onDisconnect(WorldTravelSession who) noexcept {
     if (!impl_->bound()) return;
     const auto entry=impl_->find(who);
     if (entry!=impl_->entries.end()) *entry={};
+    impl_->revokeOriginal(who);
+}
+std::optional<EcRequestId> WorldDeathValidation::confirmedOriginal(WorldTravelSession who) noexcept {
+    if (!impl_->bound()) return {};
+    for (const auto& proof:impl_->confirmed)
+        if (same(proof.session,who) && present(proof.original)) return proof.original;
+    return {};
 }
 } // namespace eternal::adapter

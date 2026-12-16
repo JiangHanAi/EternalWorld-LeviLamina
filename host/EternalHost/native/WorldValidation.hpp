@@ -1,6 +1,7 @@
 #pragma once
 #include "EternalSDK/World/native_world_abi.h"
 #include "EternalSDK/Core/native_world_home_hold_abi.h"
+#include "EternalSDK/Core/native_world_death_fare_abi.h"
 #include "TravelValidation.hpp"
 #include "runtime/Host.hpp"
 #include <filesystem>
@@ -17,6 +18,11 @@ struct PrivateHomeLease {
     std::uint64_t providerGeneration;
 };
 
+struct DeathFareOffer {
+    EcId128 world;
+    EcRequestId original;
+    std::int64_t diedAt;
+};
 class WorldValidation final {
     struct State;
     std::shared_ptr<State> state_;
@@ -42,6 +48,10 @@ public:
     void visitOrdinaryHome(Player&,uint32_t,EcRequestId,const EcNativePlayerIdentity&,const EcNativeIngressApi&) noexcept;
     std::string ordinaryHomeOrder(Player&,const EcNativePlayerIdentity&,const EcNativeIngressApi&,
                                   EcId128 order,bool release) noexcept;
+    std::optional<DeathFareOffer> deathFareOffer(Player&) noexcept;
+    void returnToDeath(Player&,const DeathFareOffer&,const EcNativePlayerIdentity&,const EcNativeIngressApi&) noexcept;
+    std::string deathFareOrder(Player&,const EcNativePlayerIdentity&,const EcNativeIngressApi&,
+                               EcId128 order,bool release) noexcept;
     void onTravelTick(Level&) noexcept;
     void onTravelDisconnect(WorldTravelSession) noexcept;
 };

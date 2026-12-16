@@ -64,6 +64,7 @@ constexpr char blastName[] = "world-explosion-validation.id";
 constexpr char fireName[] = "world-fire-validation.id";
 constexpr char deathLogName[] = "world-death-validation.id";
 constexpr char deathReturnName[] = "world-death-return-validation.id";
+constexpr char deathFareRouteName[] = "world-death-fare-route-validation.id";
 constexpr char publicTerrainName[] = "world-public-terrain-validation.json";
 constexpr char homeName[] = "world-home-validation.id";
 constexpr char primaryHomeName[] = "world-primary-home-travel-validation.id";
@@ -526,7 +527,7 @@ struct WorldValidation::State {
     std::optional<VerifiedSave> primaryHomeSave, publicHomeSave;
     fs::path publicHomeOptIn,ordinaryHomeOptIn;
     std::optional<VerifiedSave> ordinaryHomeSave,deathReturnSave;
-    fs::path deathLogOptIn,deathReturnOptIn;
+    fs::path deathLogOptIn,deathReturnOptIn,deathFareOptIn;
     bool deathReturnCommandRegistered{};
     bool publicHomeRegistered{};
     bool containerProtection{}, fixtureProtection{};
@@ -977,7 +978,7 @@ struct WorldValidation::State {
         q.order_id=order;q.home_revision=revision;q.slot=slot;q.dimension=at.dimension;q.x=at.x;q.y=at.y;q.z=at.z;
         return q;
     }
-    void notifyHome(const WorldTravelSession& who,std::string_view message) noexcept {
+    void notifyTravelSession(const WorldTravelSession& who,std::string_view message) noexcept {
         try {
             if (auto live=ll::service::getLevel();
                 active.load(std::memory_order_acquire) && live && &*live==level) {
@@ -1007,15 +1008,15 @@ struct WorldValidation::State {
             const auto a=ordinaryLanding(player,*who,slot,revision);
             const auto b=ordinaryLanding(player,*who,slot,revision);
             if (!wallet || !free || !a || !b || !sameLanding(*a,*b)) {
-                notifyHome(*who,"未通过私有非主居所复核，或仍在传送冷却。没有扣费。");return;
+                notifyTravelSession(*who,"未通过私有非主居所复核，或仍在传送冷却。没有扣费。");return;
             }
             const BlockPos base{a->at.x,a->at.y,a->at.z};
             const auto point=centered(base);
             if (atFreeTravelLanding(player,point)) {
-                notifyHome(*who,"你已在该居所，不扣费。");return;
+                notifyTravelSession(*who,"你已在该居所，不扣费。");return;
             }
             order=issue();
-            if (!presentId(order)) {notifyHome(*who,"未能创建原单，没有扣费。");return;}
+            if (!presentId(order)) {notifyTravelSession(*who,"未能创建原单，没有扣费。");return;}
             const auto code=orderText(order);
             auto q=homeOrder(identity,*who,order,slot,revision,a->at);
             const auto submit=[&](uint32_t action,uint32_t proof,EcWorldHomeHoldResult& out) {
@@ -1025,17 +1026,17 @@ struct WorldValidation::State {
             };
             EcWorldHomeHoldResult held{};
             const auto reserved=submit(EC_WORLD_HOME_HOLD,EC_WORLD_HOME_EXACT_ORDINARY,held);
-            if (reserved==EC_INSUFFICIENT_COIN) {notifyHome(*who,"银两不足 5 两，没有传送。");return;}
-            if (reserved==EC_CONFLICT) {notifyHome(*who,"当前有其他待核对居所原单，请用 /ecore home-order。");return;}
-            const auto pending=[&]{notifyHome(*who,"居所原单状态待核对："+code+"；使用 /ecore home-order "+code+"。不会自动重试或退款。");};
+            if (reserved==EC_INSUFFICIENT_COIN) {notifyTravelSession(*who,"银两不足 5 两，没有传送。");return;}
+            if (reserved==EC_CONFLICT) {notifyTravelSession(*who,"当前有其他待核对居所原单，请用 /ecore home-order。");return;}
+            const auto pending=[&]{notifyTravelSession(*who,"居所原单状态待核对："+code+"；使用 /ecore home-order "+code+"。不会自动重试或退款。");};
             if (reserved!=EC_OK || !sameHomeReceipt(q,held) || held.state!=EC_WORLD_HOME_HELD) {pending();return;}
-            notifyHome(*who,"5 两已托管，居所原单："+code);
+            notifyTravelSession(*who,"5 两已托管，居所原单："+code);
             const auto exact=ordinaryLanding(player,*who,slot,revision);
             if (!exact || !sameLanding(*a,*exact) || atFreeTravelLanding(player,point)) {
                 EcWorldHomeHoldResult released{};
                 if (submit(EC_WORLD_HOME_RELEASE,0,released)==EC_OK && sameHomeReceipt(q,released) &&
                     released.state==EC_WORLD_HOME_RELEASED && equalId(released.hold_receipt,held.hold_receipt))
-                    notifyHome(*who,"未发出传送，原单 5 两已退回："+code);
+                    notifyTravelSession(*who,"未发出传送，原单 5 两已退回："+code);
                 else pending();
                 return;
             }
@@ -1057,10 +1058,10 @@ struct WorldValidation::State {
                 !sameHomeReceipt(q,captured) || captured.state!=EC_WORLD_HOME_CAPTURED ||
                 !equalId(captured.hold_receipt,held.hold_receipt) || !equalId(captured.attempt_id,q.attempt_id) ||
                 !equalId(captured.arrival_observation,q.arrival_observation)) {pending();return;}
-            notifyHome(*who,"已抵达本人居所，原单 5 两已结算："+code);
+            notifyTravelSession(*who,"已抵达本人居所，原单 5 两已结算："+code);
         } catch (...) {
-            if (who && presentId(order)) notifyHome(*who,observed?"已观察到抵达，原单结算待核对。":"原单状态未确认，请用 /ecore home-order。");
-            else if (who) notifyHome(*who,"普通居所暂不可用，没有创建扣款原单。");
+            if (who && presentId(order)) notifyTravelSession(*who,observed?"已观察到抵达，原单结算待核对。":"原单状态未确认，请用 /ecore home-order。");
+            else if (who) notifyTravelSession(*who,"普通居所暂不可用，没有创建扣款原单。");
         }
     }
 
@@ -1101,15 +1102,21 @@ struct WorldValidation::State {
         }
     }
 
-    bool deathReturnGate(Player& player) {
+    bool deathReturnScope(Player& player) {
         if (!active.load(std::memory_order_acquire) || !host.onBoundThread() || !deathReturnSave ||
-            !readyForFreeTravel(player) ||
+            player.isSimulated() || !player.isPlayerInitialized() || !player.isInWorld() ||
             !hasVerifiedTravelSave(player,deathReturnSave->storage,deathReturnSave->marker)) return false;
         const auto markerValid=[&](const fs::path& f) {
             return fs::symlink_status(f).type()==fs::file_type::regular &&
                 matchesMarkerFile(f,deathReturnSave->marker);
         };
         return markerValid(deathLogOptIn) && markerValid(deathReturnOptIn);
+    }
+    bool deathReturnGate(Player& player) {return deathReturnScope(player) && readyForFreeTravel(player);}
+    bool deathFareGate(Player& player) {
+        return deathReturnScope(player) && !deathFareOptIn.empty() &&
+            fs::symlink_status(deathFareOptIn).type()==fs::file_type::regular &&
+            matchesMarkerFile(deathFareOptIn,deathReturnSave->marker);
     }
 
     struct DeathLanding { EwDeathReturnCandidate value; std::uint64_t generation; };
@@ -1141,6 +1148,186 @@ struct WorldValidation::State {
             !inspectLoadedOverworldLanding(player,BlockPos{candidate.at.x,candidate.at.y,candidate.at.z}))
             return {};
         return DeathLanding{candidate,ref.generation};
+    }
+
+    const EcWorldDeathFareApi* deathWallet() noexcept {
+        const EmServiceRequest req{sizeof(req),EM_STRUCT_VERSION,
+            {EC_WORLD_DEATH_HOLD_SERVICE,sizeof(EC_WORLD_DEATH_HOLD_SERVICE)-1,0},
+            EC_WORLD_DEATH_HOLD_MAJOR,EC_WORLD_DEATH_HOLD_MINOR,0,0};
+        EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+        if (host.queryService(req,ref)!=EM_OK || !ref.table || !ref.generation ||
+            ref.table_size<sizeof(EcWorldDeathFareApi)) return nullptr;
+        const auto* api=static_cast<const EcWorldDeathFareApi*>(ref.table);
+        if (api->struct_size<sizeof(*api) || api->struct_size>ref.table_size ||
+            api->struct_version!=EC_WORLD_DEATH_HOLD_VERSION ||
+            api->api_major!=EC_WORLD_DEATH_HOLD_MAJOR || api->api_minor<EC_WORLD_DEATH_HOLD_MINOR ||
+            !api->apply || !api->lookup) return nullptr;
+        return api;
+    }
+
+    std::optional<DeathLanding> eligibleDeathLanding(Player& player,const WorldTravelSession& who,
+                                                     EcRequestId expected={}) {
+        if (!deathFareGate(player)) return {};
+        const auto known=deathLog.confirmedOriginal(who);
+        if (!known || (presentId(expected) && !equalId(*known,expected))) return {};
+        return inspectDeathLanding(player,who,*known);
+    }
+    static bool sameDeathLanding(const DeathLanding& a,const DeathLanding& b) noexcept {
+        return a.generation==b.generation && equalId(a.value.actor,b.value.actor) &&
+            equalId(a.value.original_death,b.value.original_death) &&
+            a.value.observed_at_unix_ms==b.value.observed_at_unix_ms &&
+            equalId(a.value.at.world_instance,b.value.at.world_instance) && a.value.at.dimension==b.value.at.dimension &&
+            a.value.at.x==b.value.at.x && a.value.at.y==b.value.at.y && a.value.at.z==b.value.at.z;
+    }
+    static bool sameDeathFareReceipt(const EcWorldDeathFareRequest& q,const EcWorldDeathFareResult& r) noexcept {
+        constexpr int64_t fare=15000;
+        if (r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_DEATH_HOLD_VERSION ||
+            !equalId(r.player_id,q.player_id) || !equalId(r.world_instance,q.world_instance) ||
+            !equalId(r.order_id,q.order_id) || !equalId(r.original_death,q.original_death) ||
+            r.died_at_unix_ms!=q.died_at_unix_ms || r.died_at_unix_ms<=0 ||
+            !presentId(r.hold_receipt) || r.opened_at_unix_ms<static_cast<uint64_t>(r.died_at_unix_ms) ||
+            r.changed_at_unix_ms<r.opened_at_unix_ms || (r.flags&~EC_WORLD_DEATH_FRESH_ATTEMPT)) return false;
+        switch (r.state) {
+        case EC_WORLD_DEATH_HELD:return !r.flags && r.held_minor==fare && !r.captured_minor &&
+            !presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_DEATH_BEGUN:return r.held_minor==fare && !r.captured_minor &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        case EC_WORLD_DEATH_CAPTURED:return !r.flags && !r.held_minor && r.captured_minor==fare &&
+            !presentId(r.release_receipt) && presentId(r.attempt_id) && presentId(r.arrival_observation);
+        case EC_WORLD_DEATH_RELEASED:return !r.flags && !r.held_minor && !r.captured_minor &&
+            presentId(r.release_receipt) && !presentId(r.attempt_id) && !presentId(r.arrival_observation);
+        default:return false;
+        }
+    }
+    EcWorldDeathFareRequest deathOrder(const EcNativePlayerIdentity& identity,const WorldTravelSession& who,
+            EcId128 order,EcRequestId original,int64_t diedAt,const EwBlock& at) const noexcept {
+        EcWorldDeathFareRequest q{};
+        q.struct_size=sizeof(q);q.struct_version=EC_WORLD_DEATH_HOLD_VERSION;
+        q.player=identity;q.session_generation=who.generation;q.player_id=who.id;q.world_instance=instance;
+        q.order_id=order;q.original_death=original;q.died_at_unix_ms=diedAt;
+        q.dimension=at.dimension;q.x=at.x;q.y=at.y;q.z=at.z;
+        return q;
+    }
+
+    void goToDeathOriginal(Player& player,const DeathFareOffer& offer,const EcNativePlayerIdentity& identity,
+                           const EcNativeIngressApi& ingress) noexcept {
+        std::optional<WorldTravelSession> who;
+        EcId128 order{};
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !deathFareGate(player) || !equalId(offer.world,instance)) {
+                player.sendMessage("重返故地未通过当前存档核验，没有托管费用。");return;
+            }
+            who=actor(player);
+            if (!who || !who->generation) return;
+            const auto* wallet=deathWallet();
+            auto* lane=freeTravelSlot(*who);
+            const auto a=eligibleDeathLanding(player,*who,offer.original);
+            const auto b=eligibleDeathLanding(player,*who,offer.original);
+            if (!wallet || !lane || !a || !b || !sameDeathLanding(*a,*b) ||
+                a->value.observed_at_unix_ms!=offer.diedAt) {
+                notifyTravelSession(*who,"无法复核本次死亡或原位置，或仍在短时传送限流。没有托管费用。");return;
+            }
+            const auto& pos=a->value.at;
+            const auto point=centered(BlockPos{pos.x,pos.y,pos.z});
+            if (atFreeTravelLanding(player,point)) {
+                notifyTravelSession(*who,"你已在这次死亡的原位置，不扣费。");return;
+            }
+            order=issue();
+            if (!presentId(order)) {notifyTravelSession(*who,"未能创建原单，没有扣费。");return;}
+            const auto code=orderText(order);
+            auto q=deathOrder(identity,*who,order,offer.original,offer.diedAt,pos);
+            const auto submit=[&](uint32_t action,uint32_t proof,EcWorldDeathFareResult& out) {
+                out={};out.struct_size=sizeof(out);out.struct_version=EC_WORLD_DEATH_HOLD_VERSION;
+                q.action=action;q.proof_flags=proof;
+                return wallet->apply(ingress.bridge_nonce,&q,&out);
+            };
+            const auto pending=[&]{notifyTravelSession(*who,"重返故地原单待核对："+code+
+                "。用 /ecore death-order "+code+" 查询；不会自动重试或退款。");};
+            EcWorldDeathFareResult held{};
+            const auto hold=submit(EC_WORLD_DEATH_HOLD,EC_WORLD_DEATH_EXACT_DEATH,held);
+            if (hold==EC_INSUFFICIENT_COIN) {notifyTravelSession(*who,"银两不足 150 两，没有传送。");return;}
+            if (hold==EC_LIMIT_EXCEEDED) {
+                notifyTravelSession(*who,"尚未通过 300 秒冷却或账本限额核验。没有传送。");return;
+            }
+            if (hold==EC_CONFLICT) {
+                notifyTravelSession(*who,"可能已有该次死亡原单，或存在待核对的尝试。用 /ecore death-order 查询。");return;
+            }
+            if (hold!=EC_OK || !sameDeathFareReceipt(q,held) || held.state!=EC_WORLD_DEATH_HELD) {pending();return;}
+            notifyTravelSession(*who,"150 两已托管，重返故地原单："+code);
+            const auto recheck=eligibleDeathLanding(player,*who,offer.original);
+            if (!recheck || !sameDeathLanding(*a,*recheck) || atFreeTravelLanding(player,point)) {
+                EcWorldDeathFareResult released{};
+                if (submit(EC_WORLD_DEATH_RELEASE,0,released)==EC_OK && sameDeathFareReceipt(q,released) &&
+                    released.state==EC_WORLD_DEATH_RELEASED && equalId(released.hold_receipt,held.hold_receipt))
+                    notifyTravelSession(*who,"没有发出传送，原单 150 两已退回："+code);
+                else pending();
+                return;
+            }
+            EcWorldDeathFareResult started{};
+            if (submit(EC_WORLD_DEATH_BEGIN,EC_WORLD_DEATH_EXACT_DEATH,started)!=EC_OK ||
+                !sameDeathFareReceipt(q,started) || started.state!=EC_WORLD_DEATH_BEGUN ||
+                started.flags!=EC_WORLD_DEATH_FRESH_ATTEMPT || !equalId(started.hold_receipt,held.hold_receipt)) {
+                pending();return;
+            }
+            const auto final=eligibleDeathLanding(player,*who,offer.original);
+            if (!final || !sameDeathLanding(*a,*final) || atFreeTravelLanding(player,point)) {pending();return;}
+            bool attempted=false;
+            if (!performFreeMove(player,point,*who,*lane,attempted)) {pending();return;}
+            // Past the engine call only the re-resolved exact live feet proof
+            // is used. Do not dereference the original Player& again.
+            q.attempt_id=started.attempt_id;
+            q.arrival_observation=issue();
+            EcWorldDeathFareResult charged{};
+            if (!presentId(q.arrival_observation) ||
+                submit(EC_WORLD_DEATH_CAPTURE,EC_WORLD_DEATH_EXACT_DEATH|EC_WORLD_DEATH_OBSERVED_ARRIVAL,charged)!=EC_OK ||
+                !sameDeathFareReceipt(q,charged) || charged.state!=EC_WORLD_DEATH_CAPTURED ||
+                !equalId(charged.hold_receipt,held.hold_receipt) || !equalId(charged.attempt_id,q.attempt_id) ||
+                !equalId(charged.arrival_observation,q.arrival_observation)) {pending();return;}
+            notifyTravelSession(*who,"已确认抵达原死亡位置；原单结算 150 两，300 秒冷却已开始："+code);
+        } catch (...) {
+            if (who && presentId(order)) notifyTravelSession(*who,"重返故地原单未确认，请用 /ecore death-order 核验。");
+            else if (who) notifyTravelSession(*who,"重返故地未通过核验，没有创建费用原单。");
+        }
+    }
+
+    std::string checkDeathOrder(Player& player,const EcNativePlayerIdentity& identity,const EcNativeIngressApi& ingress,
+                                EcId128 order,bool release) {
+        auto dispatch=host.guardTrustedDispatch();
+        if (!dispatch || !deathFareGate(player) || (release && !presentId(order))) return {};
+        const auto who=actor(player);
+        const auto* wallet=deathWallet();
+        if (!who || !wallet) return {};
+        const EcWorldDeathFareJournalQuery q{sizeof(q),EC_WORLD_DEATH_HOLD_VERSION,identity,who->generation,who->id,instance,order};
+        EcWorldDeathFareJournalResult r{};
+        r.struct_size=sizeof(r);r.struct_version=EC_WORLD_DEATH_HOLD_VERSION;
+        const auto status=wallet->lookup(ingress.bridge_nonce,&q,&r);
+        if (status==EC_NOT_FOUND)
+            return presentId(order)?"未查到本人的该次重返故地原单。":"当前没有待核对的重返故地原单；可用原单号查询已办记录。";
+        if (status!=EC_OK || r.struct_size!=sizeof(r) || r.struct_version!=EC_WORLD_DEATH_HOLD_VERSION ||
+            r.reserved || r.reserved2 || r.dimension!=0 ||
+            !presentId(r.receipt.order_id) || !presentId(r.receipt.original_death) ||
+            (presentId(order) && !equalId(order,r.receipt.order_id))) return {};
+        auto exact=deathOrder(identity,*who,r.receipt.order_id,r.receipt.original_death,r.receipt.died_at_unix_ms,
+                              {instance,0,r.x,r.y,r.z});
+        if (!sameDeathFareReceipt(exact,r.receipt) || r.receipt.flags) return {};
+        const auto code=orderText(r.receipt.order_id);
+        if (release && r.receipt.state==EC_WORLD_DEATH_HELD) {
+            exact.action=EC_WORLD_DEATH_RELEASE;
+            EcWorldDeathFareResult out{};
+            out.struct_size=sizeof(out);out.struct_version=EC_WORLD_DEATH_HOLD_VERSION;
+            if(wallet->apply(ingress.bridge_nonce,&exact,&out)!=EC_OK||!sameDeathFareReceipt(exact,out)||
+               out.state!=EC_WORLD_DEATH_RELEASED||!equalId(out.hold_receipt,r.receipt.hold_receipt))
+                return "退回结果待核验，请按同一原单号查询："+code;
+            r.receipt=out;
+        }
+        switch(r.receipt.state) {
+        case EC_WORLD_DEATH_HELD:return "原单 "+code+"：托管 150 两，未开始尝试；可用 /ecore death-order release "+code+" 退回。";
+        case EC_WORLD_DEATH_BEGUN:return "原单 "+code+"：一次尝试已锁定，抵达未获账本确认。保持托管，不重发、不自动退款。";
+        case EC_WORLD_DEATH_CAPTURED:return "原单 "+code+"：已确认抵达并结算 150 两。";
+        case EC_WORLD_DEATH_RELEASED:return "原单 "+code+"：未开始传送，150 两已退回。";
+        default:return {};
+        }
     }
 
     void checkDeathReturn(CommandOrigin const& origin,CommandOutput& output) {
@@ -1198,6 +1385,9 @@ struct WorldValidation::State {
             deathLogOptIn=modDirectory/"config"/deathLogName;
             deathReturnOptIn=modDirectory/"config"/deathReturnName;
             deathReturnSave=VerifiedSave{storage,std::string(id)};
+            try {
+                if (homeOptIn(modDirectory,id,deathFareRouteName)) deathFareOptIn=modDirectory/"config"/deathFareRouteName;
+            } catch (...) {log(EM_LOG_WARNING,"Isolated death fare route inactive: invalid identifier");}
         } catch (...) {
             log(EM_LOG_WARNING,"Isolated death-return inspection inactive: identifier or command unavailable");
         }
@@ -1708,6 +1898,28 @@ std::string WorldValidation::ordinaryHomeOrder(Player& player,const EcNativePlay
     try {return state_->checkHomeOrder(player,identity,ingress,order,release);}
     catch (...) {return {};}
 }
+std::optional<DeathFareOffer> WorldValidation::deathFareOffer(Player& player) noexcept {
+    try {
+        auto& state=*state_;
+        auto dispatch=state.host.guardTrustedDispatch();
+        if (!dispatch || !state.deathFareGate(player) || !state.deathWallet()) return {};
+        const auto who=state.actor(player);
+        if (!who) return {};
+        const auto landing=state.eligibleDeathLanding(player,*who);
+        if (!landing) return {};
+        return DeathFareOffer{landing->value.at.world_instance,landing->value.original_death,
+                              landing->value.observed_at_unix_ms};
+    } catch (...) {return {};}
+}
+void WorldValidation::returnToDeath(Player& player,const DeathFareOffer& offer,const EcNativePlayerIdentity& identity,
+                                     const EcNativeIngressApi& ingress) noexcept {
+    state_->goToDeathOriginal(player,offer,identity,ingress);
+}
+std::string WorldValidation::deathFareOrder(Player& player,const EcNativePlayerIdentity& identity,
+    const EcNativeIngressApi& ingress,EcId128 order,bool release) noexcept {
+    try {return state_->checkDeathOrder(player,identity,ingress,order,release);}
+    catch (...) {return {};}
+}
 bool WorldValidation::publicHomesAvailable(Player& player) noexcept {
     try {
         auto& state=*state_;
@@ -1850,6 +2062,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.publicHomeSave.reset();
         state.ordinaryHomeSave.reset();
         state.deathReturnSave.reset();
+        state.deathFareOptIn.clear();
         state.recentDeathChecks={};
         state.recentPublicHomes={};
         state.noticeBoard.reset();

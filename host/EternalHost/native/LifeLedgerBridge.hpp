@@ -2,6 +2,7 @@
 #include "runtime/Host.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Core/native_makeup_fee_abi.h"
+#include "EternalSDK/Core/native_makeup_wallet_abi.h"
 #include "EternalSDK/Core/native_paid_title_abi.h"
 #include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
 #include "EternalSDK/Core/commerce_inventory_abi.h"
@@ -34,6 +35,9 @@ EcStatus fundHistoricalMakeup(eternal::host::Host&,const std::filesystem::path&,
 EcStatus historicalMakeupDraw(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,
     bool freeze,ElHistoricalMakeupDrawResult&) noexcept;
+// Internal only: reads the original fixed wallet legs or settles them exactly once.
+EcStatus historicalMakeupWallet(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
+    const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool settle,EcMakeupWalletResult&) noexcept;
 EcStatus finalizeCheckin(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                          const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t& day) noexcept;
 EcStatus claimCheckinMaterial(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,

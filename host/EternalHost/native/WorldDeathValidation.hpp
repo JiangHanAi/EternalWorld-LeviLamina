@@ -20,5 +20,8 @@ public:
     void disable() noexcept;
     void onTick(Level&) noexcept;
     void onDisconnect(WorldTravelSession) noexcept;
+    // Unlike the diary, a paid return requires a recorded death that was
+    // observed in this exact authenticated current session.
+    std::optional<EcRequestId> confirmedOriginal(WorldTravelSession) noexcept;
 };
 } // namespace eternal::adapter

@@ -683,6 +683,58 @@ EcStatus historicalMakeupDraw(eternal::host::Host& host,const fs::path& mod,Leve
         return EC_OK;
     }catch(...){return EC_STORAGE_FAILURE;}
 }
+EcStatus historicalMakeupWallet(eternal::host::Host& host,const fs::path& mod,Level& level,
+        const EcNativeIngressApi& ingress,const EcNativePlayerIdentity& identity,EcPlayerId player,
+        std::uint64_t generation,std::int64_t missed,bool settle,EcMakeupWalletResult& output) noexcept {
+    output={};
+    try {
+        auto dispatch=host.guardTrustedDispatch();
+        if(!dispatch||!generation||!present(player)||missed<0)return EC_DENIED;
+        const auto world=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!world)return EC_DENIED;
+        const auto* life=service<ElMakeupOriginalApi>(host,EL_MAKEUP_ORIGINAL_SERVICE,
+            EL_MAKEUP_ORIGINAL_VERSION,EL_MAKEUP_ORIGINAL_MAJOR,EL_MAKEUP_ORIGINAL_MINOR);
+        const auto* core=service<EcMakeupWalletApi>(host,EC_MAKEUP_WALLET_SERVICE,
+            EC_MAKEUP_WALLET_VERSION,EC_MAKEUP_WALLET_MAJOR,EC_MAKEUP_WALLET_MINOR);
+        if(!life||!life->read||!core||!core->apply)return EC_UNSUPPORTED;
+        EcMakeupWalletRequest request{};
+        request.struct_size=sizeof(request);request.struct_version=EC_MAKEUP_WALLET_VERSION;
+        request.action=settle?EC_MAKEUP_WALLET_SETTLE:EC_MAKEUP_WALLET_READ;
+        request.player=identity;request.session_generation=generation;
+        request.original={sizeof(request.original),EL_MAKEUP_ORIGINAL_VERSION};
+        const auto original=life->read(player,*world,missed,&request.original);
+        if(original!=EC_OK)return original;
+        const auto fee=fundHistoricalMakeup(host,mod,level,ingress,identity,player,generation,missed,false,request.fee);
+        if(fee!=EC_OK)return fee;
+        const auto draw=historicalMakeupDraw(host,mod,level,ingress,identity,player,generation,missed,false,request.draw);
+        if(draw!=EC_OK)return draw;
+        const auto& f=request.fee;
+        const auto& d=request.draw;
+        const auto current=isolatedWorld(mod,level,LedgerScope::MakeupReservation);
+        if(!current||!same(*current,*world)||!same(f.world_instance,*world)||
+           !same(f.reservation_id,request.original.reservation_id)||!same(d.fee_receipt_id,f.receipt_id)||
+           f.flags!=EC_MAKEUP_FEE_ORIGINAL||d.flags)return EC_CONFLICT;
+        EcMakeupWalletResult result{sizeof(result),EC_MAKEUP_WALLET_VERSION};
+        const auto applied=core->apply(ingress.bridge_nonce,&request,&result);
+        if(applied!=EC_OK)return applied;
+        if(result.struct_size!=sizeof(result)||result.struct_version!=EC_MAKEUP_WALLET_VERSION||result.reserved||
+           (result.flags!=EC_MAKEUP_WALLET_ORIGINAL&&(!settle||result.flags!=EC_MAKEUP_WALLET_POSTED))||
+           !same(result.player_id,player)||!same(result.world_instance,*world)||
+           !same(result.reservation_id,f.reservation_id)||!same(result.fee_receipt_id,f.receipt_id)||
+           !same(result.fee_order_id,f.order_id)||!present(result.receipt_id)||!present(result.order_id)||
+           same(result.receipt_id,f.receipt_id)||same(result.order_id,f.order_id)||
+           result.missed_day!=missed||result.charged_day!=f.charged_day||result.fee_committed_at_unix_ms!=f.committed_at_unix_ms||
+           result.source_frozen_at_unix_ms<f.committed_at_unix_ms||
+           result.committed_at_unix_ms<result.source_frozen_at_unix_ms||
+           (result.flags==EC_MAKEUP_WALLET_POSTED&&result.source_frozen_at_unix_ms!=d.frozen_at_unix_ms)||
+           static_cast<std::uint64_t>(result.committed_at_unix_ms)>wall()||
+           result.coin_minor!=d.base_coin_minor+d.extra_coin_minor||result.reputation!=d.reputation||
+           result.coin_after<result.coin_minor||result.reputation_after<result.reputation)
+            return EC_STORAGE_FAILURE;
+        output=result;
+        return EC_OK;
+    }catch(...){return EC_STORAGE_FAILURE;}
+}
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
                          const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
                          std::string_view receipt,std::int64_t& day) noexcept {

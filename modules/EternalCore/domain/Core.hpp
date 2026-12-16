@@ -284,6 +284,18 @@ struct MakeupFeeProof {
     std::int64_t chargedDay{},balanceAfter{},committedAt{};
     bool replayed{};
 };
+struct MakeupWalletIntent {
+    MakeupFeeIntent fee;
+    std::string feeOrder,feeTransaction,item;
+    std::int64_t chargedDay{},feeCommittedAt{},feeBalanceAfter{},drawFrozenAt{};
+    std::int64_t baseCoinMinor{},extraCoinMinor{},xp{},reputation{},itemCount{};
+};
+struct MakeupWalletProof {
+    Status status{Status::Invalid};
+    std::string order,transaction;
+    std::int64_t sourceFrozenAt{},committedAt{},coinMinor{},reputation{},coinAfter{},reputationAfter{};
+    bool replayed{};
+};
 struct StarterSilverIntent {
     std::string worldInstance,claimId;
 };
@@ -466,6 +478,8 @@ class Core {
     // native Host independently revalidates this exact Commerce approval.
     PaidTitleProof paidTitle(const Actor&,std::string_view world,std::uint32_t rank,bool buy);
     MakeupFeeProof makeupFee(const Actor&,const MakeupFeeIntent&,std::optional<MakeupFeeAdmission> admission);
+    // Exact original fee + immutable v1 draw only; never generic wallet or XP.
+    MakeupWalletProof makeupWallet(const Actor&,const MakeupWalletIntent&,bool settle);
     StarterSilverProof settleStarterSilver(const Actor&,const StarterSilverIntent&);
     // Only Runtime's validated Commerce invocation may call the player operations.
     // No caller-supplied debit target, claim beneficiary, payout or expiry amount.
