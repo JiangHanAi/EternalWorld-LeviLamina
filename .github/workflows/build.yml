@@ -44,7 +44,29 @@ jobs:
       - name: Audit public source tree
         run: ./tools/Test-PublicTree.ps1
       - name: Build Host and all eight internal modules
-        run: ./tools/Build-Release.ps1
+        run: |
+          try {
+            ./tools/Build-Release.ps1 *> (Join-Path $env:RUNNER_TEMP 'eternal-build-console.log')
+          } catch {
+            $failure = $_
+            $files = @('artifacts/ci/build.log', 'artifacts/ci/configure.log', (Join-Path $env:RUNNER_TEMP 'eternal-build-console.log'))
+            $errors = @(foreach ($file in $files) {
+              if (Test-Path -LiteralPath $file) {
+                Select-String -LiteralPath $file -Pattern 'fatal error|(^|\s)error[: ]|LNK[0-9]{4}|CMake Error|not enough memory|out of memory|exception:' | ForEach-Object Line
+              }
+            })
+            $errors = @($errors | Select-Object -Unique -First 20)
+            if ($errors.Count -eq 0) {
+              $fallback = $files | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+              if ($fallback) { $errors = @(Get-Content -LiteralPath $fallback -Tail 16 | Where-Object { $_.Trim() }) }
+            }
+            foreach ($line in $errors) {
+              $safe = ($line -replace '\x1b\[[0-9;]*[A-Za-z]', '').Trim()
+              if ($safe.Length -gt 600) { $safe = $safe.Substring(0, 600) }
+              if ($safe) { Write-Host ("::error::" + $safe.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')) }
+            }
+            throw $failure
+          }
       - name: Run classified SDK, domain, synthetic, actual DLL and production-isolation checks
         run: ./tools/Test-Release.ps1
       - name: Package Eternal only
