@@ -2,8 +2,15 @@
 #include "EternalSDK/Content/commissions_abi.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/entity/MobDieEvent.h"
+#include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
+#include "mc/deps/core/string/HashedString.h"
+#include "mc/world/gamemode/SurvivalMode.h"
+#include "mc/world/level/BlockPos.h"
+#include "mc/world/level/BlockSource.h"
+#include "mc/world/level/ShapeType.h"
+#include "mc/world/level/block/Block.h"
 #include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/Level.h"
@@ -14,6 +21,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <stdexcept>
 #include <cstdint>
@@ -111,6 +119,111 @@ const ElEncounterCommissionApi* encounterApi(eternal::host::Host& host) {
         api->struct_version==EL_COMMISSIONS_NATIVE_VERSION&&api->api_major==EL_COMMISSIONS_NATIVE_MAJOR&&
         api->freeze&&api->commit?api:nullptr;
 }
+const ElMatureWheatApi* wheatApi(eternal::host::Host& host) {
+    const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
+        {EL_MATURE_WHEAT_SERVICE,sizeof(EL_MATURE_WHEAT_SERVICE)-1,0},
+        EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,0};
+    EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
+    if (host.queryService(request,ref)!=EM_OK||!ref.table||!ref.generation||
+        ref.table_size<sizeof(ElMatureWheatApi)||ref.api_major!=EL_COMMISSIONS_NATIVE_MAJOR) return nullptr;
+    const auto* api=static_cast<const ElMatureWheatApi*>(ref.table);
+    return api->struct_size>=sizeof(*api)&&api->struct_size<=ref.table_size&&
+        api->struct_version==EL_COMMISSIONS_NATIVE_VERSION&&api->api_major==EL_COMMISSIONS_NATIVE_MAJOR&&
+        api->observe&&api->flush?api:nullptr;
+}
+bool wheatMarker(const fs::path& storage,std::string_view expected) {
+    auto value=readPrivate(storage/".eternalworld-commission-wheat-id");
+    if (!value.empty()&&value.back()=='\n') {
+        value.pop_back();
+        if (!value.empty()&&value.back()=='\r') value.pop_back();
+    }
+    return value==expected;
+}
+bool sameId(EcId128 left,EcId128 right) noexcept {
+    return left.low==right.low&&left.high==right.high;
+}
+struct WheatScope {
+    eternal::host::Host& host;
+    Level& level;
+    std::string raw,marker;
+    fs::path path;
+    EcId128 world;
+    LifeCommissionHooks::LiveActor actor;
+    struct Candidate {Player* player; EcPlayerId id; BlockPos pos;};
+
+    bool inSave(Player& player) const {
+        const auto live=ll::service::getLevel();
+        if (!live||&*live!=&level||player.isSimulated()||!player.isPlayerInitialized()||
+            player.isLoading()||!player.isInWorld()||!player.isAlive()||
+            &player.getLevel()!=&level||static_cast<int>(player.getDimensionId())!=0||
+            level.getLevelStorage().getFullPath().value!=raw) return false;
+        const auto mode=player.getPlayerGameType();
+        return mode==GameType::Survival||mode==GameType::Adventure;
+    }
+    const Block* loadedCell(Player& player,const BlockPos& pos) const {
+        constexpr int border=30000000;
+        if (pos.x < -border||pos.x>border||pos.z < -border||pos.z>border||
+            pos.y < -2048||pos.y>2047) return nullptr;
+        const auto& region=player.getDimensionBlockSourceConst();
+        if (pos.y<region.getMinHeight()||pos.y>=region.getMaxHeight()||!region.getChunkAt(pos)) return nullptr;
+        return &region.getBlock(pos);
+    }
+    std::optional<Candidate> before(Player& player,const BlockPos& pos) const {
+        if (!inSave(player)) return {};
+        const auto* block=loadedCell(player,pos);
+        if (!block||block->getTypeName()!="minecraft:wheat") return {};
+        const auto* state=block->getBlockType().getBlockState(HashedString{std::string_view{"growth"}});
+        if (!state||block->getState<int>(*state)!=7) return {};
+        const auto eye=player.getEyePos();
+        const Vec3 center{static_cast<float>(pos.x)+.5f,static_cast<float>(pos.y)+.5f,static_cast<float>(pos.z)+.5f};
+        const double dx=static_cast<double>(eye.x)-center.x,dy=static_cast<double>(eye.y)-center.y,
+                     dz=static_cast<double>(eye.z)-center.z;
+        const auto distance=dx*dx+dy*dy+dz*dz;
+        if (!std::isfinite(distance)||distance>36.0||!player.canSee(center,ShapeType::Collision)) return {};
+        if (!fs::equivalent(path,fs::canonical(fs::u8path(raw)))||!wheatMarker(path,marker)) return {};
+        const auto current=actor(player);
+        if (!current||(!current->low&&!current->high)) return {};
+        return Candidate{&player,*current,pos};
+    }
+    void after(const Candidate& observed) const {
+        // Never dereference the pre-break Player after an engine callback.
+        // Resolve the original live connection by pointer then authenticate.
+        const auto live=ll::service::getLevel();
+        if (!live||&*live!=&level) return;
+        live->forEachPlayer([&](Player& candidate) {
+            if (&candidate!=observed.player||!inSave(candidate)) return true;
+            const auto current=actor(candidate);
+            const auto* block=loadedCell(candidate,observed.pos);
+            if (current&&sameId(*current,observed.id)&&block&&block->isAir()) {
+                if (const auto* api=wheatApi(host)) {
+                    const ElVerifiedMatureWheat proof{sizeof(proof),EL_COMMISSIONS_NATIVE_VERSION,world,*current,
+                        wall(),observed.pos.x,observed.pos.y,observed.pos.z,0};
+                    (void)api->observe(&proof);
+                }
+            }
+            return false;
+        });
+    }
+};
+std::atomic<std::shared_ptr<WheatScope>> activeWheat{};
+// The event API is pre-break/cancellable. Observe the actual protected
+// SurvivalMode operation without altering its return value or outcome.
+LL_TYPE_INSTANCE_HOOK(
+    IsolatedMatureWheatBreak,ll::memory::HookPriority::Normal,
+    SurvivalMode,&SurvivalMode::$destroyBlock,bool,BlockPos const& pos,uchar face
+) {
+    const auto scope=activeWheat.load(std::memory_order_acquire);
+    if (!scope || face>=6 || !scope->host.onBoundThread()) return origin(pos,face);
+    auto dispatch=scope->host.guardTrustedDispatch();
+    if (!dispatch || activeWheat.load(std::memory_order_acquire)!=scope) return origin(pos,face);
+    std::optional<WheatScope::Candidate> prior;
+    try {prior=scope->before(this->mPlayer,pos);} catch (...) {}
+    const auto applied=origin(pos,face);
+    if (applied && prior && activeWheat.load(std::memory_order_acquire)==scope) {
+        try {scope->after(*prior);} catch (...) {}
+    }
+    return applied;
+}
 } // namespace
 
 struct LifeCommissionHooks::Impl {
@@ -118,6 +231,8 @@ struct LifeCommissionHooks::Impl {
     eternal::host::LogSink log;
     LiveActor liveActor;
     ll::event::ListenerPtr deaths;
+    std::atomic<std::shared_ptr<WheatScope>> wheat{};
+    std::atomic_bool wheatHooked{false};
     std::atomic_bool active{false};
     const Level* optedLevel{};
     std::string rawStorage,optedMarker;
@@ -140,6 +255,32 @@ struct LifeCommissionHooks::Impl {
             lastWarning=now;
             try {log(EM_LOG_WARNING,text);} catch (...) {}
         }
+    }
+    void stopWheat() noexcept {
+        auto current=wheat.exchange({},std::memory_order_acq_rel);
+        if (current) (void)activeWheat.compare_exchange_strong(current,{},std::memory_order_acq_rel);
+        if (wheatHooked.exchange(false,std::memory_order_acq_rel)) (void)IsolatedMatureWheatBreak::unhook();
+    }
+    void armWheat(Level& level) {
+        if (!wheatApi(host)||!wheatMarker(optedStorage,optedMarker)) return;
+        auto scope=std::make_shared<WheatScope>(WheatScope{host,level,rawStorage,optedMarker,optedStorage,optedInstance,liveActor});
+        std::shared_ptr<WheatScope> expected;
+        if (!activeWheat.compare_exchange_strong(expected,scope,std::memory_order_acq_rel)) return;
+        try {
+            if (IsolatedMatureWheatBreak::hook()!=0) throw std::runtime_error("Mature wheat hook unavailable");
+            wheat.store(scope,std::memory_order_release);
+            wheatHooked.store(true,std::memory_order_release);
+            if (!active.load(std::memory_order_acquire)) {stopWheat();return;}
+            try {log(EM_LOG_INFO,"Life mature wheat observer active for one isolated save");} catch (...) {}
+        } catch (...) {
+            (void)activeWheat.compare_exchange_strong(scope,{},std::memory_order_acq_rel);
+            warning("Life could not enable the mature wheat observer");
+        }
+    }
+    void flushWheat() {
+        if (!wheat.load(std::memory_order_acquire)) return;
+        if (const auto* api=wheatApi(host);api && api->flush()!=EC_OK)
+            warning("Life mature wheat batch not saved");
     }
     bool inScope(Level& level) const {
         return &level==optedLevel && level.getLevelStorage().getFullPath().value==rawStorage;
@@ -190,7 +331,9 @@ struct LifeCommissionHooks::Impl {
         if (!dispatch) return;
         const auto now=Steady::now();
         const auto* api=ingress(host);
-        if (!api) { candidates.clear(); return; }
+        const bool flushDue=now-lastFlush>=std::chrono::minutes(1);
+        if (flushDue) flushWheat();
+        if (!api) { candidates.clear();lastFlush=now;return; }
         for (auto at=candidates.begin();at!=candidates.end();) {
             const auto id=at->first;
             const auto candidate=at->second;
@@ -208,7 +351,7 @@ struct LifeCommissionHooks::Impl {
             if (result!=EC_OK && result!=EC_NOT_READY && result!=EC_EXPIRED)
                 warning("Life verified defeat was declined");
         }
-        if (now-lastFlush>=std::chrono::minutes(1)) {
+        if (flushDue) {
             lastFlush=now;
             if (api->flush()!=EC_OK) warning("Life verified defeats not saved; batch retained");
         }
@@ -222,6 +365,7 @@ void LifeCommissionHooks::enable(const std::filesystem::path& modDirectory) noex
     try {
         if (!impl_->host.onBoundThread()) return;
         impl_->active.store(false,std::memory_order_release);
+        impl_->stopWheat();
         if (!contentEnabled(impl_->host)) return;
         const auto selection=optIn(modDirectory);
         if (!selection) return;
@@ -268,7 +412,11 @@ void LifeCommissionHooks::enable(const std::filesystem::path& modDirectory) noex
         }
         if (impl_->deaths) {
             impl_->active.store(true,std::memory_order_release);
-            try {impl_->log(EM_LOG_INFO,"Life commission observer active for one isolated save");}
+            try {
+                impl_->log(EM_LOG_INFO,"Life commission observer active for one isolated save");
+                if (fs::symlink_status(storage/".eternalworld-commission-wheat-id").type()==fs::file_type::regular)
+                    impl_->armWheat(*live);
+            }
             catch (...) {}
         } else impl_->warning("Life hostile defeat observer unavailable");
     } catch (...) {impl_->warning("Life hostile defeat observer unavailable");}
@@ -313,6 +461,7 @@ void LifeCommissionHooks::flush() noexcept {
         if (!dispatch) return;
         if (const auto* api=ingress(impl_->host);api && api->flush()!=EC_OK)
             impl_->warning("Life verified defeats not saved; batch retained");
+        impl_->flushWheat();
     } catch (...) {impl_->warning("Life verified defeat flush interrupted");}
 }
 void LifeCommissionHooks::disable() noexcept {
@@ -320,5 +469,6 @@ void LifeCommissionHooks::disable() noexcept {
     // LL can start Disable before the game thread exits. Do not touch its
     // queue or remove a listener concurrently. The weak callback becomes inert.
     impl_->active.store(false,std::memory_order_release);
+    impl_->stopWheat();
 }
 } // namespace eternal::adapter

@@ -112,6 +112,11 @@ struct CoinLeaders {
     Status status{Status::Invalid};
     std::vector<std::string> names;
 };
+struct ReputationLeaders {
+    Status status{Status::Invalid};
+    std::optional<std::int64_t> ownRank;
+    std::vector<std::string> names;
+};
 struct CoinEntry {
     std::int64_t timeMs{}, delta{}, balanceAfter{};
 };
@@ -303,6 +308,7 @@ class Core {
     DiagnosticResult selfcheck() const;
     std::optional<std::uint64_t> permissionRevision(std::string_view uuid) const;
     CoinLeaders coinLeaders() const;
+    ReputationLeaders reputationLeaders(const Actor &actor) const;
     CoinLedger coinLedger(const Actor &actor) const;
     // Internal to the trusted native bridge. nullptr is only for its verified
     // dedicated console origin. Non-null subjects are checked against Core roles.

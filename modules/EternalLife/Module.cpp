@@ -57,6 +57,7 @@ std::atomic<const void*> nativeOwner{};
 EcId128 commissionWorld{};
 EcId128 orbXpWorld{};
 std::vector<VerifiedCommissionKill> pendingDefeats; // Only the bound Host thread touches this.
+std::vector<VerifiedMatureWheat> pendingWheat;
 
 std::string playerKey(EcPlayerId id) {
     constexpr char hex[]="0123456789abcdef";
@@ -507,6 +508,16 @@ EcStatus persistDefeats() {
     if (result==EC_OK) pendingDefeats.clear();
     return result;
 }
+EcStatus persistWheat() {
+    if (pendingWheat.empty()) return EC_OK;
+    if (!life) return EC_NOT_READY;
+    const auto result=ec(life->applyMatureWheat(pendingWheat));
+    if (result==EC_OK) pendingWheat.clear();
+    return result;
+}
+bool verifiedCommissionEvent(std::uint32_t event) {
+    return event==ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED || event==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED;
+}
 EcStatus EC_CALL flushDefeats() noexcept {
     const auto* owner=nativeOwner.load(std::memory_order_acquire);
     if (!owner) return EC_NOT_READY;
@@ -571,26 +582,27 @@ EcStatus EC_CALL resolveCommissionReward(const ElCommissionRewardQuery* query,El
             const auto* catalog=publishedCommissions();
             const auto* terms=publishedCommissionRewards();
             if (!catalog || !terms) return EC_NOT_READY;
-            if (const auto stored=persistDefeats();stored!=EC_OK) return stored;
             const auto now=wall();
             const auto version=static_cast<std::uint64_t>(query->definition_revision);
             EwCommissionDefinition active{},pinned{};
             if (catalog->read_active(view(key),&active)!=EM_OK ||
                 catalog->read_released(view(key),version,&pinned)!=EM_OK ||
                 bounded(active.content.key)!=key || bounded(pinned.content.key)!=key || pinned.content.version!=version ||
-                pinned.event_kind!=ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED || active.event_kind!=pinned.event_kind ||
+                !verifiedCommissionEvent(pinned.event_kind) || active.event_kind!=pinned.event_kind ||
                 active.period!=pinned.period || active.goal!=pinned.goal || active.starts_at_unix_ms!=pinned.starts_at_unix_ms ||
                 active.ends_at_unix_ms!=pinned.ends_at_unix_ms || now<0 ||
                 active.starts_at_unix_ms>static_cast<std::uint64_t>(now) ||
                 active.ends_at_unix_ms<=static_cast<std::uint64_t>(now) ||
                 active.ends_at_unix_ms>static_cast<std::uint64_t>(INT64_MAX) || !active.goal || active.goal>1000000 ||
                 active.period<ETERNAL_COMMISSION_DAILY || active.period>ETERNAL_COMMISSION_EVENT) return EC_NOT_FOUND;
+            const bool wheat=pinned.event_kind==ETERNAL_COMMISSION_MATURE_CROP_HARVESTED;
+            if (const auto saved=wheat?persistWheat():persistDefeats();saved!=EC_OK) return saved;
             const auto reward=readCommissionAward(*terms,key,version);
             const auto live=active.content.version==version?reward:readCommissionAward(*terms,key,active.content.version);
             if (!reward || !live || *reward!=*live) return EC_NOT_FOUND;
             result=life->prepareCommissionReward(world,player,{std::string(key),query->definition_revision,
                 static_cast<int64_t>(pinned.goal),static_cast<int64_t>(pinned.starts_at_unix_ms),
-                static_cast<int64_t>(pinned.ends_at_unix_ms),static_cast<Period>(pinned.period)},*reward,now);
+                static_cast<int64_t>(pinned.ends_at_unix_ms),static_cast<Period>(pinned.period)},*reward,now,wheat);
         } else return EC_INVALID_ARGUMENT;
         if (result.status!=Status::Ok) return ec(result.status);
         if (result.claimId.empty()) return EC_NOT_FOUND;
@@ -662,7 +674,8 @@ EcStatus EC_CALL closeCommissionReward(const ElCommissionFinalizeQuery* query,
 constexpr ElCommissionFinalizeApi commissionFinalizeApi{sizeof(ElCommissionFinalizeApi),
     EL_COMMISSION_FINALIZE_VERSION,EL_COMMISSION_FINALIZE_MAJOR,EL_COMMISSION_FINALIZE_MINOR,closeCommissionReward};
 
-EcStatus collectCommissionPins(VerifiedCommissionKill& fact,bool allowEqualPublication) {
+EcStatus collectCommissionPins(std::vector<CommissionPin>& pins,std::int64_t observedAt,
+        std::uint32_t event,bool allowEqualPublication) {
     const auto* definitions=publishedCommissions();
     if (!definitions) return EC_NOT_READY;
     constexpr auto maxValue=static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
@@ -683,20 +696,52 @@ EcStatus collectCommissionPins(VerifiedCommissionKill& fact,bool allowEqualPubli
         }
         for (std::uint32_t i=0;i<count;++i) {
             const auto& item=rows[i];
-            if (item.event_kind!=ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED) continue;
+            if (item.event_kind!=event) continue;
             if (item.period!=period || item.content.version>maxValue || item.goal>maxValue ||
                 item.starts_at_unix_ms>maxValue || item.ends_at_unix_ms>maxValue) return EC_ABI_MISMATCH;
             CommissionPin pin{std::string(bounded(item.content.key)),
                 static_cast<std::int64_t>(item.content.version),static_cast<std::int64_t>(item.goal),
                 static_cast<std::int64_t>(item.starts_at_unix_ms),static_cast<std::int64_t>(item.ends_at_unix_ms),
                 static_cast<Period>(item.period)};
-            const auto observed=static_cast<std::uint64_t>(fact.observedAt),published=item.content.published_at_unix_ms;
-            if (validCommissionPin(pin,fact.observedAt)&&(published<observed||(allowEqualPublication&&published==observed)))
-                fact.definitions.push_back(std::move(pin));
+            const auto observed=static_cast<std::uint64_t>(observedAt),published=item.content.published_at_unix_ms;
+            if (validCommissionPin(pin,observedAt)&&(published<observed||(allowEqualPublication&&published==observed)))
+                pins.push_back(std::move(pin));
         }
     }
     return EC_OK;
 }
+EcStatus collectCommissionPins(VerifiedCommissionKill& fact,bool allowEqualPublication) {
+    return collectCommissionPins(fact.definitions,fact.observedAt,ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED,
+                                 allowEqualPublication);
+}
+EcStatus EC_CALL observeMatureWheat(const ElVerifiedMatureWheat* input) noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    constexpr auto border=30000000;
+    if (!input || input->struct_size!=sizeof(*input) || input->struct_version!=EL_COMMISSIONS_NATIVE_VERSION ||
+        input->reserved || (!input->world_instance.high&&!input->world_instance.low) ||
+        (!input->player_id.high&&!input->player_id.low) || input->observed_at_unix_ms<3*msPerDay ||
+        input->x < -border || input->x>border || input->z < -border || input->z>border ||
+        input->y < -2048 || input->y>2047) return EC_INVALID_ARGUMENT;
+    if (!sameClosureId(input->world_instance,commissionWorld)) return EC_DENIED;
+    try {
+        const auto now=wall();
+        if (input->observed_at_unix_ms>now || now-input->observed_at_unix_ms>2000) return EC_EXPIRED;
+        VerifiedMatureWheat fact{playerKey(input->world_instance),playerKey(input->player_id),input->observed_at_unix_ms,
+                                input->x,input->y,input->z,{}};
+        if (const auto status=collectCommissionPins(fact.definitions,fact.observedAt,
+                ETERNAL_COMMISSION_MATURE_CROP_HARVESTED,true);status!=EC_OK) return status;
+        if (fact.definitions.empty()) return EC_OK;
+        if (pendingWheat.size()>=128) if (const auto status=persistWheat();status!=EC_OK) return status;
+        pendingWheat.push_back(std::move(fact));
+        return EC_OK;
+    } catch (...) {return EC_INTERNAL_ERROR;}
+}
+EcStatus EC_CALL flushMatureWheat() noexcept {
+    if (const auto status=checkinLedgerThread();status!=EC_OK) return status;
+    try {return persistWheat();} catch (...) {return EC_INTERNAL_ERROR;}
+}
+constexpr ElMatureWheatApi wheatIngress{sizeof(ElMatureWheatApi),EL_COMMISSIONS_NATIVE_VERSION,
+    EL_COMMISSIONS_NATIVE_MAJOR, EL_COMMISSIONS_NATIVE_MINOR,observeMatureWheat,flushMatureWheat};
 std::string commissionFactKey(const ElVerifiedHostileDefeat& kill) {
     return playerKey(kill.world_instance)+playerKey({kill.victim_id,0}).substr(16);
 }
@@ -1008,7 +1053,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             return EC_INVALID_ARGUMENT;
         if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin &&
                      action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan &&
-                     action!=Action::StarterHandbook)
+                     action!=Action::StarterHandbook && action!=Action::Titles)
             if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
@@ -1167,11 +1212,13 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
                 EwCommissionDefinition active{}, pinned{};
                 const auto key=view(task.definitionKey);
                 if (published->read_active(key,&active)!=EM_OK ||
-                    active.event_kind!=ETERNAL_COMMISSION_HOSTILE_MOB_DEFEATED ||
+                    !verifiedCommissionEvent(active.event_kind) ||
                     active.starts_at_unix_ms!=static_cast<std::uint64_t>(task.startsAt) ||
                     active.ends_at_unix_ms!=static_cast<std::uint64_t>(task.endsAt) ||
                     active.goal!=static_cast<std::uint64_t>(task.target) ||
-                    published->read_released(key,static_cast<std::uint64_t>(task.revision),&pinned)!=EM_OK)
+                    published->read_released(key,static_cast<std::uint64_t>(task.revision),&pinned)!=EM_OK ||
+                    pinned.event_kind!=active.event_kind || pinned.goal!=active.goal ||
+                    pinned.starts_at_unix_ms!=active.starts_at_unix_ms || pinned.ends_at_unix_ms!=active.ends_at_unix_ms)
                     continue;
                 if (!text.empty()) text+=" ｜ ";
                 text+=bounded(pinned.content.title);
@@ -1181,6 +1228,31 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             if (text.empty()) return replyText(output,"当前周期尚无经核验的悬赏进度。");
             return replyText(output,"江湖悬赏 · "+text+" ｜ 不发放奖励。");
         } else if constexpr(action==Action::Titles) {
+            auto args=input->arguments.length?
+                std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
+            if(args=="active") {
+                honorary::Title active{};
+                const auto result=life->equippedTitle(player,active);
+                return result==Status::Ok?replyText(output,std::to_string(static_cast<unsigned>(active))):ec(result);
+            }
+            if(args=="wardrobe") {
+                const auto row=life->titleWardrobe(player,now);
+                if(row.status!=Status::Ok)return ec(row.status);
+                return replyText(output,"{\"v\":1,\"active\":"+std::to_string(static_cast<unsigned>(row.active))+
+                    ",\"unlocked\":"+std::to_string(row.unlocked)+"}");
+            }
+            if(args.starts_with("equip ")) {
+                args.remove_prefix(6);
+                for(const auto id:{honorary::Title::Default,honorary::Title::Streak,honorary::Title::Lifetime}) {
+                    if(args!=honorary::key(id))continue;
+                    const auto result=life->equipTitle(player,id,now);
+                    if(result==Status::Ok)return replyText(output,"已佩戴 ["+std::string(honorary::name(id))+"]。");
+                    if(result==Status::Conflict)return replyText(output,"尚无满足条件的完整签到结算凭证；未更换称号。",EC_CONFLICT);
+                    return ec(result);
+                }
+                return EC_INVALID_ARGUMENT;
+            }
+            if(!args.empty())return EC_INVALID_ARGUMENT;
             status=authorizeSelf(*input,EC_P2_OP_ASSET_READ,self);
             EcPhase2AssetSnapshot reputation{};
             if (status==EC_OK) {
@@ -1210,8 +1282,6 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             if (row.starter.state==StarterState::AwaitingSettlement)
                 text+=" ｜ 新手行囊已登记，整包尚未结算；可在新手行囊页查看本人回执。";
             else if (row.starter.state!=StarterState::Unverified) text+=" ｜ "+starterLabel(row.starter);
-            if (row.streak>=30) text+=" ｜ 风雨无阻";
-            if (row.lifetimeCheckins>=100) text+=" ｜ 百日故人";
             return replyText(output,text);
         }
     } catch (...) {return EC_INTERNAL_ERROR;}
@@ -1365,6 +1435,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         if (const auto status=host.publish_service(host.instance,&progressOffer);status!=EM_OK) {
             removeRoutes(registered); life.reset(); client.reset(); return status;
         }
+        const EmServiceOffer wheatOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EL_MATURE_WHEAT_SERVICE),
+            EL_COMMISSIONS_NATIVE_MAJOR,EL_COMMISSIONS_NATIVE_MINOR,0,&wheatIngress,sizeof(wheatIngress),0};
+        if (const auto status=host.publish_service(host.instance,&wheatOffer);status!=EM_OK) {
+            removeRoutes(registered); life.reset(); client.reset(); return status;
+        }
         const EmServiceOffer commissionRewardOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
             view(EL_COMMISSION_REWARD_SERVICE),EL_COMMISSION_REWARD_MAJOR,EL_COMMISSION_REWARD_MINOR,
             0,&commissionRewardApi,sizeof(commissionRewardApi),0};
@@ -1461,7 +1536,13 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Disable() noexcept {
             if (persistDefeats()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life defeat batch not saved"));
         } catch (...) { host.log(host.instance,EM_LOG_WARNING,view("Life defeat batch not saved")); }
     }
+    if (enabled && life) {
+        try {
+            if (persistWheat()!=EC_OK) host.log(host.instance,EM_LOG_WARNING,view("Life wheat batch not saved"));
+        } catch (...) { host.log(host.instance,EM_LOG_WARNING,view("Life wheat batch not saved")); }
+    }
     pendingDefeats.clear();
+    pendingWheat.clear();
     commissionWorld={};
     enabled=false; life.reset(); client.reset(); return EM_OK;
 }

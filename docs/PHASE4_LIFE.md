@@ -178,7 +178,15 @@ Host 先查原账，只在 Core 明确确认没有原单且存在有效批准时
 
 Hook 使用固定工具链 LeviLamina 26.51.6 的 MobDieEvent。只收集敌对非玩家 Mob、双方处于同一真实维度、仇恨目标等于直接近战最后一击的已认证生存/冒险玩家；环境、创造模式、间接攻击、替身及非当前存档一律不算。该事件在原生死亡调用之前触发，因此先按持久 ActorUniqueID 暂存候选，再在该测试世界的后续服务端 tick 解析同一实体；只有尚可找到、已不存活且生命值归零才递交给 Life。失联、不能确认、跨刷新边界或检测负载都按未确认处理，不补造行为。尚未识别刷怪笼/蛋来源，不能宣称生产环境反刷已完备。
 
-Life 从 Content 取当前真实发布、且在观察时生效的悬赏元数据，不能由 Host 或玩家提交任务目标。稳定标识为完整 128 位存档标识 + 64 位持久 ActorUniqueID，不使用连接内 runtime ID 或随机请求号。事务在 commission_facts 去重并更新相应 commission_runs，将玩家和存档、不同职类、周期与首次接受的版本绑定，只累加到目标。事件队列最多 256 条，常态每 60 秒、登出、停用和达到队列上限时集中落盘；进程崩溃或候选未确认可能丢失尚未写入的事实，不当成恰好一次持久交付。无资产开关变化，不触发任何奖励。采集、采矿、探索、成熟作物、生产积分与结算均未接通。Windows 构建、真实 BDS 及客户端验收待执行。
+Life 从 Content 取当前真实发布、且在观察时生效的悬赏元数据，不能由 Host 或玩家提交任务目标。稳定标识为完整 128 位存档标识 + 64 位持久 ActorUniqueID，不使用连接内 runtime ID 或随机请求号。事务在 commission_facts 去重并更新相应 commission_runs，将玩家和存档、不同职类、周期与首次接受的版本绑定，只累加到目标。事件队列最多 256 条，常态每 60 秒、登出、停用和达到队列上限时集中落盘；进程崩溃或候选未确认可能丢失尚未写入的事实，不当成恰好一次持久交付。观察行为本身不触发任何资产发放。采集、采矿、探索与生产积分尚未接线。Windows 构建、真实 BDS 及客户端验收待执行。
+
+### 已成熟的小麦（020，独立隔离开关）
+
+只有服主显式在已核实的同一悬赏观察器存档根放置普通文件 `.eternalworld-commission-wheat-id`，并写入与原 `.eternalworld-commission-id` 一致的存档标识，才启用此来源。仓库不写配置、不预发任务；Content 须实际刊行当前有效的 `mature-crop-harvested` 定义。
+
+Host 观察固定 [LeviLamina SurvivalMode::destroyBlock](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/gamemode/SurvivalMode.h) 的真实结果，不改原操作与保护判定。只在同一隔离主世界、认证的生存类玩家可见近距离、区块已经加载、原版 `minecraft:wheat` 的实际 `growth` 状态为 7 时记录候选；取消、拒绝、非近距破坏、未成熟块、原坐标没有实际变为空气都不计数。数值状态根据 [Bedrock 方块状态](https://learn.microsoft.com/en-us/minecraft/creator/reference/content/blockreference/examples/blockstateandtraitlistings?view=minecraft-bedrock-stable) 读取，不使用背包、掉落、玩家命令、计时或原版 ID 的默认方块状态。
+
+一个坐标在同一世界、定义和周期内最多计一次，即使重新种植、重复观察或回放同一地块也不会重复入账；实现只覆盖成熟小麦，不把其他作物混入。与版本锁定和封顶的真实进度同事务写入，首发时从其本人已落盘的该类坐标证据验证是否达到目标。按原观察器上限批量落盘；尚未提交的事实可能在进程中止时丢失，不自动补记。不直接发奖；领取仍走发布条款、隔离授权与原回执链。未运行构建、BDS 或真实存档复核。
 
 ### 普通签到物资：独立存档终局证明
 

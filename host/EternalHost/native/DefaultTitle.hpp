@@ -9,6 +9,27 @@
 #include <string_view>
 
 namespace eternal::adapter::presentation {
+// Input originates in the authenticated Life route, never a client nickname or form value.
+inline std::optional<std::string> titleLine(Host& host,std::string_view displayName,
+                                            std::string_view title) noexcept {
+    if (!host.onBoundThread() || !host.isDispatching() || displayName.empty() || displayName.size()>96 ||
+        title.empty() || title.size()>95) return {};
+    try {
+        const auto* renderer=readApi(host);
+        if (!renderer) return {};
+        const EpPlayerView snapshot{sizeof(snapshot),EM_STRUCT_VERSION,now(),view(displayName),view(title),
+            0,0,0,0,EP_NAMEPLATE,EP_FIELD_TITLE,0,0,0};
+        Json model;
+        if (readObject([&](EpJsonBuffer* out){return renderer->player(&snapshot,out);},model)!=EM_OK ||
+            model.value("surface",0u)!=EP_NAMEPLATE) return {};
+        const auto& lines=model.at("lines");
+        if (!lines.is_array() || lines.size()!=1 || !lines.front().is_string()) return {};
+        auto line=label(Json{{"text",lines.front()}},"text",194);
+        if (line!="["+std::string(title)+"] "+std::string(displayName)) return {};
+        return line;
+    } catch (...) {return {};}
+}
+
 // Called only after the private profile's same-session identity check.
 // Neither provider nor player identity is retained across form callbacks.
 inline std::optional<std::string> defaultTitleLine(Host& host,EcPlayerId self,
@@ -16,8 +37,6 @@ inline std::optional<std::string> defaultTitleLine(Host& host,EcPlayerId self,
     if (!host.onBoundThread() || !host.isDispatching() || (!self.low && !self.high) ||
         displayName.empty() || displayName.size()>96) return {};
     try {
-        const auto* renderer=readApi(host);
-        if (!renderer) return {};
         const EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,
             view(EL_DEFAULT_TITLE_SERVICE),EL_DEFAULT_TITLE_MAJOR,EL_DEFAULT_TITLE_MINOR,0,0};
         EmServiceReference ref{sizeof(ref),EM_STRUCT_VERSION};
@@ -34,17 +53,7 @@ inline std::optional<std::string> defaultTitleLine(Host& host,EcPlayerId self,
             owned.struct_version!=EL_DEFAULT_TITLE_VERSION) return {};
         const auto end=std::find(owned.name,owned.name+sizeof(owned.name),'\0');
         if (end==owned.name || end==owned.name+sizeof(owned.name)) return {};
-        const std::string_view title(owned.name,static_cast<std::size_t>(end-owned.name));
-        const EpPlayerView snapshot{sizeof(snapshot),EM_STRUCT_VERSION,now(),view(displayName),view(title),
-            0,0,0,0,EP_NAMEPLATE,EP_FIELD_TITLE,0,0,0};
-        Json model;
-        if (readObject([&](EpJsonBuffer* out){return renderer->player(&snapshot,out);},model)!=EM_OK ||
-            model.value("surface",0u)!=EP_NAMEPLATE) return {};
-        const auto& lines=model.at("lines");
-        if (!lines.is_array() || lines.size()!=1 || !lines.front().is_string()) return {};
-        auto line=label(Json{{"text",lines.front()}},"text",194);
-        if (line!="["+std::string(title)+"] "+std::string(displayName)) return {};
-        return line;
+        return titleLine(host,displayName,{owned.name,static_cast<std::size_t>(end-owned.name)});
     } catch (...) {return {};}
 }
 } // namespace eternal::adapter::presentation

@@ -588,7 +588,7 @@ struct LLAdapter::Impl {
             } catch (...) { log(EM_LOG_ERROR, "Core form completion failed safely"); }
         });
     }
-    void command(CommandOrigin const& origin, CommandOutput& output, const NativeParams& params) {
+    void commandText(CommandOrigin const& origin, CommandOutput& output, std::string_view input) {
         try {
             auto dispatch = host.guardTrustedDispatch();
             if (!dispatch) { output.error("EternalCore is not ready"); return; }
@@ -596,7 +596,7 @@ struct LLAdapter::Impl {
             if (!api) { output.error("EternalCore is not ready"); return; }
             EcNativeCommandRequest request{sizeof(request), EC_NATIVE_INGRESS_STRUCT_VERSION};
             request.request_id = requestId();
-            request.command_text = view(params.request.mText);
+            request.command_text = view(input);
             std::optional<Identity> identity;
             Player* player = nullptr;
             if (origin.getOriginType() == CommandOriginType::Player) {
@@ -1313,12 +1313,9 @@ struct LLAdapter::Impl {
                 if (result==EC_OK && originalDay!=page.parameter) return life_panel::Reply{EC_CONFLICT,{}};
                 return life_panel::Reply{result,result==EC_OK?std::to_string(originalDay):std::string{}};
             }
-            if (page.action==life_panel::Action::DefaultTitle) {
-                if (page.parameter || !sender.isPlayerInitialized() || sender.isLoading()) return {};
-                auto line=presentation::defaultTitleLine(self->host,current->second.player,identity->name);
-                if (!line) return {};
-                return life_panel::Reply{EC_OK,std::move(*line)};
-            }
+            if ((page.action==life_panel::Action::ActiveTitle || page.action==life_panel::Action::TitleWardrobe ||
+                 page.action==life_panel::Action::TitleEquip) &&
+                (!sender.isPlayerInitialized() || sender.isLoading())) return {};
             // Only fixed, self-scoped Life commands and bounded form parameters.
             const auto command=life_panel::command(page);
             if (command.empty()) return {};
@@ -1332,9 +1329,10 @@ struct LLAdapter::Impl {
             EcUtf8Buffer text{storage.data(),static_cast<uint32_t>(storage.size()),0};
             EcNativeReply response{sizeof(response),EC_NATIVE_INGRESS_STRUCT_VERSION};
             const auto status=api->native_command(api->bridge_nonce,&request,&response,&text);
-            if (status!=response.result || (!inn && status!=EC_OK) ||
-                (inn && status!=EC_OK &&
-                    (status!=EC_CONFLICT || page.action!=life_panel::Action::RegisterCheckin)) ||
+            const bool displayableConflict=status==EC_CONFLICT &&
+                ((!inn && page.action==life_panel::Action::TitleEquip) ||
+                 (inn && page.action==life_panel::Action::RegisterCheckin));
+            if (status!=response.result || (status!=EC_OK && !displayableConflict) ||
                 response.struct_size!=sizeof(response) || response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION ||
                 response.reserved || response.pending_action.low || response.pending_action.high ||
                 (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
@@ -1342,6 +1340,15 @@ struct LLAdapter::Impl {
                 text.required<2 || text.required>storage.size() || storage[text.required-1]!=0 ||
                 std::memchr(storage.data(),0,text.required-1))
                 return {};
+            if (page.action==life_panel::Action::ActiveTitle) {
+                if (text.required!=2 || storage[0]<'0' || storage[0]>'2') return {};
+                const auto title=static_cast<life::honorary::Title>(storage[0]-'0');
+                auto line=title==life::honorary::Title::Default?
+                    presentation::defaultTitleLine(self->host,current->second.player,identity->name):
+                    presentation::titleLine(self->host,identity->name,life::honorary::name(title));
+                if (!line) return {};
+                return life_panel::Reply{EC_OK,std::move(*line)};
+            }
             return life_panel::Reply{response.result,std::string(storage.data(),text.required-1)};
         };
     }
@@ -1871,7 +1878,16 @@ struct LLAdapter::Impl {
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("native").required("request")
-                .execute([this](CommandOrigin const& origin, CommandOutput& output, NativeParams const& params) { command(origin, output, params); });
+                .execute([this](CommandOrigin const& origin, CommandOutput& output, NativeParams const& params) { commandText(origin, output, params.request.mText); });
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
+                .overload().text("reputation-board")
+                .execute([this](CommandOrigin const& origin, CommandOutput& output) {
+                    if(origin.getOriginType()!=CommandOriginType::Player) {
+                        output.error("江湖榜仅供已认证玩家查看。"); return;
+                    }
+                    commandText(origin,output,"reputation-board");
+                });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
                 "ecore", "永恒核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("custody").required("request")

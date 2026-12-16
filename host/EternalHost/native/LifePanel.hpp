@@ -1,6 +1,7 @@
 #pragma once
 #include "ContactsPanel.hpp"
 #include "EternalSDK/Core/phase2_abi.h"
+#include "EternalSDK/Life/honorary_titles.hpp"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
 #include <algorithm>
@@ -14,9 +15,10 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, DefaultTitle, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinPanel, FinalizeCheckin, CheckinReceipts, Makeup, Progress, Contacts };
+enum class Action { Status, Profile, ActiveTitle, TitleWardrobe, TitleEquip, Lease, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinPanel, FinalizeCheckin, CheckinReceipts, Makeup, Progress, Contacts };
 struct Request {
     Action action;
     std::int64_t parameter{};
@@ -27,9 +29,10 @@ using Reply=contacts_panel::Reply;
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
 
 inline bool leaseOnly(const Request& request) {
-    return request.action==Action::Contacts && !request.parameter &&
-           request.contacts.action==contacts_panel::Action::Lease &&
-           !request.contacts.number && request.contacts.code.empty();
+    if (request.parameter || !request.receipt.empty()) return false;
+    return request.action==Action::Lease ||
+           (request.action==Action::Contacts && request.contacts.action==contacts_panel::Action::Lease &&
+            !request.contacts.number && request.contacts.code.empty());
 }
 inline bool exactReceipt(std::string_view receipt) {
     return receipt.size()==32 && receipt.find_first_not_of("0123456789abcdef")==receipt.npos &&
@@ -47,10 +50,17 @@ inline std::string command(const Request& request) {
     if (request.action==Action::Makeup)
         return request.parameter>=1&&request.parameter<=7 ?
             "invoke life makeup-window "+std::to_string(request.parameter):std::string{};
+    if (request.action==Action::TitleEquip) {
+        if (request.parameter<0 || request.parameter>2) return {};
+        const auto title=static_cast<life::honorary::Title>(request.parameter);
+        return "invoke life titles equip "+std::string(life::honorary::key(title));
+    }
     if (request.parameter) return {};
     switch (request.action) {
     case Action::Status:return "invoke life panel-status";
     case Action::Profile:return "invoke life profile";
+    case Action::ActiveTitle:return "invoke life titles active";
+    case Action::TitleWardrobe:return "invoke life titles wardrobe";
     case Action::ConfirmWelcome:return "invoke life welcome";
     case Action::StarterView:return "invoke life starter-status panel";
     case Action::ClaimStarter:return "invoke life starter-claim confirm";
@@ -145,9 +155,9 @@ inline bool displayable(const std::string& text) {
     return !text.empty() && text.size()<=8192 && text.find("§")==text.npos &&
         std::none_of(text.begin(),text.end(),[](unsigned char c){return c<0x20 || c==0x7f;});
 }
-inline std::optional<std::string> defaultTitle(Player& player,const Invoke& invoke) noexcept {
+inline std::optional<std::string> activeTitle(Player& player,const Invoke& invoke) noexcept {
     try {
-        const auto result=invoke(player,{Action::DefaultTitle});
+        const auto result=invoke(player,{Action::ActiveTitle});
         if (!result || result->result!=EC_OK || result->text.size()>194 || !displayable(result->text))
             return {};
         return result->text;
@@ -188,8 +198,8 @@ inline bool readPage(Player& player,Invoke invoke,Request request,std::string ti
         if (!allowed) return false;
         auto content=formatted(reply->text);
         if (request.action==Action::Profile) {
-            if (const auto identity=defaultTitle(player,invoke))
-                content=*identity+"\n默认称号 · 免费永久持有\n\n"+content;
+            if (const auto identity=activeTitle(player,invoke))
+                content=*identity+"\n当前佩戴的称号\n\n"+content;
         }
         return show(player,std::move(invoke),std::move(title),std::move(content));
     } catch (...) {return false;}
@@ -215,7 +225,7 @@ inline bool confirm(Player& player,Invoke invoke,Request request,std::string tit
                 if (!reply || !displayable(reply->text) ||
                     (reply->result!=EC_OK && !(reply->result==EC_CONFLICT &&
                         (request.action==Action::RegisterCheckin || request.action==Action::ClaimStarter ||
-                         request.action==Action::AttachHandbook))) ||
+                         request.action==Action::AttachHandbook || request.action==Action::TitleEquip))) ||
                     !show(sender,invoke,title,formatted(reply->text),inn)) unavailable(sender);
             } catch (...) {unavailable(sender);}
         });
@@ -366,6 +376,58 @@ inline bool makeup(Player& player,Invoke invoke) noexcept {
         return true;
     } catch (...) {return false;}
 }
+inline bool titleWardrobe(Player& player,Invoke invoke) noexcept {
+    try {
+        using life::honorary::Title;
+        const auto reply=invoke(player,{Action::TitleWardrobe});
+        if (!reply || reply->result!=EC_OK || reply->text.size()>128) return false;
+        const auto json=nlohmann::json::parse(reply->text,nullptr,false);
+        if(!json.is_object() || json.size()!=3 || !json.contains("v") ||
+           !json.contains("active") || !json.contains("unlocked")) return false;
+        const auto v=signedNumber(json.at("v")),active=signedNumber(json.at("active")),mask=signedNumber(json.at("unlocked"));
+        if(!v || *v!=1 || !active || *active<0 || *active>2 || !mask || *mask<0 || *mask>3) return false;
+        const auto selected=static_cast<Title>(*active);
+        const auto available=[flags=static_cast<std::uint32_t>(*mask)](Title id) {
+            return id==Title::Default || (flags&life::honorary::bit(id));
+        };
+        if(!available(selected))return false;
+        const auto label=[](Title id){return std::string(life::honorary::name(id));};
+        std::string details="当前佩戴：["+label(selected)+"]";
+        details+="\n"+label(Title::Streak)+"：曾连续 "+
+            std::to_string(life::honorary::streakTarget)+" 个服务日完整结算签到。"+
+            (available(Title::Streak)?"已达成。":"未达成。");
+        details+="\n"+label(Title::Lifetime)+"：累计完整结算签到 "+
+            std::to_string(life::honorary::lifetimeTarget)+" 个服务日。"+
+            (available(Title::Lifetime)?"已达成。":"未达成。");
+        details+="\n佩戴免费，仅在本人江湖档案展示，不会扣除银两或声望。";
+        ll::form::SimpleForm form("称号阁",std::move(details));
+        std::vector<Title> choices;
+        for(const auto id:{Title::Default,Title::Streak,Title::Lifetime}) {
+            if(id==selected || !available(id))continue;
+            choices.push_back(id);
+            form.appendButton("佩戴 ["+label(id)+"]");
+        }
+        form.appendButton("返回江湖档案");
+        auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),choices=std::move(choices),used=std::move(used)](
+                               Player& sender,int choice,ll::form::FormCancelReason reason) {
+            try {
+                if(reason || choice<0 || static_cast<std::size_t>(choice)>choices.size() || used->exchange(true))return;
+                if (static_cast<std::size_t>(choice)==choices.size()) {
+                    if(!open(sender,invoke))unavailable(sender);
+                    return;
+                }
+                // Revalidate the same native lease before showing any private form.
+                if(!invoke(sender,{Action::Lease})){unavailable(sender);return;}
+                const auto title=choices[static_cast<std::size_t>(choice)];
+                if(!confirm(sender,invoke,{Action::TitleEquip,static_cast<std::int64_t>(title)},"确认佩戴",
+                            "将 ["+std::string(life::honorary::name(title))+"] 设为当前称号？",
+                            "确认佩戴"))unavailable(sender);
+            }catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
+}
 inline bool openContacts(Player& player,const Invoke& invoke) noexcept {
     try {
         return contacts_panel::open(player,{
@@ -383,7 +445,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         std::string info=self->checkin==0?"今日尚未登记签到。":
             self->checkin==1?"今日已登记，整笔尚未结算，不计入连签。":"今日签到已结算。";
         if (!self->welcomed) info+="\n你还可以查看入门引导。";
-        if (const auto identity=defaultTitle(player,invoke)) info=*identity+"\n\n"+info;
+        if (const auto identity=activeTitle(player,invoke)) info=*identity+"\n\n"+info;
         ll::form::SimpleForm form("江湖档案",info);
         form.appendButton("本人档案");
         form.appendButton("入门引导");
@@ -394,6 +456,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("新手行囊");
         form.appendButton("签到登记回执");
         form.appendButton("我的入门手册");
+        form.appendButton("称号阁");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason) return;
             bool opened=false;
@@ -407,6 +470,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 6:opened=starter(sender,invoke);break;
             case 7:opened=readPage(sender,invoke,{Action::CheckinReceipts},"签到登记回执");break;
             case 8:opened=starterHandbook(sender,invoke);break;
+            case 9:opened=titleWardrobe(sender,invoke);break;
             default:return;
             }
             if (!opened) unavailable(sender);

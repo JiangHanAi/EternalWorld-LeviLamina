@@ -513,7 +513,7 @@ struct Runtime::Impl {
            request->operation_mask!=permissionBit(EC_P2_OP_ASSET_READ))return EC_DENIED;
         auto key=b->first+"/"+*name;if(self.routes.contains(key))return EC_CONFLICT;
         auto count=std::count_if(self.routes.begin(),self.routes.end(),[&](const auto& row){return row.second.binding==b->first;});
-        const auto limit=b->second->module=="commerce"?18:16;
+        const auto limit=b->second->module=="commerce"?18:b->second->module=="life"?24:16;
         if(count>=limit||self.routes.size()>=128)return EC_LIMIT_EXCEEDED;
         self.routes.emplace(key,Route{b->first,*name,request->operation_mask,request->callback,request->user,0});return EC_OK;
     });}
@@ -1375,6 +1375,21 @@ struct Runtime::Impl {
         }
         if(nativeBinding.empty())return result(EC_DENIED,"Core native module capability policy denied");
         auto& binding=*bindings.at(nativeBinding);
+        if(op=="reputation-board"){
+            std::string extra;
+            if(command>>extra)return result(EC_INVALID_ARGUMENT,"江湖榜不接受查询对象");
+            if(!(binding.caps&EC_MODULE_CAP_PLAYER_READ)||
+               !(binding.permissions&permissionBit(EC_P2_OP_IDENTITY_READ)))
+                return result(EC_DENIED,"江湖榜暂不可用");
+            const auto leaders=core->reputationLeaders(session->actor);
+            if(leaders.status!=Status::Ok)return result(status(leaders.status),"江湖榜暂不可用");
+            std::string board="江湖榜 · 按江湖声望";
+            for(std::size_t rank=0;rank<leaders.names.size();++rank)
+                board+=" ｜ "+std::to_string(rank+1)+". "+leaders.names[rank];
+            if(leaders.names.empty())board+=" ｜ 暂无上榜玩家";
+            board+=" ｜ 我的排名："+(leaders.ownRank?std::to_string(*leaders.ownRank):std::string("未上榜"));
+            return result(EC_OK,board);
+        }
         if(op=="identity"){
             std::string selector,extra;if(!(command>>selector)||command>>extra)return result(EC_INVALID_ARGUMENT,"identity self|player_id");auto target=select(selector,*session);if(!target.player)return result(status(target.status),"Player selector missing or ambiguous");if(!readTarget(*session,*target.player))return result(EC_DENIED,"Identity target scope denied");
             EcPhase2QueryRequest query{};query.meta.struct_size=sizeof(query);query.meta.struct_version=1;query.meta.caller_context=binding.table.caller_context;query.meta.capability=parseId(issue(*session,nativeBinding,EC_P2_OP_IDENTITY_READ,0,target.player->uuid,"",0,0));query.target=playerId(target.player->playerId);

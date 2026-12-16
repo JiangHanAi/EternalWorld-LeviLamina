@@ -1074,6 +1074,26 @@ int main(int argc, char **argv) {
                         final.ledgerRevision == after.ledgerRevision,
                     "Replay or denial changed revisions");
         });
+        test("reputation board is authoritative, tied stably and only reports the viewer's own rank", [&] {
+            Core core((root / "reputation-board.sqlite").string(), "1000");
+            const auto owner = actor(core, ownerIdentity);
+            const auto a = actor(core, {aliceIdentity.uuid, aliceIdentity.xuid, "行者"});
+            const auto b = actor(core, {bobIdentity.uuid, bobIdentity.xuid, "客商"});
+            const auto hidden = actor(core, {"dddddddd-dddd-dddd-dddd-dddddddddddd", "1003", ""});
+            const auto rich = actor(core, {"eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "1004", "富商"});
+            equal(core.ownerGrant(owner, hidden.uuid(), Asset::Reputation, 9999, "rank-hidden", "rank").status, Status::Ok);
+            equal(core.ownerGrant(owner, a.uuid(), Asset::Reputation, 10, "rank-a", "rank").status, Status::Ok);
+            equal(core.ownerGrant(owner, b.uuid(), Asset::Reputation, 10, "rank-b", "rank").status, Status::Ok);
+            equal(core.ownerGrant(owner, rich.uuid(), Asset::Coin, 900, "rank-rich", "rank").status, Status::Ok);
+            const auto aView=core.reputationLeaders(a), bView=core.reputationLeaders(b);
+            equal(aView.status, Status::Ok);
+            equal(bView.status, Status::Ok);
+            require(aView.names==std::vector<std::string>{"行者","客商","Owner"} &&
+                    aView.names==bView.names && aView.ownRank==1 && bView.ownRank==2,
+                    "Top three or stable own positions are wrong");
+            require(!core.reputationLeaders(hidden).ownRank && core.reputationLeaders(rich).ownRank==4,
+                    "Anonymous player or rank beyond podium is wrong");
+        });
         test("bank names and private ledger use authoritative committed coin only", [&] {
             const auto path = (root / "bank.sqlite").string();
             {

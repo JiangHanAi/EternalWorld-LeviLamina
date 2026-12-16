@@ -176,8 +176,48 @@ LedgerRow checkinLedgerRow(sqlite3* db,std::string_view player,std::string_view 
     return {{Status::Ok,true,q.integer(0),q.integer(1),q.integer(2),q.integer(3)},
              q.string(6),q.string(8),q.integer(7),q.integer(9),q.integer(4),q.integer(5)!=0};
 }
+honorary::Title readEquippedTitle(sqlite3* db,std::string_view player) {
+    // The foreign key requires a matching permanent Life entitlement.
+    Statement q(db,"SELECT e.title FROM lifeHonoraryTitleEquipment e "
+                   "JOIN lifeHonoraryTitleEntitlements t ON t.player=e.player AND t.title=e.title "
+                   "WHERE e.player=?");
+    q.bind(1,player);
+    if(!q.row())return honorary::Title::Default;
+    const auto title=static_cast<honorary::Title>(q.integer(0));
+    if(!honorary::bit(title))throw std::runtime_error("Invalid equipped Life honorary title");
+    return title;
+}
+std::uint32_t persistedTitleMask(sqlite3* db,std::string_view player) {
+    Statement q(db,"SELECT title FROM lifeHonoraryTitleEntitlements WHERE player=?");
+    q.bind(1,player);
+    std::uint32_t mask{};
+    while(q.row())mask|=honorary::bit(static_cast<honorary::Title>(q.integer(0)));
+    return mask;
+}
+std::uint32_t provenTitleMask(sqlite3* db,std::string_view player,I now,std::uint32_t wanted) {
+    if(!wanted)return 0;
+    Statement rows(db,"SELECT f.day FROM checkinOrdinaryFinalizations f "
+        "JOIN checkins c ON c.player=f.player AND c.day=f.day AND c.settledAt=f.finalizedAt "
+        "WHERE f.player=? AND f.day<=? AND f.finalizedAt<=? ORDER BY f.day DESC");
+    rows.bind(1,player);rows.bind(2,shanghaiCycle(now).day);rows.bind(3,now);
+    std::uint32_t found{};
+    const auto streak=honorary::bit(honorary::Title::Streak);
+    const auto lifetime=honorary::bit(honorary::Title::Lifetime);
+    I previous=-1,run=0,count=0;
+    while(rows.row()) {
+        const auto day=rows.integer(0);
+        run=day+1==previous?run+1:1;
+        previous=day;
+        ++count;
+        if(run>=honorary::streakTarget)found|=streak;
+        if(count>=honorary::lifetimeTarget)found|=lifetime;
+        if((found&wanted)==wanted)break;
+    }
+    return found&wanted;
+}
+
 constexpr std::array titleTable{
-    Title{"初入江湖",0,0}, Title{"江湖新秀",100,30000}, Title{"小有名气",300,80000},
+    Title{honorary::name(honorary::Title::Default),0,0}, Title{"江湖新秀",100,30000}, Title{"小有名气",300,80000},
     Title{"一方侠客",800,200000}, Title{"名动江湖",1500,500000},
     Title{"江湖名宿",3000,1000000}, Title{"名满天下",5000,2000000},
 };
@@ -211,7 +251,7 @@ struct Life::Impl {
             const auto owner = scalar("PRAGMA application_id");
             if (!version && !owner && !scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")) {
                 execute(db, detail::initialSchema.data());
-            } else if ((version < 1 || version > 19) || owner != appId) {
+            } else if ((version < 1 || version > 21) || owner != appId) {
                 throw std::runtime_error("Unsupported Life database schema");
             }
             if (version < 2) execute(db,detail::friendsSchema.data());
@@ -236,6 +276,12 @@ struct Life::Impl {
                     throw std::runtime_error("Invalid proof relationships in migrated Life database");
             }
             if (version < 19) execute(db,detail::nativeOrbXpSchema.data());
+            if (version < 20) {
+                execute(db,detail::commissionMatureWheatSchema.data());
+                if (scalar("SELECT count(*) FROM pragma_foreign_key_check"))
+                    throw std::runtime_error("Invalid mature wheat evidence relationships");
+            }
+            if (version < 21) execute(db,detail::honoraryTitleEquipmentSchema.data());
             tx.commit();
         } catch (...) { if (db) sqlite3_close(db); throw; }
     }
@@ -461,6 +507,48 @@ PlayerSummary Life::summary(std::string_view player, I now,bool includePendingRe
         while (rows.row() && rows.integer(0)==expected) { ++out.streak; --expected; }
         return out;
     } catch (const std::runtime_error&) { return {Status::StorageError}; }
+}
+Status Life::equippedTitle(std::string_view player,honorary::Title& out) const {
+    if(!hexKey(player))return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        out=readEquippedTitle(impl_->db,player);
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
+}
+TitleWardrobe Life::titleWardrobe(std::string_view player,I now) const {
+    if(!hexKey(player)||!validTime(now))return {Status::Invalid};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        const auto active=readEquippedTitle(impl_->db,player);
+        const auto recorded=persistedTitleMask(impl_->db,player);
+        constexpr auto all=honorary::bit(honorary::Title::Streak)|honorary::bit(honorary::Title::Lifetime);
+        return {Status::Ok,active,recorded|provenTitleMask(impl_->db,player,now,all&~recorded)};
+    }catch(const std::runtime_error&){return {Status::StorageError};}
+}
+Status Life::equipTitle(std::string_view player,honorary::Title title,I now) {
+    if(!hexKey(player)||!validTime(now)||honorary::name(title).empty())return Status::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        if(title==honorary::Title::Default) {
+            Statement clear(db,"DELETE FROM lifeHonoraryTitleEquipment WHERE player=?");
+            clear.bind(1,player);clear.done();
+        } else {
+            const auto flag=honorary::bit(title);
+            if(!(persistedTitleMask(db,player)&flag)) {
+                if(!(provenTitleMask(db,player,now,flag)&flag))return Status::Conflict;
+                Statement grant(db,"INSERT INTO lifeHonoraryTitleEntitlements(player,title,unlockedAt) VALUES(?,?,?)");
+                grant.bind(1,player);grant.bind(2,static_cast<I>(title));grant.bind(3,now);grant.done();
+            }
+            Statement set(db,"INSERT INTO lifeHonoraryTitleEquipment(player,title) VALUES(?,?) "
+                             "ON CONFLICT(player) DO UPDATE SET title=excluded.title WHERE lifeHonoraryTitleEquipment.title<>excluded.title");
+            set.bind(1,player);set.bind(2,static_cast<I>(title));set.done();
+        }
+        tx.commit();
+        return Status::Ok;
+    }catch(const std::runtime_error&){return Status::StorageError;}
 }
 Checkin Life::requestCheckin(std::string_view player, I now) {
     const auto cycle=shanghaiCycle(now);
@@ -1177,13 +1265,21 @@ SELECT c.claimId,c.key,c.version,c.target,c.startsAt,c.endsAt,c.period,c.coinMin
 }
 }
 CommissionRewardClaim Life::prepareCommissionReward(std::string_view world,std::string_view player,
-        const CommissionPin& pin,const CommissionAward& award,I now) {
+        const CommissionPin& pin,const CommissionAward& award,I now,bool requireWheatProof) {
     if (!hexKey(world)||!hexKey(player)||!validCommissionPin(pin,now)||!validAward(award))
         return {Status::Invalid};
     std::lock_guard lock(impl_->mutex);
     try {
         auto* db=impl_->db;
         Transaction tx(db);
+        if (requireWheatProof) {
+            // A count inherited from another source is not wheat evidence.
+            Statement evidence(db,"SELECT count(*) FROM commission_wheat_facts WHERE world=? AND player=? "
+                                  "AND key=? AND period=? AND startsAt=? AND observedAt<?");
+            evidence.bind(1,world);evidence.bind(2,player);evidence.bind(3,pin.key);
+            evidence.bind(4,static_cast<I>(pin.period));evidence.bind(5,pin.startsAt);evidence.bind(6,pin.endsAt);
+            if (!evidence.row()||evidence.integer(0)!=pin.target) return {Status::Ok};
+        }
         const auto prior=readCommissionClaim(db,world,player,{},&pin);
         if (prior.status!=Status::Ok) return prior;
         if (!prior.claimId.empty())
@@ -1356,6 +1452,53 @@ SELECT a.attemptId,a.world,a.player,a.version,a.xp,a.startedAt,a.exactLiveAt,
         }
         return {Status::Conflict};
     } catch (const std::runtime_error&) {return {Status::StorageError};}
+}
+Status Life::applyMatureWheat(std::span<const VerifiedMatureWheat> facts) {
+    constexpr std::int32_t border=30000000;
+    if (facts.empty()||facts.size()>128) return Status::Invalid;
+    for (const auto& fact:facts) {
+        if (!hexKey(fact.world)||!hexKey(fact.player)||!validTime(fact.observedAt)||
+            fact.x < -border||fact.x>border||fact.z < -border||fact.z>border||fact.y < -2048||fact.y>2047||
+            fact.definitions.empty()||fact.definitions.size()>26) return Status::Invalid;
+        for (const auto& pin:fact.definitions) if (!validCommissionPin(pin,fact.observedAt)) return Status::Invalid;
+    }
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        Transaction tx(db);
+        for (const auto& fact:facts) {
+            ensurePlayer(db,fact.player);
+            for (std::size_t i=0;i<fact.definitions.size();++i) {
+                const auto& pin=fact.definitions[i];
+                if (std::any_of(fact.definitions.begin(),fact.definitions.begin()+i,
+                    [&](const auto& earlier){return earlier.key==pin.key;})) continue;
+                {
+                    Statement current(db,"SELECT endsAt,target,done FROM commission_runs WHERE world=? AND player=? "
+                                         "AND key=? AND period=? AND startsAt=?");
+                    current.bind(1,fact.world);current.bind(2,fact.player);current.bind(3,pin.key);
+                    current.bind(4,static_cast<I>(pin.period));current.bind(5,pin.startsAt);
+                    if (current.row()&&(current.integer(0)!=pin.endsAt||current.integer(1)!=pin.target||
+                        current.integer(2)>=pin.target)) continue;
+                }
+                Statement unique(db,"INSERT INTO commission_wheat_facts(world,key,period,startsAt,x,y,z,player,observedAt) "
+                                    "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(world,key,period,startsAt,x,y,z) DO NOTHING");
+                unique.bind(1,fact.world);unique.bind(2,pin.key);unique.bind(3,static_cast<I>(pin.period));
+                unique.bind(4,pin.startsAt);unique.bind(5,fact.x);unique.bind(6,fact.y);unique.bind(7,fact.z);
+                unique.bind(8,fact.player);unique.bind(9,fact.observedAt);unique.done();
+                if (!sqlite3_changes(db)) continue;
+                Statement progress(db,"INSERT INTO commission_runs(world,player,key,period,startsAt,endsAt,version,target,done) "
+                                      "VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(world,player,key,period,startsAt) "
+                                      "DO UPDATE SET done=commission_runs.done+1 WHERE commission_runs.done<commission_runs.target "
+                                      "AND commission_runs.target=excluded.target AND commission_runs.endsAt=excluded.endsAt");
+                progress.bind(1,fact.world);progress.bind(2,fact.player);progress.bind(3,pin.key);
+                progress.bind(4,static_cast<I>(pin.period));progress.bind(5,pin.startsAt);progress.bind(6,pin.endsAt);
+                progress.bind(7,pin.version);progress.bind(8,pin.target);progress.done();
+                if (sqlite3_changes(db)!=1) return Status::Conflict;
+            }
+        }
+        tx.commit();
+        return Status::Ok;
+    } catch (const std::runtime_error&) {return Status::StorageError;}
 }
 Status Life::applyCommissionKills(std::span<const VerifiedCommissionKill> facts) {
     if (facts.empty() || facts.size()>256) return Status::Invalid;

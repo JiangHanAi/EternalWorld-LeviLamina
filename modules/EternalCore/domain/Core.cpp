@@ -1228,6 +1228,45 @@ CoinLeaders Core::coinLeaders() const {
         return {sqlStatus(e), {}};
     }
 }
+ReputationLeaders Core::reputationLeaders(const Actor &actor) const {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        if (!impl_->permits(actor, Permission::IdentityRead))
+            return {Status::PermissionDenied, {}, {}};
+        // Both projections share SQLite's statement snapshot. Only authenticated
+        // named player accounts belong to the display list. UUID stays in SQL
+        // solely for stable ties; no other account IDs or values leave Core.
+        Statement q(impl_->db,
+            "WITH mine AS (SELECT a.uuid,a.balance FROM accounts a JOIN players p ON p.uuid=a.uuid "
+            " WHERE a.asset='reputation' AND a.uuid=? AND trim(p.displayName)<>''), "
+            " top AS (SELECT p.displayName AS display,a.balance AS points,a.uuid AS uuid "
+            " FROM accounts a JOIN players p ON p.uuid=a.uuid "
+            " WHERE a.asset='reputation' AND trim(p.displayName)<>'' "
+            " ORDER BY a.balance DESC,a.uuid LIMIT 3), "
+            " own AS (SELECT 1+(SELECT count(*) FROM accounts a JOIN players p ON p.uuid=a.uuid "
+            " WHERE a.asset='reputation' AND trim(p.displayName)<>'' AND "
+            " (a.balance>mine.balance OR (a.balance=mine.balance AND a.uuid<mine.uuid))) AS pos FROM mine) "
+            "SELECT 0,'',pos,0,'' FROM own UNION ALL SELECT 1,display,0,points,uuid FROM top "
+            "ORDER BY 1,4 DESC,5");
+        q.text(1, actor.uuid());
+        ReputationLeaders result{Status::Ok, {}, {}};
+        while (q.row()) {
+            if (q.integer(0)==0) {
+                if (result.ownRank || q.integer(2)<1) return {Status::StorageError, {}, {}};
+                result.ownRank=q.integer(2);
+                continue;
+            }
+            auto display=q.string(1);
+            if (!textValid(display,128) || result.names.size()==3) return {Status::StorageError, {}, {}};
+            for (std::size_t pos=0;(pos=display.find("§",pos))!=std::string::npos;pos+=2)
+                display.replace(pos,2,"·");
+            result.names.push_back(std::move(display));
+        }
+        return result;
+    } catch (const SqlError &e) {
+        return {sqlStatus(e), {}, {}};
+    }
+}
 CoinLedger Core::coinLedger(const Actor &actor) const {
     std::lock_guard lock(impl_->mutex);
     try {

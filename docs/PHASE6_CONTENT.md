@@ -106,6 +106,6 @@ Host 现在提供只读 `/eternal handbook`。其五栏表单查询同一已发�
 
 `EternalContent.CommissionRewards` 1.0 仅返回按条目和**确切已发布版本**查得的历史条款，旧的手册和悬赏 ABI 不改。查到条款不证明仍生效、本人已完成、可领取、预算已批准或到账。Life/Core 未接入此条款的领取与发放，未运行构建或验收。
 
-只允许 natural-log-broken、natural-iron-ore-mined、hostile-mob-defeated、overworld-distance-travelled、mature-crop-harvested。未来可信事件必须分别证明天然方块来源、合格的敌对目标归因、非传送的主世界移动及收获时作物成熟；背包里已经拥有多少物品不能证明进度。只有敌对击败具备 Host 原生来源，且只在显式授权的隔离测试存档启用。其他名称是定义约束，不表示对应事件已接线。
+只允许 natural-log-broken、natural-iron-ore-mined、hostile-mob-defeated、overworld-distance-travelled、mature-crop-harvested。未来可信事件必须分别证明天然方块来源、合格的敌对目标归因、非传送的主世界移动及收获时作物成熟；背包里已经拥有多少物品不能证明进度。敌对击败和成熟小麦已有隔离 Host 原生来源，分别按私有配置启用；成熟小麦要求真人主动破坏、原坐标成熟状态与实际移除，并有按坐标和周期的去重。其余定义名称只是规则约束，不表示已计数，也不代表全作物都支持。
 
 独立 SDK Content/commissions_abi.h 发布 EternalContent.Commissions 1.0，普通已发布告示 ABI 不变。按周期分页查询生效定义，或按 key + 已发布 version 取回同一不可变目标。历史定义可能已撤回或过期，不能单凭读到它就推进进度。Life 的敌对击败切片以经过验证的首次行为绑定版本和周期，不能从玩家参数、猜测或背包快照取数。参见 Life 的隔离存档说明。当前没有支付、XP、声望、发货或资格结果；其他计数 Hook、轮换器、领奖和验收均未完成。

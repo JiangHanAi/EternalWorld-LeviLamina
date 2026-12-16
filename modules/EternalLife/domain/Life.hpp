@@ -1,4 +1,5 @@
 #pragma once
+#include "EternalSDK/Life/honorary_titles.hpp"
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -60,6 +61,11 @@ struct Title {
     std::int64_t reputation, costMinor;
 };
 std::span<const Title> titles() noexcept;
+struct TitleWardrobe {
+    Status status{Status::StorageError};
+    honorary::Title active{honorary::Title::Default};
+    std::uint32_t unlocked{}; // Verified honorary titles, not price/reputation previews.
+};
 unsigned friendCapacity(std::int64_t reputation) noexcept;
 
 struct Checkin {
@@ -192,6 +198,12 @@ struct CommissionClosure {
     std::int64_t finalizedAt{};
     CommissionAward award;
 };
+struct VerifiedMatureWheat {
+    std::string world,player;
+    std::int64_t observedAt{};
+    std::int32_t x{},y{},z{};
+    std::vector<CommissionPin> definitions;
+};
 struct VerifiedCommissionKill {
     std::string factKey, player;
     std::int64_t observedAt{};
@@ -224,6 +236,9 @@ public:
     // Indexed, best-effort presentation read. No receipt, streak scan or writes.
     Status todayCheckin(std::string_view player, std::int64_t now, CheckinState& out) const;
     PlayerSummary summary(std::string_view player, std::int64_t now,bool includePendingReceipt=false) const;
+    Status equippedTitle(std::string_view player,honorary::Title& out) const;
+    TitleWardrobe titleWardrobe(std::string_view player,std::int64_t now) const;
+    Status equipTitle(std::string_view player,honorary::Title title,std::int64_t now);
     Checkin requestCheckin(std::string_view player, std::int64_t now);
     CheckinReceiptPage recentCheckinReceipts(std::string_view player,std::int64_t now) const;
     // An exact self-owned plan read; no authority, execution keys or payment evidence leave the domain.
@@ -271,7 +286,7 @@ public:
     FriendStatus presenceReady(std::string_view actor) const;
     FriendResult presenceMatch(std::string_view subject,std::string_view receiver) const;
     CommissionRewardClaim prepareCommissionReward(std::string_view world,std::string_view player,
-        const CommissionPin&,const CommissionAward&,std::int64_t now);
+        const CommissionPin&,const CommissionAward&,std::int64_t now,bool requireWheatProof=false);
     CommissionRewardClaim commissionRewardClaim(std::string_view world,std::string_view player,std::string_view claim) const;
     Status linkCommissionReward(std::string_view world,std::string_view player,const CommissionCoreOriginal&,std::int64_t now);
     CommissionClosure finalizeCommissionReward(std::string_view world,std::string_view player,std::string_view claim,
@@ -282,6 +297,7 @@ public:
     // Neither this method nor a progress threshold issues currency/items/XP.
     Status applyVerifiedBatch(std::string_view key, std::span<const VerifiedProgress> progress);
     OrbXpBatch applyOrbXp(std::string_view world,std::span<const VerifiedOrbXp> facts,std::int64_t now);
+    Status applyMatureWheat(std::span<const VerifiedMatureWheat>);
     Status applyCommissionKills(std::span<const VerifiedCommissionKill> facts);
 
 private:

@@ -597,4 +597,45 @@ CREATE TRIGGER native_orb_xp_retained BEFORE DELETE ON nativeOrbXpFacts
 BEGIN SELECT RAISE(ABORT,'native XP fact must be retained'); END;
 PRAGMA user_version=19;
 )SQL";
+inline constexpr std::string_view commissionMatureWheatSchema=R"SQL(
+-- A loaded Overworld coordinate can contribute once to one natural
+-- commission cycle. Replays or resaving the same plot cannot mint progress.
+CREATE TABLE commission_wheat_facts(
+ world TEXT NOT NULL CHECK(length(world)=32),
+ key TEXT NOT NULL CHECK(key GLOB 'commission-?*'),
+ period INTEGER NOT NULL CHECK(period BETWEEN 1 AND 3),
+ startsAt INTEGER NOT NULL CHECK(startsAt>=0),
+ x INTEGER NOT NULL CHECK(x BETWEEN -30000000 AND 30000000),
+ y INTEGER NOT NULL CHECK(y BETWEEN -2048 AND 2047),
+ z INTEGER NOT NULL CHECK(z BETWEEN -30000000 AND 30000000),
+ player TEXT NOT NULL REFERENCES profiles(player),
+ observedAt INTEGER NOT NULL CHECK(observedAt>=startsAt),
+ PRIMARY KEY(world,key,period,startsAt,x,y,z)
+) STRICT;
+CREATE INDEX commission_wheat_player_run ON commission_wheat_facts(world,player,key,period,startsAt);
+CREATE TRIGGER commission_wheat_fact_fixed BEFORE UPDATE ON commission_wheat_facts
+BEGIN SELECT RAISE(ABORT,'verified wheat evidence is immutable'); END;
+CREATE TRIGGER commission_wheat_fact_retained BEFORE DELETE ON commission_wheat_facts
+BEGIN SELECT RAISE(ABORT,'verified wheat evidence must be retained'); END;
+PRAGMA user_version=20;
+)SQL";
+inline constexpr std::string_view honoraryTitleEquipmentSchema=R"SQL(
+-- Proof-backed Life honorary titles only; no asset or native XP writes.
+CREATE TABLE lifeHonoraryTitleEntitlements(
+    player TEXT NOT NULL REFERENCES profiles(player),
+    title INTEGER NOT NULL CHECK(title IN (1,2)),
+    unlockedAt INTEGER NOT NULL CHECK(unlockedAt BETWEEN 259200000 AND 253402271999999),
+    PRIMARY KEY(player,title)
+) STRICT;
+CREATE TABLE lifeHonoraryTitleEquipment(
+    player TEXT PRIMARY KEY,
+    title INTEGER NOT NULL CHECK(title IN (1,2)),
+    FOREIGN KEY(player,title) REFERENCES lifeHonoraryTitleEntitlements(player,title)
+) STRICT;
+CREATE TRIGGER life_honorary_title_entitlement_fixed BEFORE UPDATE ON lifeHonoraryTitleEntitlements
+BEGIN SELECT RAISE(ABORT,'Life honorary title entitlement is immutable'); END;
+CREATE TRIGGER life_honorary_title_entitlement_retained BEFORE DELETE ON lifeHonoraryTitleEntitlements
+BEGIN SELECT RAISE(ABORT,'Life honorary title entitlement must be retained'); END;
+PRAGMA user_version=21;
+)SQL";
 }
