@@ -375,7 +375,7 @@ EcStatus World::observe(const EwObservation& e) {
 EcStatus World::policy(const EwPolicyQuery& q) {
     auto* db=state->db;
     if (q.action==EW_CONTAINER_AUTOMATION || q.action==EW_PISTON) {
-        // Engine-only, adjacent endpoints in one exact save. No actor or
+        // Engine-only, verified endpoints in one exact save. No actor or
         // client flags can authorize moving material across parcel boundaries.
         if (q.flags || nonzero(q.actor) || nonzero(q.peer) || nonzero(q.death_event) || q.unix_ms ||
             !valid(q.at) || !valid(q.other) || q.at.dimension>2 || !sameWorld(q.at,q.other) ||
@@ -868,6 +868,25 @@ Result World::land(EcPlayerId player,EcRequestId request,Text args,Time now) {
         return {EC_OK,result.empty() ? "尚未立下宅地，首块为三十二格见方。" : "我的宅地"+result};
     }
     const auto action=next(args);
+    if (action=="trusted") {
+        Time after=0;
+        if (!args.empty() && !positive(args,after)) return {EC_INVALID_ARGUMENT,"受托宅地分页游标无效。"};
+        Query list(db,"SELECT l.id,l.dimension,l.x0,l.z0,l.width,m.role FROM members m JOIN lands l ON l.id=m.land "
+                      "WHERE m.member=? AND l.id>? ORDER BY l.id LIMIT 9");
+        list.put(1,who);list.put(2,after);
+        std::string result;
+        Time last=0;unsigned shown=0;
+        while(list.row()) {
+            if(shown==8) {result+=" ｜ 下一页：land trusted "+std::to_string(last);break;}
+            const auto permission=list.num(5);
+            if(permission!=Builder&&permission!=Manager)return {EC_STORAGE_FAILURE,"受托身份无法核验。"};
+            last=list.num(0);++shown;
+            result+=" ｜ "+std::to_string(last)+" 维度 "+std::to_string(list.num(1))+
+                " 西北角 ("+std::to_string(list.num(2))+", "+std::to_string(list.num(3))+") 边长 "+
+                std::to_string(list.num(4))+(permission==Builder?" 受托建造":"共同管理");
+        }
+        return {EC_OK,result.empty()?"暂无受托宅地。":"我的受托宅地"+result};
+    }
     Time landId{};
     if (!positive(next(args),landId)) return {EC_INVALID_ARGUMENT,"请指定宅地。"};
     Tx tx(db);
@@ -877,6 +896,21 @@ Result World::land(EcPlayerId player,EcRequestId request,Text args,Time now) {
     const Land area{landId,claim.str(0)};
     const auto actor=role(db,area,who);
     if (actor<Manager) return {EC_DENIED,"无权管理此宅地。"};
+    if (action=="members") {
+        if (!args.empty() && !playerKey(args)) return {EC_INVALID_ARGUMENT,"信任名册分页游标无效。"};
+        Query list(db,"SELECT member,role FROM members WHERE land=? AND member>? ORDER BY member LIMIT 9");
+        list.put(1,landId);list.put(2,args.empty()?Text{""}:args);
+        std::string result,last;unsigned shown=0;
+        while(list.row()){
+            if(shown==8){result+=" ｜ 下一页：land members "+std::to_string(landId)+" "+last;break;}
+            const auto member=list.str(0);const auto permission=list.num(1);
+            if(!playerKey(member)||(permission!=Builder&&permission!=Manager))
+                return {EC_STORAGE_FAILURE,"信任名册无法核验。"};
+            last=member;++shown;
+            result+=" ｜ "+member+(permission==Builder?" 受托建造":" 共同管理");
+        }
+        return {EC_OK,result.empty()?"此宅地暂无受托成员。":"宅地信任名册（仅管理者可见）"+result};
+    }
     if (action=="quote" && args.empty()) {
         if (actor!=Owner) return {EC_DENIED,"只有庄主可查看扩建报价。"};
         for (const auto& tier:tiers) if (tier.width>claim.num(1)) return {EC_OK,

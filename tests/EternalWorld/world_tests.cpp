@@ -42,6 +42,20 @@ int main(){
             q.actor={};q.flags=EW_VERIFIED_BOUND_OWNER;require(w.policy(q)==EC_DENIED,"forged flags");
             q.flags=0;q.other.y=2048;require(w.policy(q)==EC_DENIED,"out-of-range target");
         }
-        std::cout<<"World Domain: 1 groups passed\n";return 0;
+        // Separate owner-only grant from private, paginated member discovery.
+        const EcPlayerId guest{9,10};
+        EwObservation joined{};joined.operation=EW_OBS_JOIN;joined.actor=guest;
+        require(w.observe(joined)==EC_OK,"join guest");
+        const std::string guestKey="000000000000000a0000000000000009";
+        require(w.land(a,{20,21},"grant 1 "+guestKey+" builder",3000).code==EC_OK,"grant builder");
+        const auto members=w.land(a,{22,23},"members 1",3001);
+        require(members.code==EC_OK&&members.text.find(guestKey)!=std::string::npos,"owner roster");
+        require(w.land(guest,{24,25},"members 1",3002).code==EC_DENIED,"builder cannot enumerate members");
+        const auto trusted=w.land(guest,{26,27},"trusted",3003);
+        require(trusted.code==EC_OK&&trusted.text.find("受托建造")!=std::string::npos,"own trusted land missing");
+        require(w.land(b,{28,29},"members 1",3004).code==EC_DENIED,"unrelated owner enumerated land");
+        require(w.land(a,{30,31},"revoke 1 "+guestKey,3005).code==EC_OK,"revoke builder");
+        require(w.land(guest,{32,33},"trusted",3006).text=="暂无受托宅地。","revoked land remained visible");
+        std::cout<<"World Domain: 2 groups passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }
