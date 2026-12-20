@@ -1,10 +1,10 @@
 [简体中文](README.md) · [English](README_EN.md)
 
-# EternalWorld · LeviLamina
+# JiangHuWorld · LeviLamina
 
 **A martial-arts-inspired world for long-term Minecraft Bedrock survival.**
 
-EternalWorld builds on vanilla exploration, construction, and survival, with a bank, homes, commissions, friendships, and boss encounters. The goal is a persistent world where players can earn, trade, build, and travel together at their own pace.
+JiangHuWorld builds on vanilla exploration, construction, and survival, with a bank, homes, commissions, friendships, and boss encounters. The goal is a persistent world where players can earn, trade, build, and travel together at their own pace.
 
 This repository contains the native **C++20 server plugin and SDK for LeviLamina**. It does not provide a public server to join, a world download, or a complete dedicated-server installation.
 
@@ -55,4 +55,4 @@ The release gate separates **candidate build and suite results, the same artifac
 
 Include the branch, commit SHA, environment, and observed behavior in reports. Do not post real player information, saves, credentials, or production configuration. See [contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
 
-Original code is [MIT licensed](LICENSE). Upstream components keep their own licenses, listed in [third-party notices](THIRD_PARTY_NOTICES.md). This repository does not distribute BDS, LeviLamina binaries, Microsoft tooling, or vanilla game assets. EternalWorld is not affiliated with Mojang, Microsoft, or upstream LeviLamina.
+Original code is [MIT licensed](LICENSE). Upstream components keep their own licenses, listed in [third-party notices](THIRD_PARTY_NOTICES.md). This repository does not distribute BDS, LeviLamina binaries, Microsoft tooling, or vanilla game assets. JiangHuWorld is not affiliated with Mojang, Microsoft, or upstream LeviLamina.

@@ -98,6 +98,7 @@ int main() {
     wrong.join();
     const auto theme = json(api.theme);
     assert(theme.at("handbook").at("buttons").size() == 11);
+    assert(theme.at("handbook").at("title") == "江湖世界");
     assert(theme.at("handbook").at("buttons").at(0).at("id") == "daily");
     assert(theme.at("handbook").at("buttons").at(10).at("id") == "settings");
     auto motd = [&](uint64_t ms, uint32_t flags=EP_ANIMATIONS) {
@@ -105,7 +106,9 @@ int main() {
         return json([&](auto* o) { return api.motd(&time, o); });
     };
     assert(motd(midnightInJianghu-1).at("day_key") == 0);
+    assert(motd(midnightInJianghu-1).at("title") == "江湖世界｜古风武侠生存");
     assert(motd(midnightInJianghu).at("day_key") == 1);
+    assert(motd(midnightInJianghu).at("title") == "江湖世界｜长期生存");
     assert(motd(midnightInJianghu-1).at("variant") != motd(midnightInJianghu).at("variant"));
     assert(motd(midnightInJianghu).at("subtitle") == motd(midnightInJianghu+5999).at("subtitle"));
     assert(motd(midnightInJianghu).at("subtitle") != motd(midnightInJianghu+6000).at("subtitle"));
@@ -147,7 +150,7 @@ int main() {
     assert(EternalModule_Enable() == EM_INVALID_ARGUMENT && api.theme(&out) == EM_NOT_READY);
     scratch.write("presentation.json", R"({
       "schema_version":1,"revision":4,
-      "motd":{"lock_id":"special","variants":[{"id":"special","title":"永恒世界","subtitles":["甲","乙"]}]},
+      "motd":{"lock_id":"special","variants":[{"id":"special","title":"江湖世界","subtitles":["甲","乙"]}]},
       "particles":{"per_player_max":6,"styles":{"breeze":{"effect":"minecraft:example","tier_counts":[1,1,2,2,3]}}}
     })");
     scratch.write("poems.json", R"({"schema_version":1,"revision":5,"poems":[

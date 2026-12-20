@@ -111,7 +111,7 @@ bool HostMod::enable() {
             return false;
         }
         auto& command = ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-            "ecore", "永恒核心：服务健康检查", CommandPermissionLevel::Any);
+            "ecore", "江湖核心：服务健康检查", CommandPermissionLevel::Any);
         command.overload().text("status").execute([this](CommandOrigin const&, CommandOutput& output) {
             if (!healthy(coreApi(host_))) { output.error("EternalCore is not ready"); return; }
             output.success("EternalCore 0.1.0 | API 1.0 | internal module lifecycle ready | business features disabled");
@@ -121,7 +121,7 @@ bool HostMod::enable() {
             else output.error("EternalCore ABI selfcheck FAIL");
         });
         auto& hostCommand = ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-            "eternal", "永恒模块：运行状态", CommandPermissionLevel::Any);
+            "eternal", "江湖模块：运行状态", CommandPermissionLevel::Any);
         hostCommand.overload().text("status").execute([this](CommandOrigin const&, CommandOutput& output) {
             const auto snapshot = host_.snapshot();
             if (!snapshot.enabled) { output.error("EternalHost is not ready"); return; }

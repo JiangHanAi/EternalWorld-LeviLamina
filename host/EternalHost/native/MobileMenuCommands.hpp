@@ -45,7 +45,7 @@ Registered registerAvailable(Callback&& callback) {
     const std::string name(primary);
     if (!server || !mod || !vacant(*server,name)) return result;
     auto& handle=ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-        name,"永恒世界：移动端快捷菜单",CommandPermissionLevel::Any,CommandFlagValue::NotCheat,mod);
+        name,"江湖世界：移动端快捷菜单",CommandPermissionLevel::Any,CommandFlagValue::NotCheat,mod);
     handle.overload(mod).execute(std::forward<Callback>(callback));
     result.entry=true;
     for (std::size_t i=0;i<shortcuts.size();++i) {

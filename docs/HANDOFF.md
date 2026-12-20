@@ -76,7 +76,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/Test-PublicTree.ps1 -W
 ```powershell
 # 1) 在私有 main 上提交
 git add -A
-git -c user.name="EternalWorld" -c user.email="noreply@users.noreply.github.com" commit -m "..."
+git -c user.name="JiangHuWorld" -c user.email="noreply@users.noreply.github.com" commit -m "..."
 
 # 2) 用 commit-tree 把 tree 镜像到 public-main（作者江寒），快进推送
 $tree = (git rev-parse 'main^{tree}').Trim()

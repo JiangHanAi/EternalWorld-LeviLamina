@@ -719,7 +719,7 @@ struct WorldValidation::State {
             homeMarkEnabled=homeOptIn(modDirectory,id);
             if (!homeMarkEnabled || homeMarkRegistered) return;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<HomeMarkArgs>().text("home-mark").required("slot")
                 .execute([access](CommandOrigin const& origin,CommandOutput& output,const HomeMarkArgs& args) {
                     if (auto owner=access.lock()) owner->markPrivateHome(origin,output,args);
@@ -970,7 +970,7 @@ struct WorldValidation::State {
             if (!homeMarkEnabled || !homeOptIn(modDirectory,id,publicHomeName)) return;
             if (!publicHomeRegistered) {
                 ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                    "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                    "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                     .overload<HomeVisitArgs>().text("visit-home").required("name")
                     .execute([access](CommandOrigin const& origin,CommandOutput& output,const HomeVisitArgs& args) {
                         if (auto owner=access.lock()) owner->viewPublicHomes(origin,output,args);
@@ -1941,7 +1941,7 @@ struct WorldValidation::State {
             if (!homeOptIn(modDirectory,id,deathReturnName)) return;
             if (!deathReturnCommandRegistered) {
                 ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                    "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                    "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                     .overload().text("death-return-check")
                     .execute([access](CommandOrigin const& origin,CommandOutput& output) {
                         if (auto owner=access.lock()) owner->checkDeathReturn(origin,output);
@@ -1966,7 +1966,7 @@ struct WorldValidation::State {
             if (!homeMarkEnabled || !homeOptIn(modDirectory,id,primaryHomeName)) return;
             if (!primaryHomeRegistered) {
                 ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                    "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                    "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                     .overload().text("home")
                     .execute([access](CommandOrigin const& origin,CommandOutput& output) {
                         if (auto owner=access.lock()) owner->goToPrimaryHome(origin,output);
@@ -3024,7 +3024,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 state.claims=claimSettings(modDirectory,configured->instanceText);
                 if (state.claims && !state.claimCommandRegistered) {
                     ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                        "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                        "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                         .overload().text("claim-first-plot")
                         .execute([access](CommandOrigin const& origin,CommandOutput& output) {
                             if (auto owner=access.lock()) owner->claimFirst(origin,output);
@@ -3055,7 +3055,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 if (particlePreviewOptIn(modDirectory,configured->instanceText)) {
                     if (!state.particlePreviewCommandRegistered) {
                         ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                            "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                            "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                             .overload().text("particle-preview")
                             .execute([access](CommandOrigin const& origin,CommandOutput& output) {
                                 if (auto owner=access.lock()) owner->renderParticlePreview(origin,output);
@@ -3077,7 +3077,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                     state.landings[i]=landmarkSettings(modDirectory,storage,configured->instanceText,landmark);
                     if (!state.landings[i] || state.landmarkRegistered[i]) continue;
                     auto& command=ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                        "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any);
+                        "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any);
                     // Keep only the static index. The current save must opt in
                     // again on each enable, even for already bound commands.
                     auto visit=[access,i](CommandOrigin const& origin,CommandOutput& output) {
@@ -3109,7 +3109,7 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 if (state.expansionBounds && state.claims && state.readExpansionWallet) {
                     if (!state.expansionCommandRegistered) {
                         ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                            "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                            "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                             .overload().text("land-expand-check")
                             .execute([access](CommandOrigin const& origin,CommandOutput& output) {
                                 if (auto owner=access.lock()) owner->expandLandCheck(origin,output);
