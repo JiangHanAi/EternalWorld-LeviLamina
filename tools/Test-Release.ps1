@@ -2,6 +2,9 @@ param([string]$Xmake = 'xmake', [string]$Python = 'python')
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'Test-Manifest.ps1')
+# Run independent test binaries even if an earlier test returns nonzero.
+# A failing suite still blocks packaging, and setup/build failures stop immediately.
+$failedSuites = [Collections.Generic.List[string]]::new()
 function Invoke-ReleaseTest([string]$Name, [string[]]$Arguments = @()) {
     & $Xmake 'build' $Name
     if ($LASTEXITCODE -ne 0) { throw "Test build failed: $Name" }
@@ -9,7 +12,10 @@ function Invoke-ReleaseTest([string]$Name, [string[]]$Arguments = @()) {
     $testExit = $LASTEXITCODE
     $testOutput | Out-Host
     Add-TestResult $Name $testOutput $(if ($testExit -eq 0) {'PASS'} else {'FAIL'})
-    if ($testExit -ne 0) { throw "Test failed: $Name" }
+    if ($testExit -ne 0) {
+        $failedSuites.Add($Name)
+        Write-Warning "Test failed: $Name (exit $testExit)"
+    }
 }
 Push-Location -LiteralPath $projectRoot
 try {
@@ -49,4 +55,7 @@ try {
     & (Join-Path $PSScriptRoot 'Test-NativeBoundary.ps1') -SourceOnly
     if ($LASTEXITCODE -ne 0) { throw 'Cross-module source boundary failed' }
     Add-TestResult 'SourceBoundaryChecks'
+    if ($failedSuites.Count) {
+        throw ('Failed release tests: ' + ($failedSuites -join ', '))
+    }
 } finally { Write-TestManifest 'artifacts/ci/test-manifest.json'; Pop-Location }
