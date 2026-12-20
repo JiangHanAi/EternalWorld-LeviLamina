@@ -1,6 +1,7 @@
 #include "EternalSDK/Module/Module.hpp"
 #include "EternalSDK/UI/presentation_abi.h"
 #include "../../modules/EternalPresentation/domain/LoginPoemLedger.hpp"
+#include "../../host/EternalHost/native/FenghuaCadence.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -221,7 +222,24 @@ int main() try {
     REQUIRE(EternalModule_Disable() == EM_OK);
     REQUIRE(EternalModule_Unload() == EM_OK);
     REQUIRE(api.theme(&out) == EM_NOT_READY && out.required == 0);
-    std::cout << "Presentation: 2 groups passed\n";
+    using namespace std::chrono_literals;
+    using eternal::adapter::fenghua::Cadence;
+    using eternal::adapter::fenghua::Clock;
+    const auto start=Clock::time_point{};
+    Cadence cadence;
+    const auto sample=[&](auto interval) {
+        cadence.reset();
+        for(int i=0;i<20;++i)REQUIRE(!cadence.observe(start+i*interval)&&cadence.budget()==0);
+        return cadence.observe(start+20*interval);
+    };
+    REQUIRE(sample(50ms)&&cadence.budget()==5);
+    REQUIRE(!cadence.observe(start+1050ms)&&!cadence.budget());
+    REQUIRE(sample(62500us)&&cadence.budget()==1);
+    REQUIRE(!cadence.observe(start+1500ms)&&!cadence.budget());
+    REQUIRE(!sample(63ms)&&!cadence.budget());
+    REQUIRE(sample(58ms)&&cadence.budget()==1);
+    REQUIRE(!cadence.observe(start)&&!cadence.budget());
+    std::cout << "Presentation: 3 groups passed\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "FAIL PresentationTests " << e.what() << '\n';

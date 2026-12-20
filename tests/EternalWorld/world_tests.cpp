@@ -1,4 +1,5 @@
 #include "World.hpp"
+#include "RemainsLedger.hpp"
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -56,6 +57,32 @@ int main(){
         require(w.land(b,{28,29},"members 1",3004).code==EC_DENIED,"unrelated owner enumerated land");
         require(w.land(a,{30,31},"revoke 1 "+guestKey,3005).code==EC_OK,"revoke builder");
         require(w.land(guest,{32,33},"trusted",3006).text=="暂无受托宅地。","revoked land remained visible");
-        std::cout<<"World Domain: 2 groups passed\n";return 0;
+        const auto storage=tmp.dir/"remains.sqlite3";
+        EwRemainsOriginal row{a,21,22,1000,0,3,{17,0,255}};
+        {
+            RemainsLedger claims(storage);
+            require(claims.keep(save,&row,1,1000)==EC_OK,"original not recorded");
+            EwRemainsOriginal batch[]{row,row};
+            batch[0].entity_id=24;
+            batch[1].nbt[0]=99;
+            require(claims.keep(save,batch,2,1100)==EC_CONFLICT,"entity overwritten");
+            batch[1].owner=b;
+            require(claims.keep(save,batch,2,1100)==EC_INVALID_ARGUMENT,"mixed death accepted");
+            require(claims.keep(save,&row,1,999)==EC_INVALID_ARGUMENT,"future claim");
+            require(claims.keep(save,&row,1,601000)==EC_INVALID_ARGUMENT,"expired claim revived");
+        }
+        {
+            RemainsLedger claims(storage);
+            EwRemainsOriginal out{};
+            uint32_t count=1;
+            require(claims.load(otherSave,&out,1,&count,1001)==EC_OK&&!count,"cross-save restore");
+            require(claims.load(save,&out,1,&count,999)==EC_OK&&!count,"clock rollback");
+            require(claims.load(save,&out,1,&count,600999)==EC_OK&&count==1&&
+                    out.owner.low==a.low&&out.owner.high==a.high&&out.entity_id==21&&out.source_id==22&&
+                    out.died_ms==1000&&out.length==3&&out.nbt[0]==17&&!out.nbt[1]&&out.nbt[2]==255,
+                    "restart changed original or failed to roll back batch");
+            require(claims.load(save,&out,1,&count,601000)==EC_OK&&!count,"TTL restarted at load");
+        }
+        std::cout<<"World Domain: 3 groups passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

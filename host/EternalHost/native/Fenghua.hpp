@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PresentationOverlay.hpp"
+#include "FenghuaCadence.hpp"
 #include "EternalSDK/Core/native_fenghua_abi.h"
 #include "EternalSDK/Presentation/fenghua.hpp"
 #include "ll/api/service/Bedrock.h"
@@ -29,7 +30,6 @@
 
 namespace eternal::adapter::fenghua {
 namespace catalog=eternal::presentation::fenghua;
-using Clock=std::chrono::steady_clock;
 inline constexpr std::string_view kitUuid="7e611846-c2aa-4efc-97b0-bceee5112a71";
 inline constexpr std::string_view kitVersion="1.0.0";
 inline bool same(EcId128 a,EcId128 b) noexcept {return a.low==b.low&&a.high==b.high;}
@@ -157,29 +157,6 @@ inline EcStatus apply(eternal::host::Host& host,const EcNativeIngressApi& ingres
         return EC_OK;
     }catch(...){return EC_INTERNAL_ERROR;}
 }
-class Cadence final {
-    std::array<Clock::time_point,21> ticks_{};
-    std::size_t cursor_{},used_{};
-    Clock::time_point nextWork_{};
-public:
-    void reset() noexcept {cursor_=used_=0;nextWork_={};}
-    bool observe(Clock::time_point when) noexcept {
-        if(used_) {
-            const auto last=ticks_[(cursor_+ticks_.size()-1)%ticks_.size()];
-            if(when<=last||when-last>std::chrono::milliseconds(125))used_=0;
-        }
-        ticks_[cursor_]=when;
-        cursor_=(cursor_+1)%ticks_.size();
-        used_=std::min(used_+1,ticks_.size());
-        if(used_!=ticks_.size()||when<nextWork_)return false;
-        // 20 genuine LevelTick intervals / 1.25 live seconds = 16 TPS.
-        // Unknown/stale ticks, clock discontinuities and <16 TPS render nothing.
-        const auto elapsed=when-ticks_[cursor_];
-        if(elapsed<=Clock::duration::zero()||elapsed>std::chrono::milliseconds(1250))return false;
-        nextWork_=when+std::chrono::milliseconds(600);
-        return true;
-    }
-};
 inline bool finite(const Vec3& p) noexcept {
     return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z)&&std::abs(p.x)<29999990.0f&&
         std::abs(p.z)<29999990.0f&&std::abs(p.y)<2047.0f;
@@ -190,14 +167,14 @@ inline float distance2(const Vec3& a,const Vec3& b) noexcept {
 }
 // Already verified same-session Core original / mounted resource pack. This
 // keeps every spawn client-only and introduces no actors or gameplay hooks.
-inline void emit(Player& player,const EcFenghuaOriginal& current,const Vec3& position,bool moving) {
+inline void emit(Player& player,const EcFenghuaOriginal& current,const Vec3& position,bool moving,unsigned budget) {
     const auto* style=catalog::style(current.style);
     if(!style||!catalog::fee(current.tier)||(!moving&&current.tier<3)||
        static_cast<int>(player.getDimensionId())!=0||!finite(position))return;
     const auto& blocks=player.getDimensionBlockSourceConst();
     const auto look=player.getViewVector();
     if(!finite(look))return;
-    const auto count=moving?std::min<unsigned>(current.tier,5):1;
+    const auto count=std::min(budget,moving?std::min<unsigned>(current.tier,5):1u);
     for(unsigned i=0;i<count;++i){
         const auto lateral=(static_cast<float>(i)-static_cast<float>(count-1)*0.5f)*0.16f;
         const Vec3 p{position.x-look.x*0.45f+look.z*lateral,position.y+0.32f+0.06f*i,

@@ -1,6 +1,8 @@
 """Opt-in real BDS regression; never run in GitHub CI or against old servers."""
 import argparse
 import json
+import hashlib
+import re
 import queue
 import subprocess
 import threading
@@ -72,10 +74,42 @@ class Server:
         print("PASS graceful stop exit 0", flush=True)
 
 
+MODULES = {"core", "commerce", "life", "world", "content", "management", "presentation", "encounters"}
+
+
+def verify_stage(folder, manifest):
+    index = json.loads(manifest.read_text(encoding="utf-8"))
+    info = json.loads((folder / "resources/build-info.json").read_text(encoding="utf-8-sig"))
+    if (index.get("mode") != "eight-module-isolated-v1" or not info.get("isolated_validation") or
+            not re.fullmatch("[0-9a-f]{40}", info["source_commit"]) or index["source_commit"] != info["source_commit"]):
+        raise RuntimeError("Expected the matching isolated build")
+    expected = {"EternalHost.dll"} | {"modules/Eternal" + n.capitalize() + ".dll" for n in MODULES}
+    if {p.relative_to(folder).as_posix() for p in folder.rglob("*.dll")} != expected:
+        raise RuntimeError("Unexpected staged DLL list")
+    for name in sorted(expected | {"manifest.json", "resources/build-info.json"}):
+        if hashlib.sha256((folder / name).read_bytes()).hexdigest() != index["files"][name]:
+            raise RuntimeError("Staged binary or build metadata changed")
+    policy = json.loads((folder / "config/core/core.json").read_text(encoding="utf-8-sig"))
+    if policy["developmentValidation"] is not True or policy["validatedAssets"] is not False:
+        raise RuntimeError("Expected isolated policy without validated assets")
+    return info["source_commit"]
+
+
+def check_modules(instance, all_modules):
+    summary = instance.command("eternal status", "EternalHost | module ABI")
+    actual = re.findall(r"\b([a-z]+):([a-z]+)\b", summary)
+    if ("core", "enabled") not in actual:
+        raise RuntimeError("Core did not enable")
+    if all_modules and (len(actual) != len(MODULES) or set(actual) != {(m, "enabled") for m in MODULES}):
+        raise RuntimeError("One or more isolated modules did not enable")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", type=Path, default=Path(__file__).resolve().parents[1] / "server")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "artifacts" / "real-bds")
+    parser.add_argument("--isolated-manifest", type=Path,
+                        help="Use the matching isolated.json to require all eight modules")
     args = parser.parse_args()
     server = args.server.resolve()
     # This helper is deliberately limited to the isolated native test checkout.
@@ -83,6 +117,12 @@ def main():
         raise RuntimeError("Refusing a server outside the isolated MC_BDS_Native/server directory")
     if sorted(p.name for p in (server / "plugins").iterdir() if p.is_dir()) != ["Eternal", "LeviLamina"]:
         raise RuntimeError("Expected only Eternal and LeviLamina runtime directories")
+    folder = server / "plugins/Eternal"
+    commit = verify_stage(folder, args.isolated_manifest) if args.isolated_manifest else None
+    if not commit and (folder / "resources/build-info.json").exists():
+        info = json.loads((folder / "resources/build-info.json").read_text(encoding="utf-8-sig"))
+        if info.get("isolated_validation"):
+            raise RuntimeError("Provide --isolated-manifest for the eight-module profile")
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "result.json").write_text(json.dumps({"result": "RUNNING"}) + "\n", encoding="utf-8")
     evidence = []
@@ -92,12 +132,13 @@ def main():
             instance.expect("Server started")
             instance.command("ecore status", "business features disabled")
             instance.command("ecore selfcheck", "selfcheck PASS")
-            instance.command("eternal status", "core")
+            check_modules(instance, bool(commit))
             instance.command("ll list", "There are 1 mods: Eternal")
             if iteration == 1:
                 instance.command("ll disable Eternal", "Disable mod Eternal successfully")
                 instance.command("ll enable Eternal", "Enable mod Eternal successfully")
                 instance.command("ecore selfcheck", "selfcheck PASS")
+                check_modules(instance, bool(commit))
         finally:
             try:
                 instance.stop()
@@ -107,8 +148,9 @@ def main():
     (args.output / "selected-evidence.txt").write_text("\n".join(evidence) + "\n", encoding="utf-8")
     (args.output / "result.json").write_text(json.dumps({
         "result": "PASS", "environment": "REAL BDS", "restart_runs": 2,
-        "host": "Eternal", "core": "internal DLL module", "asset_features": 0,
-        "players_connected": False, "server_stopped": True,
+        "host": "Eternal", "core": "internal DLL module", "source_commit": commit,
+        "checked_modules": sorted(MODULES) if commit else ["core"],
+        "authenticated_client": "NOT_RUN", "server_stopped": True,
     }, indent=2) + "\n", encoding="utf-8")
 
 

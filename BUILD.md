@@ -17,6 +17,10 @@ Build-Release 以顶层 xmake 为正式构建入口；Prepare-CI 固定官方 LL
 
 Host 使用官方 LL 版本匹配的 clang-cl/MSVC ABI、C++20、动态 CRT 及 LL 链接规则。内部 DLL 只面向 EternalSDK，不反向链接 Host/Core 的私有实现。SQLite 事务域与接口测试可在无 LL 环境独立执行；它们不替代 Host 真实加载。
 
+## 八模块隔离包
+
+完成上面的测试和常规打包后，在同一源码提交下运行 `python -B tools/package_isolated.py`。使用 Python 3.10 或更新版本。构建会核对常规 ZIP 摘要、替换隔离副本中的三个验证 DLL、重新解压、生成临时配置并运行八模块测试。结果在 `dist/isolated` 下，校验文件与内层 ZIP 配套。实际服务端另按[隔离测试说明](docs/ISOLATED_QUICKSTART.md)验证。
+
 ## 验证与发布
 
 检查 DLL 导出、导入和实例握手；确保只有 Host 为 LL 插件，内部模块可被 Host 验证且无旧运行时依赖。部署必须停服，不覆盖已加载 DLL。真实 BDS 回归包括加载、诊断、依赖错误、停用/恢复、正常 stop、完整重启；玩家功能另有客户端验收。

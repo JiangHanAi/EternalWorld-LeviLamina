@@ -1,5 +1,7 @@
 #include "MaintenanceAdmission.hpp"
 #include "runtime/Host.hpp"
+#include "MaintenanceRole.hpp"
+#include <thread>
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/certificates/identity/PlayerAuthenticationInfo.h"
@@ -31,6 +33,8 @@ namespace maintenance {
 using Clock=std::chrono::steady_clock;
 struct Scope {
     const ServerNetworkHandler* handler;
+    eternal::host::Host& host;
+    std::thread::id thread;
     Clock::time_point until;
     std::vector<std::string> allowed;
     std::string message;
@@ -58,7 +62,7 @@ std::string read(const fs::path& file) {
         throw std::runtime_error("Invalid maintenance configuration length");
     return {bytes.data(),static_cast<std::size_t>(in.gcount())};
 }
-std::shared_ptr<const Scope> settings(const fs::path& path,std::string_view instance,
+std::shared_ptr<const Scope> settings(eternal::host::Host& host,const fs::path& path,std::string_view instance,
                                       const ServerNetworkHandler* handler) {
     std::vector<std::string> seen;
     const auto json=nlohmann::json::parse(read(path),[&](int depth,nlohmann::json::parse_event_t ev,nlohmann::json& v){
@@ -106,7 +110,7 @@ std::shared_ptr<const Scope> settings(const fs::path& path,std::string_view inst
     auto message="服务器维护中："+reason+"。预计结束（北京时间）"+
         std::to_string(static_cast<int>(ymd.year()))+"-"+two(static_cast<unsigned>(ymd.month()))+"-"+
         two(static_cast<unsigned>(ymd.day()))+" "+two(time.hours().count())+":"+two(time.minutes().count());
-    return std::make_shared<const Scope>(Scope{handler,Clock::now()+milliseconds(end-now),
+    return std::make_shared<const Scope>(Scope{handler,host,std::this_thread::get_id(),Clock::now()+milliseconds(end-now),
         std::move(approved),std::move(message),path,std::string(instance)});
 }
 // Do not interpose _handleFinalVerdict: its by-value optional needs
@@ -119,14 +123,15 @@ bool refused(ServerNetworkHandler& handler,const NetworkIdentifier& source,const
     if(!active||active->handler!=&handler||Clock::now()>=active->until)return false;
     try {
         const auto& xuid=info.Xuid.get();
-        if(packet&&packet->mConnectionRequest.get()&&
+        if(active->thread==std::this_thread::get_id()&&packet&&packet->mConnectionRequest.get()&&
            packet->mConnectionRequest.get()->mAuthenticationType==PlayerAuthenticationType::Full&&
            canonicalXuid(xuid)&&std::find(active->allowed.begin(),active->allowed.end(),xuid)!=active->allowed.end()){
             // A removed account cannot use stale startup approval. Newly added
             // accounts require re-enable. Only previous members trigger file I/O.
-            const auto live=settings(active->policy,active->world,&handler);
+            const auto live=settings(active->host,active->policy,active->world,&handler);
             if(live&&current.load(std::memory_order_acquire)==active&&
-               std::find(live->allowed.begin(),live->allowed.end(),xuid)!=live->allowed.end())return false;
+               std::find(live->allowed.begin(),live->allowed.end(),xuid)!=live->allowed.end()&&
+               maintenance::currentStaff(active->host,xuid))return false;
         }
     } catch(...) {}
     handler.disconnectClientWithMessage(source,slot,Connection::DisconnectFailReason::Kicked,
@@ -159,7 +164,7 @@ void MaintenanceAdmission::enable(eternal::host::Host& host,const fs::path& mod,
     const auto server=ll::service::getServerInstance();
     const auto handler=ll::service::getServerNetworkHandler();
     if(!server||!server->mIsDedicatedServer||!handler)throw std::runtime_error("Maintenance requires dedicated network handler");
-    auto candidate=settings(path,instance,&*handler);
+    auto candidate=settings(host,path,instance,&*handler);
     if(!candidate)return;
     std::shared_ptr<const Scope> empty;
     if(!current.compare_exchange_strong(empty,candidate))throw std::runtime_error("Maintenance already active");

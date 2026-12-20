@@ -3179,8 +3179,18 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 const auto saved=storage/".eternalworld-remains-validation-id";
                 if(fs::symlink_status(enabled).type()==fs::file_type::regular&&
                    fs::symlink_status(saved).type()==fs::file_type::regular&&
-                   matchesMarkerFile(enabled,configured->instanceText)&&matchesMarkerFile(saved,configured->instanceText))
-                    state.remains.enable(state.host,state.log,*live,state.rawStorage,state.actor);
+                   matchesMarkerFile(enabled,configured->instanceText)&&matchesMarkerFile(saved,configured->instanceText)) {
+                    EcId128 durable{};
+                    try {
+                        const auto policy=modDirectory/"config"/"world-remains-reload-validation.id";
+                        const auto marker=storage/".eternalworld-remains-reload-validation-id";
+                        if(fs::symlink_status(policy).type()==fs::file_type::regular&&
+                           fs::symlink_status(marker).type()==fs::file_type::regular&&
+                           matchesMarkerFile(policy,configured->instanceText)&&
+                           matchesMarkerFile(marker,configured->instanceText))durable=state.instance;
+                    }catch(...){state.log(EM_LOG_WARNING,"Invalid isolated remains reload marker");}
+                    state.remains.enable(state.host,state.log,*live,state.rawStorage,state.actor,durable);
+                }
             }catch(...){state.remains.disable();}
             state.cleanupPreview.enable(state.host,state.log,modDirectory,storage,*live,state.rawStorage,
                 configured->instanceText,state.actor);

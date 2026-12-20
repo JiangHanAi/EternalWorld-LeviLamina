@@ -33,6 +33,6 @@
 
 ## 隔离维护准入（候选原生接线）
 
-私有 `config/world-maintenance-validation.json` 默认不存在。仅在 World 已核验隔离存档时读入：`mode=isolated-maintenance`、`world_instance_id`、`until_unix_ms`、`reason`、`approved_xuids` 五个字段；最后一项为运营者当次明确核准的完整认证账号列表，不包含任何默认身份。此列表仅是维护准入白名单，不授予管理员角色或改变 Core 权限。运营者必须在每次启用前核对实际服主/管理员身份，移除后下一次准入复核即生效，新增需重新启用；现阶段不声称已实现动态 Core 角色联动。最多七天，期满自动恢复原判定；初始白名单内的账号加入时重新核对当前文件，不修改在线玩家或正式世界。
+私有 `config/world-maintenance-validation.json` 默认不存在。仅在 World 已核验隔离存档时读入：`mode=isolated-maintenance`、`world_instance_id`、`until_unix_ms`、`reason`、`approved_xuids` 五个字段；最后一项为运营者当次明确核准的完整认证账号列表，不包含任何默认身份。仅有白名单不能入服。两次名单核对后，Host 还要通过专用的 Core 只读接口核实服主或当前 Administrator 职司。撤销职司或移出名单后，下次准入复核即失效。新增名单成员须重新启用。最多七天，期满自动恢复原判定；初始白名单内的账号加入时重新核对当前文件，不修改在线玩家或正式世界。
 
-固定版 [ServerNetworkHandler](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/network/ServerNetworkHandler.h#L685-L696) 对主客户端走 _processValidatedLoginPacket，对分屏走 _onSubClientAuthenticated。原生认证资料和 Full 请求必须同时成立。维护窗口内，原名单与当前名单均有该账号才继续原生流程。否则按原连接和客户端槽拒绝，并显示北京时间。名单文件损坏、删除或改为其他存档均不能给新账号放行。此处没有实时查询 Core 角色，也不踢出已经在线的玩家。固定 BDS 未导出 MessToken 的拷贝与析构，故不接管按值传递该对象的最终裁决。须隔离实测主连接、分屏、拒绝后重连和原生拒绝。
+固定版 [ServerNetworkHandler](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/network/ServerNetworkHandler.h#L685-L696) 对主客户端走 _processValidatedLoginPacket，对分屏走 _onSubClientAuthenticated。原生认证资料和 Full 请求必须同时成立。维护窗口内，原名单与当前名单均有该账号才继续原生流程。否则按原连接和客户端槽拒绝，并显示北京时间。名单文件损坏、删除或改为其他存档均不能给新账号放行。角色核验只读已认证 XUID 对应的 Core 职司，不新建玩家。服务不可用、代际失效、非绑定线程或无法核验时拒绝。维护仅管新连接，不踢出在线玩家。固定 BDS 未导出 MessToken 的拷贝与析构，故不接管按值传递该对象的最终裁决。须隔离实测主连接、分屏、拒绝后重连和原生拒绝。

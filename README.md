@@ -8,6 +8,8 @@
 
 仓库维护基于 **LeviLamina 的原生 C++20 插件和 SDK**。这里不提供公开服务器地址、世界存档或完整服务端安装包。
 
+要在独立测试服试用全部八个模块，请从同一次成功的 Actions 构建下载 `EternalWorld-isolated-windows-x64`，按[隔离测试说明](docs/ISOLATED_QUICKSTART.md)准备。常规包仍只默认启用 Core，切勿混用两套 DLL。
+
 > **代码、验证和部署相互独立**
 >
 > 下面描述本仓库的实现范围。是否通过 Windows 构建与分组测试，以对应提交的 [Actions 记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) 为准；隔离 BDS、真实客户端、跨库存盘和开服验收需要另外取证。默认配置只启用 Core，隔离功能须按各模块的授权要求启用，不打开全部开关直接开服。

@@ -106,6 +106,17 @@ jobs:
             dist/validation/validation-manifest.json
           if-no-files-found: error
           retention-days: 14
+      - name: Verify the separate eight-module isolated package
+        run: python -B tools/package_isolated.py
+      - name: Upload isolated eight-module package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: EternalWorld-isolated-windows-x64
+          path: |
+            dist/isolated/EternalWorld-*-isolated.zip
+            dist/isolated/EternalWorld-*-isolated.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify and bind classified test evidence
         env:
           BUILD_COMMIT: ${{ steps.identity.outputs.commit }}

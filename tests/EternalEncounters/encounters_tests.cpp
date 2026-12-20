@@ -36,17 +36,28 @@ int main() {
         const std::chrono::steady_clock::time_point now{};
         CounterStrike<int> skill;
         require(!skill.arm(1,now,{50,5000})&&!skill.arm(1,now,{1200,1}),"unsafe timing");
-        require(skill.arm(1,now,plan)&&skill.tick(now,plan,true)==Step::Warn,"counter warning");
+        require(skill.arm(1,now,plan)&&skill.tick(now,true)==Step::Warn,"counter warning");
         require(!skill.arm(2,now,plan)&&*skill.target()==1,"counter retargeted");
-        require(skill.tick(now+1199ms,plan,true)==Step::Idle,"early strike");
-        require(skill.tick(now+1200ms,plan,true)==Step::Strike&&!skill.target(),"missing strike");
-        require(skill.tick(now+1200ms,plan,true)==Step::Idle&&!skill.arm(1,now+6199ms,plan),"replayed strike");
-        require(skill.arm(2,now+6200ms,plan)&&skill.tick(now+6200ms,plan,true)==Step::Warn,"cooldown");
-        require(skill.tick(now+7s,plan,false)==Step::Cancel&&skill.tick(now+7400ms,plan,true)==Step::Idle,
+        require(skill.tick(now+1199ms,true)==Step::Idle,"early strike");
+        require(skill.tick(now+1200ms,true)==Step::Strike&&!skill.target(),"missing strike");
+        require(skill.tick(now+1200ms,true)==Step::Idle&&!skill.arm(1,now+6199ms,plan),"replayed strike");
+        require(skill.arm(2,now+6200ms,plan)&&skill.tick(now+6200ms,true)==Step::Warn,"cooldown");
+        require(skill.tick(now+7s,false)==Step::Cancel&&skill.tick(now+7400ms,true)==Step::Idle,
                 "lost session or range was ignored");
-        require(skill.arm(3,now+13s,plan)&&skill.tick(now+13s,plan,true)==Step::Warn&&
-                skill.tick(now+15s,plan,true)==Step::Cancel,"late strike");
-        std::cout<<"Encounters Domain: 2 groups passed\n";
+        require(skill.arm(3,now+13s,plan)&&skill.tick(now+13s,true)==Step::Warn&&
+                skill.tick(now+15s,true)==Step::Cancel,"late strike");
+        constexpr CounterPhase phase{40,{1000,7000}};
+        require(phase.applies(40,100)&&!phase.applies(40.01,100)&&!phase.applies(0,100)&&
+                !phase.applies(-1,100)&&!phase.applies(1,0)&&!CounterPhase{100,plan}.valid()&&
+                !CounterPhase{40,{900,7000}}.valid(),"invalid phase threshold");
+        CounterStrike<int> phases;
+        require(phases.arm(1,now,plan)&&phases.tick(now,true)==Step::Warn,"first phase");
+        require(!phases.arm(2,now+200ms,phase.timing)&&phases.tick(now+1000ms,true)==Step::Idle&&
+                phases.tick(now+1200ms,true)==Step::Strike,"phase changed a pending attack");
+        require(phases.arm(2,now+6200ms,phase.timing)&&phases.tick(now+6200ms,true)==Step::Warn&&
+                phases.tick(now+7200ms,true)==Step::Strike&&!phases.arm(2,now+14000ms,plan)&&
+                phases.arm(2,now+14200ms,plan),"low-health timing was not retained");
+        std::cout<<"Encounters Domain: 3 groups passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<"FAIL "<<e.what()<<'\n'; return 1; }
 }

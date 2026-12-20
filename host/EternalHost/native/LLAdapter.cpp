@@ -2826,7 +2826,7 @@ struct LLAdapter::Impl {
                     state.fenghuaAsset=style->id;state.fenghuaAssetUntil=when+std::chrono::seconds(3);
                 }
                 if(fenghua::Clock::now()-when<=std::chrono::milliseconds(125))
-                    fenghua::emit(p,proof,pos,moving);
+                    fenghua::emit(p,proof,pos,moving,fenghuaCadence.budget());
                 return false; // One authenticated viewer and at most five packets per admitted sample.
             });
             fenghuaCursor=serviced?fenghuaCursor+1:0;

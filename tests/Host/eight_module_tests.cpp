@@ -1,8 +1,11 @@
 // REAL_DLL. Test all eight production images under a private, restrictive policy,
 // then replace three with isolated validation variants. Synthetic identities only.
 #include "Host.hpp"
+#include "Config.hpp"
+#include "../../host/EternalHost/native/MaintenanceRole.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/UI/presentation_abi.h"
+#include "EternalSDK/World/native_remains_abi.h"
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/Content/content_abi.h"
 #include "EternalSDK/Content/commissions_abi.h"
@@ -89,6 +92,18 @@ void exercise(Host& host,unsigned iteration,bool isolated){
     check(static_cast<bool>(guard),"No trusted dispatch");
     for(auto id:{ETERNAL_CONTENT_SERVICE_ID,ETERNAL_COMMISSIONS_SERVICE_ID,ETERNAL_COMMISSION_REWARDS_SERVICE_ID})
         (void)service(host,id);
+    const auto remainsRef=service(host,EW_REMAINS_SERVICE);
+    check(remainsRef.table_size==sizeof(EwRemainsApi),"Remains service size");
+    const auto& claims=*static_cast<const EwRemainsApi*>(remainsRef.table);
+    check(claims.keep&&claims.load&&claims.struct_version==EW_REMAINS_VERSION,"Remains service layout");
+    const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const EcId128 save{101,102};
+    EwRemainsOriginal original{{17,19},12,9,now,0,3,{3,0,1}};
+    if(!iteration)check(claims.keep(save,&original,1)==EC_OK,"Death evidence missing");
+    uint32_t restored{};
+    check(claims.load(save,&original,1,&restored)==EC_OK&&restored==1&&
+          original.entity_id==12&&original.length==3&&original.nbt[2]==1,"Death evidence lost on reload");
     const auto render=service(host,EP_SERVICE_ID);
     check(render.table_size>=sizeof(EpPresentationApi),"Presentation contract size");
     const auto* ui=static_cast<const EpPresentationApi*>(render.table);
@@ -115,6 +130,20 @@ void exercise(Host& host,unsigned iteration,bool isolated){
               bytes[out.required-1]==0,"Unexpected route result "+std::to_string(rc)+" expected "+std::to_string(expected)+" for "+std::string(text));
         return std::string(bytes.data(),out.required-1);
     };
+    using eternal::adapter::maintenance::currentStaff;
+    const auto staffRef=service(host,EC_MAINTENANCE_SERVICE);
+    check(staffRef.table_size==sizeof(EcMaintenanceApi),"Maintenance ABI");
+    const auto* staff=static_cast<const EcMaintenanceApi*>(staffRef.table);
+    check(staff->check_staff({},1000)==EC_DENIED,"Missing bridge token accepted");
+    check(currentStaff(host,"1000")&&!currentStaff(host,"01000")&&!currentStaff(host,"1000x")&&
+          !currentStaff(host,"1001")&&!currentStaff(host,"9999"),"Incorrect maintenance principals");
+    if(isolated&&!iteration){
+        const Actor owner(api,life,0,"SyntheticOwner");
+        command(owner,"role SyntheticVisitor Administrator on maintenance-grant staff-test");
+        check(currentStaff(host,"1001")&&!currentStaff(host,"1002"),"Incorrect maintenance role");
+        command(owner,"role SyntheticVisitor Administrator off maintenance-revoke staff-test");
+        check(!currentStaff(host,"1001"),"Staff revocation was cached");
+    }
     command(a,"invoke commerce balance",isolated?EC_OK:EC_UNSUPPORTED);
     command(a,"invoke content read");
     command(a,"invoke encounters pending-rewards");
@@ -130,9 +159,18 @@ void exercise(Host& host,unsigned iteration,bool isolated){
     check(command(a,"invoke world duel").find("开启")!=std::string::npos,"Lost duel preference");
     check(command(b,"invoke world duel").find("关闭")!=std::string::npos,"Cross-account preference leak");
 }
-void runModules(const fs::path& production,const fs::path& validation,bool isolated){
+void runModules(const fs::path& production,const fs::path& validation,bool isolated,bool staged=false){
     Scratch scratch;
-    const auto config=prepare(scratch.root,production,validation,isolated);
+    std::vector<ModuleConfig> config;
+    if(staged){
+        // Copy only code and generated synthetic configuration, never runtime data.
+        fs::copy(production/"modules",scratch.root/"modules",fs::copy_options::recursive);
+        fs::copy(production/"config",scratch.root/"config",fs::copy_options::recursive);
+        std::string error;
+        check(loadConfig(scratch.root/"config"/"modules.json",config,error),error);
+        check(config.size()==std::size(modules),"Missing staged module");
+        for(const auto& m:config)check(m.enabled&&m.required,"Incomplete staged policy");
+    }else config=prepare(scratch.root,production,validation,isolated);
     for(unsigned restart=0;restart<2;++restart){
         Host host;
         std::vector<Candidate> list;
@@ -156,6 +194,7 @@ void runModules(const fs::path& production,const fs::path& validation,bool isola
             priorGeneration=generation;
             exercise(host,2*restart+pass,isolated);
             check(host.disable(error),error);
+            check(!eternal::adapter::maintenance::currentStaff(host,"1000"),"Disabled Core admitted staff");
             const auto disabled=host.snapshot();
             check(!disabled.enabled&&!disabled.service_count&&!disabled.subscription_count,"Leaked services");
             std::cout<<(isolated?"PASS validation: eight enabled modules, ":
@@ -170,6 +209,11 @@ void runModules(const fs::path& production,const fs::path& validation,bool isola
 int main(int argc,char** argv){
     try{
         check(argc==3,"Expected production package and validation directories");
+        if(std::string_view(argv[1])=="--staged"){
+            runModules(argv[2],{},true,true);
+            std::cout<<"PASS staged isolated ZIP, 4 enable cycles with two Host instances\n";
+            return 0;
+        }
         runModules(argv[1],argv[2],false);
         runModules(argv[1],argv[2],true);
         std::cout<<"EightModuleTests: 8 groups passed. Production and validation DLLs, no BDS or real clients.\n";

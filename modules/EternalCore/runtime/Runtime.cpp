@@ -97,6 +97,15 @@ struct Runtime::Impl {
     EcId128 acquisitionWorld{};
     std::optional<AcquisitionEarningPolicy> acquisitionPolicy;
     EcFirstJoinApi firstJoin{};
+    EcMaintenanceApi maintenance{};
+    static EcStatus EC_CALL checkStaff(EcNativeBridgeToken token, std::uint64_t xuid) noexcept {
+        return call([&](Impl& self) -> EcStatus {
+            const auto gate=self.bridge(token);
+            if(gate!=EC_OK) return gate;
+            if(!xuid) return EC_INVALID_ARGUMENT;
+            return self.core->maintenanceStaff(std::to_string(xuid)) ? EC_OK : EC_DENIED;
+        });
+    }
     EcId128 lifeCheckinWorld{};
     EcStarterSilverApi lifeStarterSilver{};
     EcId128 lifeStarterWorld{};
@@ -930,6 +939,8 @@ struct Runtime::Impl {
         shared.read_market_debit_receipt=readMarketDebitReceipt;
         shared.read_acquisition_credit=readAcquisitionCredit;
         ingress={sizeof(ingress),1,EC_NATIVE_INGRESS_MAJOR,EC_NATIVE_INGRESS_MINOR,randomId(),epoch,bindModule,revokeModule,authenticate,disconnect,command,complete,tick,{}};
+        maintenance={sizeof(maintenance),EC_MAINTENANCE_VERSION,EC_MAINTENANCE_MAJOR,
+                     EC_MAINTENANCE_MINOR,checkStaff};
         firstJoin={sizeof(firstJoin),EC_FIRST_JOIN_VERSION,EC_FIRST_JOIN_MAJOR,EC_FIRST_JOIN_MINOR,readFirstJoin};
         lifeCheckinLedger={};
         lifeStarterSilver={};
@@ -1037,7 +1048,7 @@ struct Runtime::Impl {
         // Module adapter owns publication/rollback of the enabled services.
         return EM_OK;
     }
-    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};worldRoamFareApi={};worldPairFareApi={};worldLandFareApi={};makeupFeeApi={};makeupWalletApi={};streakPackageWalletApi={};streak15WalletApi={};streak15XpPermitApi={};streak15ReadyApi={};streakPackageXpPermitApi={};streakPackageXpReadyApi={};makeupXpPermitApi={};paidTitleApi={};fenghuaApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
+    EmStatus disable()noexcept{if(activeCallbacks)return EM_CONFLICT;enabled=false;routes.clear();invocations.clear();consumers.clear();deliveries.clear();capabilities.clear();pending.clear();cache.clear();bindings.clear();sessions.clear();generations.clear();nativeBinding.clear();ingress.bridge_nonce={};maintenance={};firstJoin={};lifeCheckinLedger={};lifeStarterSilver={};authorizedRewardLedger={};commissionXpPermitApi={};worldHomeHoldApi={};worldDeathFareApi={};acquisitionEarningApi={};worldRoamFareApi={};worldPairFareApi={};worldLandFareApi={};makeupFeeApi={};makeupWalletApi={};streakPackageWalletApi={};streak15WalletApi={};streak15XpPermitApi={};streak15ReadyApi={};streakPackageXpPermitApi={};streakPackageXpReadyApi={};makeupXpPermitApi={};paidTitleApi={};fenghuaApi={};if(ownerThread){CloseHandle(ownerThread);ownerThread=nullptr;}if(current==this)current=nullptr;host={};return EM_OK;}
     std::string createBinding(std::string module,std::uint64_t generation,std::uint64_t caps,std::uint64_t permissions,std::int64_t ml,std::int64_t rl,std::int64_t mb,std::int64_t rb,std::uint64_t period){auto b=std::make_unique<Binding>();b->module=std::move(module);b->generation=generation;b->caps=caps;b->permissions=permissions;b->moneyLimit=ml;b->repLimit=rl;b->moneyBudget=mb;b->repBudget=rb;b->period=period;b->window=now();b->issuedAt=b->window;b->table=shared;b->table.caller_context=randomId();b->table.caller_generation=generation;auto key=id(b->table.caller_context);bindings.emplace(key,std::move(b));return key;}
     EcStatus extract(const EcNativePlayerIdentity& identity,Session*& out){
         if(!valid(&identity)||identity.is_fully_authenticated!=1||identity.is_simulated||!identity.trusted_xuid||zero(identity.trusted_uuid)||!equal(identity.trusted_uuid,identity.client_uuid)||!text(identity.display_name,128))return EC_DENIED;
@@ -3365,6 +3376,9 @@ const EternalCorePhase2Api* Runtime::phase2Api()const noexcept{return &impl_->sh
 const EcNativeIngressApi* Runtime::nativeApi()const noexcept{return &impl_->ingress;}
 const EcAcquisitionEarningApi* Runtime::acquisitionApi()const noexcept {
     return impl_->acquisitionEarningApi.execute?&impl_->acquisitionEarningApi:nullptr;
+}
+const EcMaintenanceApi* Runtime::maintenanceApi() const noexcept {
+    return impl_->core && impl_->maintenance.check_staff ? &impl_->maintenance : nullptr;
 }
 const EcFirstJoinApi* Runtime::firstJoinApi()const noexcept {
     return impl_->core&&impl_->firstJoin.read?&impl_->firstJoin:nullptr;

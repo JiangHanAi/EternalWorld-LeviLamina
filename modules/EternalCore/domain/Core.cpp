@@ -2231,6 +2231,19 @@ BalanceResult Core::balance(std::string_view value, Asset asset) const {
         return {sqlStatus(e), 0, e.what()};
     }
 }
+bool Core::maintenanceStaff(std::string_view trustedXuid) const {
+    if (!validXuid(trustedXuid)) return false;
+    std::lock_guard lock(impl_->mutex);
+    // The private owner binding is authoritative even before first join.
+    if (trustedXuid == impl_->owner) return true;
+    try {
+        Statement q(impl_->db, "SELECT 1 FROM players p JOIN roles r ON r.uuid=p.uuid "
+                               "WHERE p.xuid=? AND r.role=? LIMIT 1");
+        q.text(1, trustedXuid);
+        q.text(2, name(Role::Admin));
+        return q.row();
+    } catch (const SqlError &) { return false; }
+}
 bool Core::hasRole(const Actor &actor, Role role) const {
     if (!roleValid(role))
         return false;

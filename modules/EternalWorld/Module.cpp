@@ -2,6 +2,7 @@
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include "EternalSDK/World/native_land_expansion_journal_abi.h"
 #include "domain/World.hpp"
+#include "domain/RemainsLedger.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -25,6 +26,7 @@ const EmModuleDescriptor descriptor{
 EmHostContext host{};
 Phase2Client core;
 std::unique_ptr<World> world;
+std::unique_ptr<RemainsLedger> remains;
 bool loaded{};
 thread_local unsigned char threadCookie;
 std::atomic<unsigned char*> activeThread{nullptr};
@@ -250,6 +252,22 @@ constexpr Binding routes[]{
     {"deaths",invoke<Route::Deaths>},{"duel",invoke<Route::Duel>}
 };
 EcUtf8View routeId(std::string_view id) { return {id.data(),static_cast<uint32_t>(id.size()),0}; }
+RemainsLedger& ledger() {
+    if(!remains)remains=std::make_unique<RemainsLedger>(
+        std::filesystem::u8path(text(host.data_directory))/"remains.sqlite3");
+    return *remains;
+}
+EcStatus EC_CALL keepRemains(EcId128 save,const EwRemainsOriginal* rows,uint32_t count) noexcept {
+    if(auto status=gate();status!=EC_OK)return status;
+    try{return ledger().keep(save,rows,count,wall());}catch(...){return EC_STORAGE_FAILURE;}
+}
+EcStatus EC_CALL loadRemains(EcId128 save,EwRemainsOriginal* rows,uint32_t capacity,uint32_t* used) noexcept {
+    if(used)*used=0;
+    if(auto status=gate();status!=EC_OK)return status;
+    try{return ledger().load(save,rows,capacity,used,wall());}catch(...){return EC_STORAGE_FAILURE;}
+}
+const EwRemainsApi remainsApi{sizeof(EwRemainsApi),EW_REMAINS_VERSION,EW_REMAINS_MAJOR,EW_REMAINS_MINOR,
+                              keepRemains,loadRemains};
 void release(std::size_t count) noexcept {
     activeThread.store(nullptr,std::memory_order_release);
     while (count) {
@@ -258,6 +276,7 @@ void release(std::size_t count) noexcept {
         // Host can revoke the binding first during shutdown.
         (void)core.unregisterRoute(request);
     }
+    remains.reset();
     world.reset();
     core.reset();
 }
@@ -321,6 +340,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             view(EW_DEATH_RETURN_SERVICE),EW_DEATH_RETURN_MAJOR,EW_DEATH_RETURN_MINOR,
             0,&deathReturn,sizeof(deathReturn),0};
         if (const auto status=host.publish_service(host.instance,&deathReturnOffer);status!=EM_OK) {
+            release(count); return status;
+        }
+        const EmServiceOffer remainsOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EW_REMAINS_SERVICE),
+            EW_REMAINS_MAJOR,EW_REMAINS_MINOR,0,&remainsApi,sizeof(remainsApi),0};
+        if (const auto status=host.publish_service(host.instance,&remainsOffer);status!=EM_OK) {
             release(count); return status;
         }
         activeThread.store(&threadCookie,std::memory_order_release);

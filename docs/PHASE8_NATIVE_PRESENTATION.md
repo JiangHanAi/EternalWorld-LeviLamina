@@ -112,3 +112,7 @@ Life 已启用时，认证并完成加载的玩家可通过 `/ecore life → 称
 - 删除私有标记、停用 Presentation、内容异常或停用 Host 时撤销。仍是同一实例、处理器和存档，且当前值仍是最后一次写入、配置基准未改变时，才逐字节恢复原名称。如有其他写方修改名称或基准，主动让出，不覆盖对方，也不在本轮自动抢回。外线程停用时不碰网络处理器；若仍继续服务，由下次游戏线程 tick 恢复。正式关服如果没有后续 tick，则进程退出后丢弃内存状态，无持久设置需还原。
 - 双字段未接入：[固定引擎公开的 `ServerLocator`](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/ServerLocator.h#L23-L34) 是带加入与认证参数的完整发布动作，不是独立副标题读写接口；[`RakNetServerLocator` 具体入口](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/RakNetServerLocator.h#L285-L299) 标记为 [该版本不可用的 `MCNAPI`](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/_HeaderOutputPredefine.h#L11-L16)。不改关卡实际名称、目录或者传输与认证参数来实现副标题。
 - 尚未构建或在 BDS/手机上运行。验收须观察实际服务器列表/独立正常客户端的名称更新，覆盖副标轮换、无标记、其他写方、撤销后的原始字节、卸载以及客户端缓存。隔离适配器不代表公共服已启用，不代表正式双行已经支持。
+
+## 风华发包频率
+
+使用最近 20 个真实 tick 间隔。达到 18 TPS 时，每名通过核验的玩家每轮最多收到 5 个粒子包，每轮间隔至少 600 毫秒。16 至不足 18 TPS 时每秒最多一个。低于 16 TPS、时钟回退或单次间隔超过 125 毫秒时停止发包，重新取得完整有效窗口后再评估。黑暗、遮挡、等级和资源包条件不变。
