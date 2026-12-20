@@ -67,7 +67,8 @@ std::shared_ptr<const Scope> settings(const fs::path& path,std::string_view inst
         return true;
     });
     if(!json.is_object()||json.size()!=5||json.at("mode")!="isolated-maintenance"||
-       json.at("world_instance_id")!=instance||!json.at("until_unix_ms").is_number_integer()||
+       !json.at("world_instance_id").is_string()||
+       json.at("world_instance_id").get_ref<const std::string&>()!=instance||!json.at("until_unix_ms").is_number_integer()||
        !json.at("reason").is_string()||!json.at("approved_xuids").is_array())
         throw std::runtime_error("Invalid maintenance configuration");
     const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -104,7 +105,7 @@ LL_TYPE_INSTANCE_HOOK(IsolatedMaintenanceVerdict,ll::memory::HookPriority::Norma
         bool allowed=false;
         try{
             const bool full=std::visit([](const auto& ref){
-                return ref.get().mAuthenticationType.get()==PlayerAuthenticationType::Full;
+                return ref.get().mAuthenticationType==PlayerAuthenticationType::Full;
             },request);
             const auto& xuid=info.Xuid.get();
             allowed=full&&canonicalXuid(xuid)&&
@@ -112,7 +113,7 @@ LL_TYPE_INSTANCE_HOOK(IsolatedMaintenanceVerdict,ll::memory::HookPriority::Norma
         }catch(...){}
         if(!allowed){
             AsyncJoinDeny deny{};
-            deny.denyReason.get()=AsyncJoinDenyReason::NoExplicitAllow;
+            deny.denyReason=AsyncJoinDenyReason::NoExplicitAllow;
             deny.customDisconnectionString.get()=active->message;
             // Preserve native cleanup: change only an allow verdict, never
             // promote a native denial or construct a player/session.
