@@ -1,4 +1,4 @@
-"""Opt-in real BDS regression; never run in GitHub CI or against old servers."""
+"""Offline preflight and optional real BDS regression for a dedicated test instance."""
 import argparse
 import json
 import hashlib
@@ -92,7 +92,27 @@ def verify_stage(folder, manifest):
     policy = json.loads((folder / "config/core/core.json").read_text(encoding="utf-8-sig"))
     if policy["developmentValidation"] is not True or policy["validatedAssets"] is not False:
         raise RuntimeError("Expected isolated policy without validated assets")
+    modules = json.loads((folder / "config/modules.json").read_text(encoding="utf-8-sig"))["modules"]
+    if (len(modules) != len(MODULES) or {m["id"] for m in modules} != MODULES or
+            any(m["enabled"] is not True or m["required"] is not True or
+                m["path"] != f'modules/Eternal{m["id"].capitalize()}.dll' for m in modules)):
+        raise RuntimeError("Expected the eight required isolated module mappings")
     return info["source_commit"]
+
+
+def check_installation(server, manifest):
+    folder = server / "plugins/Eternal"
+    commit = verify_stage(folder, manifest)
+    info = json.loads((folder / "resources/build-info.json").read_text(encoding="utf-8-sig"))
+    loader = server / "plugins/LeviLamina/manifest.json"
+    installed = json.loads(loader.read_text(encoding="utf-8-sig"))["version"]
+    if installed != info["levilamina"]:
+        raise RuntimeError(f'Expected LeviLamina {info["levilamina"]}, found {installed}')
+    if not (server / "bedrock_server_mod.exe").is_file():
+        raise RuntimeError("Missing server executable")
+    print(f'PASS offline preflight {commit}, LeviLamina {installed}. '
+          f'Check target BDS {info["bds"]} and client {info["client"]} separately.')
+    return commit
 
 
 def check_modules(instance, all_modules):
@@ -110,7 +130,11 @@ def main():
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] / "artifacts" / "real-bds")
     parser.add_argument("--isolated-manifest", type=Path,
                         help="Use the matching isolated.json to require all eight modules")
+    parser.add_argument("--preflight", action="store_true",
+                        help="Check isolated files and installed LeviLamina without starting BDS")
     args = parser.parse_args()
+    if args.preflight and not args.isolated_manifest:
+        parser.error("--preflight requires --isolated-manifest")
     server = args.server.resolve()
     # This helper is deliberately limited to the isolated native test checkout.
     if server.name != "server" or server.parent.name != "MC_BDS_Native":
@@ -118,7 +142,9 @@ def main():
     if sorted(p.name for p in (server / "plugins").iterdir() if p.is_dir()) != ["Eternal", "LeviLamina"]:
         raise RuntimeError("Expected only Eternal and LeviLamina runtime directories")
     folder = server / "plugins/Eternal"
-    commit = verify_stage(folder, args.isolated_manifest) if args.isolated_manifest else None
+    commit = check_installation(server, args.isolated_manifest) if args.isolated_manifest else None
+    if args.preflight:
+        return
     if not commit and (folder / "resources/build-info.json").exists():
         info = json.loads((folder / "resources/build-info.json").read_text(encoding="utf-8-sig"))
         if info.get("isolated_validation"):
@@ -127,6 +153,8 @@ def main():
     (args.output / "result.json").write_text(json.dumps({"result": "RUNNING"}) + "\n", encoding="utf-8")
     evidence = []
     for iteration in (1, 2):
+        if iteration == 2 and commit and check_installation(server, args.isolated_manifest) != commit:
+            raise RuntimeError("Build changed between server runs")
         instance = Server(server, evidence)
         try:
             instance.expect("Server started")

@@ -2,7 +2,28 @@
 
 每个模块只打开自己的私有数据库；Core 是身份、正式资产、权限和回执的唯一权威。SQLite 使用 WAL、synchronous FULL、foreign_keys=ON，写入通过事务单写入口；busy 不当作成功。
 
-## 当前 Core 域原型
+## 迁移清单
+
+<!-- eternal:generated -->
+
+| 模块 | 编号脚本数 | 最近的迁移 |
+|---|---:|---|
+| EternalCore | 30 | [030_streak_package_xp_permits.sql](migrations/EternalCore/030_streak_package_xp_permits.sql) |
+| EternalCommerce | 32 | [032_streak_package_deliveries.sql](migrations/EternalCommerce/032_streak_package_deliveries.sql) |
+| EternalLife | 38 | [038_streak_package_lifecycle.sql](migrations/EternalLife/038_streak_package_lifecycle.sql) |
+| EternalWorld | 2 | [002_land_expansion_originals.sql](migrations/EternalWorld/002_land_expansion_originals.sql) |
+| EternalContent | 3 | [003_commission_reward_terms.sql](migrations/EternalContent/003_commission_reward_terms.sql) |
+| EternalManagement | 2 | [002_case_triage.sql](migrations/EternalManagement/002_case_triage.sql) |
+| EternalPresentation | 2 | [002_login_poem_delivery.sql](migrations/EternalPresentation/002_login_poem_delivery.sql) |
+| EternalEncounters | 12 | [012_isolated_spawn_shape.sql](migrations/EternalEncounters/012_isolated_spawn_shape.sql) |
+
+共 121 份编号 SQL。此处统计仓库脚本，不含模块单独维护的辅助数据库。
+
+<!-- /eternal:generated -->
+
+[World 遗物记录](modules/EternalWorld/domain/RemainsLedger.hpp)使用单独的 `remains.sqlite3`。明确启用重载保护后，按存档、实体、掉落来源、维度、物主和原始物品核对，最长保护时间自死亡起算 600 秒。备份时一并保存对应世界及辅助库。原实体消失后不会重建物品。
+
+## Core 账本与身份
 
 | 表 | 已实现约束 |
 |---|---|
@@ -20,7 +41,7 @@
 
 Phase 2 编号 002 迁移增加稳定 PlayerId、显示名、时间、身份/权限版本、账户 revision、扩展 Role、committed/rejected 事务、请求来源审计、有限拒绝审计聚合及每消费者 Outbox 状态。旧 001 校验保留。高价值拒绝形成 rejected 回执，钱包/账本/成功事件保持不变；同 key 冲突不覆盖原回执。规范化请求的回执保存完成时间与当次账户/权限快照，后续余额变化或重启不能改变历史结果。邮件、物品 exactly-once、业务排队和实物核验仍未实现。
 
-## 其他模块私有数据规划
+## 其他模块的数据边界
 
 | 所有者 | 私有数据 |
 |---|---|

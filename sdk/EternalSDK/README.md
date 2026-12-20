@@ -1,8 +1,16 @@
-# EternalSDK / Module ABI 1.0 / Core API 1.0 + 1.2
+# EternalSDK
+
+<!-- eternal:generated -->
+
+Module ABI **1.0** · Core API **1.0** · EternalCore.Phase2Api **1.8**
+
+扩展表长 **344 字节**。C++ 客户端最低发现版本为 **1.3**。
+
+<!-- /eternal:generated -->
 
 SDK 是编译期头文件与本模块内 C++ 辅助，不是运行时插件，不加载 LL、脚本引擎或数据库。EternalHost 是唯一交给 LeviLamina 加载的 DLL；Host 按配置加载八个内部模块。内部模块只使用 SDK 公共接口，不能包含 Host/其他模块私有源码。
 
-目录的权威实现位于 `abi/`、`cpp/`、`Module/`、`Core/`、`Events/`、`UI/`、`Types/`、`DTO/`、`Version/`；`include/EternalSDK/` 只转发标准公开 include 路径。使用 `-I sdk/EternalSDK/include`，例如 `#include <EternalSDK/Module/module_abi.h>`。原 `EternalSDK/abi.h` 仍转发到 Core 原始 C ABI，字段、状态和 100 分 = 1 两语义不变。
+目录的权威实现位于 `abi/`、`cpp/`、`Module/`、`Core/`、`Events/`、`UI/`、`Types/`、`DTO/`、`Version/`；`include/EternalSDK/` 是标准 include 路径，包含转发头和独立服务契约。使用 `-I sdk/EternalSDK/include`，例如 `#include <EternalSDK/Module/module_abi.h>`。原 `EternalSDK/abi.h` 仍转发到 Core 原始 C ABI，字段、状态和 100 分 = 1 两语义不变。
 
 模块导出五个 `extern C / __cdecl / noexcept` 函数：`EternalModule_GetDescriptor`、`EternalModule_Load`、`EternalModule_Enable`、`EternalModule_Disable`、`EternalModule_Unload`。描述符由模块静态持有，Host 验证并复制 ID、显示名、semver、ABI、required/optional Host 能力和依赖。Host 生成并绑定当前模块的 opaque context；模块 ID 和能力位均不是玩家授权。
 
@@ -25,7 +33,8 @@ Core 原 API 1.0 当前只提供真实 version/features，资产/身份四项接
 测试从仓库根目录执行：
 
 ```powershell
-python sdk/EternalSDK/tests/validate_sdk.py --clang <clang-path>
+$lock = Get-Content -Raw -LiteralPath ./tools/build-lock.json | ConvertFrom-Json
+python -B sdk/EternalSDK/tests/validate_sdk.py --clang ".deps/LLVM-$($lock.llvm.version)/bin/clang.exe"
 ```
 
 静态测试验证 C11/C++20 布局和公开边界，不加载 DLL。HostRuntimeTests 验证 mock 生命周期/注册/事件故障；ModuleArtifactTests 验证真实模块 DLL；真实 LL 启动、命令和停服另行验收。任何一层不能代替下一层。

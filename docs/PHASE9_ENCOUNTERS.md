@@ -33,12 +33,12 @@
 
 `EncountersValidation` 不安装默认钩子，不改变伤害或死亡逻辑，也不发奖励。此处的既有实体观察模式不召唤实体。启用该模式需运营者在 Host 私有 `config/encounters-validation.json` 放入完整的 `mode="isolated-test"`、绝对 `storage_path`、`world_instance_id`、`round_key`、`actor_unique_id`、`template_key`、`template_revision` 和 `entity_type`。标识及版本必须使用十进制字符串，唯 `world_instance_id` 与 `round_key` 为 32 位小写十六进制；每个验证实例使用新的 `round_key`，末 4 位必须为 `0000`（给其不可变的事实键预留空间）。该回合键和世界标记不得相同。目标必须是已在隔离测试副本中真实加载的指定敌对实体，类型、唯一 ID、运行 ID 与当前 Level 都匹配；仅配置名称不会生成实体。适配器要求世界根目录已有普通文件 `.eternalworld-encounters-validation-id` 与配置精确一致，且实际 BDS 存储路径指向该测试副本。此处没有示例坐标、预设生物或生产配置。
 
-该适配器使用 LeviLamina [v26.51.6 固定源](https://github.com/LiteLDev/LeviLamina/tree/32fcaa02baa38371b705358801c7d185c284233e) 的 `Mob::$_hurt`，测量原生调用前后生命属性实际下降，不采用可取消的 `ActorHurtEvent::damage()` 名义数值。`MobDieEvent` 发生在原生死亡方法之前，仅记录同一伤害调用内的死亡线索；原方法返回后仍须能重新核验同一实体、看到实际死亡标志及正向生命损失，且伤害归因一致，才允许转发终态。零损失不会记为命中，单独的死亡事件或生命归零也不能替代整条证据。
+该适配器使用 LeviLamina [v26.60.14 固定源](https://github.com/LiteLDev/LeviLamina/tree/9a5a19c926acf78118e0bb93c5e02276d64f114b) 的 `Mob::$_hurt`，测量原生调用前后生命属性实际下降，不采用可取消的 `ActorHurtEvent::damage()` 名义数值。`MobDieEvent` 发生在原生死亡方法之前，仅记录同一伤害调用内的死亡线索；原方法返回后仍须能重新核验同一实体、看到实际死亡标志及正向生命损失，且伤害归因一致，才允许转发终态。零损失不会记为命中，单独的死亡事件或生命归零也不能替代整条证据。
 
 两种隔离模式均只接受同一世界、同一维度内存活、由 `LLAdapter::liveSession` 核验的生存或冒险模式真人。拒绝创造、世界构建者来源和模拟玩家。
 
 - 直接命中限非子实体的 `EntityAttack`，即时来源和责任实体必须指向同一玩家，写入 `EE_NATIVE_DIRECT`。
-- 箭矢命中限原生 `Projectile` 子实体来源。与隔离比武一致，要求[伤害源](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/ActorDamageSource.h)的实体为箭、[责任实体](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/ActorDamageByChildActorSource.h)为玩家，实际加载的 `minecraft:arrow` 的 [getSourceUniqueID()](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/projectile/AbstractArrow.h) 也必须指向该玩家。只写入既有 `EE_NATIVE_OWNED_PROJECTILE`，不从距离、最后攻击者或玩家输入推断归属。
+- 箭矢命中限原生 `Projectile` 子实体来源。与隔离比武一致，要求[伤害源](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/ActorDamageSource.h)的实体为箭、[责任实体](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/ActorDamageByChildActorSource.h)为玩家，实际加载的 `minecraft:arrow` 的 [getSourceUniqueID()](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/projectile/AbstractArrow.h) 也必须指向该玩家。只写入既有 `EE_NATIVE_OWNED_PROJECTILE`，不从距离、最后攻击者或玩家输入推断归属。
 
 在伤害前、同次死亡回调（若有）及实际扣血后，重新解析参与实体。三处须匹配同一实体 ID、运行 ID、维度、伤害类别、Core 玩家 ID 和会话代次；不向后台传递引擎指针或会话。发生实际扣血但无法核验（例如箭已移除、射手重连、未知投射物、环境伤害、归因冲突）时中止整轮，不能跳过该笔缩小分摊分母。嵌套归因不明确、不可靠时钟/缓冲或队列失败也会保守放弃。该轮仍须逐条等待持久化回执；已失去世界或模块绑定的实例不会自动恢复、复制或发奖。
 
@@ -50,7 +50,7 @@
 
 - 仅 BDS 专用服务器控制台可显式执行 `ecore encounter-spawn`；玩家、命令方块和非专用控制台来源不接受。此命令只能提交请求，不能替代后续原生引擎确认。普通启动、玩家加入、重载配置和后台轮询均不自行发起召唤。
 - Encounters 私有迁移 002 为 `round_key` / 生成键和当前启用的模板键、版本及实体类型保留一次性名额。必须收到一个**新的、已持久化**的成功回执后才调用引擎；重放、结果不明、服务撤销或代次变化、锚点移动和存档标记变化不允许继续。预留永久消耗同一验证键，即使没有成功生成或注册，也不会自动改键重试。
-- 原生调用为固定 LeviLamina 源码的 [Level::getSpawner](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/Level.h#L471) 与 [Spawner::spawnMob](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/Spawner.h#L69)。仅在 BDS 返回真实可查询的不同实体、环境仍吻合、且符合已批准的非玩家敌对模板后，才提交该实体的验证绑定。若引擎效果和持久绑定无法同时确认，保留预留，由运营者检查隔离存档；不猜测删除实体、不重发、不发奖励。
+- 原生调用为固定 LeviLamina 源码的 [Level::getSpawner](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/Level.h) 与 [Spawner::spawnMob](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/Spawner.h)。仅在 BDS 返回真实可查询的不同实体、环境仍吻合、且符合已批准的非玩家敌对模板后，才提交该实体的验证绑定。若引擎效果和持久绑定无法同时确认，保留预留，由运营者检查隔离存档；不猜测删除实体、不重发、不发奖励。
 - 普通已存在实体模式不能抢占已经为隔离召唤预留的标识。Host 权限只用于校验测试演练，不放开 Core 资产；没有下述显式健康计划时使用引擎自然属性。不提供生产默认值。
 
 ### 单次隔离召唤：批准初始与最大生命
@@ -58,7 +58,7 @@
 仅 `isolated-spawn-test` 可以在原私有配置同时提供 `spawn_initial_health` 和 `spawn_maximum_health`。两者必须是正整数十进制字符串，初始值不能超过上限；最多 `16777216` 是原生 float 的精确整数输入边界，不是首领配置推荐值。两者均省略时不改自然属性；普通已存在实体模式不受此功能修改。依然需要原私有锚点、隔离存档标记、明确的同一模板版本与回合键，且不从玩家命令读取属性参数。
 
 - 迁移 011 在一次性预留的同一事务持久化确切生命计划、存档标记及规范路径。只有全新预留回执才可触发原生召唤；已消耗的回合不得重投引擎动作，不能通过旧绑定入口绕过生命核验。
-- 对刚由原生 Spawner 注册、同一 Level 的准确新敌对实体才调用固定 LeviLamina [BaseAttributeMap 实现](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/attribute/BaseAttributeMap.cpp) 的 `setMaxValue` 和 `setCurrentValue`。已有临时增益或属性修正的实体不适用。调低上限需要时先把当前值调到有效范围；逐步重新解析同一实体及运行 ID，读回当前值、有效上限和默认上限，最后用 [Actor 原生封装](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.cpp) 交叉核验，不以填入配置或单个调用返回 true 当成功。
+- 对刚由原生 Spawner 注册、同一 Level 的准确新敌对实体才调用固定 LeviLamina [BaseAttributeMap 实现](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/attribute/BaseAttributeMap.cpp) 的 `setMaxValue` 和 `setCurrentValue`。已有临时增益或属性修正的实体不适用。调低上限需要时先把当前值调到有效范围；逐步重新解析同一实体及运行 ID，读回当前值、有效上限和默认上限，最后用 [Actor 原生封装](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.cpp) 交叉核验，不以填入配置或单个调用返回 true 当成功。
 - 实测读回与原计划完全相等并与原实体绑定同事务提交后，控制台审计才显示登记时的生命证据，绝不作为实时血量。属性、实体、世界或服务代次不明就停止；可能已有局部引擎变化，不猜测回滚、不删实体、不再召唤、不记击杀或发奖。监测期间无法再确认原上限也中止，不以不同的战斗条件计奖。
 
 未提供实际生命数值、首领实体或坐标配置；未在 Windows/BDS 实测。没有声明技能、移动或攻击伤害已经可配或验收。
@@ -68,7 +68,7 @@
 可在同一私有健康计划中成对明确提供 `spawn_width_sixteenths` 和 `spawn_height_sixteenths`。每项是十进制正整数字符串，单位为 1/16 格，隔离上限 256 单位（技术范围，不是默认数值）；宽同时用于横向两轴。必须已显式批准上文初始及最大生命，不能改写普通已有实体、旧回合或正在战斗的实体。两项均省略则沿用引擎尺寸。没有视觉模型比例、AI、攻击或技能脚本修改。
 
 - 迁移 012 将宽高与原一次性生命计划一起预留；只有宽高和健康实际读回同事务绑定，才登记带尺寸的原回合。旧健康或通用入口不能替代带尺寸的原绑定。
-- Host 仅对同一真实新敌对实体调用固定 LL [`Actor::synchronousSetSize`](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.h)。先核验同一锚点和已加载空间；预测与实际碰撞盒都必须无阻挡、无液体，不能绕过其他实体（仅排除已核验的盔甲架锚点和当前新实体）。写后核验原运行 ID、世界、位置未变、[`mBBDim`](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/deps/vanilla_components/AABBShapeComponent.h) 精确等于原批准值并验证真实 AABB 三轴宽高，只容许坐标浮点表示的舍入，不接受精度不足的位置。
+- Host 仅对同一真实新敌对实体调用固定 LL [`Actor::synchronousSetSize`](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.h)。先核验同一锚点和已加载空间；预测与实际碰撞盒都必须无阻挡、无液体，不能绕过其他实体（仅排除已核验的盔甲架锚点和当前新实体）。写后核验原运行 ID、世界、位置未变、[`mBBDim`](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/deps/vanilla_components/AABBShapeComponent.h) 精确等于原批准值并验证真实 AABB 三轴宽高，只容许坐标浮点表示的舍入，不接受精度不足的位置。
 - `encounter-audit` 区分只预留和已登记引擎读回。监测期间生命上限或碰撞读回偏离即中止，不再计击杀或 P9 奖励；未知/部分效果不重新设置、不删除、不重召。程序不声称客户端模型变大，也不把 `ATTACK_DAMAGE` 字段存在当作实际攻击命中或伤害已经受控。未运行 Windows 构建、BDS 或客户端验收。
 
 ## 控制台：查证演练和明确停止

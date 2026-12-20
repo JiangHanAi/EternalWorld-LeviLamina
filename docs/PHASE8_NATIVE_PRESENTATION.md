@@ -13,7 +13,7 @@
 
 Presentation 启用时，已加载且认证的玩家可由本人客户端使用 `/cd` 或 `/menu` 打开「江湖快捷菜单」。两个短命令只指向独立的 `/eternalmenu`，不接受参数。可进入既有「我的江湖档案」、「江湖手册与公告」、「江湖钱庄」、「悬赏堂」、「江湖集市」、「大侠商铺」、「江湖名望堂」和「风华阁」。新增入口复用原模块权限、隔离交割服务与报价/确认流程，不开放新资产能力；未启用的入口显示暂不可用。选择入口本身不发放或使用指南针、不执行签到、购买、发奖或变更账号。手册仍只读取 Content 当前已发布内容，档案沿用原来的权限和确认流程；可以直接关闭。
 
-- 采用锁定版本 [服务器命令表](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/service/Bedrock.h#L24-L34) 和 [CommandHandle::alias](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/command/CommandHandle.cpp#L80-L86)。启动插件完成、服务器运行后在绑定线程一次检查现有签名、解析和别名；所用名字已被占用或不能确认时逐个跳过，不替换既有命令或别名。如果独立入口名称也被占用，不安装整个快捷入口。仍可用 `/ecore life` 和 `/eternal handbook`。
+- 采用锁定版本 [服务器命令表](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/service/Bedrock.h) 和 [CommandHandle::alias](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/command/CommandHandle.cpp)。启动插件完成、服务器运行后在绑定线程一次检查现有签名、解析和别名；所用名字已被占用或不能确认时逐个跳过，不替换既有命令或别名。如果独立入口名称也被占用，不安装整个快捷入口。仍可用 `/ecore life` 和 `/eternal handbook`。
 - 拒绝控制台、命令方块、脚本代发、模拟玩家或不能匹配连接来源、子客户端编号的请求。窗口最多两分钟，选择和手册子页均重新验证本人会话及 Core 实例；断线、重连、停用或重复提交不会继续。未构建或在 BDS/手机端验收。待观察两别名、预占用时原命令保留、无作弊普通玩家、取消及断线等场景。
 
 ## 江湖告示的主题联动
@@ -36,7 +36,7 @@ Presentation 启用时，已加载且认证的玩家可由本人客户端使用 
 - 每个订阅槽至少间隔 20 秒采样，分片内轮转，每 300ms 全服最多一次点查。用一帧签到提示替换普通位置与生命帧，不多发包，不在每个 tick 调用玩家命令或扫描历史。普通模式不产生签到查询。忙锁、服务缺失、读失败、未知值或跨日时只保留普通帧；会话或 Core 代际变化则不投递。不会缓存上一次签到结果。
 - 待在隔离服核验：同屏两名认证玩家订阅各自数据、日界前后、登记与结算分离、断线重连、快速切换与模块停用，以及满额时客户端可读性和服务器负载。
 
-使用固定 LeviLamina v26.51.6 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。正式环境的 MOTD 热更新、风华持久资产与全服装备仍未接入；配置示例仍默认关闭。
+使用固定 LeviLamina v26.60.14 的 [SimpleForm](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/form/SimpleForm.h) 和 [SetTitlePacketPayload](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/packet/SetTitlePacketPayload.h) 定义。尚未执行构建或启动 BDS；手机/桌面实际显示、控制器取消、重复启用、公告和玩家状态的权限化联动仍需验证。正式环境的 MOTD 热更新、风华持久资产与全服装备仍未接入；配置示例仍默认关闭。
 
 ### 随身账本：本人主动查询
 
@@ -69,7 +69,7 @@ Life 已启用时，认证并完成加载的玩家可通过 `/ecore life → 称
 
 这是视觉验证入口，不是购买、解锁、装备或多人可见的风华系统。默认不会注册；在已经通过 WorldValidation **实际路径及标记**核验的隔离存档，运营者可在私有 `config/presentation-particle-preview.id` 放入同一存档标记。程序不会生成该文件。Presentation 也须显式启用，并在其 `presentation.json` 中开启粒子、将 `ink` 样式绑定到确切的 `minecraft:basic_portal_particle`（五阶数量字段沿用既有规范；此入口一律只申请一粒）。任何其他标识均不发送。
 
-在经过认证的生存/冒险模式玩家本人输入 `/ecore particle-preview` 时，仅向该玩家发送一次固定版本 [SpawnParticleEffectPacket](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SpawnParticleEffectPacketPayload.h)。允许的粒子来自 [Mojang 原版样例的单粒子发射器](https://github.com/Mojang/bedrock-samples/blob/main/resource_pack/particles/basic_portal.json)，不需要添加新资源或定制 Molang。不会生成服务器实体、添加属性或扣减银两。
+在经过认证的生存/冒险模式玩家本人输入 `/ecore particle-preview` 时，仅向该玩家发送一次固定版本 [SpawnParticleEffectPacket](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/packet/SpawnParticleEffectPacketPayload.h)。允许的粒子来自 [Mojang 原版样例的单粒子发射器](https://github.com/Mojang/bedrock-samples/blob/main/resource_pack/particles/basic_portal.json)，不需要添加新资源或定制 Molang。不会生成服务器实体、添加属性或扣减银两。
 
 同一世界观察 20 个真实 tick 间隔；样本过旧或低于 16 TPS 时跳过。仅在主世界白昼、不被遮挡且亮度与区块状态通过核验时允许发送。每次最多一粒，每人五秒、全服一秒限额。没有持续监听玩家位置、循环发包或向其他玩家广播。未构建、启动或在手机端验收，未实际配置或发送。
 
@@ -82,7 +82,7 @@ Life 已启用时，认证并完成加载的玩家可通过 `/ecore life → 称
 - 原创资源包在 `resources/EternalFenghua/`，发行包明确收录其同路径的 13 个源文件但不自动启用；UUID `7e611846-c2aa-4efc-97b0-bceee5112a71`、版本 1.0.0。隔离服需显式安装并要求客户端加载，之后玩家重新连接。只认可实际新登录、当前引擎持有且要求加载这一资源包的同一客户端；运行时不把静态目录等同于客户端渲染。购买和佩戴前，Host 还会核验当前资源栈中该款粒子和贴图源自唯一匹配包，粒子 JSON 装载可读且是固定的一次单发射。未挂载、来源重复或定义不符时不购买或佩戴；旧会话不能用重载补发资格。可读到的真实购买原单仍可核对。
 - Core 同一个事务核验本人及同款前序阶原账，再写入一次银两借记与永久原单。已存在原单或同账号重复确认不二扣；缺失、损坏、另存档或来源冲突不重建原单。装备原子替换一项，读取时重新核对已结算 Core 原账，并非通过拥有等级估算效果。
 - 序列采样点来自真实的同存档服务器 tick，在单调时钟观察 20 个完整间隔。测量低于 16 TPS、时间断续/过旧、资源包/Presentation 不可用、本人离线或会话变化时停止全部风华发包。实际发包最多每 600 ms 一个认证本人采样，每次不超过五个独立单发射，不因卡帧补发。低阶不动则不发送，较高阶站立最多一粒；黑暗、未加载或目标不是空气时不发。每个效果的粒子生命最长约 0.75 秒，不设置循环发射器。
-- 原生资源包门由固定 LeviLamina v26.51.6 的 [Minecraft 资源加载器](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/Minecraft.h#L54-L72)、[资源栈与路径查询](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/resources/ResourcePackManager.h)、[LevelData 的资源包要求](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelData.h) 和 [原生粒子包](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SpawnParticleEffectPacket.h) 实现。没有修改底层握手，也不宣称观察到客户端已画出。待统一验收：两个独立客户端的必需包重新登录／移除、配置错误拒付、异款不计前序、本阶复买、关闭与重启、低于 16 TPS 停止、每款真实可见及温和的包量恢复。未构建、启动 BDS、客户端运行或修改正式服务器。
+- 原生资源包门由固定 LeviLamina v26.60.14 的 [Minecraft 资源加载器](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/Minecraft.h)、[资源栈与路径查询](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/resources/ResourcePackManager.h)、[LevelData 的资源包要求](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/storage/LevelData.h) 和 [原生粒子包](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/packet/SpawnParticleEffectPacket.h) 实现。没有修改底层握手，也不宣称观察到客户端已画出。待统一验收：两个独立客户端的必需包重新登录／移除、配置错误拒付、异款不计前序、本阶复买、关闭与重启、低于 16 TPS 停止、每款真实可见及温和的包量恢复。未构建、启动 BDS、客户端运行或修改正式服务器。
 
 ## 首次完成登录：今日诗笺（默认关闭）
 
@@ -97,7 +97,7 @@ Life 已启用时，认证并完成加载的玩家可通过 `/ecore life → 称
 已启用首登推送时，只有经过认证且加载完成的本人可以使用 `/ecore poem-delivery`：
 
 - `chat`：默认行为，仅在本人聊天显示诗句、作者和出处。
-- `center`：本人下一次符合条件的首登诗笺使用锁定版 [SetTitlePacket](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/packet/SetTitlePacket.h) 的中央标题，沿用已配置诗笺色，不额外发聊天或改变全局标题状态。超过 120 个 UTF-8 字节的诗句走原聊天路径，完整保留；作品名和作者也可主动打开风物表单查看。
+- `center`：本人下一次符合条件的首登诗笺使用锁定版 [SetTitlePacket](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/packet/SetTitlePacket.h) 的中央标题，沿用已配置诗笺色，不额外发聊天或改变全局标题状态。超过 120 个 UTF-8 字节的诗句走原聊天路径，完整保留；作品名和作者也可主动打开风物表单查看。
 - `off`：静默，不推送、不预留发送记录，仍可主动查看诗笺。`status` 查看本人当前偏好。命令不接收别人身份，不立即推送，不重置已记录的当日预留。
 
 偏好写入原私有诗笺库的独立表，重连及重启后仍有效。v1 → v2 只新增偏好表，不改历史预留。写入及读取需要当前 Core 和引擎身份，且限频。无授权来源、诗库或本地存储时不会新发。待验收：双账号隔离、跨重启保留、静默和默认回退、长诗、服务日去重、手机端中央展示；本批次未构建、启动或修改真实配置。
@@ -105,13 +105,13 @@ Life 已启用时，认证并完成加载的玩家可通过 `/ecore life → 称
 
 ## 隔离存档的实际服务器列表公告（默认关闭）
 
-仅供运行锁定版 LeviLamina v26.51.6 的专用服务器。除启用 Presentation 外，须已通过 WorldValidation 的绝对存档路径和 `.eternalworld-validation-id` 校验。另由运营者在私有 `config/presentation-motd-validation.id` 手动放入相同的隔离存档标识。不要与其他会修改服务器名称的插件同开。本功能不生成标记、不读写 `server.properties`、不写世界配置、不改底层 ping 或接入策略。
+仅供运行锁定版 LeviLamina v26.60.14 的专用服务器。除启用 Presentation 外，须已通过 WorldValidation 的绝对存档路径和 `.eternalworld-validation-id` 校验。另由运营者在私有 `config/presentation-motd-validation.id` 手动放入相同的隔离存档标识。不要与其他会修改服务器名称的插件同开。本功能不生成标记、不读写 `server.properties`、不写世界配置、不改底层 ping 或接入策略。
 
-- 只在服务器游戏线程发现已接收入站连接、正在运行的同一存档，且真实处理器的 **非空** 原名称与当前实例的配置名称逐字节相等时接手。复用固定版 [LeviLamina 原生广播更新入口](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src-server/ll/core/main_win.cpp#L178-L192)，即设置处理器的 `mServerName` 后调用 `updateServerAnnouncement()`。
+- 只在服务器游戏线程发现已接收入站连接、正在运行的同一存档，且真实处理器的 **非空** 原名称与当前实例的配置名称逐字节相等时接手。复用固定版 [LeviLamina 原生广播更新入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/server/common/ll/core/main_win.cpp)，即设置处理器的 `mServerName` 后调用 `updateServerAnnouncement()`。
 - 将 Presentation 的当日标题及轮换副标写入 **同一个** 服务器名称字段（标题 · 副标）。不声称客户端一定显示两行，不触碰协议里的世界名、版本、玩家数量或端口字段。分号拒绝；超过本适配器自限的 128 个 UTF-8 字节时只发布标题，不拆字符。每秒采样，变更才发布，两次常规发布至少间隔 5 秒。Presentation 默认按 6 秒轮换，客户端可能缓存。
 - 删除私有标记、停用 Presentation、内容异常或停用 Host 时撤销。仍是同一实例、处理器和存档，且当前值仍是最后一次写入、配置基准未改变时，才逐字节恢复原名称。如有其他写方修改名称或基准，主动让出，不覆盖对方，也不在本轮自动抢回。外线程停用时不碰网络处理器；若仍继续服务，由下次游戏线程 tick 恢复。正式关服如果没有后续 tick，则进程退出后丢弃内存状态，无持久设置需还原。
-- 双字段未接入：[固定引擎公开的 `ServerLocator`](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/ServerLocator.h#L23-L34) 是带加入与认证参数的完整发布动作，不是独立副标题读写接口；[`RakNetServerLocator` 具体入口](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/network/RakNetServerLocator.h#L285-L299) 标记为 [该版本不可用的 `MCNAPI`](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/_HeaderOutputPredefine.h#L11-L16)。不改关卡实际名称、目录或者传输与认证参数来实现副标题。
-- 尚未构建或在 BDS/手机上运行。验收须观察实际服务器列表/独立正常客户端的名称更新，覆盖副标轮换、无标记、其他写方、撤销后的原始字节、卸载以及客户端缓存。隔离适配器不代表公共服已启用，不代表正式双行已经支持。
+- 双字段未接入：[固定引擎公开的 `ServerLocator`](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/ServerLocator.h) 是带加入与认证参数的完整发布动作，不是独立副标题读写接口；[`RakNetServerLocator` 具体入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/RakNetServerLocator.h) 标记为 [该版本不可用的 `MCNAPI`](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/_HeaderOutputPredefine.h)。不改关卡实际名称、目录或者传输与认证参数来实现副标题。
+- 构建结果以对应提交的 Actions 为准，BDS 和手机仍待实测。验收须观察实际服务器列表/独立正常客户端的名称更新，覆盖副标轮换、无标记、其他写方、撤销后的原始字节、卸载以及客户端缓存。隔离适配器不代表公共服已启用，不代表正式双行已经支持。
 
 ## 风华发包频率
 

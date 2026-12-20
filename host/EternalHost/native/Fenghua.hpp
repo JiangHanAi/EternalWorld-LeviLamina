@@ -6,6 +6,7 @@
 #include "EternalSDK/Presentation/fenghua.hpp"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/Path.h"
+#include "mc/deps/core/file/PathView.h"
 #include "mc/network/packet/SpawnParticleEffectPacket.h"
 #include "mc/resources/Pack.h"
 #include "mc/resources/PackInstance.h"

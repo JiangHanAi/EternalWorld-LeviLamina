@@ -14,7 +14,7 @@
 
 - Host 对照私有管理时钟隔离清单、实际服务器 World 的绝对存档路径及该存档内独立标识。必须用管理时钟专用审定记录；手册的配置、标记、序号及原件不能互用。
 - 运营者须先有该玩家在此存档真实取得及重载时独立保存的两份原生 `SaveToDisk` 物品快照及两份经人工核查的证据。Host 对照实际快照原始字节、审批号、所有者、存档、序号、时序和各摘要。只写显示名、自填标记、声明摘要而无原生文件，都不构成证据。同一人其它背包槽位及副手检出同序号时拒绝。检查引擎报告的库存锁与死亡保留是前置读取条件，不写入或实现锁。
-- [固定 LeviLamina 原生用品事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerUseItemEvent.cpp#L16-L30) 不保证所有客户端的原版时钟手势均发到服务端。只有成功核验并显示表单才消费该手势，未命中不干扰原版。本人手持核验也可用 `/ecore management-clock`，不能绕过证明。
+- [固定 LeviLamina 原生用品事件](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerUseItemEvent.cpp) 不保证所有客户端的原版时钟手势均发到服务端。只有成功核验并显示表单才消费该手势，未命中不干扰原版。本人手持核验也可用 `/ecore management-clock`，不能绕过证明。
 - 打开后的页面、确认和写入，同步复核本次会话、Core 实例、管理模块代际、身份和职司修订号、实时手持存档及同一审定证据。原管理端继续单独判定具体权限；提前显示过按钮不算批准。切换物品时无法继续，持有原件但角色取消也无法继续。表单不缓存玩家指针或授权；两分钟后须重新打开。
 
 目前只核验运营者已审的原生物品指纹及其当前绑定，不证明该序号有不可克隆的引擎身份，也没有签发、保护、发放或回收流程。跨世界、不可信证据或无实际样本不启用。真实发放/换发、转让或进入外部容器、防丢弃、重启及死亡路径仍要独立设计与验收，需要真实 BDS 和客户端证据；未执行该验收。
@@ -35,4 +35,4 @@
 
 私有 `config/world-maintenance-validation.json` 默认不存在。仅在 World 已核验隔离存档时读入：`mode=isolated-maintenance`、`world_instance_id`、`until_unix_ms`、`reason`、`approved_xuids` 五个字段；最后一项为运营者当次明确核准的完整认证账号列表，不包含任何默认身份。仅有白名单不能入服。两次名单核对后，Host 还要通过专用的 Core 只读接口核实服主或当前 Administrator 职司。撤销职司或移出名单后，下次准入复核即失效。新增名单成员须重新启用。最多七天，期满自动恢复原判定；初始白名单内的账号加入时重新核对当前文件，不修改在线玩家或正式世界。
 
-固定版 [ServerNetworkHandler](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/network/ServerNetworkHandler.h#L685-L696) 对主客户端走 _processValidatedLoginPacket，对分屏走 _onSubClientAuthenticated。原生认证资料和 Full 请求必须同时成立。维护窗口内，原名单与当前名单均有该账号才继续原生流程。否则按原连接和客户端槽拒绝，并显示北京时间。名单文件损坏、删除或改为其他存档均不能给新账号放行。角色核验只读已认证 XUID 对应的 Core 职司，不新建玩家。服务不可用、代际失效、非绑定线程或无法核验时拒绝。维护仅管新连接，不踢出在线玩家。固定 BDS 未导出 MessToken 的拷贝与析构，故不接管按值传递该对象的最终裁决。须隔离实测主连接、分屏、拒绝后重连和原生拒绝。
+固定版 [ServerNetworkHandler](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/ServerNetworkHandler.h) 对主客户端走 _processValidatedLoginPacket，对分屏走 _onSubClientAuthenticated。原生认证资料和 Full 请求必须同时成立。维护窗口内，原名单与当前名单均有该账号才继续原生流程。否则按原连接和客户端槽拒绝，并显示北京时间。名单文件损坏、删除或改为其他存档均不能给新账号放行。角色核验只读已认证 XUID 对应的 Core 职司，不新建玩家。服务不可用、代际失效、非绑定线程或无法核验时拒绝。维护仅管新连接，不踢出在线玩家。固定 BDS 未导出 MessToken 的拷贝与析构，故不接管按值传递该对象的最终裁决。须隔离实测主连接、分屏、拒绝后重连和原生拒绝。

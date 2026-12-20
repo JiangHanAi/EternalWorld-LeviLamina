@@ -39,6 +39,10 @@ jobs:
           $commit = (git rev-parse --verify HEAD).Trim()
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve build commit' }
           "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Check documentation and dependency pins
+        run: python -B tools/sync_docs.py
+      - name: Rehearse schema migration, rollback and replay
+        run: python -B tools/test_migrations.py
       - name: Prepare hash-verified official XMake, LLVM 22, SQLite and recipes
         run: ./tools/Prepare-CI.ps1
       - name: Audit public source tree

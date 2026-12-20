@@ -59,7 +59,7 @@ Core 在首次真实创建稳定玩家和零值账户的同一事务保存原始
 
 运营核验材料放在仅服主可写的 `config/life/handbook-originals/<Core 玩家ID>/`。需要原始 `issue.nbt`、独立重载 `reload.nbt` 两个真实 `SaveToDisk` 的二进制导出，以及两份不同的 `issue.trace`、`reload.trace`。私有 `approval.json` 的确切字段为：`mode=owner-reviewed-isolated-original`，四个 32 位十六进制 `world,player,claim,serial`，`stack_sha256,issue_trace_sha256,reload_trace_sha256`，以及先后发生的 `issued_at_unix_ms,reloaded_at_unix_ms`。程序核验文件、摘要、身份和逐字节一致性，不代替服主审阅证明过程。仓库不提供任何造好的物品、假回执、预配开关或写入存档工具。
 
-固定 [LeviLamina ItemLockHelper](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/item/ItemLockHelper.h) 的读取能力只证明当前原件配置；不能以此当作所有交易/外部容器、死亡保留、跨重启的实机验收。[Bedrock ItemLockMode](https://learn.microsoft.com/en-us/minecraft/creator/scriptapi/minecraft/server/itemlockmode?view=minecraft-bedrock-stable) 与行为验收需分开。此次不发行、不补发、不覆盖或删除任何格子，未验证世界中保护拦截路径。
+固定 [LeviLamina ItemLockHelper](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/item/ItemLockHelper.h) 的读取能力只证明当前原件配置；不能以此当作所有交易/外部容器、死亡保留、跨重启的实机验收。[Bedrock ItemLockMode](https://learn.microsoft.com/en-us/minecraft/creator/scriptapi/minecraft/server/itemlockmode?view=minecraft-bedrock-stable) 与行为验收需分开。此次不发行、不补发、不覆盖或删除任何格子，未验证世界中保护拦截路径。
 
 ## 签到登记回执 006
 
@@ -85,7 +85,7 @@ Life 只保留不可变的原 Core 单和入账时间。命令没有物品或经
 
 只有已登记今日普通签到且原银两、声望账本经 Core 确认的真实生存/冒险玩家可以请求。原版 XP 为同一 v1 冻结计划的 60–120 点，不接受客户端金额，不给补签、其他玩家或历史日期发放。宿主须同时核对两个隔离开关：原有签到账本和私有 `config/life/checkin-xp.json`。后者同样只包含 `mode=isolated-test`、实际存档的绝对 `storage_path`、非零小写 32 位十六进制 `world_instance_id`，并使用该存档的独立普通文件 `.eternalworld-checkin-xp-id`；两套标记须为同一实际隔离存档。仓库不安装任何开关。
 
-先完成 Core 的签到账本原单，再用 `/ecore life-xp confirm <本人今日签到回执>`。Life 事务先固定玩家、存档、服务日、原始两个回执、数量、交接身份和写前原版经验；Host 在同一游戏线程复核原经验和 UTC+8 04:00 周期，再调用固定版 [Player API](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/actor/player/Player.h) 增加精确 XP。仅将精确在线增量记为临时观测，不调用全服强制保存，也不推断 BDS 存盘。取消、微调、不同增量、游戏崩溃、切服或观测超时均留原单待人工调查，不创建第二次写入，跨周期更不会补做旧单。玩家可用 `life check-in-xp-status <本人回执>` 只读取得自己的尝试号。
+先完成 Core 的签到账本原单，再用 `/ecore life-xp confirm <本人今日签到回执>`。Life 事务先固定玩家、存档、服务日、原始两个回执、数量、交接身份和写前原版经验；Host 在同一游戏线程复核原经验和 UTC+8 04:00 周期，再调用固定版 [Player API](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/player/Player.h) 增加精确 XP。仅将精确在线增量记为临时观测，不调用全服强制保存，也不推断 BDS 存盘。取消、微调、不同增量、游戏崩溃、切服或观测超时均留原单待人工调查，不创建第二次写入，跨周期更不会补做旧单。玩家可用 `life check-in-xp-status <本人回执>` 只读取得自己的尝试号。
 
 服主通过 Core 本人角色授权使用 `life check-in-xp-audit <尝试号>` 查看本次待查信息。**只有观察完成且存在两份独立、实际留存、针对本尝试的证据才允许勾验**：
 
@@ -100,7 +100,7 @@ Life 只保留不可变的原 Core 单和入账时间。命令没有物品或经
 
 本人当日日常签到的真实银两/声望原账已由 Core 核验后，验证版可用 `/ecore life-items confirm <本人今日签到私密回执>` 领取一项明确映射的冻单物资。仅分配原版栈，不接受玩家提供的物品数据：面包 3–6、熟牛肉 2–4、火把 8–16、箭 8–16、铁锭 1–3、纸 4–8、绿宝石 1–2，数量必须与原冻单逐件一致。仓库初版及当前 v1 生成代码与规格均为熟牛肉 2–4，原版物品为 [minecraft:cooked_beef](https://learn.microsoft.com/en-us/minecraft/creator/reference/source/vanillabehaviorpack_snippets/items/cooked_beef?view=minecraft-bedrock-stable)。此前文档所述 3–6 未获原生成代码支持；超出 2–4 的原记录不发放、不缩量、不改旧计划。两种各一瓶的原始药剂冻单仅映射到普通饮用版：`healing_potion` → `minecraft:potion` aux 21，`night_vision_potion` → 同一物品 ID aux 5；不接受 22 强效治疗、6 延长夜视、水瓶、喷溅、滞留或任何替代品。盘缠为附加银两的冻单没有物资腿，不能再领包。
 
-药剂的变体取 [Microsoft Bedrock Creator 表](https://learn.microsoft.com/en-us/minecraft/creator/documents/create-custom-potions?view=minecraft-bedrock-stable)中的非增强、非延长值；该表的版本并非本项目锁版。锁定 [LeviLamina v26.51.6 原版堆栈 API](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/item/ItemStack.h) 与 [运行期药剂表](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/item/alchemy/Potion.h) 在预检和实际写入时再次核对：必须是原版 ID、准确 aux、单一基础效果、名称登记和保存/重读一致；普通夜视还必须与延长变体可区分。任一条件不符拒绝发放，不更改冻结条目。Commerce 026 仅正向扩充物资码；新药剂包裹区分码 8/9，保留旧包裹的指令、ID、数量、审计摘要与 025 保存证据关联。待锁定 BDS 与真实客户端确认，不能把源码支持当成已发放。
+药剂的变体取 [Microsoft Bedrock Creator 表](https://learn.microsoft.com/en-us/minecraft/creator/documents/create-custom-potions?view=minecraft-bedrock-stable)中的非增强、非延长值；该表的版本并非本项目锁版。锁定 [LeviLamina v26.60.14 原版堆栈 API](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/item/ItemStack.h) 与 [运行期药剂表](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/item/alchemy/Potion.h) 在预检和实际写入时再次核对：必须是原版 ID、准确 aux、单一基础效果、名称登记和保存/重读一致；普通夜视还必须与延长变体可区分。任一条件不符拒绝发放，不更改冻结条目。Commerce 026 仅正向扩充物资码；新药剂包裹区分码 8/9，保留旧包裹的指令、ID、数量、审计摘要与 025 保存证据关联。待锁定 BDS 与真实客户端确认，不能把源码支持当成已发放。
 
 仍需原签到账本隔离配置和单独的私有 `config/life/checkin-items.json`；后者只包含 `mode=isolated-test`、真实存档绝对 `storage_path`、非零 32 位小写十六进制 `world_instance_id`。真实存档根目录须有独立普通文件 `.eternalworld-checkin-items-id`，其值与同一实际存档的账本标记、Core 批准隔离 ID 一致。仅 Commerce 验证构建提供本服务；仓库不安装任何生效配置。
 
@@ -124,7 +124,7 @@ Owner 可用 `life bounty-xp-audit <尝试号>` 核对并按独立操作轨迹�
 
 ### 原版经验累计：可核验经验球子集（Life 019）
 
-显式隔离存档可累计真实玩家从已消费原版经验球实际进入等级/点数的正增量。不读可取消的经验事件名义金额；验证针对 [固定 LeviLamina 版本的经验球拾取实现接口](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/actor/item/ExperienceOrb.h) 与 [玩家经验属性实现](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/actor/player/Player.cpp)。Host 在服务器实际经验球的同步拾取调用中只接受一次匹配的引擎经验增加调用，取得并交叉核对写前写后总经验、同一稳定玩家/认证世代和同一存档；之后核验持久球实体已被消费。等级跨越按固定版的 XP 级别公式折算，无法可靠读取或取消、零/负变化、重入歧义统统不记。签到和悬赏的经验交接用自己的独立保存复核累计，明确排除此路径。
+显式隔离存档可累计真实玩家从已消费原版经验球实际进入等级/点数的正增量。不读可取消的经验事件名义金额；验证针对 [固定 LeviLamina 版本的经验球拾取实现接口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/item/ExperienceOrb.h) 与 [玩家经验属性实现](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/player/Player.cpp)。Host 在服务器实际经验球的同步拾取调用中只接受一次匹配的引擎经验增加调用，取得并交叉核对写前写后总经验、同一稳定玩家/认证世代和同一存档；之后核验持久球实体已被消费。等级跨越按固定版的 XP 级别公式折算，无法可靠读取或取消、零/负变化、重入歧义统统不记。签到和悬赏的经验交接用自己的独立保存复核累计，明确排除此路径。
 
 - `config/life/native-orb-xp.json` 为私有隔离开关，只含 `mode=isolated-test`、实际存档的绝对 `storage_path`、非零小写 32 位十六进制 `world_instance_id`。实际存档普通文件 `.eternalworld-native-orb-xp-id` 须与之匹配；无默认设置。
 - 待确认和待写入的事实合计最多 256 条。正常按 30 秒或已核验真人真实登出批量落盘；同一事务以完整存档标识+持久经验球 ID 去重，再按玩家累计精确正增量。正常关停尽量提交；进程崩溃或容量不足可能漏记，不补造。重复或冲突的不累计第二次。
@@ -185,7 +185,7 @@ Core 005 一次事务新增 **300 两（30,000 最小单位）**、唯一银两�
 
 默认不收发；既有知己关系和默认的非隐世状态都不算同意。本人可在知己隐私表单明确开启或关闭，也可使用 friends presence on|off。Life 004 迁移保留原书帖与已处理请求，未迁入任何同意记录。双方都同意且仍为确认知己，并且都不隐世、任何方向均未屏蔽，Life 才给出已知关系编号。隐世不会删除已保存的同意，退出隐世会恢复原选择。仅单独发给对方正在使用的游戏内连接，不显示昵称、账号、维度或位置，不广播，不发离线消息，不提供在线列表。
 
-固定 LeviLamina 26.51.6 的 PlayerJoinEvent 发生在原生本地玩家初始化处理之前且可取消，Host 不在这里发消息。只在真实连接原先未初始化、Core 接受后记录短时值候选。后续真实 Level tick 须找到同一 Core 实例、同一真人 PlayerId 和连接世代，且引擎已完成初始化、不再加载；收件人也必须是同一实际服务器 Level 的当前已认证会话。发送前通过只有 Host 可查的 life.native.friend-presence.v1 权威逐对复核双方同意、关系、隐世和屏蔽状态，并重新核对收件会话。启动重绑、重复初始化、已断开、无资格或八秒未确认均丢弃。五分钟内同一知己的重复上线限流，同一接收方提示至少间隔五秒，超限不补发。未运行 BDS 及真实客户端验收。
+固定 LeviLamina 26.60.14 的 PlayerJoinEvent 发生在原生本地玩家初始化处理之前且可取消，Host 不在这里发消息。只在真实连接原先未初始化、Core 接受后记录短时值候选。后续真实 Level tick 须找到同一 Core 实例、同一真人 PlayerId 和连接世代，且引擎已完成初始化、不再加载；收件人也必须是同一实际服务器 Level 的当前已认证会话。发送前通过只有 Host 可查的 life.native.friend-presence.v1 权威逐对复核双方同意、关系、隐世和屏蔽状态，并重新核对收件会话。启动重绑、重复初始化、已断开、无资格或八秒未确认均丢弃。五分钟内同一知己的重复上线限流，同一接收方提示至少间隔五秒，超限不补发。未运行 BDS 及真实客户端验收。
 
 ### 同行邀约的避世联动
 
@@ -214,7 +214,7 @@ Host 先查原账，只在 Core 明确确认没有原单且存在有效批准时
 
 默认不订阅引擎事件，须显式启用 Life 与 Content、完成原有 Core 独立授权，并在 Host 私有运行配置 config/life/commission-observer.json 填写严格对象：mode 为 isolated-test，storage_path 为被授权测试存档的绝对路径，world_instance_id 为此存档稳定、不为零、32 位小写十六进制标识。该存档根目录还必须有常规文件 .eternalworld-commission-id，内容完全匹配标识。不同测试存档应使用不同标识，不要把私有配置或实际存档提交到 GitHub。无文件、配置错误、身份不匹配或缺服务均不启用监听；成功只记一条无路径无标识的日志。
 
-Hook 使用固定工具链 LeviLamina 26.51.6 的 MobDieEvent。只收集敌对非玩家 Mob、双方处于同一真实维度、仇恨目标等于直接近战最后一击的已认证生存/冒险玩家；环境、创造模式、间接攻击、替身及非当前存档一律不算。该事件在原生死亡调用之前触发，因此先按持久 ActorUniqueID 暂存候选，再在该测试世界的后续服务端 tick 解析同一实体；只有尚可找到、已不存活且生命值归零才递交给 Life。失联、不能确认、跨刷新边界或检测负载都按未确认处理，不补造行为。尚未识别刷怪笼/蛋来源，不能宣称生产环境反刷已完备。
+Hook 使用固定工具链 LeviLamina 26.60.14 的 MobDieEvent。只收集敌对非玩家 Mob、双方处于同一真实维度、仇恨目标等于直接近战最后一击的已认证生存/冒险玩家；环境、创造模式、间接攻击、替身及非当前存档一律不算。该事件在原生死亡调用之前触发，因此先按持久 ActorUniqueID 暂存候选，再在该测试世界的后续服务端 tick 解析同一实体；只有尚可找到、已不存活且生命值归零才递交给 Life。失联、不能确认、跨刷新边界或检测负载都按未确认处理，不补造行为。尚未识别刷怪笼/蛋来源，不能宣称生产环境反刷已完备。
 
 Life 从 Content 取当前真实发布、且在观察时生效的悬赏元数据，不能由 Host 或玩家提交任务目标。稳定标识为完整 128 位存档标识 + 64 位持久 ActorUniqueID，不使用连接内 runtime ID 或随机请求号。事务在 commission_facts 去重并更新相应 commission_runs，将玩家和存档、不同职类、周期与首次接受的版本绑定，只累加到目标。事件队列最多 256 条，常态每 60 秒、登出、停用和达到队列上限时集中落盘；进程崩溃或候选未确认可能丢失尚未写入的事实，不当成恰好一次持久交付。观察行为本身不触发任何资产发放。采集、采矿、探索与生产积分尚未接线。Windows 构建、真实 BDS 及客户端验收待执行。
 
@@ -222,7 +222,7 @@ Life 从 Content 取当前真实发布、且在观察时生效的悬赏元数据
 
 只有服主显式在已核实的同一悬赏观察器存档根放置普通文件 `.eternalworld-commission-wheat-id`，并写入与原 `.eternalworld-commission-id` 一致的存档标识，才启用此来源。仓库不写配置、不预发任务；Content 须实际刊行当前有效的 `mature-crop-harvested` 定义。
 
-Host 观察固定 [LeviLamina SurvivalMode::destroyBlock](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/gamemode/SurvivalMode.h) 的真实结果，不改原操作与保护判定。只在同一隔离主世界、认证的生存类玩家可见近距离、区块已经加载、原版 `minecraft:wheat` 的实际 `growth` 状态为 7 时记录候选；取消、拒绝、非近距破坏、未成熟块、原坐标没有实际变为空气都不计数。数值状态根据 [Bedrock 方块状态](https://learn.microsoft.com/en-us/minecraft/creator/reference/content/blockreference/examples/blockstateandtraitlistings?view=minecraft-bedrock-stable) 读取，不使用背包、掉落、玩家命令、计时或原版 ID 的默认方块状态。
+Host 观察固定 [LeviLamina SurvivalMode::destroyBlock](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/gamemode/SurvivalMode.h) 的真实结果，不改原操作与保护判定。只在同一隔离主世界、认证的生存类玩家可见近距离、区块已经加载、原版 `minecraft:wheat` 的实际 `growth` 状态为 7 时记录候选；取消、拒绝、非近距破坏、未成熟块、原坐标没有实际变为空气都不计数。数值状态根据 [Bedrock 方块状态](https://learn.microsoft.com/en-us/minecraft/creator/reference/content/blockreference/examples/blockstateandtraitlistings?view=minecraft-bedrock-stable) 读取，不使用背包、掉落、玩家命令、计时或原版 ID 的默认方块状态。
 
 一个坐标在同一世界、定义和周期内最多计一次，即使重新种植、重复观察或回放同一地块也不会重复入账；实现只覆盖成熟小麦，不把其他作物混入。与版本锁定和封顶的真实进度同事务写入，首发时从其本人已落盘的该类坐标证据验证是否达到目标。按原观察器上限批量落盘；尚未提交的事实可能在进程中止时丢失，不自动补记。不直接发奖；领取仍走发布条款、隔离授权与原回执链。未运行构建、BDS 或真实存档复核。
 
@@ -253,7 +253,7 @@ Core 014 用认证玩家与漏签服务日锁定唯一固定费用，150 两即 
 
 仅在已经通过 commission-observer.json、物理存档路径及原 .eternalworld-commission-id 核对的隔离存档中可选启用。另需同一存档根目录的常规文件 .eternalworld-commission-walking-id，内容与原世界 ID 完全相同；默认不创建、不启用，不更改 server.properties。运行时要求该玩家的原生严格移动及回放设置实际启用。隔离开关不替代日后 Windows/BDS 验收。
 
-只读固定 Levi 26.51.6 原生移动统计系统的**引擎 travel 前位置和同一次计算后的实际位置**。只累计真人认证会话在已加载主世界地面上有输入的连续水平位移；加入、断线、位移起点不连续、非正常位置模式、传送/换维间断都会断开采样。无输入、载具、游泳/水/熔岩、飞行/鞘翅、爬行/攀爬、腾空、可观察受击时间及异常大步长均不计。正常地面疾跑不按状态强制排除；每服务器 tick 至多认可一段、水平每段最多半格，无法证明的回放或异常速度不补计。这些是证据阈值，不是服务器移动规则或完整反作弊。固定来源：[Levi 26.51.6 移动统计声明](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/common/Globals.h#L907-L912)、[严格移动属性](https://learn.microsoft.com/en-us/minecraft/creator/documents/bedrockserver/server-properties)。
+只读固定 Levi 26.60.14 原生移动统计系统的**引擎 travel 前位置和同一次计算后的实际位置**。只累计真人认证会话在已加载主世界地面上有输入的连续水平位移；加入、断线、位移起点不连续、非正常位置模式、传送/换维间断都会断开采样。无输入、载具、游泳/水/熔岩、飞行/鞘翅、爬行/攀爬、腾空、可观察受击时间及异常大步长均不计。正常地面疾跑不按状态强制排除；每服务器 tick 至多认可一段、水平每段最多半格，无法证明的回放或异常速度不补计。这些是证据阈值，不是服务器移动规则或完整反作弊。固定来源：[Levi 26.60.14 移动统计声明](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/common/Globals.h)、[严格移动属性](https://learn.microsoft.com/en-us/minecraft/creator/documents/bedrockserver/server-properties)。
 
 Host 短批次只提交千分格整数；Life 按已经公开且仍生效的定义/周期暂存，通常约 60 秒、达到目标或真实断线时保存，精确批次不可修改，重复/交叠时间不累计，同角色同原周期封顶。对不确定的发布和过期边界保守丢弃。未落盘的缓存可能在硬退出时丢失。既有奖励准备要求该玩家同周期原生凭证和已持久化进度都达到真实发布目标，不提供自动发奖、示例活动、贡献信誉或委托金额；后续钱包、XP、结单维持现有独立核验。没有同时实现生涯行程或「远行客」头衔。本次未运行构建、真实客户端/BDS 或存档复核。
 

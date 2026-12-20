@@ -131,7 +131,7 @@ public:
             if(!lease_) lease_.emplace(Lease{*live,current,std::move(desired)});
             else lease_->written.swap(desired);
             current.swap(staged);
-            handler.updateServerAnnouncement(); // Same operation as LeviLamina v26.51.6 at startup.
+            handler.updateServerAnnouncement(); // Same operation as LeviLamina v26.60.14 at startup.
             nextWrite_=when+std::chrono::seconds(5);
         } catch (...) {
             warning("Isolated MOTD disabled after a runtime or configuration error");

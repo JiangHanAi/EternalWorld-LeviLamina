@@ -18,33 +18,40 @@
 
 模块只能打开自己的数据库。Core 是 coin 与声望的唯一写入者；Commerce/Life/Encounters 持久化业务申请，再通过经授权的 Core 接口申请结果。Content 拥有定义，Life 拥有玩家进度；World 拥有坐标、土地几何与成员；Management 只持有流程与结果引用。
 
-## 依赖
+## 模块加载依赖
+
+下面按各模块 `Module.cpp` 的 `EmDependency` 声明列出，运行时跨模块业务流程还需要 Host 事件、能力和各自的授权。
+
+| 模块 | 必需的内部模块 | 可选的内部模块 |
+|---|---|---|
+| Core、Presentation | 无 | 无 |
+| Commerce、Content、Encounters | Core | 无 |
+| Life、Management | Core | Content |
+| World | Core | Life |
+
+Host 按依赖排序，必需依赖缺失或有环时拒绝启用。Presentation 通过 Host 服务发布渲染接口。常规包默认只启用 Core。隔离配置将八个模块全部设为必需，缺少任何模块都应排查原因。
+
+## 原生操作与结算
 
 ```mermaid
-graph TD
-  LL[LeviLamina] --> H[EternalHost]
-  H --> C[EternalCore]
-  C --> CO[EternalCommerce]
-  C --> L[EternalLife]
-  C --> W[EternalWorld]
-  C --> CT[EternalContent]
-  C --> P[EternalPresentation]
-  C --> E[EternalEncounters]
-  C --> M[EternalManagement]
-  CT --> L
-  CT --> P
-  CT --> E
-  L --> P
-  W --> E
-  CO --> M
-  L --> M
-  W --> M
-  CT --> M
-  P --> M
-  E --> M
+sequenceDiagram
+    participant H as Host
+    participant C as Core
+    participant M as 业务模块
+    participant B as BDS
+    H->>C: 认证会话与当前权限
+    H->>M: 传入已授权操作
+    M->>C: 用原订单请求结算
+    C-->>M: 返回持久回执
+    opt 需要原生物品交付
+        H->>B: 核对原槽位并交付
+        B-->>H: 返回实际保存结果
+        H->>M: 关联原订单和存盘凭证
+    end
+    M-->>H: 返回完成或待核对状态
 ```
 
-箭头表示提供方至消费方。只声明实际使用的依赖；required 缺失、版本不兼容或依赖环须拒绝启用。optional 缺失时隐藏入口并返回明确不可用结果。Core 不反向依赖业务；失去 Core 时禁止资产写入，不回退私有余额。
+图示以先扣款再交付的订单为例。收购、退款和经验写入有各自的先后顺序，参见[交付说明](docs/PHASE3_DELIVERY.md)。
 
 ## Host 与生命周期
 

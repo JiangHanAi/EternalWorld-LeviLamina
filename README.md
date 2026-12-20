@@ -8,50 +8,40 @@
 
 仓库维护基于 **LeviLamina 的原生 C++20 插件和 SDK**。这里不提供公开服务器地址、世界存档或完整服务端安装包。
 
-要在独立测试服试用全部八个模块，请从同一次成功的 Actions 构建下载 `EternalWorld-isolated-windows-x64`，按[隔离测试说明](docs/ISOLATED_QUICKSTART.md)准备。常规包仍只默认启用 Core，切勿混用两套 DLL。
+## 八模块隔离内测
 
-> **代码、验证和部署相互独立**
->
-> 下面描述本仓库的实现范围。是否通过 Windows 构建与分组测试，以对应提交的 [Actions 记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) 为准；隔离 BDS、真实客户端、跨库存盘和开服验收需要另外取证。默认配置只启用 Core，隔离功能须按各模块的授权要求启用，不打开全部开关直接开服。
+<!-- eternal:generated -->
 
-## 玩法和实现范围
+Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户端 **1.26.60.5**
 
-| 玩法方向 | 目前的开发源码 | 未完成或待验收 |
+<!-- /eternal:generated -->
+
+在 [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)中选中目标提交。要试用全部八个模块，请下载 **`EternalWorld-isolated-windows-x64`**，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)生成本机配置。常规包 `EternalWorld-windows-x64` 仅默认启用 Core。两套 DLL 不可混装。
+
+当前为 Alpha。旧版 26.51 存档和新测试实例应保持隔离。核对 [Windows 测试记录](TEST_REPORT.md) 后，仍需在同一产物上完成真实服务端、双客户端和存档验收。
+
+[项目状态](CURRENT_STATUS.md) · [下一步](TODO.md) · [构建](BUILD.md) · [版本与依赖](DEPENDENCY.md) · [变更记录](CHANGELOG.md)
+
+## 现在能测试什么
+
+| 模块 | 已接入的玩法或服务 | 重点验收 |
 |---|---|---|
-| **钱庄与商贸** | 本人余额、账簿和富甲榜；转账确认时重新核对在线收款人和手续费。隔离存档授权后，可核验伴礼本金和原领取、处理指定原托管收购，并将到期未售的合格寄售送回唯一原取件单。 | 正式物料价格、配方审计及迁移；满包、掉线、重启后的实物对账。 |
-| **签到与成长** | 普通签到逐项核对原银两、声望、经验存盘及所需物资。原单全部核实后才结算对应服务日并计入连签。已有按实际经验球拾取累计的隔离路径。 | 补签已有仅限核验隔离服的付费预检、原奖项及全凭证结算，独立保存复核与实际客户端验收尚未执行；连签里程碑及其他经验来源仍待补齐。 |
-| **宅地与旅行** | 本人主居所和核心地标有免费入口；隔离档普通居所须明确确认 5 两，先托管，核对同一玩家抵达后才结账。隔离世界已有部分宅地与交互保护；原生静止和真实抵达均核实后才结算同行费。 | 已识别的原生死亡掉落可限原主拾取，仍缺延长存活、持久遗物保护及活塞等间接交互；隔离档重返故地已接经本人确认的原死亡记录、150 两托管和抵达结算，重连后不采用未经当前会话确认的旧死亡点。 |
-| **悬赏与首领** | 隔离档已有真实敌对击败、成熟小麦和主世界地面远行凭证；天然铁矿只接入原生生成过程可证的隔离路径。已授权的原悬赏可逐项核验银两、声望与经验，首领可核对原账和获准物品。 | 其他来源的任务进度、正式首领模板与技能；真实双人归因、离线恢复和发奖存盘验收。 |
-| **运营与展示** | 有版本化江湖告示、部分真实主城 NPC、本人 HUD、权威声望榜，以及凭实际签到或悬赏原单认定的荣誉。隔离版付费称号可按本人原账切换佩戴，声望只作门槛。隔离策略可对原预警之后的新转账或伴礼出资作限时处理；风华仅在必要资源包与实际 TPS 门槛通过时发包。 | 付费称号仍须真实客户端核验；正式风华、维护准入及部分管理动作；固定引擎版本的双字段 MOTD 仍无已验证的独立接口。 |
+| Core | 认证会话、职司、资产账本、回执和事件投递 | 身份变更、原单重放和旧账对账 |
+| Commerce | 钱庄、伴礼、收购和寄售。确认转账时复查收款人及费用 | 物价和配方依据、满包、掉线和重启后交付 |
+| Life | 入服、签到、补签、知己、连签与委托进度 | 经验和物品真实存盘、重复领取、跨日边界 |
+| World | 宅地、旅行、切磋、活塞与漏斗的部分保护。隔离遗物可按原实体及物品恢复剩余保护时间 | 真实区块重载、原物消失、改写、自动转移与传送结算 |
+| Content | 版本化公告、指南、NPC 与悬赏定义。按已发布版本核对奖励 | 任务来源、周期切换、原奖励与实际到账 |
+| Management | 警示、申诉、审批和审计。维护准入同时检查名单与当前 Core 角色 | 登录前撤权、处罚执行及独立回执 |
+| Presentation | 移动端菜单、HUD、称号和诗笺。风华低于 18 TPS 降频，低于 16 TPS 暂停 | 手机显示、资源包、服务器列表标题与恢复 |
+| Encounters | 首领召唤、伤害归因、奖励复核与低血量反击阶段 | 双人击杀、预警时序、重启和发奖防重 |
 
-完整边界和近期改动请看 [功能整合](docs/FUNCTIONAL_INTEGRATION.md) 与 [发布收尾清单](docs/RELEASE_CLOSURE.md)。
+上表包含需单独授权的隔离功能。具体条件见[功能整合](docs/FUNCTIONAL_INTEGRATION.md)、[收尾清单](docs/RELEASE_CLOSURE.md)和[实服证据表](docs/ISOLATED_RELEASE_EVIDENCE.md)。
 
-## 工程架构
+## 工程结构
 
-```text
-Minecraft BDS + LeviLamina
-└─ EternalHost.dll                 ← 唯一直接加载的 LeviLamina 插件
-   ├─ EternalCore.dll              ← 认证、权限、资产、账本、回执与审计
-   ├─ EternalCommerce.dll          ← 钱庄、伴礼、集市、收购与寄售
-   ├─ EternalLife.dll              ← 签到、经验、成长、知己与悬赏进度
-   ├─ EternalWorld.dll             ← 宅地、居所、旅行、保护与死亡记录
-   ├─ EternalContent.dll           ← 告示、指南、活动与悬赏定义
-   ├─ EternalManagement.dll        ← 职司、案件、审批及运营审计
-   ├─ EternalPresentation.dll      ← 表单、HUD、主题、诗笺与称号展示
-   └─ EternalEncounters.dll        ← 首领、战斗归因与奖励
-```
+LeviLamina 只加载 `EternalHost.dll`。Host 负责引擎事件、原生接口和内部模块生命周期。八个内部 DLL 通过 EternalSDK 的版本化 C 接口通信，各自维护私有数据。跨库的银两、经验和实物按原订单、回执与存盘证据逐项核对。
 
-Host 管理生命周期、服务注册和引擎边界。八个内部模块通过 **EternalSDK 的版本化 C ABI** 与事件总线协作，不共享 SQLite 句柄或读取彼此的私有数据库。Core 是身份、权限与钱包的唯一权威；跨模块交付应能核对原单。结果不明时保留待核状态，不自动重扣、重发或重传。
-
-[架构说明](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [模块开发](MODULE_DEVELOPMENT.md)
-
-## 构建和隔离验证
-
-1. 查看 [构建指南](BUILD.md) 和 [工具链锁](tools/build-lock.json)。当前固定目标是 **Windows x64 / BDS 1.26.51.1 / LeviLamina 26.51.6**，用 xmake 和固定 LLVM 工具链编译。
-2. 仅使用与目标提交对应的 [Windows Actions 产物](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)，并核对 SHA-256。旧产物只能验证它对应的历史提交。需要自己编译或修改模块时，从 [构建指南](BUILD.md) 开始。
-3. 准备独立测试世界，用 [模块配置示例](config/modules.example.json) 起步。运营者身份、权限范围和业务策略由验证过的私有配置提供；热替换 DLL、使用正式世界试跑或照搬历史通过结论都不在验收流程内。
-
-验收顺序：**候选提交构建与测试 → 同一产物在隔离 BDS 上核验 → 真实客户端、掉线／重载、背包与原账复核**。证据分级见 [测试策略](TESTING.md)、[开服前清单](PRE_RELEASE_CHECKLIST.md) 和 [隔离服证据表](docs/ISOLATED_RELEASE_EVIDENCE.md)。
+[架构](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [数据库](DATABASE.md) · [开发交接](docs/HANDOFF.md)
 
 ## 贡献与许可证
 

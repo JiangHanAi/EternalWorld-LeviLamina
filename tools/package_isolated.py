@@ -40,6 +40,7 @@ def pack(commit, output):
             out.writestr("payload/" + name, data)
         out.writestr("isolated.json", json.dumps(index, indent=2))
         out.write(ROOT / "tools/prepare_isolated.py", "prepare_isolated.py")
+        out.write(ROOT / "tools/real_bds_smoke.py", "real_bds_smoke.py")
         out.write(ROOT / "docs/ISOLATED_QUICKSTART.md", "README.md")
 
 

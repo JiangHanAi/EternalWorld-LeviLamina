@@ -1,22 +1,31 @@
-# 依赖与版本基线
+# 运行版本与构建依赖
 
-| 组件 | 固定基线 | 用途 |
+安装时以目标 ZIP 内的 `resources/build-info.json` 为准。下表来自当前分支的 [构建锁](tools/build-lock.json)、插件清单和 SDK 头文件。旧版 [Phase 1 工具链记录](docs/toolchain-lock.json) 保留原始来源与校验限制，供历史追溯。
+
+<!-- eternal:generated -->
+
+| 项目 | 构建目标 | 核对位置 |
 |---|---|---|
-| BDS | 1.26.51.1 | 本地真实运行验证，单独获取，不入仓库/发布包 |
-| LeviLamina | 26.51.6 / 32fcaa02baa38371b705358801c7d185c284233e | 唯一引擎加载器；Host 适配 |
-| levibuildscript | 0.6.1 | 官方 Host 构建规则 |
-| SymbolProvider | 1.3.0 / 6c93ec45c8455992ee726d92df60316c8e731c44 | 官方 Bedrock 延迟导入解析，不以系统 delayimp 替换 |
-| LLVM clang-cl | 22.1.0 | Host 原生 MSVC ABI 编译 |
-| MSVC CRT/STL | 14.44 固定 payload | ABI/运行库依赖，按官方包条款获取 |
-| Windows SDK | 10.0.26100 固定 NuGet payload | Windows x64 头与链接依赖 |
-| xmake | 已验证 3.1.1；工程最低3.0.0 | 正式顶层构建入口 |
-| SQLite | 3.53.4 | 独立 Core 域/私有数据库 |
-| EternalSDK | ABI major 1 | 自研 C/C++ 公共契约，不是运行时插件 |
+| Eternal | 0.1.0-alpha.1 / windows-x64 | [插件清单](packaging/Eternal/manifest.json) |
+| 服务端与客户端 | BDS 1.26.60.6 / 客户端 1.26.60.5 | [官方版本对照](https://levimc.org/LeviLamina/versions/) |
+| LeviLamina | 26.60.14 | [锁定源码](https://github.com/LiteLDev/LeviLamina/tree/9a5a19c926acf78118e0bb93c5e02276d64f114b) |
+| 服务端符号数据 | v26.60.6-server.21 / prelink 0.8.8 | [上游发布](https://github.com/LiteLDev/bedrock-runtime-data/releases/tag/v26.60.6-server.21) |
+| LLVM clang-cl | 22.1.8 / C++20 / MD | [LLVM](https://github.com/llvm/llvm-project/releases/tag/llvmorg-22.1.8) |
+| Xmake | 3.1.3 | [Xmake](https://github.com/xmake-io/xmake/releases/tag/v3.1.3) |
+| 构建规则 | levibuildscript 0.6.1 / SymbolProvider 1.3.0 | [工程配置](xmake.lua) |
+| EnTT | ENTT_SPARSE_PAGE=4096 | [配方仓库](https://github.com/LiteLDev/xmake-repo/tree/0a80a1c7d628d993c4dbae85a94a6c1957265ab2) |
+| SQLite | 3.55.0 | [官方源码压缩包](https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip) |
+| nlohmann/json | 3.12.0 | [上游源码](https://github.com/nlohmann/json/tree/v3.12.0) |
 
-具体 URL、commit、SHA-256 和校验限制以 docs/toolchain-lock.json 为准。此锁记录已取得的来源，不意味着每个新 Host/模块产物已经构建或验收。VS 顶层 channel manifest 与 CDN 摘要不符的历史限制必须保留；逐包 payload 校验不能替代顶层 manifest 校验。
+Module ABI **1.0** · Core API **1.0** · EternalCore.Phase2Api **1.8**
 
-官方来源：[LeviLamina](https://github.com/LiteLDev/LeviLamina)、[原生模板](https://github.com/LiteLDev/levilamina-mod-template)、[构建规则](https://github.com/LiteLDev/levibuildscript)、[SymbolProvider](https://github.com/LiteLDev/SymbolProvider)、[SQLite](https://www.sqlite.org/download.html)。头依赖来源/版本另由锁文件列出，许可证见 THIRD_PARTY_NOTICES.md。
+<!-- /eternal:generated -->
 
-仅 Host 链接引擎适配；内部模块不能带入 YEssential、LSE/QuickJS/Lua、LegacyMoney、LegacyRemoteCall、PLand 或旧 JS。旧环境可以只读对照数据，不作为新运行时依赖。
+## 升级与回退
 
-升级需一起核对 BDS/LL/工具链/生成头与预链接数据，再跑构建、ABI、Host 生命周期、事件 hooks 和真实客户端协议回归。不承诺任意新版本自动兼容；不从源码发布许可推导 BDS/微软包的再分发权。
+1. 按官方版本对照同时选择 BDS、客户端和 LeviLamina。检查固定版的服务端数据、预链接工具、EnTT 布局、原生事件与头文件路径。当前跟随 [LeviLamina 的 Windows 构建](https://github.com/LiteLDev/LeviLamina/blob/v26.60.14/.github/workflows/build.yml) 选用 LLVM 22 系列，使用 MSVC ABI、动态 CRT 与 Windows SDK。
+2. 先在空目录构建。准备脚本核验归档摘要、官方构建配方及补丁前后的内容，再执行依赖选择测试。固定的工作流动作另见 [Actions 锁](.github/actions-lock.json)。可运行 `python -B tools/sync_docs.py --write` 更新标记区，命令不会下载依赖或修改版本锁。
+3. 旧组合为 BDS 1.26.51.1 和 LeviLamina 26.51.6。新版调整了头文件目录、EnTT 稀疏页和区块写入接口。不要把 26.51 的 Host、模块 DLL、引擎头文件或预链接数据混入新版。使用[独立实例](docs/ISOLATED_QUICKSTART.md)验证新版。
+4. 回退时关闭新实例。恢复旧版引擎、插件、配置、世界和业务数据库的同一份快照。先核对账本、身份和物品，再重新开放登录。不要用旧二进制直接打开已经升级的数据。
+
+仅 Host 链接引擎。内部 DLL 依赖 EternalSDK，禁止直接引入旧版脚本运行时或访问其他模块的私有库。BDS、LeviLamina 二进制和微软工具链由使用方另行取得。见[第三方声明](THIRD_PARTY_NOTICES.md)。

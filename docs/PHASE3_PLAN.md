@@ -98,7 +98,7 @@ Commerce 未启用或停用时不得写 Core 资产。停服后使用已验收�
 
 ### Save boundary for the pinned engine
 
-In LeviLamina v26.51.6, [LevelStorage](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/storage/LevelStorage.h) exposes player save and storage flush requests without a correlated per-player transfer acknowledgement. Reading a slot or sending inventory packets is only a live observation. The validator therefore does not treat these as durable evidence and does not attempt a global flush per command. Automated safe completion remains blocked on a verified store/engine acknowledgement and isolated real-server crash/reload acceptance.
+In LeviLamina v26.60.14, [LevelStorage](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/storage/LevelStorage.h) exposes player save and storage flush requests without a correlated per-player transfer acknowledgement. Reading a slot or sending inventory packets is only a live observation. The validator therefore does not treat these as durable evidence and does not attempt a global flush per command. Automated safe completion remains blocked on a verified store/engine acknowledgement and isolated real-server crash/reload acceptance.
 
 ### 收货行原入账回执（仅源代码）
 
