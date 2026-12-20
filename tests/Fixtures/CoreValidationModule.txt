@@ -13,7 +13,7 @@ The reply contains aggregate roles, permission, balances, receipt state/revision
 Repeat the same argument: submissionReplayed must be true and money must not increase again. Repeat after restart to verify persistent idempotency.
 Default developmentValidation=false still permits route registration but rejects asset validation. A production Core refuses developmentValidation=true and validatedAssets=true; changing JSON cannot enable test paths.
 Use only in an isolated validation server, then disable the module and remove its configuration and DLL.
-All three validation DLLs are excluded from EternalWorld release ZIPs and distributed in a separate validation artifact. EternalTestConsumer uses only the SDK/Registry/EventBus and its own effect/dedup SQLite, not Core storage.
+All three validation DLLs are excluded from JiangHuWorld release ZIPs and distributed in a separate validation artifact. EternalTestConsumer uses only the SDK/Registry/EventBus and its own effect/dedup SQLite, not Core storage.
 The local/CI ValidationModuleTests suite uses the actual Host/Core/fixture DLLs, but does not authenticate a player or validate real asset mutations.
 ConsumerModuleTests uses actual DLLs plus synthetic identities and tests consumer ACK, retry, offline replay, ordering and real child-process crash recovery. It is REAL_DLL, never REAL_CLIENT.
 Daily tests are automated. Do not require manual player commands to complete a development Phase; REAL_CLIENT scenarios are deferred until the pre-release checklist.

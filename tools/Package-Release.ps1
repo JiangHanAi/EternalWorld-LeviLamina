@@ -83,7 +83,7 @@ foreach ($file in $files) {
 }
 $dist = Join-Path $projectRoot 'dist'
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
-$archivePath = Join-Path $dist ('EternalWorld-'+$Commit.ToLowerInvariant()+'-windows-x64.zip')
+$archivePath = Join-Path $dist ('JiangHuWorld-'+$Commit.ToLowerInvariant()+'-windows-x64.zip')
 Add-Type -AssemblyName System.IO.Compression
 $archiveStream = [IO.File]::Open($archivePath,[IO.FileMode]::Create)
 $archive = [IO.Compression.ZipArchive]::new($archiveStream,[IO.Compression.ZipArchiveMode]::Create)

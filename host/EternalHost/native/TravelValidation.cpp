@@ -588,7 +588,7 @@ void TravelValidation::enable(const std::filesystem::path& modDirectory,std::str
         if (!impl_->registered) {
             const std::weak_ptr<Impl> access=impl_;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","永恒核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","江湖核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<TravelValidationArgs>().text("travel").required("request")
                 .execute([access](CommandOrigin const& origin,CommandOutput& output,const TravelValidationArgs& params) {
                     if (auto live=access.lock()) live->command(origin,output,params);

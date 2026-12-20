@@ -1,4 +1,4 @@
-# 永恒世界 · 八模块隔离测试版
+# 江湖世界 · 八模块隔离测试版
 
 <!-- eternal:generated -->
 
@@ -10,7 +10,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 ## 准备插件
 
-1. 从同一次成功的 Windows 构建下载 `EternalWorld-isolated-windows-x64`。解压外层文件，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对内层 ZIP 与同名校验文件，再解压内层 ZIP。主包与历史 Phase 2 验证夹具都不用再装。
+1. 从同一次成功的 Windows 构建下载 `JiangHuWorld-isolated-windows-x64`。解压外层文件，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对内层 ZIP 与同名校验文件，再解压内层 ZIP。主包与历史 Phase 2 验证夹具都不用再装。
 2. 在含本说明的目录打开 PowerShell，使用 Python 3.10 或更新版本执行下方命令。输出目录必须是全新的，放在服务器目录外。按提示在本机输入隔离服服主的真实 XUID。不要把它写进命令行或发送到聊天。
 3. 生成器验证全部文件并生成 `staging/Eternal`。其中包含私有身份配置，请勿上传。它不会启动服务器、写入存档或自动替换任何插件。
 4. 在全新、停服且只装有 LeviLamina 的隔离服务器，把生成的 `Eternal` 目录复制到 `plugins` 下。仅由 LeviLamina 加载 `EternalHost.dll`。不要单独注册内部模块。若已有同名目录，请换用空白测试环境。

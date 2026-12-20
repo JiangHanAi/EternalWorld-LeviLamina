@@ -144,8 +144,8 @@ Model::Model() {
         {"notice", {{"yellow", "gold"}, 1000}}, {"hud", {{"aqua"}, 0}},
         {"center", {{"gold", "yellow", "white"}, 600}},
         {"motd", {{"gold"}, 0}}, {"poem", {{"yellow"}, 0}}};
-    motd_ = {{"journey", "永恒世界｜古风武侠生存", {"山河万里，皆是江湖", "一壶酒，一柄剑，一程江湖"}},
-        {"survival", "永恒世界｜长期生存", {"一壶酒，一柄剑，一程江湖", "山河万里，皆是江湖"}}};
+    motd_ = {{"journey", "江湖世界｜古风武侠生存", {"山河万里，皆是江湖", "一壶酒，一柄剑，一程江湖"}},
+        {"survival", "江湖世界｜长期生存", {"一壶酒，一柄剑，一程江湖", "山河万里，皆是江湖"}}};
 }
 
 Model Model::load(const std::filesystem::path& directory) {
@@ -278,7 +278,7 @@ Json Model::theme() const {
     }
     const auto back = icons_.find("back");
     return {{"schema_version", 1}, {"revision", revision_}, {"tokens", tokens},
-        {"handbook", {{"title", "永恒世界"}, {"subtitle", "山河万里，皆是江湖。"}, {"buttons", buttons}}},
+        {"handbook", {{"title", "江湖世界"}, {"subtitle", "山河万里，皆是江湖。"}, {"buttons", buttons}}},
         {"back", {{"text", "返回"}, {"icon", back == icons_.end() ? "" : back->second}}},
         {"hud_defaults", {{"enabled", true}, {"visible_fields", EP_ALL_FIELDS}}}};
 }

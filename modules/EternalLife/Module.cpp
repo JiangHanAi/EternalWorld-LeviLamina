@@ -1996,7 +1996,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
         } else if constexpr(action==Action::Welcome) {
             // Acknowledge onboarding, never infer authenticated first-seen or starter eligibility.
             status=ec(life->acknowledgeWelcome(player,now));
-            return replyText(output,status==EC_OK?"欢迎来到永恒世界。江湖引导已确认；未发放新手行囊。":"暂无法保存江湖引导记录",status);
+            return replyText(output,status==EC_OK?"欢迎来到江湖世界。江湖引导已确认；未发放新手行囊。":"暂无法保存江湖引导记录",status);
         } else if constexpr(action==Action::StarterView || action==Action::ClaimStarter) {
             const auto args=input->arguments.length?
                 std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
@@ -2204,7 +2204,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             const auto row=life->summary(player,now);
             status=ec(row.status);
             if (status!=EC_OK) return replyText(output,"江湖档案暂不可用",status);
-            std::string text=row.welcomeAcknowledged?"江湖档案":"初入江湖：欢迎来到永恒世界";
+            std::string text=row.welcomeAcknowledged?"江湖档案":"初入江湖：欢迎来到江湖世界";
             text+=" ｜ 累计已记录经验 "+std::to_string(row.xpEarned)+" ｜ "+std::string(checkinLabel(row.checkin))+
                 " ｜ 已结算签到 "+std::to_string(row.lifetimeCheckins)+" 日，连续 "+std::to_string(row.streak)+" 日";
             const auto milestones=life->streakMilestones(player,now);

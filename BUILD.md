@@ -8,15 +8,15 @@
 
 | Actions 产物 | 用途 | 注意事项 |
 |---|---|---|
-| `EternalWorld-isolated-windows-x64` | 八模块隔离联调 | 包内有说明、离线配置生成器和校验清单。Core、Commerce、Management 为验证版 |
-| `EternalWorld-windows-x64` | 常规插件包 | 一个 Host 和八个模块 DLL。默认仅启用 Core，生产资产能力保持关闭 |
-| `EternalWorld-classified-test-evidence` | 对照测试结果 | 按 `source_commit` 和 `workflow_run_id` 找回同一构建 |
+| `JiangHuWorld-isolated-windows-x64` | 八模块隔离联调 | 包内有说明、离线配置生成器和校验清单。Core、Commerce、Management 为验证版 |
+| `JiangHuWorld-windows-x64` | 常规插件包 | 一个 Host 和八个模块 DLL。默认仅启用 Core，生产资产能力保持关闭 |
+| `JiangHuWorld-classified-test-evidence` | 对照测试结果 | 按 `source_commit` 和 `workflow_run_id` 找回同一构建 |
 | `EternalPhase2Validation-windows-x64` | 早期 Core 消费者专项回归 | 不具备八模块测试环境 |
 
 先解压 Actions 外层文件。在包含内层 ZIP 和同名 `.sha256` 文件的空目录中运行下列 PowerShell。命令只检查文件，不安装插件。
 
 ```powershell
-$archives = @(Get-ChildItem -LiteralPath . -File -Filter 'EternalWorld-*.zip')
+$archives = @(Get-ChildItem -LiteralPath . -File -Filter 'JiangHuWorld-*.zip')
 if ($archives.Count -ne 1) { throw 'Expected one candidate ZIP' }
 $archive = $archives[0]
 $expected = (Get-Content -Raw -LiteralPath ($archive.FullName + '.sha256')).Trim()
