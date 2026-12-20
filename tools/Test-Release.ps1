@@ -28,7 +28,7 @@ try {
     $marketAuditOutput | Out-Host
     Add-TestResult 'MarketRecipeCertificateTests' $marketAuditOutput $(if ($marketAuditExit -eq 0) {'PASS'} else {'FAIL'})
     if ($marketAuditExit -ne 0) { throw 'Market recipe certificate tests failed' }
-    foreach ($name in @('CoreDomainTests','Phase2DomainTests','CommerceDomainTests','ContentDomainTests','EncountersDomainTests','ManagementDomainTests','WorldDomainTests','LifeCheckinClosureTests','Phase2RuntimeTests','SyntheticMultiUserTests','ProductionRuntimeIsolationTests','CoreApiTests','HostRuntimeTests','Phase2NativeBridgeTests','EternalExampleContracts','ConfigTests','SDKCppTests','Phase2ClientContracts')) {
+    foreach ($name in @('CoreDomainTests','Phase2DomainTests','CommerceDomainTests','ContentDomainTests','EncountersDomainTests','ManagementDomainTests','WorldDomainTests','LifeCheckinClosureTests','PresentationTests','Phase2RuntimeTests','SyntheticMultiUserTests','ProductionRuntimeIsolationTests','CoreApiTests','HostRuntimeTests','Phase2NativeBridgeTests','EternalExampleContracts','ConfigTests','SDKCppTests','Phase2ClientContracts')) {
         Invoke-ReleaseTest $name
     }
     Invoke-ReleaseTest 'ModuleArtifactTests' @('bin/Eternal')

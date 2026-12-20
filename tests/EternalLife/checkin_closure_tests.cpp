@@ -1,5 +1,6 @@
 #include "Core.hpp"
 #include "Life.hpp"
+#include "../../host/EternalHost/native/HarvestPolicy.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -246,6 +247,40 @@ void friendPrivacyAndReopen() {
             reopened.travelInvitationPolicy(a,b)!=life::FriendStatus::Ok,"Block lost after restart");
     require(reopened.friends(a).connected.empty(),"Blocked relationship survived");
 }
+void harvestReplay() {
+    using eternal::adapter::harvest::eligible;
+    require(eligible("minecraft:wheat",7,false),"Wheat default");
+    for(auto id:{"minecraft:carrots","minecraft:potatoes","minecraft:beetroot"}) {
+        require(!eligible(id,7,false)&&eligible(id,7,true),"Crop opt-in");
+        require(!eligible(id,6,true)&&!eligible(id,8,true),"Maturity check");
+    }
+    require(!eligible("minecraft:potato",7,true)&&!eligible("minecraft:pumpkin_stem",7,true),"Invalid crop");
+    Scratch tmp;
+    const std::string player(32,'1'),other(32,'2');
+    const auto now=wall(),start=(now+serviceShift)/dayMs*dayMs-serviceShift;
+    const life::CommissionPin pin{"commission-harvest",1,2,start,start+dayMs,life::Period::Daily};
+    life::VerifiedMatureWheat fact{world,player,now,20,64,31,{pin}};
+    const auto award=[&](life::Life& store,const std::string& who) {
+        auto claim=store.prepareCommissionReward(world,who,pin,{100,0,0},now,life::CommissionProof::MatureWheat);
+        require(claim.status==life::Status::Ok,"Crop award lookup");return claim.claimId;
+    };
+    {
+        life::Life store(tmp.file("crops.sqlite3"));
+        require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"First harvest");
+        require(store.applyMatureWheat({&fact,1})==life::Status::Ok&&award(store,player).empty(),"Same cell replay");
+    }
+    life::Life store(tmp.file("crops.sqlite3"));
+    fact.player=other;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"Replanted cell lookup");
+    ++fact.x;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok&&award(store,other).empty(),"Another player reused a cell");
+    ++fact.x;fact.player=player;fact.observedAt=pin.endsAt;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Invalid,"Expired harvest");
+    fact.observedAt=now;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"Second cell");
+    const auto claim=award(store,player);
+    require(!claim.empty() && award(store,player)==claim,"Harvest claim was not unique");
+}
 void test(const char* label,void (*run)()) {
     for(unsigned retries=0;retries<3;++retries) {
         try { run(); std::cout<<"PASS "<<label<<'\n';return; }
@@ -260,7 +295,8 @@ int main() {
         test("extra purse closes exact original after late saved XP and restores contiguous streak only",extraPurseAndLateStreak);
         test("an original required item lacking saved proof remains pending",requiredMaterialWithoutSavedProof);
         test("friend consent, hidden presence and blocks survive reopen",friendPrivacyAndReopen);
-        std::cout<<"Life Check-in Domain: 3 groups passed\n";
+        test("mature crop opt-in and cross-player cell replay after restart",harvestReplay);
+        std::cout<<"Life Check-in Domain: 4 groups passed\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<"FAIL "<<error.what()<<'\n';

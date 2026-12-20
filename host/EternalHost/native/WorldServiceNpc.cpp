@@ -35,7 +35,7 @@ constexpr auto configName="world-service-npcs-validation.json";
 constexpr auto repeatWindow=std::chrono::milliseconds(800);
 constexpr std::int32_t coordLimit=30000000;
 
-enum class Service { Handbook, Bank, Inn, Station, Commissions, Market, Stalls, Reputation, Fenghua };
+enum class Service { Handbook, Bank, Inn, Station, Commissions, Market, Stalls, Reputation, Fenghua, Arena };
 struct Binding {
     ActorUniqueID actor{};
     std::string tag;
@@ -91,8 +91,8 @@ std::vector<Binding> settings(const fs::path& directory,std::string_view marker)
         json.at("world_instance_id").get_ref<const std::string&>()!=marker)
         throw std::runtime_error("NPC binding not for this verified isolated save");
     const auto& entries=json.at("bindings");
-    if (!entries.is_array()||entries.empty()||entries.size()>8)
-        throw std::runtime_error("Isolated NPC bindings require one to eight rows");
+    if (!entries.is_array()||entries.empty()||entries.size()>10)
+        throw std::runtime_error("Isolated NPC bindings require one to ten rows");
     std::vector<Binding> result;
     for (const auto& row:entries) {
         if (!row.is_array()||row.size()!=4||!row[0].is_string()||!row[1].is_string()||
@@ -122,6 +122,7 @@ std::vector<Binding> settings(const fs::path& directory,std::string_view marker)
         else if (service=="stalls") binding.service=Service::Stalls;
         else if (service=="reputation") binding.service=Service::Reputation;
         else if (service=="fenghua") binding.service=Service::Fenghua;
+        else if (service=="arena") binding.service=Service::Arena;
         else throw std::runtime_error("Unknown isolated NPC service");
         for (const auto& other:result) {
             if (other.actor==binding.actor || other.tag==binding.tag ||
@@ -148,7 +149,7 @@ struct WorldServiceNpc::Scope {
     std::string storage;
     TravelValidation::Resolve resolve;
     OpenPanel bank;
-    OpenPanel inn,station,commissions,market,stalls,reputation,fenghua;
+    OpenPanel inn,station,commissions,market,stalls,reputation,fenghua,arena;
     std::vector<Binding> bindings;
     fs::path markerFile;
     std::string marker;
@@ -241,7 +242,7 @@ struct WorldServiceNpc::Scope {
             const auto& open=service==Service::Bank?bank:service==Service::Inn?inn:
                 service==Service::Station?station:service==Service::Commissions?commissions:
                 service==Service::Market?market:service==Service::Stalls?stalls:
-                service==Service::Reputation?reputation:fenghua;
+                service==Service::Reputation?reputation:service==Service::Arena?arena:fenghua;
             if (open) opened=open(player,std::move(lease));
         }
         oldest->handled=opened;
@@ -275,7 +276,7 @@ WorldServiceNpc::WorldServiceNpc(eternal::host::Host& host,TravelValidation::Res
      reputation_(std::move(reputation)),fenghua_(std::move(fenghua)) {}
 WorldServiceNpc::~WorldServiceNpc(){disable();}
 void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world,std::string_view marker,
-                             const fs::path& modDirectory,OpenPanel station) {
+                             const fs::path& modDirectory,OpenPanel station,OpenPanel arena) {
     disable();
     if (!host_.onBoundThread()||storage.empty()||marker.empty()||(!world.low&&!world.high)||!resolve_)
         throw std::runtime_error("NPC service requires an identified isolated save");
@@ -283,7 +284,7 @@ void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world
     if (bindings.empty()) return;
     const auto markerFile=fs::canonical(fs::u8path(storage))/".eternalworld-validation-id";
     auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,inn_,
-        std::move(station),commissions_,market_,stalls_,reputation_,fenghua_,std::move(bindings),markerFile,std::string(marker)});
+        std::move(station),commissions_,market_,stalls_,reputation_,fenghua_,std::move(arena),std::move(bindings),markerFile,std::string(marker)});
     if (!proposed->markerValid()) throw std::runtime_error("NPC save marker no longer matches");
     std::shared_ptr<Scope> expected;
     if (!activeNpc.compare_exchange_strong(expected,proposed,std::memory_order_acq_rel))

@@ -461,6 +461,8 @@ target("PresentationTests")
     add_undefines("NDEBUG")
     add_defines("ETERNAL_MODULE_BUILD")
     add_packages("nlohmann_json")
+    add_includedirs(sqlite)
+    add_deps("EternalSQLite")
     add_files("tests/EternalPresentation/presentation_tests.cpp", "modules/EternalPresentation/Module.cpp",
               "modules/EternalPresentation/domain/Presentation.cpp")
     set_targetdir("bin/tests")

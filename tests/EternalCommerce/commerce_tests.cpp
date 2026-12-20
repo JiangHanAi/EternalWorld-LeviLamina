@@ -927,6 +927,8 @@ int main() {
                 "minecraft:iron_ingot 625 600 0\n",
                 "minecraft:oak_log 95 90 150\n",
                 "minecraft:bread 120 0 0\n",
+                "minecraft:iron_ingot 800 700 624\n",
+                "minecraft:bread 1000001 100 0\n",
                 "minecraft:bread 120 100 -1\n",
                 "minecraft:bread 120 100 0\nminecraft:bread 150 100 0\n",
                 "minecraft:bread 120x 100 0\n",

@@ -7,7 +7,7 @@ namespace eternal::adapter {
 namespace maintenance { struct Scope; }
 class MaintenanceAdmission final {
     std::shared_ptr<const maintenance::Scope> scope_;
-    bool hooked_{};
+    bool primary_{},secondary_{};
 public:
     MaintenanceAdmission()=default;
     ~MaintenanceAdmission();

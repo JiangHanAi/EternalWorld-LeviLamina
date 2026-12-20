@@ -2078,17 +2078,20 @@ struct WorldValidation::State {
         }
     }
 
-    bool openStation(Player& player,WorldServiceNpc::NpcLease lease,std::weak_ptr<State> access) {
+    bool openStation(Player& player,WorldServiceNpc::NpcLease lease,std::weak_ptr<State> access,bool arenaOnly=false) {
         if (!lease || !host.onBoundThread() || !active.load(std::memory_order_acquire) ||
             !readyForFreeTravel(player) || !lease(player) || !findPolicy(host)) return false;
         const auto session=actor(player);
         if (!session || !session->generation) return false;
         std::array<std::size_t,freeLandmarks.size()> choices{};
         std::size_t count=0;
-        ll::form::SimpleForm form("江湖驿站 · 隔离地标",
-            "选择后会立即尝试传送。仅列此隔离存档已启用的免费验证地标；抵达前会重新核对落点。");
+        ll::form::SimpleForm form(arenaOnly?"演武场接引":"江湖驿站 · 隔离地标",
+            arenaOnly?"确认后免费前往演武场。传送不会打开你的切磋开关。":
+            "选择后会立即尝试传送。仅列此隔离存档已启用的免费验证地标。抵达前会重新核对落点。");
         for (std::size_t index=0;index<freeLandmarks.size();++index) {
             if (!landmarkAvailable(index)) continue;
+            if (arenaOnly && (!freeLandmarks[index].warp ||
+                std::string_view(freeLandmarks[index].warp)!="arena")) continue;
             choices[count++]=index;
             form.appendButton(freeLandmarks[index].stationLabel);
         }
@@ -3219,6 +3222,10 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 state.serviceNpc.enable(*live,state.rawStorage,state.instance,configured->instanceText,modDirectory,
                     [access](Player& player,WorldServiceNpc::NpcLease lease) {
                         if (auto owner=access.lock()) return owner->openStation(player,std::move(lease),access);
+                        return false;
+                    },
+                    [access](Player& player,WorldServiceNpc::NpcLease lease) {
+                        if (auto owner=access.lock()) return owner->openStation(player,std::move(lease),access,true);
                         return false;
                     });
             } catch (...) {

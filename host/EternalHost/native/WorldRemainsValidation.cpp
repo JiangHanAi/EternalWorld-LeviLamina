@@ -1,4 +1,9 @@
 #include "WorldRemainsValidation.hpp"
+#include "NativeHandbookOriginal.hpp"
+#include "mc/world/actor/Hopper.h"
+#include "mc/world/level/BlockSource.h"
+#include <functional>
+#include <optional>
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/deps/core/file/PathBuffer.h"
@@ -83,7 +88,7 @@ struct Active {
         if(!unique||*unique!=expected.id||level.fetchEntity(*unique,false)!=&item)return {};
         return unique;
     }
-    bool reject(ItemActor& item,Player& picker) {
+    bool reject(ItemActor& item,Player* picker) {
         if(!onThread()||claims.empty()||!item.hasRuntimeID())return false;
         const auto runtime=item.getRuntimeID().rawID;
         const auto found=claims.find(runtime);
@@ -97,10 +102,10 @@ struct Active {
            item.getSourceUniqueID()!=claim.source||serialize(item.item())!=claim.original.bytes){
             claims.erase(found);return false;
         }
-        if(&picker.getLevel()!=&level||!picker.isInWorld()||!picker.isAlive()||picker.isSimulated())return true;
+        if(!picker||&picker->getLevel()!=&level||!picker->isInWorld()||!picker->isAlive()||picker->isSimulated())return true;
         try {
             auto dispatch=host.guardTrustedDispatch();
-            const auto live=dispatch?resolve(picker):std::nullopt;
+            const auto live=dispatch?resolve(*picker):std::nullopt;
             return !live||!live->generation||!same(live->id,claim.owner);
         }catch(...){return true;} // Proven physical original, unproven requester.
     }
@@ -256,11 +261,26 @@ LL_TYPE_INSTANCE_HOOK(ObserveOwnedDeathItemSpawn,ll::memory::HookPriority::Lowes
     }catch(...){frame->disputed=true;}
     return result;
 }
+// The same Hopper primitive is also used by entity-backed hoppers.
+// Never infer a death drop by looking at an adjacent player or block.
+using PhysicalItem=std::optional<std::reference_wrapper<ItemActor>>;
+LL_TYPE_INSTANCE_HOOK(GuardOriginalHopperIntake,ll::memory::HookPriority::Lowest,
+    Hopper,&Hopper::_tryMoveInItem,bool,BlockSource& region,Container& destination,
+    const PhysicalItem& originalItem,ItemStack& stack,int slot,int face,int count) {
+    const auto scope=active.load(std::memory_order_acquire);
+    if(scope&&scope->onThread()){
+        try {
+            if(scope->bound(region.getLevel())&&(restrictedInventoryItem(stack)||
+               (originalItem&&scope->reject(originalItem->get(),nullptr))))return false;
+        }catch(...){return false;}
+    }
+    return origin(region,destination,originalItem,stack,slot,face,count);
+}
 LL_TYPE_INSTANCE_HOOK(GuardOriginalDeathItemTouch,ll::memory::HookPriority::Lowest,
     ItemActor,&ItemActor::$playerTouch,void,Player& picker) {
     try {
         const auto scope=active.load(std::memory_order_acquire);
-        if(scope&&scope->reject(*this,picker))return;
+        if(scope&&scope->reject(*this,&picker))return;
     }catch(...){}
     return origin(picker);
 }
@@ -271,7 +291,7 @@ LL_TYPE_INSTANCE_HOOK(GuardOriginalDeathItemTake,ll::memory::HookPriority::Lowes
         if(scope&&scope->onThread()&&!scope->claims.empty()&&
            candidate.hasRuntimeID()&&scope->claims.contains(candidate.getRuntimeID().rawID)) {
             auto* physical=ItemActor::tryGetFromEntity(candidate.getEntityContext(),false);
-            if(physical&&scope->reject(*physical,*this))return false;
+            if(physical&&scope->reject(*physical,this))return false;
         }
     }catch(...){}
     return origin(candidate,amount,slot);
@@ -280,7 +300,7 @@ LL_TYPE_INSTANCE_HOOK(GuardOriginalDeathItemTake,ll::memory::HookPriority::Lowes
 
 struct WorldRemainsValidation::Impl {
     std::atomic<std::shared_ptr<Active>> armed;
-    bool die{},equipmentCause{},equipmentDirect{},spawn{},touch{},take{};
+    bool die{},equipmentCause{},equipmentDirect{},spawn{},touch{},take{},hopper{};
 };
 WorldRemainsValidation::WorldRemainsValidation():impl_(std::make_unique<Impl>()){}
 WorldRemainsValidation::~WorldRemainsValidation(){disable();}
@@ -299,6 +319,7 @@ void WorldRemainsValidation::enable(eternal::host::Host& host,eternal::host::Log
             if(code!=0)throw std::runtime_error("Missing isolated death-item native endpoint");
             connected=true;
         };
+        require(GuardOriginalHopperIntake::hook(),impl_->hopper);
         require(GuardOriginalDeathItemTake::hook(),impl_->take);
         require(GuardOriginalDeathItemTouch::hook(),impl_->touch);
         require(ObserveOwnedDeathItemSpawn::hook(),impl_->spawn);
@@ -345,5 +366,6 @@ void WorldRemainsValidation::disable() noexcept {
     if(impl_->spawn){ObserveOwnedDeathItemSpawn::unhook();impl_->spawn=false;}
     if(impl_->touch){GuardOriginalDeathItemTouch::unhook();impl_->touch=false;}
     if(impl_->take){GuardOriginalDeathItemTake::unhook();impl_->take=false;}
+    if(impl_->hopper){GuardOriginalHopperIntake::unhook();impl_->hopper=false;}
 }
 }

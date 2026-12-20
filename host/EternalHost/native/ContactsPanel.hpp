@@ -17,13 +17,14 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace eternal::adapter::contacts_panel {
 enum class Section { Connected, Incoming, Outgoing, Blocked };
 enum class Action {
     Lease, Home, List, Detail, OwnCode, Rotate, Invite, Accept, Decline,
     Withdraw, Remove, BlockEntry, BlockCode, Unblock, Hide, Reveal, EnablePresence, DisablePresence,
-    FindName, InviteName
+    FindName, InviteName, Nearby, InviteNearby
 };
 struct Request {
     Action action{Action::Home};
@@ -225,6 +226,38 @@ inline bool enterName(Player& player,Menu menu) noexcept {
         return true;
     }catch(...){return false;}
 }
+inline bool nearby(Player& player,Menu menu) noexcept {
+    try {
+        auto reply=menu.invoke(player,{Action::Nearby});
+        if(!reply||reply->result!=EC_OK||reply->text.size()>4096)return false;
+        const auto rows=Json::parse(reply->text,nullptr,false);
+        if(!rows.is_array()||rows.size()>6)return false;
+        ll::form::SimpleForm form("附近的侠士",rows.empty()?"附近暂无可结交的侠士。":
+            "仅显示 12 格内、视线可达且允许被查找的侠士。选择后还需确认。");
+        std::vector<Request> invites;
+        for(const auto& row:rows){
+            const auto name=row.at("name").get<std::string>(),id=row.at("id").get<std::string>();
+            if(!validName(name)||!validCode(id))return false;
+            invites.push_back({Action::InviteNearby,Section::Connected,0,name,id});
+            form.appendButton(name);
+        }
+        form.appendButton("返回知己名录");
+        auto once=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[menu=std::move(menu),invites=std::move(invites),once](
+                Player& sender,int choice,ll::form::FormCancelReason reason){
+            try {
+                if(reason||choice<0||once->exchange(true))return;
+                const auto index=static_cast<std::size_t>(choice);
+                if(index==invites.size()){if(!open(sender,menu))unavailable(sender);return;}
+                if(index>invites.size())return;
+                const auto& selected=invites[index];
+                const auto prompt="向「"+selected.code+"」递出结交书帖？提交时会再次核验距离、身份与隐私设置。";
+                if(!confirm(sender,menu,selected,"确认递出书帖",prompt.c_str()))unavailable(sender);
+            } catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
+}
 inline bool privacy(Player& player,Menu menu) noexcept {
     try {
         const auto json=read(player,menu,{Action::Home},"home");
@@ -366,6 +399,7 @@ inline bool open(Player& player,Menu menu) noexcept {
         form.appendButton("查看或生成我的知己码");
         form.appendButton("凭知己码递出书帖");
         form.appendButton("按完整名称查找在线侠士");
+        form.appendButton("查找附近的侠士");
         form.appendButton("隐世与知己码设置");
         form.appendButton("返回江湖档案");
         form.sendTo(player,[menu=std::move(menu)](Player& sender,int choice,ll::form::FormCancelReason reason) {
@@ -379,8 +413,9 @@ inline bool open(Player& player,Menu menu) noexcept {
                     case 4:opened=result(sender,menu,{Action::OwnCode});break;
                     case 5:opened=enterCode(sender,menu,Action::Invite);break;
                     case 6:opened=enterName(sender,menu);break;
-                    case 7:opened=privacy(sender,menu);break;
-                    case 8:opened=menu.back&&menu.back(sender);break;
+                    case 7:opened=nearby(sender,menu);break;
+                    case 8:opened=privacy(sender,menu);break;
+                    case 9:opened=menu.back&&menu.back(sender);break;
                     default:return;
                     }
                 }

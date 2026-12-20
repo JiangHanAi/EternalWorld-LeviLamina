@@ -79,8 +79,8 @@ class SystemMarket {
             if (count != fields.size() || i == marketItems.size() || candidate[i] ||
                 !integer(fields[1], price) || !integer(fields[2], reference) ||
                 !integer(fields[3], audited) || reference <= 0 || price <= reference ||
-                price <= audited || price <= marketItems[i].directRecycleCeiling ||
-                price > std::numeric_limits<std::int64_t>::max() / 64) {
+                audited < marketItems[i].directRecycleCeiling || price <= audited ||
+                price > systemMarketOrderLimitMinor) {
                 prices_ = {};
                 return false;
             }

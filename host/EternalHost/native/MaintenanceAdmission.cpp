@@ -4,8 +4,9 @@
 #include "ll/api/service/Bedrock.h"
 #include "mc/certificates/identity/PlayerAuthenticationInfo.h"
 #include "mc/deps/identity/edu_common/MessToken.h"
-#include "mc/network/AsyncJoinAllow.h"
-#include "mc/network/AsyncJoinDeny.h"
+#include "mc/network/packet/LoginPacket.h"
+#include "mc/network/packet/SubClientLoginPacket.h"
+#include "mc/network/connection/DisconnectFailReason.h"
 #include "mc/network/ConnectionRequest.h"
 #include "mc/network/SubClientConnectionRequest.h"
 #include "mc/network/ServerNetworkHandler.h"
@@ -20,7 +21,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <variant>
+#include <optional>
+#include <utility>
 
 namespace eternal::adapter {
 namespace maintenance {
@@ -30,6 +32,8 @@ struct Scope {
     Clock::time_point until;
     std::vector<std::string> allowed;
     std::string message;
+    std::filesystem::path policy;
+    std::string world;
 };
 }
 namespace {
@@ -37,9 +41,6 @@ namespace fs=std::filesystem;
 using maintenance::Clock;
 using Scope=maintenance::Scope;
 std::atomic<std::shared_ptr<const Scope>> current{};
-using Request=std::variant<std::reference_wrapper<const ConnectionRequest>,
-                           std::reference_wrapper<const SubClientConnectionRequest>>;
-using Verdict=nonstd::expected<AsyncJoinAllow,AsyncJoinDeny>;
 bool canonicalXuid(std::string_view s) {
     std::uint64_t n{};
     const auto r=std::from_chars(s.data(),s.data()+s.size(),n);
@@ -59,6 +60,7 @@ std::shared_ptr<const Scope> settings(const fs::path& path,std::string_view inst
                                       const ServerNetworkHandler* handler) {
     std::vector<std::string> seen;
     const auto json=nlohmann::json::parse(read(path),[&](int depth,nlohmann::json::parse_event_t ev,nlohmann::json& v){
+        if(depth>3)throw std::runtime_error("Maintenance configuration nesting limit");
         if(ev==nlohmann::json::parse_event_t::key){
             const auto key=v.get<std::string>();
             if(depth!=1||std::find(seen.begin(),seen.end(),key)!=seen.end())throw std::runtime_error("Duplicate maintenance key");
@@ -93,34 +95,55 @@ std::shared_ptr<const Scope> settings(const fs::path& path,std::string_view inst
             throw std::runtime_error("Invalid or duplicate maintenance principal");
         approved.push_back(std::move(id));
     }
-    return std::make_shared<const Scope>(Scope{handler,Clock::now()+std::chrono::milliseconds(end-now),
-        std::move(approved),"服务器维护中："+reason+"。预计结束时间（UTC 毫秒）："+std::to_string(end)});
+    using namespace std::chrono;
+    const auto local=sys_time<milliseconds>{milliseconds{end}}+hours{8};
+    const auto date=floor<days>(local);
+    const year_month_day ymd{date};
+    const hh_mm_ss time{local-date};
+    const auto two=[](auto n){return (n<10?"0":"")+std::to_string(n);};
+    auto message="服务器维护中："+reason+"。预计结束（北京时间）"+
+        std::to_string(static_cast<int>(ymd.year()))+"-"+two(static_cast<unsigned>(ymd.month()))+"-"+
+        two(static_cast<unsigned>(ymd.day()))+" "+two(time.hours().count())+":"+two(time.minutes().count());
+    return std::make_shared<const Scope>(Scope{handler,Clock::now()+milliseconds(end-now),
+        std::move(approved),std::move(message),path,std::string(instance)});
 }
-LL_TYPE_INSTANCE_HOOK(IsolatedMaintenanceVerdict,ll::memory::HookPriority::Normal,
-    ServerNetworkHandler,&ServerNetworkHandler::_handleFinalVerdict,void,
-    const Request& request,const PlayerAuthenticationInfo& info,const NetworkIdentifier& source,
-    SubClientId subClient,std::optional<MessToken> mess,Verdict verdict) {
+// Do not interpose _handleFinalVerdict: its by-value optional needs
+// MessToken copy/destruction symbols unavailable on the dedicated server.
+// Both authenticated entry points below preserve native checks on success.
+template<class PacketT>
+bool refused(ServerNetworkHandler& handler,const NetworkIdentifier& source,const PlayerAuthenticationInfo& info,
+             const std::shared_ptr<PacketT>& packet,SubClientId slot) {
     const auto active=current.load(std::memory_order_acquire);
-    if(active&&active->handler==this&&Clock::now()<active->until&&verdict.has_value()){
-        bool allowed=false;
-        try{
-            const bool full=std::visit([](const auto& ref){
-                return ref.get().mAuthenticationType==PlayerAuthenticationType::Full;
-            },request);
-            const auto& xuid=info.Xuid.get();
-            allowed=full&&canonicalXuid(xuid)&&
-                std::find(active->allowed.begin(),active->allowed.end(),xuid)!=active->allowed.end();
-        }catch(...){}
-        if(!allowed){
-            AsyncJoinDeny deny{};
-            deny.denyReason=AsyncJoinDenyReason::NoExplicitAllow;
-            deny.customDisconnectionString.get()=active->message;
-            // Preserve native cleanup: change only an allow verdict, never
-            // promote a native denial or construct a player/session.
-            return origin(request,info,source,subClient,std::move(mess),nonstd::make_unexpected(std::move(deny)));
+    if(!active||active->handler!=&handler||Clock::now()>=active->until)return false;
+    try {
+        const auto& xuid=info.Xuid.get();
+        if(packet&&packet->mConnectionRequest.get()&&
+           packet->mConnectionRequest.get()->mAuthenticationType==PlayerAuthenticationType::Full&&
+           canonicalXuid(xuid)&&std::find(active->allowed.begin(),active->allowed.end(),xuid)!=active->allowed.end()){
+            // A removed account cannot use stale startup approval. Newly added
+            // accounts require re-enable. Only previous members trigger file I/O.
+            const auto live=settings(active->policy,active->world,&handler);
+            if(live&&current.load(std::memory_order_acquire)==active&&
+               std::find(live->allowed.begin(),live->allowed.end(),xuid)!=live->allowed.end())return false;
         }
-    }
-    origin(request,info,source,subClient,std::move(mess),std::move(verdict));
+    } catch(...) {}
+    handler.disconnectClientWithMessage(source,slot,Connection::DisconnectFailReason::Kicked,
+                                        active->message,std::nullopt);
+    return true;
+}
+LL_TYPE_INSTANCE_HOOK(IsolatedMaintenancePrimary,ll::memory::HookPriority::Normal,
+    ServerNetworkHandler,&ServerNetworkHandler::_processValidatedLoginPacket,void,
+    const NetworkIdentifier& source,std::shared_ptr<LoginPacket> packet,const PlayerAuthenticationInfo& info,
+    const std::optional<MessToken>& hostToken) {
+    if(!refused(*this,source,info,packet,SubClientId::PrimaryClient))
+        origin(source,std::move(packet),info,hostToken);
+}
+LL_TYPE_INSTANCE_HOOK(IsolatedMaintenanceSecondary,ll::memory::HookPriority::Normal,
+    ServerNetworkHandler,&ServerNetworkHandler::_onSubClientAuthenticated,void,
+    const NetworkIdentifier& source,std::shared_ptr<SubClientLoginPacket> packet,const PlayerAuthenticationInfo& info) {
+    if(!packet)return origin(source,std::move(packet),info);
+    if(!refused(*this,source,info,packet,packet->mSenderSubId))
+        origin(source,std::move(packet),info);
 }
 }
 MaintenanceAdmission::~MaintenanceAdmission(){disable();}
@@ -140,12 +163,15 @@ void MaintenanceAdmission::enable(eternal::host::Host& host,const fs::path& mod,
     if(!current.compare_exchange_strong(empty,candidate))throw std::runtime_error("Maintenance already active");
     scope_=candidate;
     try{
-        if(IsolatedMaintenanceVerdict::hook()!=0)throw std::runtime_error("Maintenance verdict hook unavailable");
-        hooked_=true;
+        if(IsolatedMaintenanceSecondary::hook()!=0)throw std::runtime_error("Maintenance secondary hook unavailable");
+        secondary_=true;
+        if(IsolatedMaintenancePrimary::hook()!=0)throw std::runtime_error("Maintenance primary hook unavailable");
+        primary_=true;
     }catch(...){disable();throw;}
 }
 void MaintenanceAdmission::disable() noexcept{
     if(scope_){auto old=scope_;current.compare_exchange_strong(old,{});scope_.reset();}
-    if(hooked_){IsolatedMaintenanceVerdict::unhook();hooked_=false;}
+    if(primary_){IsolatedMaintenancePrimary::unhook();primary_=false;}
+    if(secondary_){IsolatedMaintenanceSecondary::unhook();secondary_=false;}
 }
 }

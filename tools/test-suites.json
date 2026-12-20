@@ -24,6 +24,7 @@
     "ManagementDomainTests": "DOMAIN",
     "WorldDomainTests": "DOMAIN",
     "LifeCheckinClosureTests": "DOMAIN",
+    "PresentationTests": "SYNTHETIC_INTEGRATION",
     "Phase2RuntimeTests": "SYNTHETIC_INTEGRATION",
     "ProductionRuntimeIsolationTests": "SYNTHETIC_INTEGRATION",
     "HostRuntimeTests": "SYNTHETIC_INTEGRATION",

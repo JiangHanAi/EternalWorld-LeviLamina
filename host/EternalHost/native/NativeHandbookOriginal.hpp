@@ -6,6 +6,10 @@
 
 class Player;
 class ItemStack;
+namespace eternal::adapter {
+// A deny-only transfer rule. A seal is never a positive authentication.
+bool restrictedInventoryItem(const ItemStack&) noexcept;
+}
 namespace eternal::adapter::native_handbook {
 struct Original {
     EcId128 world{},claim{},serial{};

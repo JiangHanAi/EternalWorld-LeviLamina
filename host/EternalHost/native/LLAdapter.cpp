@@ -35,6 +35,7 @@
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/World/native_world_abi.h"
 #include <algorithm>
+#include <vector>
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -52,6 +53,8 @@
 #include "mc/server/commands/CommandOutput.h"
 #include "mc/server/commands/CommandRawText.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/ShapeType.h"
+#include "mc/world/level/dimension/DimensionType.h"
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/item/Item.h"
 #include "mc/world/item/ItemStack.h"
@@ -176,7 +179,7 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                 work.slot >= inventory.getContainerSize() || work.sourceCount < 1 ||
                 work.sourceCount > 64 || encoded.empty()) return EC_COMMERCE_INVENTORY_UNCHANGED;
             const auto& source = inventory.getItem(work.slot);
-            if (source.isNull() || source.mCount != work.sourceCount ||
+            if (source.isNull() || restrictedInventoryItem(source) || source.mCount != work.sourceCount ||
                 source.getTypeName() != std::string_view(item.data,item.length) ||
                 encodeStack(source) != encoded || encodeStack(player.getSelectedItem()) != encoded)
                 return EC_COMMERCE_INVENTORY_UNCHANGED;
@@ -940,6 +943,9 @@ struct LLAdapter::Impl {
                 }
                 InventoryWork work{player,player->getSelectedItemSlot(),true};
                 const auto& stack=player->getSelectedItem();
+                if(restrictedInventoryItem(stack)){
+                    output.error("手册、管理时钟及受保护物品不能托管、收购或寄售。");return;
+                }
                 const auto encoded=encodeStack(stack);
                 if (encoded.empty() || work.slot<0 || work.slot>8) { output.error("Select a supported item stack"); return; }
                 work.sourceCount=stack.mCount;
@@ -2460,10 +2466,42 @@ struct LLAdapter::Impl {
             if ((page.action==life_panel::Action::ActiveTitle || page.action==life_panel::Action::TitleWardrobe ||
                  page.action==life_panel::Action::TitleEquip) &&
                 (!sender.isPlayerInitialized() || sender.isLoading())) return {};
-            // Resolve exact online names only on the trusted server thread.
+            // Re-run the range check before dispatch. Candidate IDs stay inside
+            // server-side callbacks and are never included in the client form.
+            using ContactAction=contacts_panel::Action;
+            const auto inReach=[&](Player& other){
+                if(!sender.isAlive()||!other.isAlive()||other.isInvisible()||sender.isInvisible()||
+                   !inventoryMode(sender)||!inventoryMode(other)||static_cast<int>(sender.getDimensionId())!=static_cast<int>(other.getDimensionId()))
+                    return false;
+                const auto eye=sender.getEyePos(),goal=other.getHeadPos();
+                const double x=eye.x-goal.x,y=eye.y-goal.y,z=eye.z-goal.z;
+                return x*x+y*y+z*z<=144.0 && sender.canSee(goal,ShapeType::Collision);
+            };
+            if(page.action==life_panel::Action::Contacts&&page.contacts.action==ContactAction::Nearby) {
+                if(page.parameter||!page.receipt.empty()||page.contacts.number||!page.contacts.code.empty()||
+                   !page.contacts.target.empty()||!sender.isPlayerInitialized()||sender.isLoading()||
+                   !sender.isInWorld()||self->sessions.size()>256)return {};
+                std::vector<std::pair<std::string,std::string>> candidates;
+                sender.getLevel().forEachPlayer([&](Player& other){
+                    if(&other==&sender||other.isSimulated()||!other.isPlayerInitialized()||other.isLoading()||
+                       !other.isInWorld()||!contacts_panel::validName(other.getRealName())||!inReach(other))return true;
+                    const auto peer=self->liveSession(other);
+                    if(peer)candidates.emplace_back(other.getRealName(),commissionIdText(peer->id));
+                    return candidates.size()<12;
+                });
+                auto rows=nlohmann::json::array();
+                for(const auto& [name,id]:candidates){
+                    const auto check=self->dispatchCommerceCommand(sender,session,epoch,expires,
+                        "invoke life friends discover player:"+id);
+                    if(check&&check->status==EC_OK)rows.push_back({{"name",name},{"id",id}});
+                    if(rows.size()>=6)break;
+                }
+                return life_panel::Reply{EC_OK,rows.dump()};
+            }
             std::string command;
             if(page.action==life_panel::Action::Contacts &&
-                (page.contacts.action==contacts_panel::Action::FindName||page.contacts.action==contacts_panel::Action::InviteName)){
+                (page.contacts.action==ContactAction::FindName||page.contacts.action==ContactAction::InviteName||
+                 page.contacts.action==ContactAction::InviteNearby)){
                 const auto& contact=page.contacts;
                 const bool lookup=contact.action==contacts_panel::Action::FindName;
                 if(page.parameter||!page.receipt.empty()||contact.number||!contacts_panel::validName(contact.code)||
@@ -2474,7 +2512,8 @@ struct LLAdapter::Impl {
                 bool ambiguous=false;
                 sender.getLevel().forEachPlayer([&](Player& candidate){
                     if(&candidate==&sender||candidate.isSimulated()||!candidate.isPlayerInitialized()||
-                       candidate.isLoading()||!candidate.isInWorld()||candidate.getRealName()!=contact.code)return true;
+                       candidate.isLoading()||!candidate.isInWorld()||candidate.getRealName()!=contact.code||
+                       (contact.action==ContactAction::InviteNearby&&!inReach(candidate)))return true;
                     const auto resolved=self->liveSession(candidate);
                     if(!resolved)return true;
                     if(found){ambiguous=true;return false;}

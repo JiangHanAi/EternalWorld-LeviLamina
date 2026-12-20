@@ -26,7 +26,7 @@ public:
 
     // Called only after WorldValidation verifies the opt-in save and its on-disk marker.
     void enable(Level&,std::string_view storage,EcId128 world,std::string_view marker,
-                const std::filesystem::path& modDirectory,OpenPanel station);
+                const std::filesystem::path& modDirectory,OpenPanel station,OpenPanel arena);
     void disable() noexcept;
 
     struct Scope;

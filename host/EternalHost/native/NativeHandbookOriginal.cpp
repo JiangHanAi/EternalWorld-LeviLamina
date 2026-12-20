@@ -263,6 +263,15 @@ std::optional<EcId128> clockWorld(const fs::path& mod,Level& level) {
 }
 } // namespace
 
+bool restrictedInventoryItem(const ItemStack& stack) noexcept {
+    try {
+        if(stack.isNull())return false;
+        if(stack.mUserData&&(stack.mUserData->contains(clockItem.sealTag)||
+           stack.mUserData->contains(handbookProfile.sealTag)||stack.mUserData->contains(lockTag)))return true;
+        return ItemLockHelper::shouldKeepOnDeath(stack);
+    }catch(...){return true;}
+}
+
 namespace native_handbook {
 bool hasSeal(const ItemStack& stack) noexcept { return hasSealFor(stack,handbookProfile); }
 std::optional<Original> read(const fs::path& mod,Player& player,EcPlayerId owner,EcId128 world,

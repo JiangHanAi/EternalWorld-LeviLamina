@@ -235,7 +235,8 @@ int main() {
                 Content content(tmp.file());
                 for (char suffix='a';suffix<='c';++suffix) {
                     const auto key=std::string("commission-slot-")+suffix;
-                    auto task=draft(Kind::Activity,key,std::string(31,'1')+suffix);
+                    const auto draftId=std::string(31,'1')+suffix;
+                    auto task=draft(Kind::Activity,key,draftId);
                     task.commission=Commission{period,CommissionEvent::NaturalLogBroken,10,start,start+length};
                     require(content.change(task).status==Status::Ok,"Draft slot");
                     require(content.change(release(Kind::Activity,key,std::string(31,'2')+suffix,1)).status==

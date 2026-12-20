@@ -1,5 +1,7 @@
 #include "EternalSDK/Module/Module.hpp"
 #include "EternalSDK/UI/presentation_abi.h"
+#include "../../modules/EternalPresentation/domain/LoginPoemLedger.hpp"
+#include <iostream>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -69,6 +71,26 @@ Json json(Read read) {
 
 int main() {
     Scratch scratch;
+    const auto db=scratch.path/"poem.sqlite3";
+    const std::string actor(32,'a'), other(32,'b');
+    {
+        eternal::presentation::LoginPoemLedger ledger(db);
+        assert(ledger.surface(actor)==0);
+        ledger.setSurface(actor,2);
+        assert(ledger.reserve(actor,10,"one"));
+        assert(!ledger.attempted(actor,10,"wrong"));
+        assert(ledger.attempted(actor,10,"one"));
+        assert(!ledger.attempted(actor,10,"one"));
+    }
+    {
+        eternal::presentation::LoginPoemLedger ledger(db);
+        assert(ledger.surface(actor)==2 && ledger.surface(other)==0);
+        assert(!ledger.reserve(actor,10,"rejoin") && !ledger.reserve(actor,9,"rollback"));
+        assert(ledger.reserve(actor,11,"new"));
+        assert(!ledger.attempted(actor,10,"one"));
+        ledger.setSurface(actor,0);
+        assert(ledger.surface(actor)==0);
+    }
     std::string path;
     for (const auto c : scratch.path.u8string()) path.push_back(static_cast<char>(c));
     MockHost mock;
@@ -188,4 +210,5 @@ int main() {
     assert(EternalModule_Disable() == EM_OK);
     assert(EternalModule_Unload() == EM_OK);
     assert(api.theme(&out) == EM_NOT_READY && out.required == 0);
+    std::cout << "Presentation: 2 groups passed\n";
 }

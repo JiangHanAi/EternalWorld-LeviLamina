@@ -1,4 +1,5 @@
 #include "Encounters.hpp"
+#include "../../host/EternalHost/native/CounterStrike.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -29,7 +30,23 @@ int main() {
         require(store.pending(a).total==0 && store.pending(b).total==1,"wrong or duplicated final-hit eligibility");
         require(store.hits(round,hits)==Result::Ok,"exact replay after terminal");
         require(store.hits(round,outOfOrder)==Result::Conflict,"new hit after terminal");
-        std::cout<<"Encounters Domain: 1 groups passed\n";
+        using namespace eternal::adapter::encounter;
+        using namespace std::chrono_literals;
+        constexpr CounterPlan plan{1200,5000};
+        const std::chrono::steady_clock::time_point now{};
+        CounterStrike<int> skill;
+        require(!skill.arm(1,now,{50,5000})&&!skill.arm(1,now,{1200,1}),"unsafe timing");
+        require(skill.arm(1,now,plan)&&skill.tick(now,plan,true)==Step::Warn,"counter warning");
+        require(!skill.arm(2,now,plan)&&*skill.target()==1,"counter retargeted");
+        require(skill.tick(now+1199ms,plan,true)==Step::Idle,"early strike");
+        require(skill.tick(now+1200ms,plan,true)==Step::Strike&&!skill.target(),"missing strike");
+        require(skill.tick(now+1200ms,plan,true)==Step::Idle&&!skill.arm(1,now+6199ms,plan),"replayed strike");
+        require(skill.arm(2,now+6200ms,plan)&&skill.tick(now+6200ms,plan,true)==Step::Warn,"cooldown");
+        require(skill.tick(now+7s,plan,false)==Step::Cancel&&skill.tick(now+7400ms,plan,true)==Step::Idle,
+                "lost session or range was ignored");
+        require(skill.arm(3,now+13s,plan)&&skill.tick(now+13s,plan,true)==Step::Warn&&
+                skill.tick(now+15s,plan,true)==Step::Cancel,"late strike");
+        std::cout<<"Encounters Domain: 2 groups passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<"FAIL "<<e.what()<<'\n'; return 1; }
 }

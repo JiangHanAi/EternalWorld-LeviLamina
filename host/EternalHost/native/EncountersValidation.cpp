@@ -1,4 +1,6 @@
 #include "EncountersValidation.hpp"
+#include "CounterStrike.hpp"
+#include "mc/world/level/ShapeType.h"
 #include "EternalSDK/Core/native_authorized_reward_ledger_abi.h"
 #include "EternalSDK/Encounters/native_encounter_items_abi.h"
 #include "EternalSDK/Encounters/encounter_item.hpp"
@@ -68,6 +70,7 @@ struct Settings {
     bool consoleSpawn{};
     std::optional<HealthPlan> spawnHealth;
     std::optional<ShapePlan> spawnShape;
+    std::optional<encounter::CounterPlan> counter;
 };
 bool same(EcId128 a,EcId128 b){return a.low==b.low&&a.high==b.high;}
 bool zero(EcId128 a){return !a.low&&!a.high;}
@@ -106,10 +109,10 @@ std::optional<Settings> readSettings(const fs::path& config) {
     if(fs::symlink_status(file,error).type()==fs::file_type::not_found&&
         (!error||error==std::errc::no_such_file_or_directory))return {};
     if(error)throw std::runtime_error("Cannot inspect Encounters validation configuration");
-    constexpr std::array<std::string_view,12> keys{
+    constexpr std::array<std::string_view,14> keys{
         "mode","storage_path","world_instance_id","round_key","actor_unique_id",
         "template_key","template_revision","entity_type","spawn_initial_health","spawn_maximum_health",
-        "spawn_width_sixteenths","spawn_height_sixteenths"};
+        "spawn_width_sixteenths","spawn_height_sixteenths","counter_warning_ms","counter_cooldown_ms"};
     bool malformed=false;
     std::array<bool,keys.size()> seen{};
     auto onKey=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& key){
@@ -124,7 +127,8 @@ std::optional<Settings> readSettings(const fs::path& config) {
         return true;
     };
     const auto j=nlohmann::json::parse(readBounded(file),onKey);
-    if(malformed||!j.is_object()||(j.size()!=8&&j.size()!=10&&j.size()!=12)||seen[8]!=seen[9]||
+    if(malformed||!j.is_object()||(j.size()!=8&&j.size()!=10&&j.size()!=12&&j.size()!=14)||seen[8]!=seen[9]||
+       seen[12]!=seen[13]||(seen[12]&&!seen[8])||
        seen[10]!=seen[11]||(seen[10]&&!seen[8]))
         throw std::runtime_error("Invalid Encounters validation configuration");
     Settings out;
@@ -145,6 +149,16 @@ std::optional<Settings> readSettings(const fs::path& config) {
         const HealthPlan hp{readHp("spawn_initial_health"),readHp("spawn_maximum_health")};
         if(hp.initial>hp.maximum)throw std::runtime_error("Initial health exceeds approved maximum");
         out.spawnHealth=hp;
+    }
+    if(seen[12]) {
+        const auto duration=[&](const char* key){
+            const auto value=j.at(key).get<std::string>();
+            if(value.empty()||value.size()>6||value.front()=='0'||value.find_first_not_of("0123456789")!=value.npos)
+                throw std::runtime_error("Counter timing must be positive decimal milliseconds");
+            return static_cast<int>(integer(value));
+        };
+        out.counter=encounter::CounterPlan{duration("counter_warning_ms"),duration("counter_cooldown_ms")};
+        if(!out.counter->valid())throw std::runtime_error("Unsafe counter timing");
     }
     if(seen[10]) {
         const auto readDimension=[&](const char* name) {
@@ -591,6 +605,7 @@ struct Run final {
     std::optional<ElEncounterCommissionFact> commissionSnapshot;
     uint64_t commissionGeneration{};
     Observation* ongoing{};
+    encounter::CounterStrike<Attribution> counter;
 
     Run(eternal::host::Host& h,eternal::host::LogSink sink,ResolveActor lookup,EncountersValidation::FreezeCommission freeze,
         Settings value,Level& current,std::string save,uint64_t identity,uint64_t generation,float initialHp)
@@ -720,6 +735,38 @@ struct Run final {
                     EL_COMMISSIONS_NATIVE_VERSION,id(settings.marker),proof.session.id,
                     static_cast<uint64_t>(settings.entity.rawID),obs.deathAt};
         } else if(mob.isDead()||!mob.isAlive())abort();
+        else if(registered&&!tainted&&settings.counter&&proof.kind==EE_NATIVE_DIRECT&&
+                mob.mTargetId.get()==proof.responsible)
+            counter.arm(proof,Clock::now(),*settings.counter);
+    }
+    void counterTick(Actor& boss) {
+        if(!settings.counter||!counter.target())return;
+        const auto pinned=*counter.target();
+        const auto now=Clock::now();
+        const auto valid=[&]()->Player* {
+            if(ongoing||tainted||terminal||!boss.hasDimension()||!boss.isInWorld()||
+               static_cast<int>(boss.getDimensionId())!=pinned.dimension||
+               boss.mTargetId.get()!=pinned.responsible||
+               !pinned.matches(prove(pinned.origin,pinned.responsible,pinned.dimension,EE_NATIVE_DIRECT)))return nullptr;
+            auto* actor=participant(pinned.responsible,pinned.dimension);
+            if(!actor||!actor->isPlayer()||actor->isInvisible())return nullptr;
+            auto& player=static_cast<Player&>(*actor);
+            if(!player.isPlayerInitialized()||player.isLoading()||!boss.canAttack(player))return nullptr;
+            const auto from=boss.getEyePos(),to=player.getHeadPos();
+            const double x=from.x-to.x,y=from.y-to.y,z=from.z-to.z;
+            return x*x+y*y+z*z<=9.0&&boss.canSee(to,ShapeType::Collision)?&player:nullptr;
+        };
+        auto* target=valid();
+        const auto step=counter.tick(now,*settings.counter,target!=nullptr);
+        if(!target||step==encounter::Step::Idle||step==encounter::Step::Cancel)return;
+        if(!verifiedSave()){abort();return;}
+        if(step==encounter::Step::Warn){
+            target->sendMessage("首领正在蓄力反击，退至三格外或躲到掩体后！");
+            return;
+        }
+        // Consume the move before entering the engine. Its normal damage
+        // rules decide the outcome. Never write health or fabricate a hit.
+        (void)boss.attack(*target,SharedTypes::Legacy::ActorDamageCause::EntityAttack);
     }
     void abort() {
         tainted=true;
@@ -858,6 +905,7 @@ struct Run final {
                 const auto hp=health(*actor);
                 if(!hp||*hp!=expectedHp||!exactHealthMaximum(*actor,settings.spawnHealth)||
                    !exactShape(*actor,settings.spawnShape))abort();
+                else counterTick(*actor);
             }
         }
         uint64_t pending{};

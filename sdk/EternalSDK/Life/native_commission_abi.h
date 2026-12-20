@@ -33,7 +33,9 @@ typedef struct ElVerifiedHostileDefeat {
     int64_t observed_at_unix_ms;
 } ElVerifiedHostileDefeat;
 /* Establish the opt-in world's scope once per module enable. */
-/* A direct accepted SurvivalMode break of loaded Overworld wheat, with
+/* A direct accepted SurvivalMode break of loaded Overworld wheat or an
+ * independently enabled mature root crop. The v1 wire name stays stable:
+ * all feed the same mature-crop-harvested contract and coordinate set, with
  * engine growth state at maturity before and confirmed air immediately after.
  * Only Host invokes this. Coordinates are authoritative, never client input.
  * A coordinate counts once per world/definition/cycle; no asset effects. */

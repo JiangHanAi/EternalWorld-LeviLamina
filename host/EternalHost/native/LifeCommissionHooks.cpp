@@ -1,4 +1,5 @@
 #include "LifeCommissionHooks.hpp"
+#include "HarvestPolicy.hpp"
 #include "EternalSDK/Content/commissions_abi.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/entity/MobDieEvent.h"
@@ -166,7 +167,12 @@ struct WheatScope {
     fs::path path;
     EcId128 world;
     LifeCommissionHooks::LiveActor actor;
-    struct Candidate {Player* player; EcPlayerId id; BlockPos pos;};
+    bool moreCrops{};
+    struct Candidate {Player* player; EcPlayerId id; BlockPos pos; bool extra;};
+    bool approved(bool extra) const {
+        return fs::equivalent(path,fs::canonical(fs::u8path(raw)))&&wheatMarker(path,marker)&&
+            (!extra||(moreCrops&&markerMatches(path,".eternalworld-commission-crops-id",marker)));
+    }
 
     bool inSave(Player& player) const {
         const auto live=ll::service::getLevel();
@@ -188,19 +194,22 @@ struct WheatScope {
     std::optional<Candidate> before(Player& player,const BlockPos& pos) const {
         if (!inSave(player)) return {};
         const auto* block=loadedCell(player,pos);
-        if (!block||block->getTypeName()!="minecraft:wheat") return {};
+        if (!block) return {};
+        const auto& type=block->getTypeName();
+        if (!harvest::eligible(type,7,moreCrops)) return {};
+        const bool extra=type!="minecraft:wheat";
         const auto* state=block->getBlockType().getBlockState(HashedString{std::string_view{"growth"}});
-        if (!state||block->getState<int>(*state)!=7) return {};
+        if (!state||!harvest::eligible(type,block->getState<int>(*state).value_or(-1),moreCrops)) return {};
         const auto eye=player.getEyePos();
         const Vec3 center{static_cast<float>(pos.x)+.5f,static_cast<float>(pos.y)+.5f,static_cast<float>(pos.z)+.5f};
         const double dx=static_cast<double>(eye.x)-center.x,dy=static_cast<double>(eye.y)-center.y,
                      dz=static_cast<double>(eye.z)-center.z;
         const auto distance=dx*dx+dy*dy+dz*dz;
         if (!std::isfinite(distance)||distance>36.0||!player.canSee(center,ShapeType::Collision)) return {};
-        if (!fs::equivalent(path,fs::canonical(fs::u8path(raw)))||!wheatMarker(path,marker)) return {};
+        if (!approved(extra)) return {};
         const auto current=actor(player);
         if (!current||(!current->low&&!current->high)) return {};
-        return Candidate{&player,*current,pos};
+        return Candidate{&player,*current,pos,extra};
     }
     void after(const Candidate& observed) const {
         // Never dereference the pre-break Player after an engine callback.
@@ -211,7 +220,7 @@ struct WheatScope {
             if (&candidate!=observed.player||!inSave(candidate)) return true;
             const auto current=actor(candidate);
             const auto* block=loadedCell(candidate,observed.pos);
-            if (current&&sameId(*current,observed.id)&&block&&block->isAir()) {
+            if (current&&sameId(*current,observed.id)&&block&&block->isAir()&&approved(observed.extra)) {
                 if (const auto* api=wheatApi(host)) {
                     const ElVerifiedMatureWheat proof{sizeof(proof),EL_COMMISSIONS_NATIVE_VERSION,world,*current,
                         wall(),observed.pos.x,observed.pos.y,observed.pos.z,0};
@@ -742,6 +751,11 @@ struct LifeCommissionHooks::Impl {
     void armWheat(Level& level) {
         if (!wheatApi(host)||!wheatMarker(optedStorage,optedMarker)) return;
         auto scope=std::make_shared<WheatScope>(WheatScope{host,level,rawStorage,optedMarker,optedStorage,optedInstance,liveActor});
+        std::error_code error;
+        if (fs::symlink_status(optedStorage/".eternalworld-commission-crops-id",error).type()==fs::file_type::regular) {
+            try { scope->moreCrops=markerMatches(optedStorage,".eternalworld-commission-crops-id",optedMarker); }
+            catch (...) { warning("Unverified additional crop marker, keeping only wheat"); }
+        }
         std::shared_ptr<WheatScope> expected;
         if (!activeWheat.compare_exchange_strong(expected,scope,std::memory_order_acq_rel)) return;
         try {
@@ -749,7 +763,8 @@ struct LifeCommissionHooks::Impl {
             wheat.store(scope,std::memory_order_release);
             wheatHooked.store(true,std::memory_order_release);
             if (!active.load(std::memory_order_acquire)) {stopWheat();return;}
-            try {log(EM_LOG_INFO,"Life mature wheat observer active for one isolated save");} catch (...) {}
+            try {log(EM_LOG_INFO,scope->moreCrops?"Life mature crop observer active for one isolated save":
+                "Life mature wheat observer active for one isolated save");} catch (...) {}
         } catch (...) {
             (void)activeWheat.compare_exchange_strong(scope,{},std::memory_order_acq_rel);
             warning("Life could not enable the mature wheat observer");
