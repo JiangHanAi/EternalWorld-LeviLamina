@@ -497,20 +497,14 @@ LL_TYPE_INSTANCE_HOOK(
         scope->finishWrite(*witness,after.isAir(),ironKind(after));
     } catch (...) {try {scope->forget(this);} catch (...) {}}
 }
+// 26.60 removed the legacy numeric-ID setter. Invalidate evidence on both
+// sides of a volume replacement, even if individual writes are not reported.
 LL_TYPE_INSTANCE_HOOK(
     IsolatedIronChunkReplace,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setBlockVolume,void,
     BlockVolume const& blocks,uint yOffset
 ) {
     if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
     origin(blocks,yOffset);
-    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
-}
-LL_TYPE_INSTANCE_HOOK(
-    IsolatedIronChunkLegacyReplace,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setAllBlockTypeIDAndData,void,
-    buffer_span<BlockID> ids,buffer_span<NibblePair> data
-) {
-    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
-    origin(std::move(ids),std::move(data));
     if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
 }
 LL_TYPE_INSTANCE_HOOK(
@@ -715,7 +709,6 @@ struct LifeCommissionHooks::Impl {
         IronHook{[](){return IsolatedIronChunkSet::hook();},[](){return IsolatedIronChunkSet::unhook();}},
         IronHook{[](){return IsolatedIronChunkSetSimple::hook();},[](){return IsolatedIronChunkSetSimple::unhook();}},
         IronHook{[](){return IsolatedIronChunkReplace::hook();},[](){return IsolatedIronChunkReplace::unhook();}},
-        IronHook{[](){return IsolatedIronChunkLegacyReplace::hook();},[](){return IsolatedIronChunkLegacyReplace::unhook();}},
         IronHook{[](){return IsolatedIronChunkUnload::hook();},[](){return IsolatedIronChunkUnload::unhook();}},
         IronHook{[](){return IsolatedNaturalIronBreak::hook();},[](){return IsolatedNaturalIronBreak::unhook();}},
         IronHook{[](){return IsolatedOreFeature::hook();},[](){return IsolatedOreFeature::unhook();}},

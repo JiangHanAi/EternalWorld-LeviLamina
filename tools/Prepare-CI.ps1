@@ -8,11 +8,12 @@ function Get-VerifiedArchive($record, [string]$directory) {
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     $path = Join-Path $directory $record.file
     if (-not (Test-Path -LiteralPath $path)) { Invoke-WebRequest -Uri $record.url -OutFile $path }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $record.sha256) {
+        throw "Dependency archive hash mismatch: $path"
+    }
     if ($record.tree_sha256) {
         & python -B (Join-Path $PSScriptRoot 'verify_recipe_tree.py') $path $record.commit $record.tree_sha256 | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'Official package repository tree verification failed' }
-    } elseif ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $record.sha256) {
-        throw "Dependency archive hash mismatch: $path"
     }
     return $path
 }
