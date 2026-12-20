@@ -33,6 +33,10 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $buildInfoPath) -Force | 
     sdk_module_abi=$moduleAbi
     levilamina=$buildLock.levilamina
     bds=$buildLock.bds
+    client=$buildLock.client
+    levilamina_commit=$buildLock.levilamina_commit
+    bedrockdata=$buildLock.bedrockdata.version
+    sqlite=$buildLock.sqlite.version
     llvm=$buildLock.llvm.version
     xmake=$buildLock.xmake.version
     platform=$buildLock.platform

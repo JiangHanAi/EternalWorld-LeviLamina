@@ -1,8 +1,9 @@
 param([string]$Directory = 'bin/Eternal', [string]$Report = 'artifacts/production-isolation.json')
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'BuildPaths.ps1')
 $root = Join-Path $projectRoot $Directory
-$llvm = Join-Path $projectRoot '.deps/LLVM22/bin'
+$llvm = $llvmBinPath
 $modules = @('EternalCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
 $expected = @('EternalHost.dll') + @($modules | ForEach-Object { 'modules/'+$_.ToString()+'.dll' })
 $actual = @((Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.dll').FullName | ForEach-Object { $_.Substring($root.Length+1).Replace([char]92,[char]47) })

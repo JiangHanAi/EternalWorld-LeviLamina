@@ -27,7 +27,7 @@ $commonFlags = @('/nologo','/std:c++20','/EHa','/MD','/utf-8','/O2','/D_HAS_CXX2
 $jsonInclude = ($headerLock | Where-Object name -eq 'json').include
 if (-not $jsonInclude) { throw 'The fixed nlohmann_json header dependency is missing' }
 $runtimeLibraries = @('msvcrt.lib','msvcprt.lib','vcruntime.lib','ucrt.lib','kernel32.lib')
-$sqlite = Join-Path $dependencyRoot 'sqlite/sqlite-amalgamation-3530400'
+$sqlite = $sqliteSource
 $sqliteObject = Join-Path $build 'sqlite3.obj'
 $moduleNames = @('EternalCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
 $products = @()
@@ -185,6 +185,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Host DLL inspection failed' }
 foreach ($source in $sourceHashes) {
     if ((Get-SourceHash (Join-Path $projectRoot $source.path)) -ne $source.sha256) { throw "Build input changed during compilation: $($source.path)" }
 }
-[pscustomobject]@{format_version=3;host_only=[bool]$HostOnly;module_baseline=$moduleBaseline;architecture='Host + 8 internal ABI modules';compiler='LLVM22 clang-cl MSVC ABI /MD';levilamina='26.51.6';sources=$sourceHashes;products=$products;validation_fixture=$validationFixture;validation_products=$validationProducts;built_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $build 'build-receipt.json') -Encoding utf8
+[pscustomobject]@{format_version=3;host_only=[bool]$HostOnly;module_baseline=$moduleBaseline;architecture='Host + 8 internal ABI modules';compiler='LLVM22 clang-cl MSVC ABI /MD';levilamina=$buildLock.levilamina;sources=$sourceHashes;products=$products;validation_fixture=$validationFixture;validation_products=$validationProducts;built_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $build 'build-receipt.json') -Encoding utf8
 if ($HostOnly) { Write-Output 'Rebuilt EternalHost and verified the unchanged 8 internal module DLLs. No deployment or server startup was performed.' }
 else { Write-Output 'Built EternalHost and all 8 internal module DLLs. No deployment or server startup was performed.' }

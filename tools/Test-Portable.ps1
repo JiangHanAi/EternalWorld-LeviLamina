@@ -6,12 +6,12 @@ $output = Join-Path $projectRoot 'bin/tests'
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 Push-Location -LiteralPath $projectRoot
 try {
-    & $Python 'sdk/EternalSDK/tests/validate_sdk.py' '--clang' '.deps/LLVM22/bin/clang.exe'
+    & $Python 'sdk/EternalSDK/tests/validate_sdk.py' '--clang' (Join-Path $llvmBinPath 'clang.exe')
     if ($LASTEXITCODE -ne 0) { throw 'SDK contract/layout checks failed' }
     foreach ($probe in @('module_abi_layout.c','phase2_abi_layout.c','native_ingress_layout.c')) {
         foreach ($language in @('c','c++')) {
             $standard = if ($language -eq 'c') { 'c11' } else { 'c++20' }
-            & '.deps/LLVM22/bin/clang.exe' '--target=x86_64-pc-windows-msvc' '-ffreestanding' '-fsyntax-only' '-Wall' '-Wextra' '-Werror' '-x' $language ('-std='+$standard) ('sdk/EternalSDK/tests/'+$probe)
+            & (Join-Path $llvmBinPath 'clang.exe') '--target=x86_64-pc-windows-msvc' '-ffreestanding' '-fsyntax-only' '-Wall' '-Wextra' '-Werror' '-x' $language ('-std='+$standard) ('sdk/EternalSDK/tests/'+$probe)
             if ($LASTEXITCODE -ne 0) { throw "SDK layout checks failed: $probe ($language)" }
         }
     }
@@ -21,7 +21,7 @@ try {
     $marketAuditOutput | Out-Host
     Add-TestResult 'MarketRecipeCertificateTests' $marketAuditOutput $(if ($marketAuditExit -eq 0) {'PASS'} else {'FAIL'})
     if ($marketAuditExit -ne 0) { throw 'Market recipe certificate tests failed' }
-    $sqlite = Join-Path $dependencyRoot 'sqlite/sqlite-amalgamation-3530400'
+    $sqlite = $sqliteSource
     $flags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalCore/domain","/I$projectRoot/modules/EternalCore/api","/I$projectRoot/modules/EternalCore/runtime","/I$projectRoot/host/EternalHost/runtime","/I$projectRoot/host/EternalHost/native")
     $runtimeLibraries = @('msvcrt.lib','msvcprt.lib','vcruntime.lib','ucrt.lib','kernel32.lib')
     $cases = @(

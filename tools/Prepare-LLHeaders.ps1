@@ -9,7 +9,7 @@ if (Test-Path -LiteralPath $lockPath) {
         $expectedHashes[$header.name] = $header.sha256
     }
 }
-# Exact source dependency versions from LeviLamina v26.51.6 xmake.lua.
+# Exact source dependency versions from LeviLamina v26.60.14 xmake.lua.
 $packages = @(
     @{name='concurrentqueue';repo='cameron314/concurrentqueue';ref='refs/tags/v1.0.4';include=''},
     @{name='parallel-hashmap';repo='greg7mdp/parallel-hashmap';ref='refs/tags/v2.0.0';include=''},

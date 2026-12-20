@@ -1,8 +1,9 @@
 param()
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'BuildPaths.ps1')
 $compilerDir = Join-Path $projectRoot '.deps/llvm-mingw/llvm-mingw-20260922-ucrt-x86_64/bin'
-$sqliteDir = Join-Path $projectRoot '.deps/sqlite/sqlite-amalgamation-3530400'
+$sqliteDir = $sqliteSource
 $domainDir = Join-Path $projectRoot 'modules/EternalCore/domain'
 $sdkInclude = Join-Path $projectRoot 'sdk/EternalSDK/include'
 $outputDir = Join-Path $projectRoot 'artifacts/tests'

@@ -11,16 +11,14 @@ set_toolchains("clang-cl")
 -- One fixed recipe tree: official XMake packages, overridden by official LL recipes.
 -- Nested XMake builds cache repositories in an unordered map; use identical sources.
 add_repositories("levimc-repo .deps/ci-repositories/eternal", {rootdir = os.scriptdir()})
-add_requires("levilamina 26.51.6", {configs = {target_type = "server"}})
+add_requires("levilamina 26.60.14", {configs = {target_type = "server"}})
 add_requires("levibuildscript 0.6.1")
 add_requires("symbolprovider v1.3.0")
 add_requires("nlohmann_json v3.12.0")
--- Match the SDK tag's actual xmake.lua, rather than its stale recipe dependency.
-add_requireconfs("levilamina.parallel-hashmap", {override = true, version = "v2.0.0"})
 
 local modules = {"EternalCore", "EternalCommerce", "EternalLife", "EternalWorld",
                  "EternalContent", "EternalManagement", "EternalPresentation", "EternalEncounters"}
-local sqlite = ".deps/sqlite/sqlite-amalgamation-3530400"
+local sqlite = ".deps/sqlite/sqlite-amalgamation-3550000"
 
 local function common()
     add_includedirs("sdk/EternalSDK/include")
