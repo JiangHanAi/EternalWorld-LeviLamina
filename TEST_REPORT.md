@@ -8,6 +8,7 @@
 |---|---|
 | 旧版 26.51 | [Windows #51](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50591581102) 通过 30 套测试，记录 300 组。仅适用于当次构建 |
 | 26.60 迁移 | [#52](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50601505981) 编译失败，旧区块整体写入接口已移除。[#53](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50619963601) 编译失败，资源包查询需要完整的 `Core::PathView` 定义。[#54](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50621302604) 编译失败，宅地和随机落点改从玩家所在维度的 `BlockSource` 获取区块源 |
+| 26.60 链接 | [#55](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50622574406) 发现 11 个不可用的原生符号。对应的身份、移动、药剂、命令、物品和掉落实服检查见[验收表](docs/ISOLATED_RELEASE_EVIDENCE.md) |
 | 新版 Windows 产物 | 以目标提交的 Windows 任务、分类清单和隔离 ZIP 回读为准。未产出一致的清单与文件时请勿部署 |
 | 本地数据库演练 | Python SQLite 3.55.0 在八个临时空库执行 121 份编号迁移，逐步回滚、备份还原、重放、重开与完整性检查通过。尚未验证历史玩家数据 |
 | 本地离线工具 | 用临时样本验证版本、必需模块、资产开关、文件摘要及可执行文件缺失时的拒绝路径。预检未启动 BDS |

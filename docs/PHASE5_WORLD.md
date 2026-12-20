@@ -251,8 +251,8 @@ Host 私有 `config/world-land-paid-route-validation.id` 和 Core 校验构建�
 `/ecore travel invite-paid <精确角色名>` 明确确认，再由收帖人于 60 秒内答复。
 
 - 接受后，两位本人认证玩家都必须保持相同地面位置至少 5 秒。代码只接受锁定版
-  [引擎服务器移动周期](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/common/Globals.h)
-  的实际玩家状态向量与同一周期前置位置，不使用客户端报位或两个 tick 的端点推断。
+  [服务端玩家更新](../host/EternalHost/native/NativeMovementSample.hpp)
+  时本人实体的移动前位置与当前状态向量，不使用客户端报位。新版本还需验证真实的组件刷新时序，尤其要测试单次更新内移动又返回的情况。
   拒绝非严格移动、非正常姿态、位移或输入、缺失周期、回放状态不明、超时，
   以及 [原生传送入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/server/commands/standard/TeleportCommand.h)
   或既有死亡与离线撤销。若原生回调不能提供五秒连续有效记录，不获得付费许可。
@@ -633,7 +633,9 @@ Host 日志就是同一 Core 持久事务和原单状态，不并行维护容易
 
 只在已核验现有 World 隔离存档后，同时显式提供 `config/world-remains-validation.id` 和实际存档里的 `.eternalworld-remains-validation-id`，内容都须是同一实际世界标识。默认不钩保护，也不创建任何文件。
 
-[死亡装备原生入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/player/Player.h) 内，必须同一确证玩家这一轮原生死亡，并由 [原生生成器](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/Spawner.h) 收到该玩家作为源、实际返回一个新物品实体。取同次死亡前的确切物品存档快照；掉落后只认同一实体地址、持久 ID、运行时 ID、实际维度、[原生来源 ID](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/item/ItemActor.h)、等量和完整存档快照。禁止用位置、时间邻近或材质近似标记，不重写或再次生成任何物品。
+26.60 只导出 [Mob 装备掉落入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Mob.h)。只有在同一玩家的 `Player::die` 内实际经过该入口才采集。未经过的路径不签发保护记录。需在实服逐项验证玩家、怪物和嵌套死亡的区别。
+
+在该入口内，必须同一确证玩家这一轮原生死亡，并由 [原生生成器](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/Spawner.h) 收到该玩家作为源、实际返回一个新物品实体。取同次死亡前的确切物品存档快照；掉落后只认同一实体地址、持久 ID、运行时 ID、实际维度、[原生来源 ID](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/item/ItemActor.h)、等量和完整存档快照。禁止用位置、时间邻近或材质近似标记，不重写或再次生成任何物品。
 
 从该次真实原生死亡开始，最多 600 秒只允许同一认证 Core 玩家通过已覆盖的玩家拾取入口取到原实体。原主人仍走原版拾取，包括容量限制；陌生或未经认证玩家不获准从该入口拾取该确证实体。有效期届满解除守卫。正常死亡掉落、一般扔物、普通实体和证据不足的路径保持原样。
 
@@ -659,6 +661,8 @@ World 在自己的数据目录按需创建 `remains.sqlite3`，同次死亡的�
 
 
 ### §63 原版经验球合并的只读观测
+
+**26.60.14 暂不可用。** 当前服务端未导出合并函数。即使存在下述标记也只提示此项不可用，不会报告合并成功或零次合并。只读清扫盘点、经验球数量和 Life 拾取验证独立保留。以下是支持该接口时的观测规则。
 
 [Mojang 的 Bedrock 发布说明](https://www.minecraft.net/en-us/article/1-19-60-update-available-bedrock)记载了同一方块内生成的经验球原版合并及引擎上限。项目固定的 [ExperienceOrb 原生声明](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/item/ExperienceOrb.h)仅暴露生成时尝试合并的函数：输入区域位置和名义 XP，只有布尔结果，没有接收量、余量、旧/新实体身份关联、耐久修补分配或重载证明。不能用这个返回值安全合并两颗已存在的球，也不能据此声称数量守恒或任何性能增益。
 

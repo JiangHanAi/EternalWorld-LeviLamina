@@ -3,6 +3,7 @@
 #include <cstring>
 #include "NativeHandbookOriginal.hpp"
 #include "mc/world/actor/Hopper.h"
+#include "mc/world/actor/Mob.h"
 #include "mc/world/level/BlockSource.h"
 #include <functional>
 #include <optional>
@@ -218,7 +219,7 @@ struct SwapFrame {
 };
 struct EquipmentScope {
     Frame* frame{};
-    explicit EquipmentScope(Player& actor) noexcept {
+    explicit EquipmentScope(Mob& actor) noexcept {
         if(!death||death->disputed||death->equipment||&death->player!=&actor)return;
         frame=death;
         try{frame->readInventory();frame->equipment=!frame->disputed;}
@@ -302,15 +303,18 @@ LL_TYPE_INSTANCE_HOOK(SampleOriginalPlayerDeath,ll::memory::HookPriority::Lowest
     }catch(...){}
 }
 
-using DropWithCause=void(Player::*)(const ActorDamageSource&);
-using DropWithoutCause=void(Player::*)();
+// These are the exported 26.60 equipment entry points. Only a nested
+// call on the same dying Player can open the inventory observation window.
+// A player path that never enters these methods produces no claim.
+using DropWithCause=void(Mob::*)(const ActorDamageSource&);
+using DropWithoutCause=void(Mob::*)();
 LL_TYPE_INSTANCE_HOOK(ScopeDeathEquipmentCause,ll::memory::HookPriority::Lowest,
-    Player,static_cast<DropWithCause>(&Player::$dropEquipmentOnDeath),void,const ActorDamageSource& cause) {
+    Mob,static_cast<DropWithCause>(&Mob::$dropEquipmentOnDeath),void,const ActorDamageSource& cause) {
     EquipmentScope bound(*this);
     return origin(cause);
 }
 LL_TYPE_INSTANCE_HOOK(ScopeDeathEquipmentDirect,ll::memory::HookPriority::Lowest,
-    Player,static_cast<DropWithoutCause>(&Player::$dropEquipmentOnDeath),void) {
+    Mob,static_cast<DropWithoutCause>(&Mob::$dropEquipmentOnDeath),void) {
     EquipmentScope bound(*this);
     return origin();
 }

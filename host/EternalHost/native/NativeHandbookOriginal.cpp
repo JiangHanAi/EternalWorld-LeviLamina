@@ -216,8 +216,14 @@ std::optional<native_management_clock::Original> readFor(const fs::path& mod,Pla
     const auto serial=key(selected->serial);
     for(int i=0;i<size;++i)
         if(i!=slot&&hasSerial(inventory.getItem(i),profile,serial))return {};
-    if(&profile==&clockItem&&(hasSerial(player.getOffhandSlot(),profile,serial)||
-                              !ItemLockHelper::shouldKeepOnDeath(player,current)))return {};
+    if(&profile==&clockItem){
+        // Check the bound player and both live views of the item. 26.60
+        // exposes only the item overload of shouldKeepOnDeath.
+        if(player.isSimulated()||player.isLoading()||!player.isPlayerInitialized()||
+           !player.isInWorld()||!player.isAlive()||player.isDead()||
+           hasSerial(player.getOffhandSlot(),profile,serial)||
+           !ItemLockHelper::shouldKeepOnDeath(player.getSelectedItem()))return {};
+    }
     auto proof=reviewed(mod,*selected,bytes,profile);
     if(proof.empty())return {};
     return native_management_clock::Original{world,selected->claim,selected->serial,std::move(proof)};

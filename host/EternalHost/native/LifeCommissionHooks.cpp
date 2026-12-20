@@ -3,14 +3,12 @@
 #include "EternalSDK/Content/commissions_abi.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/entity/MobDieEvent.h"
+#include "NativeMovementSample.hpp"
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
-#include "mc/common/Globals.h"
 #include "mc/deps/core/file/PathBuffer.h"
-#include "mc/entity/components/ActorOwnerComponent.h"
 #include "mc/entity/components/MoveInputComponent.h"
 #include "mc/entity/components/MobHurtTimeComponent.h"
-#include "mc/entity/components/PlayerPreMobTravelComponent.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/world/gamemode/SurvivalMode.h"
 #include "mc/world/level/BlockPos.h"
@@ -24,7 +22,6 @@
 #include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/PlayerMovementSettings.h"
-#include "mc/world/actor/provider/PlayerMovement.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/Tick.h"
 #include "mc/world/level/dimension/DimensionType.h"
@@ -599,11 +596,11 @@ struct WalkingScope {
         const auto& context=player.getEntityContext();
         const auto input=context.tryGetComponent<MoveInputComponent>();
         const auto hurt=context.tryGetComponent<MobHurtTimeComponent>();
-        const auto position=PlayerMovement::getPositionMode(context);
+        const auto position=context.tryGetComponent<PlayerPositionModeComponent>();
         if ((mode!=GameType::Survival&&mode!=GameType::Adventure)||
             !settings.mPlayerTickConfig.get().mIsStrictMovement||
             settings.mReplay.get().mMode==ReplayStateMode::Off||
-            position!=PlayerPositionModeComponent::PositionMode::Normal||
+            !position||position->mPositionMode!=PlayerPositionModeComponent::PositionMode::Normal||
             !input||(hurt&&hurt->mValue>0)) {unprime();return;}
         const auto& desired=input->mMove.get();
         const auto intent=desired.x*desired.x+desired.y*desired.y;
@@ -671,24 +668,16 @@ struct WalkingScope {
     }
 };
 std::atomic<std::shared_ptr<WalkingScope>> activeWalking{};
-LL_STATIC_HOOK(
-    IsolatedOverworldTravel,ll::memory::HookPriority::Normal,&doPlayerMovementStatsEventSystem,void,
-    StrictEntityContext& context,ActorOwnerComponent& owner,
-    PlayerPreMobTravelComponent const& pre,StateVectorComponent const& state
-) {
-    // This is the native movement stats system's pre-travel position and
-    // current server state, not client positions or two sampled tick endpoints.
+LL_TYPE_INSTANCE_HOOK(IsolatedOverworldTravel,ll::memory::HookPriority::Normal,
+    Player,&Player::$normalTick,void) {
     const auto scope=activeWalking.load(std::memory_order_acquire);
-    if (scope&&scope->host.onBoundThread()) {
+    if (scope && scope->host.onBoundThread()) {
         try {
-            auto* self=owner.mActor.get();
-            // The ECS travel output must be the actual active server
-            // actor's state vector, never a detached simulation snapshot.
-            if (self&&!self->isClientSide()&&self->isPlayer() && &state.mPos.get()==&self->getPosition())
-                scope->record(static_cast<Player&>(*self),pre.mPos.get());
+            if (const auto start=eternal::adapter::movement::travelStart(*this)) scope->record(*this,*start);
+            else if (auto route=scope->routes.find(this);route!=scope->routes.end()) route->second.primed=false;
         } catch (...) {}
     }
-    origin(context,owner,pre,state);
+    origin();
 }
 } // namespace
 

@@ -132,21 +132,24 @@ bool registeredCheckinPotion(const eternal::sdk::CheckinNativeStack& plan) {
     if (!healing && !nightVision) return false;
 
     const auto& registry=Potion::mPotionsById();
-    const auto& nameRegistry=Potion::mPotionsByName();
     const auto variant=healing?PotionVariant::Heal:PotionVariant::NightVision;
     const auto type=healing?MobEffectIds::Heal:MobEffectIds::NightVision;
     const auto registered=[&](int aux) -> const MobEffectInstance* {
         const auto& potion=registry[static_cast<std::size_t>(aux)];
         if (!potion || potion->mId!=aux || potion->mVar!=variant || potion->mEffects->size()!=1)
             return nullptr;
-        const auto byName=nameRegistry.find(*potion->mNameId);
-        if (byName==nameRegistry.end() || byName->second!=aux) return nullptr;
+        // The 26.60 server exports the ID registry only. Require a unique
+        // name and ID across that live registry, including other variants.
+        const auto& name=potion->mNameId.get();
+        if (name.empty() || std::count_if(registry.begin(),registry.end(),[&](const auto& entry) {
+            return entry && (entry->mId==aux || entry->mNameId.get()==name);
+        })!=1) return nullptr;
         const auto& effect=potion->mEffects->front();
         return effect.mId==static_cast<unsigned>(type) && effect.mAmplifier==0?&effect:nullptr;
     };
     const auto* effect=registered(plan.aux);
     if (!effect) return false;
-    if (healing) return registry[21]==Potion::Healing();
+    if (healing) return true; // Exact ID, variant, effect and base amplifier verified above.
     // Verify that the runtime standard Night Vision is distinct from the
     // extended duration. A missing or remapped registry refuses delivery.
     const auto* longer=registered(6);
@@ -339,7 +342,7 @@ struct Identity {
 };
 std::optional<Identity> authenticated(Player& player) {
     if (player.isSimulated()) return {};
-    const auto* component = UserEntityIdentifierComponent::tryGetFromEntity(player.getEntityContext());
+    const auto component = player.getEntityContext().tryGetComponent<UserEntityIdentifierComponent>();
     if (!component || component->mAuthenticationType != PlayerAuthenticationType::Full) return {};
     const auto& info = component->mTrustedPlayerInfo.get();
     const auto& xuid = info.Xuid.get();

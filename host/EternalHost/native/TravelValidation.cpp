@@ -4,17 +4,14 @@
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/player/PlayerDieEvent.h"
+#include "NativeMovementSample.hpp"
 #include "ll/api/memory/Hook.h"
-#include "mc/common/Globals.h"
-#include "mc/entity/components/ActorOwnerComponent.h"
 #include "mc/entity/components/MoveInputComponent.h"
 #include "mc/entity/components/MobHurtTimeComponent.h"
-#include "mc/entity/components/PlayerPreMobTravelComponent.h"
 #include "mc/server/commands/standard/TeleportCommand.h"
 #include "mc/server/commands/standard/TeleportTarget.h"
 #include "mc/util/rotation_command_utils/RotationData.h"
 #include "mc/world/actor/player/PlayerMovementSettings.h"
-#include "mc/world/actor/provider/PlayerMovement.h"
 #include "mc/world/level/Tick.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/deps/core/file/PathBuffer.h"
@@ -151,26 +148,23 @@ bool groundedStrict(Player& player) {
     const auto& settings=player.getMovementSettings();
     const auto& context=player.getEntityContext();
     const auto hurt=context.tryGetComponent<MobHurtTimeComponent>();
+    const auto position=context.tryGetComponent<PlayerPositionModeComponent>();
     return settings.mPlayerTickConfig.get().mIsStrictMovement &&
         settings.mReplay.get().mMode!=ReplayStateMode::Off &&
-        PlayerMovement::getPositionMode(context)==PlayerPositionModeComponent::PositionMode::Normal &&
+        position && position->mPositionMode==PlayerPositionModeComponent::PositionMode::Normal &&
         (!hurt || hurt->mValue<=0);
 }
 using ObserveCycle = std::function<void(Player&,const Vec3*)>;
 std::atomic<std::shared_ptr<const ObserveCycle>> activeCycle{};
-LL_STATIC_HOOK(ObserveTravelNativeCycle,ll::memory::HookPriority::Normal,
-    &doPlayerMovementStatsEventSystem,void,StrictEntityContext& context,ActorOwnerComponent& owner,
-    PlayerPreMobTravelComponent const& pre,StateVectorComponent const& state) {
+LL_TYPE_INSTANCE_HOOK(ObserveTravelNativeCycle,ll::memory::HookPriority::Normal,
+    Player,&Player::$normalTick,void) {
     if (const auto fn=activeCycle.load(std::memory_order_acquire)) {
         try {
-            auto* who=owner.mActor.get();
-            // Same active server actor state pointer as the pinned Life
-            // move observer. A detached simulation/replay cannot sign a cycle.
-            if (who && !who->isClientSide() && who->isPlayer() && &state.mPos.get()==&who->getPosition())
-                (*fn)(static_cast<Player&>(*who),&pre.mPos.get());
+            const auto start=eternal::adapter::movement::travelStart(*this);
+            (*fn)(*this,start ? &*start : nullptr);
         } catch (...) {}
     }
-    origin(context,owner,pre,state);
+    origin();
 }
 // Invalidate when the native command computes a target, even if application
 // is later cancelled. TeleportTarget is not copyable on this pinned server.
