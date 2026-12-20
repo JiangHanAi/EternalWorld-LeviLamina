@@ -356,7 +356,10 @@ Core 校验构建及开发资产配置还需在其私有配置目录放置
   每个地区为四元组 `[x0,z0,x1,z1]`，整格闭区间，边长 4～1024 格，最多 24 个。
   地区应由服主选择在现有隔离存档中，本功能不加载、生成或常驻这些区块。配置内容
   如被修改立即停止该功能，须重新启用；正在核验的原单不可以换点。
-- 每次确认最多抽取 96 个按地域面积分布的列，全服与每会话分别做短时限流。只从
+- 每次确认最多抽取 96 个按地域面积分布的列，全服与每会话分别做短时限流。
+  26.60 版的随机落点和宅地边界检查都从玩家当前维度的
+  [BlockSource](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/BlockSource.h)
+  获取区块源，核对载入状态和区块对象身份。随机落点只从
   [锁定版已存在且载入的区块](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/chunk/ChunkSource.cpp)
   读顶层候选；仍须实查 3×3 的三层完整天然支撑、空脚/头空间与无额外流体，排除
   边界、静态保护区、禁建保留区及任何已有宅地。岩浆、深水、空中候选不是可回退

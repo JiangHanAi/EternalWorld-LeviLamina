@@ -56,10 +56,10 @@ jobs:
             $files = @('artifacts/ci/build.log', 'artifacts/ci/configure.log', (Join-Path $env:RUNNER_TEMP 'eternal-build-console.log'))
             $errors = @(foreach ($file in $files) {
               if (Test-Path -LiteralPath $file) {
-                Select-String -LiteralPath $file -Pattern 'fatal error|(^|\s)error[: ]|LNK[0-9]{4}|CMake Error|not enough memory|out of memory|exception:' | ForEach-Object Line | Where-Object { $_ -notmatch 'checkinfo:' }
+                Select-String -LiteralPath $file -Pattern 'fatal error|(^|\s)error[: ]|LNK[0-9]{4}|undefined symbol|unresolved external|CMake Error|not enough memory|out of memory|exception:' | ForEach-Object Line | Where-Object { $_ -notmatch 'checkinfo:' }
               }
             })
-            $errors = @($errors | Select-Object -Unique -First 20)
+            $errors = @($errors | Select-Object -Unique -First 50)
             if ($errors.Count -eq 0) {
               $fallback = $files | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
               if ($fallback) { $errors = @(Get-Content -LiteralPath $fallback -Tail 16 | Where-Object { $_.Trim() }) }
@@ -71,6 +71,13 @@ jobs:
             }
             # Template diagnostics are often emitted as notes after the primary error.
             if (Test-Path -LiteralPath $files[0]) {
+              # MCNAPI warnings often identify a missing Bedrock import before the linker does.
+              $unavailable = @(Select-String -LiteralPath $files[0] -Pattern 'warning:.*This API is not available' |
+                ForEach-Object Line | Select-Object -Unique -First 40)
+              foreach ($line in $unavailable) {
+                $safe = ($line -replace '\x1b\[[0-9;]*[A-Za-z]', '').Trim()
+                if ($safe) { Write-Host ('API: ' + $safe.Substring(0, [Math]::Min(500, $safe.Length))) }
+              }
               $notes = @(Select-String -LiteralPath $files[0] -Pattern '\bnote:|requested here|required from|In file included from' |
                 ForEach-Object Line | Select-Object -Unique -First 50)
               foreach ($line in $notes) {
