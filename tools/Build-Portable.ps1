@@ -140,6 +140,16 @@ $commerceValidationDll = Join-Path $fixtureOutput 'EternalCommerceValidation.dll
 & $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+$commerceValidationDll) ('/PDB:'+$fixtureOutput+'/EternalCommerceValidation.pdb') @commerceValidationObjects @runtimeLibraries
 if ($LASTEXITCODE -ne 0) { throw 'Validation Commerce DLL link failed' }
 $validationProducts += [pscustomobject]@{target='EternalCommerceValidation';project_path='bin/validation/EternalCommerceValidation.dll';sha256=(Get-SourceHash $commerceValidationDll)}
+$managementValidationFlags = $commonFlags + @('/DETERNAL_MODULE_BUILD','/DETERNAL_MANAGEMENT_VALIDATION_BUILD',"/I$sqlite")
+$managementValidationObjects = @(
+    (Compile-Cpp 'modules/EternalManagement/Module.cpp' $managementValidationFlags 'validation_')
+    (Compile-Cpp 'modules/EternalManagement/domain/Journal.cpp' $managementValidationFlags 'validation_')
+    $sqliteObject
+)
+$managementValidationDll = Join-Path $fixtureOutput 'EternalManagementValidation.dll'
+& $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+$managementValidationDll) ('/PDB:'+$fixtureOutput+'/EternalManagementValidation.pdb') @managementValidationObjects @runtimeLibraries
+if ($LASTEXITCODE -ne 0) { throw 'Validation Management DLL link failed' }
+$validationProducts += [pscustomobject]@{target='EternalManagementValidation';project_path='bin/validation/EternalManagementValidation.dll';sha256=(Get-SourceHash $managementValidationDll)}
 foreach ($validationProduct in $validationProducts) {
     & $nativeReadobj '--coff-exports' '--coff-imports' (Join-Path $projectRoot $validationProduct.project_path) | Set-Content -LiteralPath (Join-Path $build ($validationProduct.target+'-inspection.txt')) -Encoding utf8
     if ($LASTEXITCODE -ne 0) { throw "Validation DLL inspection failed: $($validationProduct.target)" }

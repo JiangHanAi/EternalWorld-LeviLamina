@@ -32,6 +32,7 @@
     "ConfigTests": "SYNTHETIC_INTEGRATION",
     "SyntheticMultiUserTests": "SYNTHETIC_INTEGRATION",
     "ModuleArtifactTests": "REAL_DLL",
+    "EightModuleTests": "REAL_DLL",
     "ValidationModuleTests": "REAL_DLL",
     "ConsumerModuleTests": "REAL_DLL",
     "CommerceModuleTests": "REAL_DLL",

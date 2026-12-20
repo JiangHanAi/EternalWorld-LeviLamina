@@ -95,6 +95,22 @@ $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
 try {
     if ($archive.Entries.Count -ne $files.Count) { throw 'Production ZIP entry count changed' }
     $names = @($archive.Entries.FullName)
+    # Compare the actual archive to every selected input. Case-only aliases,
+    # duplicate paths and substitutions must not pass a count-only scan.
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $files) {
+        if (-not $seen.Add($file.entry)) { throw "Duplicate release path: $($file.entry)" }
+        $entry = $archive.GetEntry($file.entry)
+        if (-not $entry -or $entry.FullName -cne $file.entry) { throw "Missing release path: $($file.entry)" }
+        $stream = $entry.Open()
+        try { $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+        finally { $stream.Dispose() }
+        $source = Join-Path $projectRoot $file.source
+        if ($digest -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) {
+            throw "Production ZIP differs from its input: $($file.entry)"
+        }
+    }
+    Write-Output "PASS production ZIP readback: $($seen.Count) paths and SHA256 digests matched"
     if (@($names | Where-Object { $_ -notlike 'Eternal/*' -or $_ -match '(?i)(?:validation|testconsumer|corevalidation|(?:^|/)(?:data|logs|worlds|private|artifacts)/|\.(?:pdb|db|log)$)' }).Count) { throw 'Non-production content leaked into the release ZIP' }
     if (@($names | Where-Object { $_.EndsWith('.dll') }).Count -ne 9) { throw 'Production ZIP DLL count changed' }
 } finally { $archive.Dispose() }

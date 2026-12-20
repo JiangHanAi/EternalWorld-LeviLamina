@@ -20,7 +20,7 @@ foreach ($relative in $expected) {
     } elseif ($inspectionText -match 'Name: (?:ll_mod_load|LeviLamina\.dll|bedrock_runtime\.dll)') {
         throw "Internal production module unexpectedly depends on LL/BDS entry points: $relative"
     }
-    if ($inspectionText -match '(?i)Name: (?:EternalCoreValidation|CoreValidationModule|EternalTestConsumer|LiteLoader|LegacyScriptEngine|LegacyMoney|LegacyRemoteCall).*\.dll') { throw "Validation/legacy DLL dependency leaked: $relative" }
+    if ($inspectionText -match '(?i)Name: (?:EternalCoreValidation|EternalCommerceValidation|EternalManagementValidation|CoreValidationModule|EternalTestConsumer|LiteLoader|LegacyScriptEngine|LegacyMoney|LegacyRemoteCall).*\.dll') { throw "Validation/legacy DLL dependency leaked: $relative" }
     $pdb = [IO.Path]::ChangeExtension($dll, '.pdb')
     if (-not (Test-Path -LiteralPath $pdb -PathType Leaf)) { throw "Production debug symbols required for test-hook scan: $relative" }
     $symbols = & (Join-Path $llvm 'llvm-pdbutil.exe') 'dump' '--publics' '--globals' $pdb 2>&1

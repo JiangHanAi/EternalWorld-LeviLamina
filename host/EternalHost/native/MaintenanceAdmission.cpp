@@ -4,11 +4,13 @@
 #include "ll/api/service/Bedrock.h"
 #include "mc/certificates/identity/PlayerAuthenticationInfo.h"
 #include "mc/deps/identity/edu_common/MessToken.h"
+// PayloadPacket instantiates the owning payload destructor immediately.
+// Both request types must already be complete before including the packets.
+#include "mc/network/ConnectionRequest.h"
+#include "mc/network/SubClientConnectionRequest.h"
 #include "mc/network/packet/LoginPacket.h"
 #include "mc/network/packet/SubClientLoginPacket.h"
 #include "mc/network/connection/DisconnectFailReason.h"
-#include "mc/network/ConnectionRequest.h"
-#include "mc/network/SubClientConnectionRequest.h"
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/server/ServerInstance.h"
 #include <nlohmann/json.hpp>

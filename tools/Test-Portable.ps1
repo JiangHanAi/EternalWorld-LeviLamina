@@ -42,6 +42,7 @@ try {
         @{name='Phase2NativeBridgeTests';sources=@('tests/Host/phase2_native_bridge_tests.cpp','host/EternalHost/runtime/Host.cpp','host/EternalHost/runtime/Config.cpp');extra=@()},
         @{name='EternalExampleContracts';sources=@('templates/EternalModule/Module.cpp','templates/EternalModule/tests/ModuleContract.cpp');extra=@()},
         @{name='ModuleArtifactTests';sources=@('tests/Host/real_module_tests.cpp','host/EternalHost/runtime/Host.cpp','host/EternalHost/runtime/Config.cpp');extra=@()},
+        @{name='EightModuleTests';sources=@('tests/Host/eight_module_tests.cpp','host/EternalHost/runtime/Host.cpp','host/EternalHost/runtime/Config.cpp');extra=@()},
         @{name='ConfigTests';sources=@('tests/Host/config_tests.cpp','host/EternalHost/runtime/Config.cpp');extra=@()},
         @{name='SDKCppTests';sources=@('sdk/EternalSDK/tests/cpp_headers.cpp');extra=@()},
         @{name='Phase2ClientContracts';sources=@('sdk/EternalSDK/tests/phase2_client_contract.cpp');extra=@()},
@@ -77,6 +78,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Test link failed: $($case.name)" }
         $argumentMap = @{
             'ModuleArtifactTests'      = @('bin/Eternal')
+            'EightModuleTests'         = @('bin/Eternal','bin/validation')
             'ValidationModuleTests'    = @('bin/Eternal','bin/validation/CoreValidationModule.dll')
             'ConsumerModuleTests'      = @('bin/Eternal','bin/validation/EternalCoreValidation.dll','bin/validation/EternalTestConsumer.dll')
             'ProductionIsolationTests' = @('bin/Eternal/modules/EternalCore.dll','bin/validation/EternalCoreValidation.dll')

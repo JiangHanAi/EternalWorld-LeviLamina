@@ -24,10 +24,12 @@ DOMAIN、SYNTHETIC_INTEGRATION、REAL_DLL、REAL_BDS、CLOUD_CI 与云 Artifact 
 
 ## 隔离与自动运行
 
+在已完成 Windows 全量构建的目录中，运行 `./tools/Test-Release.ps1` 或对应的 `./tools/Test-Portable.ps1` 即可执行 `EightModuleTests`。测试在两个单独的临时目录运行。第一组复制全部八个正式模块并显式尝试启用，确认七个业务及核心模块正常运行，Management 在 Core 未开放职司时拒绝启用，资产读取仍不可用。第二组只将 Core、Commerce、Management 替换成验证版，确认八个模块共同运行。两个合成账号走 Core 认证和 Life 入服通知，覆盖内容与展示服务发现、余额、奖励、普通玩家管理权限、附近知己隐身及切磋偏好。两组分别加载两次，每次启用两轮，校验偏好持久化、服务代次更新和停用后服务及订阅归零。构建测试程序与验证 DLL 后可单独运行 `bin/tests/EightModuleTests.exe bin/Eternal bin/validation`。结果归入 REAL_DLL，不代表真实 BDS 或双客户端通过。
+
 `SyntheticMultiUserTests` 使用 Owner、Administrator、Builder、Moderator、NormalPlayerA/B、OpOnlyPlayer、RevokedPlayer，临时数据库与受控会话。真实并发发生于 DOMAIN SQLite 多连接；引擎绑定 Runtime 仍拒绝工作线程调用。
 
 `EternalCoreValidation.dll` 是独立编译的验证变体；`EternalTestConsumer.dll` 只通过正式 SDK、Service Registry、EventBus 操作自己的投影数据库。消费者先原子提交副作用与 eventId 去重，再 ACK；测试在两者之间真实退出子进程，以验证故障重放。
 
-正式 Core 不含验证编译宏；修改 JSON 的 `developmentValidation` / `validatedAssets` 不能开启测试资产入口。正式包只有 Host 和八个模块 DLL，测试 DLL、测试导出、私有 Runtime hooks、世界、数据库和日志全部排除。CI 的 **Production Artifact Test Hooks Scan** 检查实际二进制、配置和 ZIP，另用实际生产 DLL 验证配置无法解除限制。
+正式 Core 不含验证编译宏；修改 JSON 的 `developmentValidation` / `validatedAssets` 不能开启测试资产入口。正式包只有 Host 和八个模块 DLL，测试 DLL、测试导出、私有 Runtime hooks、世界、数据库和日志全部排除。CI 的 **Production Artifact Test Hooks Scan** 检查实际二进制、配置和 ZIP，另用实际生产 DLL 验证配置无法解除限制。打包后重新打开 ZIP，按允许清单逐个核对文件名和 SHA-256，拒绝路径重复或与构建输入不符的文件。
 
 真实 BDS 回归由 `tools/real_bds_smoke.py` 经 stdin 完成启动、状态、自检、停用/恢复、完整重启、停服和终止 cleanup。原始日志与玩家数据只留在忽略的私人测试目录。CI 不下载或启动 BDS，不把云测试当真实 BDS。
