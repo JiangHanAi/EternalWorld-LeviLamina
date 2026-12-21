@@ -10,7 +10,9 @@ This repository contains the native **C++20 server plugin and SDK for LeviLamina
 
 [Issues](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues) · [Project board](https://github.com/users/JiangHanAi/projects/1) · [Milestones](https://github.com/JiangHanAi/EternalWorld-LeviLamina/milestones) · [Contributing](CONTRIBUTING.md) · [AI workflow](AGENTS.md)
 
-## Testing all eight modules
+## Install and verify the plugin
+
+**Start with the [server-owner quickstart (Chinese)](docs/SERVER_QUICKSTART.md)** for downloads, the exact folder layout and troubleshooting. If you already have a compatible server: stop it, put the complete plugin folder in `mods/`, copy its own `config/modules.example.json` to `config/modules.json`, then start the server and run `ll list`, `ecore selfcheck` and `eternal status` in the server console.
 
 <!-- eternal:generated -->
 
@@ -18,13 +20,10 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **
 
 <!-- /eternal:generated -->
 
-Choose the target commit in [Windows builds](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml). For the eight-module test, download **`EternalWorld-isolated-windows-x64`** and follow the [isolated setup guide](docs/ISOLATED_QUICKSTART.md). The standard `EternalWorld-windows-x64` package enables only Core by default. Keep the two sets of DLLs separate.
+- **First install:** the [public Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) uses the historical folder `JiangHuWorld`; newer [Windows builds](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) use `Eternal`. Do not mix files from the two layouts.
+- **Gameplay testing:** standard packages enable Core only. For the other modules, use an [isolated test package](docs/ISOLATED_QUICKSTART.md) and a separate test world. Live multiplayer and reward delivery still need separate acceptance checks.
 
-Current source uses EternalWorld branding and the `Eternal` plugin ID. [The first public Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) keeps its historical `JiangHuWorld` package names; do not mix the two layouts.
-
-This is an alpha build. Use a disposable instance separate from any 26.51 world. Check the [test report](TEST_REPORT.md) for the exact revision. Server restarts, two authenticated clients and persistence still require validation on that artifact.
-
-[Status](CURRENT_STATUS.md) · [Next steps](TODO.md) · [Build guide](BUILD.md) · [Dependencies](DEPENDENCY.md) · [Changes](CHANGELOG.md)
+[Status](CURRENT_STATUS.md) · [Build and package](BUILD.md) · [Dependencies](DEPENDENCY.md) · [Changes](CHANGELOG.md)
 
 ## What to test
 

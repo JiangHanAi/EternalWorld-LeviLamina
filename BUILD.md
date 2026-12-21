@@ -2,6 +2,8 @@
 
 [版本与依赖](DEPENDENCY.md) · [隔离服指南](docs/ISOLATED_QUICKSTART.md) · [测试分类](TESTING.md) · [故障排查](tools/BUILD.md)
 
+**只想装插件？** 先看[服主安装指南](docs/SERVER_QUICKSTART.md)，不需要自己编译。本页面向需要选构建产物、校验 ZIP 或从源码出包的人。
+
 ## 先看运行了哪些检查
 
 - `repository` 检查文档和依赖锁定信息，并扫描 Git 跟踪的公开内容。仅改白名单中的说明、协作模板或前置检查时，`windows` 可以跳过，这次运行不生成新包。
@@ -26,7 +28,7 @@
 先解压 Actions 外层文件。在包含内层 ZIP 和同名 `.sha256` 文件的空目录中运行下列 PowerShell。命令只检查文件，不安装插件。
 
 ```powershell
-$archives = @(Get-ChildItem -LiteralPath . -File -Filter 'EternalWorld-*.zip')
+$archives = @(Get-ChildItem -LiteralPath . -File | Where-Object { $_.Name -match '^(EternalWorld|JiangHuWorld)-.*\.zip$' })
 if ($archives.Count -ne 1) { throw 'Expected one candidate ZIP' }
 $archive = $archives[0]
 $expected = (Get-Content -Raw -LiteralPath ($archive.FullName + '.sha256')).Trim()

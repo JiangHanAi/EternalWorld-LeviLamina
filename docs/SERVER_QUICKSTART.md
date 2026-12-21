@@ -1,0 +1,80 @@
+# 永恒世界：Windows 服主安装指南
+
+这是一套 **Minecraft 基岩版服务端插件**。把它装到已经能运行 LeviLamina 的服务端里，不装到玩家客户端，也不需要自己编译。首次安装请用**空白测试服或停服后的副本**，不要直接动正在玩的世界。
+
+## 第一步：选一个包
+
+| 你要做什么 | 到哪下载 | 解压后认哪个文件夹 |
+|---|---|---|
+| 先试公开 Alpha | [Releases：v0.1.0-alpha.1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) → Assets → Windows x64 ZIP（不是 Source code） | `JiangHuWorld`。它是改名之前发布的，并非下错包。 |
+| 试新版命名，只验证能装、能启动 | [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) → 选 **main** 上 `windows` 实际通过的运行 → Artifacts → `EternalWorld-windows-x64` | 解压外层 ZIP，再解压里面的 Windows x64 ZIP，得到 `Eternal`。 |
+| 联调签到、钱庄等八模块路径 | 同一构建的 `EternalWorld-isolated-windows-x64` → [八模块隔离测试指南](ISOLATED_QUICKSTART.md) | 用包内脚本生成 `staging/Eternal`，不要直接复制 `payload`，也不要装到正式服。 |
+
+**普通包默认只启用核心。** 就算安装成功，也不会马上出现签到、钱庄、悬赏或首领菜单。隔离包是给测试用的，也不是把所有奖励自动打开。下载找不到时，先确认你打开的是有 **Artifacts** 的成功构建；仅文档检查的构建可能没有包，过期产物也不会出现在下载列表。对照包旁边的 `.sha256` 校验文件；见[校验步骤](../BUILD.md#选择安装包)。
+
+## 第二步：确认服务端版本
+
+| 要核对的东西 | 本项目验证使用的版本 | 在哪里看 |
+|---|---|---|
+| Windows 服务端（BDS） | **1.26.60.6** | 服务端控制台的 `Version:` |
+| LeviLamina 加载器 | **26.60.14** | 启动日志，或 `mods/LeviLamina/manifest.json` |
+| 玩家基岩版客户端 | **1.26.60.5** | 游戏主菜单的版本号 |
+
+三个版本号不是一回事。先让**没加永恒世界插件**的服务端正常启动，再装插件。没装服务端的，从 [LeviLamina 的 Windows 安装指南](https://lamina.levimc.org/user_guides/install/)和 [lip 的服务器指南](https://levimc.org/lip/guides/running_server.html)开始；不要用“最新版本”代替上面的验证组合。
+
+**如果你用 lip 装服：** `lip.exe` 是管理工具，隐藏的 `.lip` 是该服务端的安装记录。安装永恒世界时不需要删它们，也不要运行 `lip uninstall LeviLamina`。[官方目录说明](https://levimc.org/lip/reference/files.html#the-lip-directory)
+
+## 第三步：安装普通包（隔离包不走这步）
+
+1. 在**目标服**的控制台输入 `stop`，等它退出。若该服已有数据，先备份整个实例。找到同时有 `bedrock_server_mod.exe`、`server.properties` 和 `mods` 的目录，这才是服务器根目录。
+2. 将解压出的**整个插件目录**放进 `mods`（不要把 DLL 单独散放）。新版目录叫 `Eternal`，公开 Alpha 叫 `JiangHuWorld`。下面用新版举例：
+
+```text
+服务器根目录/
+├─ bedrock_server_mod.exe
+├─ server.properties
+├─ worlds/
+└─ mods/
+   ├─ LeviLamina/
+   └─ Eternal/
+      ├─ manifest.json
+      ├─ EternalHost.dll
+      ├─ modules/
+      │  └─ EternalCore.dll（这里还有另外七个模块 DLL）
+      └─ config/
+         ├─ modules.example.json
+         ├─ modules.json（按下一步创建）
+         └─ core/
+            └─ core.example.json
+```
+
+3. 在插件的 `config` 里**复制** `modules.example.json`，副本命名为 `modules.json`。保留原来的示例文件。如果目标处已经有活动配置，不要直接覆盖。旧公开 Alpha 一定要用**旧包自己的**示例，它的核心 DLL 叫 `JiangHuWorldCore.dll`。
+4. 第一次只测加载，**不用创建 `config/core/core.json`**。别把带空 `ownerXuid` 的 `core.example.json` 直接当成活动配置，也别为了让功能出现去开 `developmentValidation` 或 `validatedAssets`。需要真实服主身份和业务测试时，另开[独立隔离服](ISOLATED_QUICKSTART.md)。
+
+> `mods` 是 LeviLamina 的加载目录。部分早期项目脚本会从 `plugins` 检查；如果那是指向同一 `mods` 的链接，只安装一份。没有该链接时，普通手动安装仍以 `mods` 为准，不要为了凑路径建一套重复插件。已装旧 Alpha 的实例也不要再叠装新版。
+
+## 第四步：启动并确认
+
+在**该服根目录**打开 PowerShell，任选一种方式启动。若这套服务端由 lip 管理，优先用 `lip run`；也可以在 Windows 中直接运行 `.\bedrock_server_mod.exe`。不要同时用两种方式启动同一套服。
+
+看到 `Server started` 后，在**服务端控制台**输入（不加斜杠）：
+
+| 输入 | 正常结果 |
+|---|---|
+| `ll list` | 找到 `Eternal`；旧公开 Alpha 则叫 `JiangHuWorld`。 |
+| `ecore selfcheck` | 输出含 `ABI selfcheck PASS`，表示核心自检通过。 |
+| `eternal status` | 普通包应看到 `core:enabled`，其他模块默认未启用。隔离配置才期望八个都启用。 |
+
+这些只确认**插件正常加载**，不代表签到奖励已经到账或存盘。实际进服用基岩版客户端，地址和端口看这套服自己的配置及启动日志；**本机地址 `127.0.0.1` 不能给手机用**。如果你用的是 NetherNet，优先核对日志中的服务端监听地址和端口，不要拿另一套服的端口来连。测完在控制台输入 `stop` 正常退出。
+
+## 遇到问题，先查这里
+
+| 现象 | 先检查 |
+|---|---|
+| 启动了服务器，但 `ll list` 没看到插件 | 启动的是不是刚安装的那个目录；`mods/Eternal/manifest.json` 是否多套了一层目录；有没有错用旧包或漏复制 `modules.json`。 |
+| `ecore selfcheck` 不通过或核心加载失败 | 核对服务端、LeviLamina 版本，以及同一包的宿主与核心 DLL。看日志第一条插件错误，不要从另一批包补 DLL。 |
+| 插件正常，进游戏却没有签到或钱庄 | 普通包默认只开 Core，不是装坏。要测玩法另用隔离包，并按所测功能准备授权和世界配置。 |
+| 客户端连不上 | 先确认看到 `Server started`，再查端口、客户端版本、在线认证和白名单。若是在另一台设备上，别填 `127.0.0.1`。 |
+| 想从旧 Alpha 更新 | 停服并备份，先在副本里用一整套新包验证；不要改旧 DLL 名强行升级，也不要覆盖旧存档。见[迁移与回滚](../MIGRATION.md)。 |
+
+报错时可在 [GitHub Issues](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues) 提供包名或构建号、三项版本、执行步骤和脱敏错误。不要上传 XUID、完整存档、私有配置、凭据或原始日志。

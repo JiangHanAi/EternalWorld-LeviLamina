@@ -6,6 +6,8 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 <!-- /eternal:generated -->
 
+**如果你只是第一次装插件、想确认能开服，先看[服主安装指南](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/SERVER_QUICKSTART.md)。** 这份说明只用于带验证 DLL 的八模块隔离测试包。
+
 使用独立且可丢弃的测试服，自备匹配的服务端与加载器。旧版 26.51 的 DLL、存档和数据库请留在原实例。更换版本前先停服，完整备份并验证能恢复。
 
 ## 先核对构建批次
@@ -19,15 +21,21 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 1. 从同一次成功的 Windows 构建下载 `EternalWorld-isolated-windows-x64`。解压外层文件，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对内层 ZIP 与同名校验文件，再解压内层 ZIP。主包与历史 Phase 2 验证夹具都不用再装。
 2. 在含本说明的目录打开 PowerShell，使用 Python 3.10 或更新版本执行下方命令。输出目录必须是全新的，放在服务器目录外。按提示在本机输入隔离服服主的真实 XUID。不要把它写进命令行或发送到聊天。
 3. 生成器验证全部文件并生成 `staging/Eternal`。其中包含私有身份配置，请勿上传。它不会启动服务器、写入存档或自动替换任何插件。
-4. 在全新、停服且只装有 LeviLamina 的隔离服务器，把生成的 `Eternal` 目录复制到 `plugins` 下。仅由 LeviLamina 加载 `EternalHost.dll`。不要单独注册内部模块。若已有同名目录，请换用空白测试环境。
+4. 在全新、停服且只装有 LeviLamina 的隔离服务器，把生成的整个 `Eternal` 目录复制到 LeviLamina 加载的 `mods` 下。若你的环境已有 `plugins` 指向同一个 `mods`，只装一份。仅由 LeviLamina 加载 `EternalHost.dll`。不要单独注册内部模块。若已有同名目录，请换用空白测试环境。
 
 ```powershell
 python .\prepare_isolated.py .\staging
 ```
 
-## 离线预检
+## 先启动一次（只想联机体验可做到这里）
 
-以下命令使用内层 ZIP 附带的脚本，直接在解压目录运行。脚本只接受独立的 `MC_BDS_Native/server` 目录，插件目录内仅保留 LeviLamina 和 Eternal。将下方变量设为实际隔离服路径。
+在测试服根目录用 `lip run` 或 `.\bedrock_server_mod.exe` 启动，只选一种。看到 `Server started` 后，在控制台执行 `ll list`、`ecore selfcheck`、`eternal status`；应该看到 `Eternal`、自检 PASS 和八个模块均为 enabled。随后用基岩版客户端进入该测试服。游戏里可先用 `/ecore life` 查看本人档案和签到状态。
+
+签到登记不等于奖励已结算。未准备奖励与世界配置时，不要为了消除提示去打开正式资产开关，也别重复提交同一笔奖励。结束时输入 `stop`。
+
+## 离线预检（验收人员可选）
+
+以下命令使用内层 ZIP 附带的脚本，直接在解压目录运行。该脚本面向项目的 `MC_BDS_Native/server` 隔离布局，并从 `plugins` 读取插件清单，只允许 LeviLamina 与 Eternal。如果你的 lip 工作区只有 `mods`、没有指向同一目录的 `plugins`，不用改目录或复制第二份插件；按上节手动自检即可。将下方变量设为实际隔离服路径。
 
 ```powershell
 $server = Read-Host '请输入 MC_BDS_Native/server 的完整路径'
