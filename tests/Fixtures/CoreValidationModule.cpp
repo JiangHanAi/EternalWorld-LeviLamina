@@ -4,7 +4,7 @@
 #include <cstring>
 #include <string>
 
-// Test fixture only. It is never included in the production Eternal package.
+// Test fixture only. It is never included in the production JiangHuWorld package.
 namespace {
 template <std::size_t N> constexpr EmUtf8View view(const char (&value)[N]) {
     return {value, N - 1, 0};

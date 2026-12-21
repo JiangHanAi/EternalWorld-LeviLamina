@@ -6,7 +6,7 @@
 
 | 项目 | 构建目标 | 核对位置 |
 |---|---|---|
-| Eternal | 0.1.0-alpha.1 / windows-x64 | [插件清单](packaging/Eternal/manifest.json) |
+| JiangHuWorld | 0.1.0-alpha.1 / windows-x64 | [插件清单](packaging/JiangHuWorld/manifest.json) |
 | 服务端与客户端 | BDS 1.26.60.6 / 客户端 1.26.60.5 | [官方版本对照](https://levimc.org/LeviLamina/versions/) |
 | LeviLamina | 26.60.14 | [锁定源码](https://github.com/LiteLDev/LeviLamina/tree/9a5a19c926acf78118e0bb93c5e02276d64f114b) |
 | 服务端符号数据 | v26.60.6-server.21 / prelink 0.8.8 | [上游发布](https://github.com/LiteLDev/bedrock-runtime-data/releases/tag/v26.60.6-server.21) |

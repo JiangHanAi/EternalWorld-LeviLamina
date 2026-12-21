@@ -53,15 +53,17 @@ jobs:
           assert filename == archive.name
           assert hashlib.sha256(archive.read_bytes()).hexdigest() == expected
           with zipfile.ZipFile(archive) as package:
-              manifest = json.loads(package.read('Eternal/manifest.json'))
+              manifest = json.loads(package.read('JiangHuWorld/manifest.json'))
+              assert (manifest['name'], manifest['entry']) == ('JiangHuWorld', 'JiangHuWorldHost.dll')
+              assert 'JiangHuWorld/modules/JiangHuWorldCore.dll' in package.namelist()
               assert manifest['version'] == os.environ['RELEASE_TAG'][1:], 'Tag and manifest version differ'
-              info = json.loads(package.read('Eternal/resources/build-info.json'))
+              info = json.loads(package.read('JiangHuWorld/resources/build-info.json'))
               assert info['source_commit'] == os.environ['BUILD_COMMIT']
           notes = (f"江湖世界 {info['eternal_version']} 原生 alpha 原型。\n\n"
                    f"EternalSDK Core API {info['sdk_core_api']} / Module ABI {info['sdk_module_abi']}；"
                    f"LeviLamina {info['levilamina']}；BDS {info['bds']}。\n\n"
                    f"LLVM {info['llvm']} / XMake {info['xmake']} / {info['language']} / {info['runtime']}。\n\n"
-                   "只包含 Eternal 插件目录；不包含 BDS、LeviLamina、玩家数据或日志。"
+                   "只包含 JiangHuWorld 插件目录，不包含 BDS、LeviLamina、玩家数据或日志。"
                    "云端产物仍需实际 BDS 测试；完整玩法尚未完成验收。\n")
           (root/'notes.md').write_text(notes, encoding='utf-8')
           PY

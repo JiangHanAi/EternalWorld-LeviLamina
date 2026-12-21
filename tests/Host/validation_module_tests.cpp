@@ -44,7 +44,7 @@ EmStatus EM_CALL oldService(void*, const EmServiceRequest*, EmServiceReference* 
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 3, "Usage: ValidationModuleTests <Eternal directory> <fixture DLL>");
+        require(argc == 3, "Usage: ValidationModuleTests <JiangHuWorld directory> <fixture DLL>");
         const auto base = std::filesystem::absolute(argv[1]);
         const auto fixture = std::filesystem::absolute(argv[2]);
         Scratch scratch;
@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
                 {"core-validation", imagePath, true, true}}, error), "Missing required Core accepted");
         }
         std::cout << "PASS actual Host rejects missing required Core\n";
-        std::filesystem::copy_file(base / "modules/EternalCore.dll", scratch.path / "modules/EternalCore.dll");
+        std::filesystem::copy_file(base / "modules/JiangHuWorldCore.dll", scratch.path / "modules/JiangHuWorldCore.dll");
         std::filesystem::create_directories(scratch.path / "config/core");
         {
             std::ofstream config(scratch.path / "config/core/core.json");
@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         eternal::host::Host host;
         std::vector<eternal::host::Candidate> candidates;
         require(eternal::host::Host::discover(scratch.path,
-            {{"core", "modules/EternalCore.dll", true, true},
+            {{"core", "modules/JiangHuWorldCore.dll", true, true},
              {"core-validation", "modules/CoreValidationModule.dll", true, true}}, candidates, error),
             "Actual Core/fixture discovery failed");
         if (!host.load(candidates, error) || !host.enable(error)) throw std::runtime_error(error);

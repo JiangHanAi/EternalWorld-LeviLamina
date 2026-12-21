@@ -20,6 +20,8 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **
 
 Choose the target commit in [Windows builds](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml). For the eight-module test, download **`JiangHuWorld-isolated-windows-x64`** and follow the [isolated setup guide](docs/ISOLATED_QUICKSTART.md). The standard `JiangHuWorld-windows-x64` package enables only Core by default. Keep the two sets of DLLs separate.
 
+New builds use `plugins/JiangHuWorld`. Windows build 58 uses `plugins/Eternal`. Follow the instructions and scripts bundled with that build in its own test instance. Do not rename or mix the files.
+
 This is an alpha build. Use a disposable instance separate from any 26.51 world. Check the [test report](TEST_REPORT.md) for the exact revision. Server restarts, two authenticated clients and persistence still require validation on that artifact.
 
 [Status](CURRENT_STATUS.md) · [Next steps](TODO.md) · [Build guide](BUILD.md) · [Dependencies](DEPENDENCY.md) · [Changes](CHANGELOG.md)
@@ -41,7 +43,7 @@ Some features require separate authorization and world markers. See [integration
 
 ## Architecture
 
-LeviLamina loads only `EternalHost.dll`. The Host handles engine events, native integration and internal module lifecycles. Eight internal DLLs communicate through the versioned EternalSDK C ABI. They own their respective data. Coin, XP and physical items are reconciled against the original orders, receipts and saved-world evidence.
+LeviLamina loads `JiangHuWorldHost.dll` as the entry point for `JiangHuWorld`. The Host loads `modules/JiangHuWorldCore.dll` for the core module. The Host handles engine events, native integration and internal module lifecycles. Eight internal DLLs communicate through the versioned EternalSDK C ABI. They own their respective data. Coin, XP and physical items are reconciled against the original orders, receipts and saved-world evidence.
 
 [Architecture](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [Databases](DATABASE.md) · [Handoff](docs/HANDOFF.md)
 

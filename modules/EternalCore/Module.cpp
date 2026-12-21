@@ -13,11 +13,12 @@ extern "C" EM_EXPORT uint32_t EM_CALL EternalCore_ValidationBuildMarker() noexce
 
 namespace {
 constexpr EmUtf8View view(const char* data, uint32_t length) { return {data, length, 0}; }
+constexpr char coreName[] = "JiangHuWorldCore";
 const EmModuleDescriptor descriptor{
     .struct_size = sizeof(EmModuleDescriptor),
     .struct_version = EM_STRUCT_VERSION,
     .id = view("core", 4),
-    .display_name = view("EternalCore", 11),
+    .display_name = view(coreName, sizeof(coreName) - 1),
     .version = {0, 1, 0, 0},
     .abi_major = EM_ABI_MAJOR,
     .abi_minor = EM_ABI_MINOR,

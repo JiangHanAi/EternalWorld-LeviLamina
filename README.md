@@ -20,6 +20,8 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 在 [Windows 构建记录](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml)中选中目标提交。要试用全部八个模块，请下载 **`JiangHuWorld-isolated-windows-x64`**，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)生成本机配置。常规包 `JiangHuWorld-windows-x64` 仅默认启用 Core。两套 DLL 不可混装。
 
+新构建使用 `plugins/JiangHuWorld`。仍使用 Windows 构建 58 时，按该包内的说明和脚本部署到独立的 `plugins/Eternal`。两个版本请分开测试，勿手动改名或混装。
+
 当前为 Alpha。旧版 26.51 存档和新测试实例应保持隔离。核对 [Windows 测试记录](TEST_REPORT.md) 后，仍需在同一产物上完成真实服务端、双客户端和存档验收。
 
 [项目状态](CURRENT_STATUS.md) · [下一步](TODO.md) · [构建](BUILD.md) · [版本与依赖](DEPENDENCY.md) · [变更记录](CHANGELOG.md)
@@ -41,7 +43,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 ## 工程结构
 
-LeviLamina 只加载 `EternalHost.dll`。Host 负责引擎事件、原生接口和内部模块生命周期。八个内部 DLL 通过 EternalSDK 的版本化 C 接口通信，各自维护私有数据。跨库的银两、经验和实物按原订单、回执与存盘证据逐项核对。
+LeviLamina 只加载 `JiangHuWorld` 插件的 `JiangHuWorldHost.dll`，核心模块为 `modules/JiangHuWorldCore.dll`。Host 负责引擎事件、原生接口和内部模块生命周期。八个内部 DLL 通过 EternalSDK 的版本化 C 接口通信，各自维护私有数据。跨库的银两、经验和实物按原订单、回执与存盘证据逐项核对。
 
 [架构](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [数据库](DATABASE.md) · [开发交接](docs/HANDOFF.md)
 

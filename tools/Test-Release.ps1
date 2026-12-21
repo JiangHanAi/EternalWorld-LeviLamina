@@ -38,16 +38,16 @@ try {
     foreach ($name in @('CoreDomainTests','Phase2DomainTests','CommerceDomainTests','ContentDomainTests','EncountersDomainTests','ManagementDomainTests','WorldDomainTests','LifeCheckinClosureTests','PresentationTests','Phase2RuntimeTests','SyntheticMultiUserTests','ProductionRuntimeIsolationTests','CoreApiTests','HostRuntimeTests','Phase2NativeBridgeTests','EternalExampleContracts','ConfigTests','SDKCppTests','Phase2ClientContracts')) {
         Invoke-ReleaseTest $name
     }
-    Invoke-ReleaseTest 'ModuleArtifactTests' @('bin/Eternal')
-    foreach ($fixture in @('CoreValidationModule','EternalCoreValidation','EternalTestConsumer','EternalCommerceValidation','EternalManagementValidation')) {
+    Invoke-ReleaseTest 'ModuleArtifactTests' @('bin/JiangHuWorld')
+    foreach ($fixture in @('CoreValidationModule','JiangHuWorldCoreValidation','EternalTestConsumer','EternalCommerceValidation','EternalManagementValidation')) {
         & $Xmake 'build' $fixture
         if ($LASTEXITCODE -ne 0) { throw "Independent validation DLL build failed: $fixture" }
     }
-    Invoke-ReleaseTest 'ValidationModuleTests' @('bin/Eternal','bin/validation/CoreValidationModule.dll')
-    Invoke-ReleaseTest 'ConsumerModuleTests' @('bin/Eternal','bin/validation/EternalCoreValidation.dll','bin/validation/EternalTestConsumer.dll')
-    Invoke-ReleaseTest 'ProductionIsolationTests' @('bin/Eternal/modules/EternalCore.dll','bin/validation/EternalCoreValidation.dll')
-    Invoke-ReleaseTest 'CommerceModuleTests' @('bin/Eternal','bin/validation/EternalCoreValidation.dll','bin/validation/EternalCommerceValidation.dll')
-    Invoke-ReleaseTest 'EightModuleTests' @('bin/Eternal','bin/validation')
+    Invoke-ReleaseTest 'ValidationModuleTests' @('bin/JiangHuWorld','bin/validation/CoreValidationModule.dll')
+    Invoke-ReleaseTest 'ConsumerModuleTests' @('bin/JiangHuWorld','bin/validation/JiangHuWorldCoreValidation.dll','bin/validation/EternalTestConsumer.dll')
+    Invoke-ReleaseTest 'ProductionIsolationTests' @('bin/JiangHuWorld/modules/JiangHuWorldCore.dll','bin/validation/JiangHuWorldCoreValidation.dll')
+    Invoke-ReleaseTest 'CommerceModuleTests' @('bin/JiangHuWorld','bin/validation/JiangHuWorldCoreValidation.dll','bin/validation/EternalCommerceValidation.dll')
+    Invoke-ReleaseTest 'EightModuleTests' @('bin/JiangHuWorld','bin/validation')
     & (Join-Path $PSScriptRoot 'Test-ProductionArtifacts.ps1') -Report 'artifacts/ci/production-isolation.json'
     Add-TestResult 'ProductionArtifactScan'
     & (Join-Path $PSScriptRoot 'Test-PublicTree.ps1')

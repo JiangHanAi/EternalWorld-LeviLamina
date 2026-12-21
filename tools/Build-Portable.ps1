@@ -5,7 +5,7 @@ function Get-SourceHash([string]$path) {
     try { return [BitConverter]::ToString($hash.ComputeHash([IO.File]::ReadAllBytes($path))).Replace('-','').ToLowerInvariant() }
     finally { $hash.Dispose() }
 }
-$output = Join-Path $projectRoot 'bin/Eternal'
+$output = Join-Path $projectRoot 'bin/JiangHuWorld'
 $build = Join-Path $projectRoot 'artifacts/portable'
 foreach ($buildInput in @('host/EternalHost/HostMod.cpp','host/EternalHost/runtime/Host.cpp','host/EternalHost/runtime/Config.cpp','modules/EternalCore/runtime/Runtime.cpp','sdk/EternalSDK/include/EternalSDK/Module/module_abi.h')) {
     if (-not (Test-Path -LiteralPath (Join-Path $projectRoot $buildInput) -PathType Leaf)) { throw "Native build input missing: $buildInput" }
@@ -29,7 +29,7 @@ if (-not $jsonInclude) { throw 'The fixed nlohmann_json header dependency is mis
 $runtimeLibraries = @('msvcrt.lib','msvcprt.lib','vcruntime.lib','ucrt.lib','kernel32.lib')
 $sqlite = $sqliteSource
 $sqliteObject = Join-Path $build 'sqlite3.obj'
-$moduleNames = @('EternalCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
+$moduleNames = @('JiangHuWorldCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
 $products = @()
 $moduleBaseline = $null
 $domainObjects = @((Join-Path $build 'modules_EternalCore_domain_Core.cpp.obj'),(Join-Path $build 'modules_EternalCore_domain_Sha256.cpp.obj'),$sqliteObject)
@@ -65,14 +65,15 @@ foreach ($name in $moduleNames) {
         $flags += @("/I$sqlite")
         $objects += @((Compile-Cpp 'modules/EternalManagement/domain/Journal.cpp' $flags),$sqliteObject)
     }
-    if ($name -eq 'EternalCore') { $flags += @('/DETERNAL_CORE_BUILD',"/I$projectRoot/modules/EternalCore/api","/I$projectRoot/modules/EternalCore/runtime","/I$projectRoot/modules/EternalCore/domain","/I$sqlite","/I$jsonInclude") }
+    if ($name -eq 'JiangHuWorldCore') { $flags += @('/DETERNAL_CORE_BUILD',"/I$projectRoot/modules/EternalCore/api","/I$projectRoot/modules/EternalCore/runtime","/I$projectRoot/modules/EternalCore/domain","/I$sqlite","/I$jsonInclude") }
     if ($name -eq 'EternalWorld') { $flags += @("/I$sqlite") }
     if ($name -eq 'EternalPresentation') { $flags += @("/I$sqlite") }
     if ($name -eq 'EternalCommerce') { $flags += @("/I$projectRoot/modules/EternalCommerce/domain","/I$sqlite") }
     if ($name -eq 'EternalPresentation') { $flags += "/I$jsonInclude" }
     if ($name -eq 'EternalEncounters') { $flags += @("/I$jsonInclude") }
-    $objects += Compile-Cpp ('modules/'+$name+'/Module.cpp') $flags
-    if ($name -eq 'EternalCore') {
+    $sourceName = if ($name -eq 'JiangHuWorldCore') { 'EternalCore' } else { $name }
+    $objects += Compile-Cpp ('modules/'+$sourceName+'/Module.cpp') $flags
+    if ($name -eq 'JiangHuWorldCore') {
         $objects += Compile-Cpp 'modules/EternalCore/api/ApiService.cpp' $flags
         $objects += Compile-Cpp 'modules/EternalCore/runtime/Runtime.cpp' $flags
         if (Test-Path -LiteralPath (Join-Path $projectRoot 'modules/EternalCore/api/Phase2Service.cpp') -PathType Leaf) {
@@ -99,7 +100,7 @@ foreach ($name in $moduleNames) {
         $objects += $sqliteObject
     }
     $moduleLibraries = $runtimeLibraries
-    if ($name -eq 'EternalCore') { $moduleLibraries += 'bcrypt.lib' }
+    if ($name -eq 'JiangHuWorldCore') { $moduleLibraries += 'bcrypt.lib' }
     $dll = Join-Path $output ('modules/'+$name+'.dll')
     & $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+ $dll) ('/PDB:'+ $output+'/modules/'+$name+'.pdb') @objects @moduleLibraries
     if ($LASTEXITCODE -ne 0) { throw "Internal module link failed: $name" }
@@ -125,10 +126,10 @@ $validationObjects = @(
     (Compile-Cpp 'modules/EternalCore/api/ApiService.cpp' $validationFlags 'validation_'),
     (Compile-Cpp 'modules/EternalCore/runtime/Runtime.cpp' $validationFlags 'validation_')
 ) + $domainObjects
-$validationDll = Join-Path $fixtureOutput 'EternalCoreValidation.dll'
-& $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+$validationDll) ('/PDB:'+$fixtureOutput+'/EternalCoreValidation.pdb') @validationObjects @runtimeLibraries 'bcrypt.lib'
+$validationDll = Join-Path $fixtureOutput 'JiangHuWorldCoreValidation.dll'
+& $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+$validationDll) ('/PDB:'+$fixtureOutput+'/JiangHuWorldCoreValidation.pdb') @validationObjects @runtimeLibraries 'bcrypt.lib'
 if ($LASTEXITCODE -ne 0) { throw 'Separate validation Core DLL link failed' }
-$validationProducts += [pscustomobject]@{target='EternalCoreValidation';project_path='bin/validation/EternalCoreValidation.dll';sha256=(Get-SourceHash $validationDll)}
+$validationProducts += [pscustomobject]@{target='JiangHuWorldCoreValidation';project_path='bin/validation/JiangHuWorldCoreValidation.dll';sha256=(Get-SourceHash $validationDll)}
 $consumerObjects = @((Compile-Cpp 'tests/Fixtures/EternalTestConsumer.cpp' ($commonFlags + @('/DETERNAL_MODULE_BUILD',"/I$sqlite"))),$sqliteObject)
 $consumerDll = Join-Path $fixtureOutput 'EternalTestConsumer.dll'
 & $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+$consumerDll) ('/PDB:'+$fixtureOutput+'/EternalTestConsumer.pdb') @consumerObjects @runtimeLibraries
@@ -176,15 +177,15 @@ $prelinkDirectory = Join-Path $build 'prelink'
 New-Item -ItemType Directory -Path (Join-Path $prelinkDirectory 'lib') -Force | Out-Null
 & (Join-Path $dependencyRoot 'prelink/prelink.exe') 'server-windows-x64' $prelinkDirectory (Join-Path $dependencyRoot 'bedrock-runtime-data/bedrock_runtime_data') @hostObjects $importLibrary
 if ($LASTEXITCODE -ne 0) { throw 'Official Host prelink failed' }
-$hostDll = Join-Path $output 'EternalHost.dll'
-& $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+ $hostDll) ('/PDB:'+ $output+'/EternalHost.pdb') ('/LIBPATH:'+ $prelinkDirectory+'/lib') '/DELAYLOAD:bedrock_runtime.dll' @hostObjects $importLibrary 'bedrock_runtime_api.lib' @runtimeLibraries
+$hostDll = Join-Path $output 'JiangHuWorldHost.dll'
+& $nativeLinker @nativeLinkerArguments '/DLL' '/DEBUG' ('/OUT:'+ $hostDll) ('/PDB:'+ $output+'/JiangHuWorldHost.pdb') ('/LIBPATH:'+ $prelinkDirectory+'/lib') '/DELAYLOAD:bedrock_runtime.dll' @hostObjects $importLibrary 'bedrock_runtime_api.lib' @runtimeLibraries
 if ($LASTEXITCODE -ne 0) { throw 'Host DLL link failed' }
-$products += [pscustomobject]@{target='EternalHost';path='EternalHost.dll';sha256=(Get-SourceHash $hostDll)}
-& $nativeReadobj '--coff-exports' '--coff-imports' $hostDll | Set-Content -LiteralPath (Join-Path $build 'EternalHost-inspection.txt') -Encoding utf8
+$products += [pscustomobject]@{target='JiangHuWorldHost';path='JiangHuWorldHost.dll';sha256=(Get-SourceHash $hostDll)}
+& $nativeReadobj '--coff-exports' '--coff-imports' $hostDll | Set-Content -LiteralPath (Join-Path $build 'JiangHuWorldHost-inspection.txt') -Encoding utf8
 if ($LASTEXITCODE -ne 0) { throw 'Host DLL inspection failed' }
 foreach ($source in $sourceHashes) {
     if ((Get-SourceHash (Join-Path $projectRoot $source.path)) -ne $source.sha256) { throw "Build input changed during compilation: $($source.path)" }
 }
 [pscustomobject]@{format_version=3;host_only=[bool]$HostOnly;module_baseline=$moduleBaseline;architecture='Host + 8 internal ABI modules';compiler='LLVM22 clang-cl MSVC ABI /MD';levilamina=$buildLock.levilamina;sources=$sourceHashes;products=$products;validation_fixture=$validationFixture;validation_products=$validationProducts;built_utc=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $build 'build-receipt.json') -Encoding utf8
-if ($HostOnly) { Write-Output 'Rebuilt EternalHost and verified the unchanged 8 internal module DLLs. No deployment or server startup was performed.' }
-else { Write-Output 'Built EternalHost and all 8 internal module DLLs. No deployment or server startup was performed.' }
+if ($HostOnly) { Write-Output 'Rebuilt JiangHuWorldHost and verified the unchanged 8 internal module DLLs. No deployment or server startup was performed.' }
+else { Write-Output 'Built JiangHuWorldHost and all 8 internal module DLLs. No deployment or server startup was performed.' }

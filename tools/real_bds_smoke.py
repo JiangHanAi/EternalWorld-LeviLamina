@@ -9,6 +9,8 @@ import threading
 import time
 from pathlib import Path
 
+from prepare_isolated import HOST_DLL, MODULE_PATHS, PLUGIN, check_plugin
+
 
 class Server:
     def __init__(self, directory, evidence):
@@ -64,9 +66,9 @@ class Server:
         if self.process.returncode != 0:
             raise RuntimeError(f"BDS exit code {self.process.returncode}")
         shutdown = self.lines[start:]
-        if any(" ERR [Eternal]" in line or "Wrong Host thread" in line for line in shutdown):
+        if any(f" ERR [{PLUGIN}]" in line or "Wrong Host thread" in line for line in shutdown):
             raise RuntimeError("Host shutdown logged an error despite process exit 0")
-        cleanup = next((line for line in shutdown if "EternalHost stop cleanup PASS" in line), None)
+        cleanup = next((line for line in shutdown if "JiangHuWorldHost stop cleanup PASS" in line), None)
         if cleanup is None:
             raise RuntimeError("Host terminal module cleanup was not confirmed")
         self.evidence.append(cleanup.strip())
@@ -74,7 +76,7 @@ class Server:
         print("PASS graceful stop exit 0", flush=True)
 
 
-MODULES = {"core", "commerce", "life", "world", "content", "management", "presentation", "encounters"}
+MODULES = set(MODULE_PATHS)
 
 
 def verify_stage(folder, manifest):
@@ -83,8 +85,11 @@ def verify_stage(folder, manifest):
     if (index.get("mode") != "eight-module-isolated-v1" or not info.get("isolated_validation") or
             not re.fullmatch("[0-9a-f]{40}", info["source_commit"]) or index["source_commit"] != info["source_commit"]):
         raise RuntimeError("Expected the matching isolated build")
-    expected = {"EternalHost.dll"} | {"modules/Eternal" + n.capitalize() + ".dll" for n in MODULES}
-    if {p.relative_to(folder).as_posix() for p in folder.rglob("*.dll")} != expected:
+    check_plugin(folder, info)
+    expected = {HOST_DLL, *MODULE_PATHS.values()}
+    actual = {p.relative_to(folder).as_posix() for p in folder.rglob("*")
+              if p.is_file() and p.suffix.lower() == ".dll"}
+    if actual != expected:
         raise RuntimeError("Unexpected staged DLL list")
     for name in sorted(expected | {"manifest.json", "resources/build-info.json"}):
         if hashlib.sha256((folder / name).read_bytes()).hexdigest() != index["files"][name]:
@@ -95,13 +100,13 @@ def verify_stage(folder, manifest):
     modules = json.loads((folder / "config/modules.json").read_text(encoding="utf-8-sig"))["modules"]
     if (len(modules) != len(MODULES) or {m["id"] for m in modules} != MODULES or
             any(m["enabled"] is not True or m["required"] is not True or
-                m["path"] != f'modules/Eternal{m["id"].capitalize()}.dll' for m in modules)):
+                m["path"] != MODULE_PATHS[m["id"]] for m in modules)):
         raise RuntimeError("Expected the eight required isolated module mappings")
     return info["source_commit"]
 
 
 def check_installation(server, manifest):
-    folder = server / "plugins/Eternal"
+    folder = server / "plugins" / PLUGIN
     commit = verify_stage(folder, manifest)
     info = json.loads((folder / "resources/build-info.json").read_text(encoding="utf-8-sig"))
     loader = server / "plugins/LeviLamina/manifest.json"
@@ -116,7 +121,7 @@ def check_installation(server, manifest):
 
 
 def check_modules(instance, all_modules):
-    summary = instance.command("eternal status", "EternalHost | module ABI")
+    summary = instance.command("eternal status", "JiangHuWorldHost | module ABI")
     actual = re.findall(r"\b([a-z]+):([a-z]+)\b", summary)
     if ("core", "enabled") not in actual:
         raise RuntimeError("Core did not enable")
@@ -139,9 +144,9 @@ def main():
     # This helper is deliberately limited to the isolated native test checkout.
     if server.name != "server" or server.parent.name != "MC_BDS_Native":
         raise RuntimeError("Refusing a server outside the isolated MC_BDS_Native/server directory")
-    if sorted(p.name for p in (server / "plugins").iterdir() if p.is_dir()) != ["Eternal", "LeviLamina"]:
-        raise RuntimeError("Expected only Eternal and LeviLamina runtime directories")
-    folder = server / "plugins/Eternal"
+    if sorted(p.name for p in (server / "plugins").iterdir() if p.is_dir()) != sorted([PLUGIN, "LeviLamina"]):
+        raise RuntimeError(f"Expected only {PLUGIN} and LeviLamina runtime directories")
+    folder = server / "plugins" / PLUGIN
     commit = check_installation(server, args.isolated_manifest) if args.isolated_manifest else None
     if args.preflight:
         return
@@ -158,14 +163,16 @@ def main():
         instance = Server(server, evidence)
         try:
             instance.expect("Server started")
-            instance.command("ecore status", "business features disabled")
-            instance.command("ecore selfcheck", "selfcheck PASS")
+            status = instance.command("ecore status", "JiangHuWorldCore ")
+            if "business features disabled" not in status:
+                raise RuntimeError("Unexpected Core health status")
+            instance.command("ecore selfcheck", "JiangHuWorldCore ABI selfcheck PASS")
             check_modules(instance, bool(commit))
-            instance.command("ll list", "There are 1 mods: Eternal")
+            instance.command("ll list", f"There are 1 mods: {PLUGIN}")
             if iteration == 1:
-                instance.command("ll disable Eternal", "Disable mod Eternal successfully")
-                instance.command("ll enable Eternal", "Enable mod Eternal successfully")
-                instance.command("ecore selfcheck", "selfcheck PASS")
+                instance.command(f"ll disable {PLUGIN}", f"Disable mod {PLUGIN} successfully")
+                instance.command(f"ll enable {PLUGIN}", f"Enable mod {PLUGIN} successfully")
+                instance.command("ecore selfcheck", "JiangHuWorldCore ABI selfcheck PASS")
                 check_modules(instance, bool(commit))
         finally:
             try:
@@ -176,7 +183,7 @@ def main():
     (args.output / "selected-evidence.txt").write_text("\n".join(evidence) + "\n", encoding="utf-8")
     (args.output / "result.json").write_text(json.dumps({
         "result": "PASS", "environment": "REAL BDS", "restart_runs": 2,
-        "host": "Eternal", "core": "internal DLL module", "source_commit": commit,
+        "host": PLUGIN, "core": MODULE_PATHS["core"], "source_commit": commit,
         "checked_modules": sorted(MODULES) if commit else ["core"],
         "authenticated_client": "NOT_RUN", "server_stopped": True,
     }, indent=2) + "\n", encoding="utf-8")

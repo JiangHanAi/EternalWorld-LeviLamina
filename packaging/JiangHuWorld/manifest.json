@@ -1,6 +1,6 @@
 {
-  "name": "Eternal",
-  "entry": "EternalHost.dll",
+  "name": "JiangHuWorld",
+  "entry": "JiangHuWorldHost.dll",
   "type": "native",
   "platform": "server",
   "version": "0.1.0-alpha.1",

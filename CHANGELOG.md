@@ -1,5 +1,11 @@
 # 变更记录
 
+## 未发布 · 主插件和核心名称同步
+
+- 主插件和安装目录改为 `JiangHuWorld`，入口改为 `JiangHuWorldHost.dll`，核心改为 `JiangHuWorldCore.dll`。同步状态输出、构建产物、预检和部署说明。
+- `ecore` 与 `eternal` 命令、模块 ID、服务标识、原生导出和数据结构保持兼容。加载器的 `ll enable` 与 `ll disable` 要使用新插件名。
+- 使用独立测试目录。部署工具不会自动搬迁、覆盖旧实例。原 Windows 构建 58 继续按原包验收。
+
 ## 未发布 · 2026-12-20 · 八模块隔离内测与 26.60 适配
 
 - 将服务端、LeviLamina、符号数据、编译器和 SQLite 更新到[依赖表](DEPENDENCY.md)所列组合。构建信息同时记录服务端与客户端版本、上游提交及三套 SDK 接口版本。
