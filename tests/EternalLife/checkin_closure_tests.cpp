@@ -1,6 +1,7 @@
 #include "Core.hpp"
 #include "Life.hpp"
 #include "../../host/EternalHost/native/HarvestPolicy.hpp"
+#include "../../host/EternalHost/native/CheckinReceiptHistory.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -167,6 +168,11 @@ void extraPurseAndLateStreak() {
     const auto freshCycle=f.journal->summary(f.player,f.next+3);
     require(freshCycle.status==life::Status::Ok && freshCycle.streak==0 && freshCycle.lifetimeCheckins==2,
             "After cutoff, yesterday's pending day breaks current contiguous streak");
+    const auto history=f.journal->recentCheckinReceipts(f.player,f.next+3);
+    require(history.status==life::Status::Ok&&history.rows.size()==1&&history.rows[0].day==f.day&&
+            history.rows[0].receipt==f.claim&&!history.rows[0].settled,"Old pending receipt remains selectable after cutoff");
+    require(f.journal->recentCheckinReceipts(std::string(32,'b'),f.next+3).rows.empty(),
+            "History is scoped to original player");
     f.checkCoreUnchanged(15000);
     const auto closed=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,f.next+3);
     require(closed.status==life::Status::Ok && closed.ready && closed.day==f.day && closed.recordedAt==f.next+3,
@@ -175,6 +181,9 @@ void extraPurseAndLateStreak() {
     const auto repeated=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,f.next+100);
     require(repeated.status==life::Status::Ok && repeated.ready && repeated.day==f.day &&
             repeated.recordedAt==closed.recordedAt,"Repeat after reopen must return immutable completion");
+    const auto refreshed=f.journal->recentCheckinReceipts(f.player,f.next+100);
+    require(refreshed.status==life::Status::Ok&&refreshed.rows.size()==1&&refreshed.rows[0].settled&&
+            refreshed.rows[0].day==f.day&&refreshed.rows[0].receipt==f.claim,"Reopened history marks the exact old receipt settled");
     const auto summary=f.journal->summary(f.player,f.next+100);
     require(summary.status==life::Status::Ok && summary.streak==2 && summary.lifetimeCheckins==3 &&
             summary.xpEarned==90 && summary.checkin==life::CheckinState::AwaitingSettlement,
@@ -182,6 +191,22 @@ void extraPurseAndLateStreak() {
     f.checkCoreUnchanged(15000);
 }
 
+void sameDayAndMissingOriginal() {
+    Fixture f(false);
+    const auto when=f.original.committedAt;
+    if(when+4>=f.next)throw DayRolled{};
+    auto absent=f.claim; absent[0]=absent[0]=='1'?'2':'1';
+    const auto before=f.journal->finalizeOrdinaryCheckin(f.player,absent,world,f.originalProof(),nullptr,when+1);
+    require(!before.ready&&!before.recordedAt,"Unknown receipt cannot close the authenticated player's day");
+    f.recordSavedXp(when+1);
+    const auto first=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,when+2);
+    const auto again=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,when+3);
+    const auto view=f.journal->summary(f.player,when+4);
+    require(first.status==life::Status::Ok&&first.recordedAt==when+2&&again.status==life::Status::Ok&&
+            again.recordedAt==first.recordedAt&&view.lifetimeCheckins==1&&view.streak==1&&view.xpEarned==90,
+            "Same-day repeated close counts the original only once");
+    f.checkCoreUnchanged(15000);
+}
 void requiredMaterialWithoutSavedProof() {
     Fixture f(true);
     const auto receipt=f.originalProof();
@@ -247,6 +272,23 @@ void friendPrivacyAndReopen() {
             reopened.travelInvitationPolicy(a,b)!=life::FriendStatus::Ok,"Block lost after restart");
     require(reopened.friends(a).connected.empty(),"Blocked relationship survived");
 }
+void checkinHistoryView() {
+    using namespace eternal::adapter::checkin_history;
+    const std::string a(32,'a'),b(32,'b');
+    const auto empty=parse("v1");
+    require(empty&&empty->empty(),"Empty authenticated view");
+    const auto page=parse("v1|2026-12-21:0:"+a+"|2026-12-20:1:"+b);
+    const auto d=eternal::sdk::makeupDate("2026-12-21").value();
+    require(page&&page->size()==2&&find(*page,d,a)&&!find(*page,d,a)->settled&&
+            find(*page,d-1,b)&&find(*page,d-1,b)->settled,"Select exact row, distinguish pending and settled");
+    require(!find(*page,d,b)&&!find(*page,d-1,a),"Never retarget by day or receipt alone");
+    require(!parse("v1|2026-02-30:0:"+a)&&!parse("v1|2026-12-21:2:"+a)&&!parse("v1|2026-12-21:0:"+std::string(32,'0'))&&
+            !parse("v1|2026-12-21:0:"+a+"|2026-12-20:0:"+a)&&!parse("v1|2026-12-21:0:"+a+"|2026-12-21:1:"+b),
+            "Reject malformed or ambiguous rows");
+    std::string many="v1";
+    for(int i=0;i<15;++i)many+="|2026-12-"+std::to_string(29-i)+":0:"+std::string(32,"123456789abcdef"[i]);
+    require(!parse(many),"Never accept more than 14 rows");
+}
 void harvestReplay() {
     using eternal::adapter::harvest::eligible;
     require(eligible("minecraft:wheat",7,false),"Wheat default");
@@ -296,7 +338,9 @@ int main() {
         test("an original required item lacking saved proof remains pending",requiredMaterialWithoutSavedProof);
         test("friend consent, hidden presence and blocks survive reopen",friendPrivacyAndReopen);
         test("mature crop opt-in and cross-player cell replay after restart",harvestReplay);
-        std::cout<<"Life Check-in Domain: 4 groups passed\n";
+        test("private receipt selection and bounded history format",checkinHistoryView);
+        test("same-day replay and missing originals never issue",sameDayAndMissingOriginal);
+        std::cout<<"Life Check-in Domain: 6 groups passed\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<"FAIL "<<error.what()<<'\n';

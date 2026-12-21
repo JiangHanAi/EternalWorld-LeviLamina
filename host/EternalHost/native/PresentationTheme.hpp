@@ -18,15 +18,18 @@ inline EmUtf8View view(std::string_view text) {
     return {text.data(), static_cast<uint32_t>(text.size()), 0};
 }
 
-inline const EpPresentationApi* readApi(Host& host) noexcept {
+inline const EpPresentationApi* readApi(Host& host,std::uint64_t* generation=nullptr) noexcept {
+    if(generation)*generation=0;
     const EmServiceRequest request{sizeof(EmServiceRequest), EM_STRUCT_VERSION,
         view(EP_SERVICE_ID), EP_API_MAJOR, EP_API_MINOR, 0, 0};
     EmServiceReference ref{sizeof(EmServiceReference), EM_STRUCT_VERSION};
     if (host.queryService(request, ref) != EM_OK || !ref.table ||
         ref.api_major != EP_API_MAJOR || ref.table_size < sizeof(EpPresentationApi)) return nullptr;
     const auto* api = static_cast<const EpPresentationApi*>(ref.table);
-    return api->struct_size >= sizeof(EpPresentationApi) && api->struct_version == EM_STRUCT_VERSION &&
-        api->theme && api->motd && api->poem && api->player && api->notice ? api : nullptr;
+    if(api->struct_size<sizeof(EpPresentationApi) || api->struct_version!=EM_STRUCT_VERSION ||
+       !api->theme || !api->motd || !api->poem || !api->player || !api->notice) return nullptr;
+    if(generation)*generation=ref.generation;
+    return api;
 }
 
 // Resolved values are copied before entering LL. Never keep a provider table
@@ -98,6 +101,7 @@ inline std::string themeColor(const Json& theme, const char* token) {
 struct FormTheme {
     std::string heading, body, button, back, notice;
     std::string backIcon, noticeIcon;
+    bool playerClockMenu{};
 };
 
 inline FormTheme formTheme(Host& host) noexcept {
@@ -123,6 +127,8 @@ inline FormTheme formTheme(Host& host) noexcept {
                 }
             }
         }
+        if (const auto flag=source.find("player_clock_menu");flag!=source.end() && flag->is_boolean())
+            result.playerClockMenu=flag->get<bool>();
         return result;
     } catch (...) {
         // Presentation is optional: malformed/missing theme leaves Content usable.

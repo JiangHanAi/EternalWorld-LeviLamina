@@ -11,6 +11,10 @@
 #include "ContentEditorPanel.hpp"
 #include "ContentHandbook.hpp"
 #include "MobileMenuCommands.hpp"
+#include "PlayerMenuInput.hpp"
+#include "ll/api/event/player/PlayerInteractBlockEvent.h"
+#include "mc/world/level/block/Block.h"
+#include "mc/world/level/BlockSource.h"
 #include "CommissionHall.hpp"
 #include "CommerceInbox.hpp"
 #include "CommerceMarket.hpp"
@@ -371,6 +375,7 @@ struct LLAdapter::Impl {
     struct Session {
         EcUuid client; uint64_t generation; EcPlayerId player; uint64_t xuid;
         std::chrono::steady_clock::time_point handbookAfter{},managementClockAfter{};
+        player_menu::Gate playerMenu;
         EcId128 fenghuaPackWorld{}; // Only a genuine join while the matching kit is mandatory and loaded.
         std::optional<Vec3> fenghuaLastPosition;
         fenghua::Clock::time_point fenghuaLastSample{},fenghuaAssetUntil{};
@@ -398,7 +403,7 @@ struct LLAdapter::Impl {
     // Associate the accepted generation with this actual engine connection.
     // A late disconnect from an earlier connection must not revoke a new one.
     std::unordered_map<Player*, Session> sessions;
-    ll::event::ListenerPtr joins, disconnects, ticks, handbookGestures;
+    ll::event::ListenerPtr joins, disconnects, ticks, handbookGestures, playerClockSurface;
     std::filesystem::path modDirectory;
     WorldValidation worldValidation;
     EncountersValidation encountersValidation;
@@ -2427,7 +2432,7 @@ struct LLAdapter::Impl {
                 identity->bindName();
                 std::int64_t originalDay{};
                 const auto result=life_ledger::finalizeCheckin(self->host,self->modDirectory,sender.getLevel(),*api,
-                    identity->value,current->second.player,current->second.generation,page.receipt,originalDay);
+                    identity->value,current->second.player,current->second.generation,page.receipt,originalDay,page.parameter);
                 // A displayed day is never an authority or a selector for new rewards.
                 if (result==EC_OK && originalDay!=page.parameter) return life_panel::Reply{EC_CONFLICT,{}};
                 return life_panel::Reply{result,result==EC_OK?std::to_string(originalDay):std::string{}};
@@ -2622,6 +2627,106 @@ struct LLAdapter::Impl {
         };
         return commission_hall::open(player,std::move(invoke));
     }
+    bool showPlayerHub(Player& player,bool fromClock) {
+        try {
+            auto dispatch=host.guardTrustedDispatch();
+            if (!dispatch || !active || !host.onBoundThread() || player.isSimulated() ||
+                !player.isPlayerInitialized() || player.isLoading() || !player.isInWorld()) return false;
+            const auto opened=liveSession(player);
+            const auto* core=opened?ingress():nullptr;
+            std::uint64_t provider{};
+            if (!core || !core->instance_epoch || !presentation::readApi(host,&provider) || !provider) {
+                return false;
+            }
+            auto& state=sessions.at(&player).playerMenu;
+            const auto now=std::chrono::steady_clock::now();
+            if (!state.ready(now)) return false;
+            const auto theme=presentation::formTheme(host);
+            if (fromClock && !theme.playerClockMenu) return false;
+            const auto stamp=state.open(now);
+            if (!stamp) return false;
+            try {
+                const std::weak_ptr<PanelAccess> weak=panelAccess;
+                const auto epoch=core->instance_epoch;
+                const auto expires=now+std::chrono::minutes(2);
+                const auto mine=[weak,opened=*opened,epoch,expires,stamp,provider](Player& sender) noexcept {
+                    try {
+                        const auto lease=weak.lock();
+                        if (!lease) return false;
+                        const std::lock_guard lock(lease->mutex);
+                        auto* self=lease->owner;
+                        if (!self || !self->active || !self->host.onBoundThread() ||
+                            std::chrono::steady_clock::now()>=expires ||
+                            !sender.isPlayerInitialized() || sender.isLoading() || !sender.isInWorld()) return false;
+                        const auto current=self->liveSession(sender);
+                        const auto* ingress=current?self->ingress():nullptr;
+                        std::uint64_t currentProvider{};
+                        return ingress && ingress->instance_epoch==epoch &&
+                            current->id.low==opened.id.low && current->id.high==opened.id.high &&
+                            current->generation==opened.generation &&
+                            self->sessions.at(&sender).playerMenu.accepts(stamp,std::chrono::steady_clock::now()) &&
+                            presentation::readApi(self->host,&currentProvider) && currentProvider==provider;
+                    } catch (...) {return false;}
+                };
+                ll::form::SimpleForm form(presentation::styled("江湖快捷菜单",theme.heading),
+                    presentation::styled("查看本人签到、钱庄、悬赏和公共驿站。选择入口不会自动签到、付款或传送。",theme.body));
+                for (const auto& entry:player_menu::entries) {
+                    if (entry.route==player_menu::Route::Handbook)
+                        handbook::button(form,entry.title,theme.button,theme.noticeIcon);
+                    else handbook::button(form,entry.title,theme.button);
+                }
+                handbook::button(form,"关闭",theme.back);
+                form.sendTo(player,[weak,mine,stamp](Player& sender,int choice,ll::form::FormCancelReason reason) {
+                    try {
+                        const auto lease=weak.lock();
+                        if (!lease) return;
+                        const std::lock_guard lock(lease->mutex);
+                        auto* self=lease->owner;
+                        if (!self || !self->active) return;
+                        auto guard=self->host.guardTrustedDispatch();
+                        if (!guard || !mine(sender) || !self->sessions.at(&sender).playerMenu.close(stamp)) return;
+                        if (reason || choice<0 || static_cast<std::size_t>(choice)>=player_menu::entries.size()) return;
+                        using R=player_menu::Route;
+                        const auto route=player_menu::entries[static_cast<std::size_t>(choice)].route;
+                        bool shown=false;
+                        switch (route) {
+                        case R::Checkin: case R::Archive: {
+                            auto invoke=self->makeLifeInvoke(sender,mine);
+                            shown=invoke && (route==R::Checkin ? life_panel::checkin(sender,std::move(invoke))
+                                                             : life_panel::open(sender,std::move(invoke)));
+                            break;
+                        }
+                        case R::Handbook: shown=handbook::home(self->host,sender,mine);break;
+                        case R::Bank: shown=self->openCommerceBankFor(sender,mine);break;
+                        case R::Bounties: shown=self->openServiceNpcCommissions(sender,mine);break;
+                        case R::Market: case R::Shop: shown=self->openCommerceMarketFor(sender,route==R::Shop,mine);break;
+                        case R::Reputation: shown=self->openReputationFor(sender,mine);break;
+                        case R::Fenghua: shown=self->openFenghuaFor(sender,mine);break;
+                        case R::Station: shown=self->worldValidation.openPublicStation(sender,mine);break;
+                        }
+                        if (!shown) sender.sendMessage(route==R::Station
+                            ?"请先站直并松开潜行；只有本服已开放的免费地标可通过驿站进入。"
+                            :"此入口所需模块或隔离配置未就绪。你可以重新打开总菜单选择其他服务。");
+                    } catch (...) {}
+                });
+                return true;
+            } catch (...) {
+                if(auto it=sessions.find(&player);it!=sessions.end() &&
+                   it->second.generation==opened->generation)it->second.playerMenu.close(stamp);
+                throw;
+            }
+        } catch (...) {return false;}
+    }
+
+    static bool ordinaryClock(const ItemStack& item) {
+        return !item.isNull() && player_menu::plainClock(item.getTypeName(),item.mCount,item.getAuxValue(),
+                                                       item.mUserData && item.mUserData->size()!=0);
+    }
+    bool openPlayerClock(Player& player,const ItemStack& gesture) {
+        return host.onBoundThread() && active && clockPlayer(player) && ordinaryClock(gesture) &&
+               ordinaryClock(player.getSelectedItem()) && showPlayerHub(player,true);
+    }
+
     void openMobileMenu(CommandOrigin const& origin,CommandOutput& output) {
         try {
             auto dispatch=host.guardTrustedDispatch();
@@ -2636,70 +2741,10 @@ struct LLAdapter::Impl {
                 !player.isPlayerInitialized() || player.isLoading() || !player.isInWorld()) {
                 output.error("请在本人客户端加载完成后打开菜单。");return;
             }
-            const auto opened=liveSession(player);
-            const auto* core=opened?ingress():nullptr;
-            if (!core || !core->instance_epoch || !presentation::readApi(host)) {
-                output.error("快捷菜单暂不可用。可用 /ecore life 或 /eternal handbook。");return;
-            }
-            const std::weak_ptr<PanelAccess> weak=panelAccess;
-            const auto epoch=core->instance_epoch;
-            const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
-            const auto mine=[weak,opened=*opened,epoch,expires](Player& sender) noexcept {
-                try {
-                    const auto lease=weak.lock();
-                    if (!lease) return false;
-                    const std::lock_guard lock(lease->mutex);
-                    auto* self=lease->owner;
-                    if (!self || !self->active || !self->host.onBoundThread() ||
-                        std::chrono::steady_clock::now()>=expires ||
-                        !sender.isPlayerInitialized() || sender.isLoading() || !sender.isInWorld()) return false;
-                    const auto current=self->liveSession(sender);
-                    const auto* ingress=current?self->ingress():nullptr;
-                    return ingress && ingress->instance_epoch==epoch &&
-                        current->id.low==opened.id.low && current->id.high==opened.id.high &&
-                        current->generation==opened.generation && presentation::readApi(self->host);
-                } catch (...) {return false;}
-            };
-            const auto theme=presentation::formTheme(host);
-            ll::form::SimpleForm form(presentation::styled("江湖快捷菜单",theme.heading),
-                presentation::styled("选择已有入口，不会直接发放物品或更改账号。",theme.body));
-            handbook::button(form,"我的江湖档案",theme.button);
-            handbook::button(form,"江湖手册与公告",theme.button,theme.noticeIcon);
-            handbook::button(form,"江湖钱庄",theme.button);
-            handbook::button(form,"悬赏堂",theme.button);
-            handbook::button(form,"江湖集市",theme.button);
-            handbook::button(form,"大侠商铺",theme.button);
-            handbook::button(form,"江湖名望堂",theme.button);
-            handbook::button(form,"风华阁",theme.button);
-            handbook::button(form,"关闭",theme.back);
-            const auto used=std::make_shared<std::atomic_bool>(false);
-            form.sendTo(player,[weak,mine,used](Player& sender,int choice,ll::form::FormCancelReason reason) {
-                try {
-                    if (reason || choice<0 || choice>7 || used->exchange(true) || !mine(sender)) return;
-                    const auto lease=weak.lock();
-                    if (!lease) return;
-                    const std::lock_guard lock(lease->mutex);
-                    auto* self=lease->owner;
-                    if (!self || !self->active) return;
-                    auto guard=self->host.guardTrustedDispatch();
-                    if (!guard || !mine(sender)) return;
-                    bool shown=false;
-                    if (choice==0) {
-                        auto invoke=self->makeLifeInvoke(sender);
-                        shown=invoke && life_panel::open(sender,std::move(invoke));
-                    } else if (choice==1) shown=handbook::home(self->host,sender,mine);
-                    else if (choice==2) shown=self->openCommerceBankFor(sender,mine);
-                    else if (choice==3) shown=self->openServiceNpcCommissions(sender,mine);
-                    else if (choice==4 || choice==5) shown=self->openCommerceMarketFor(sender,choice==5,mine);
-                    else if (choice==6) shown=self->openReputationFor(sender,mine);
-                    else if (choice==7) shown=self->openFenghuaFor(sender,mine);
-                    if (!shown) sender.sendMessage("该入口暂不可用，请稍后重新打开快捷菜单。");
-                } catch (...) {}
-            });
-            output.success("已打开本人快捷菜单。");
-        } catch (...) {output.error("快捷菜单暂不可用。");}
+            if (showPlayerHub(player,false)) output.success("已请求打开个人总菜单。");
+            else output.error("未能打开：请先关闭已有菜单，并确认 Presentation 已启用。");
+        } catch (...) {output.error("暂无法打开个人总菜单。");}
     }
-
     bool openProtectedHandbook(Player& player,const ItemStack* gesture=nullptr) {
         try{
             auto dispatch=host.guardTrustedDispatch();
@@ -3366,14 +3411,39 @@ struct LLAdapter::Impl {
                     try {
                         if(e.isCancelled())return;
                         const auto clock=native_management_clock::hasSeal(e.item());
-                        if(!clock&&!native_handbook::hasSeal(e.item()))return;
+                        const bool handbook=native_handbook::hasSeal(e.item());
+                        const bool plain=!clock&&!handbook&&!e.self().isSneaking()&&ordinaryClock(e.item());
+                        if(!clock&&!handbook&&!plain)return;
                         const auto access=handbookAccess.lock();
                         if(!access)return;
                         const std::lock_guard lock(access->mutex);
                         if(!access->owner)return;
                         const bool opened=clock?access->owner->openManagementFor(e.self(),true,&e.item()):
-                                                access->owner->openProtectedHandbook(e.self(),&e.item());
+                            handbook?access->owner->openProtectedHandbook(e.self(),&e.item()):
+                                     access->owner->openPlayerClock(e.self(),e.item());
                         if(opened)e.cancel();
+                    }catch(...){}
+                });
+            // Bedrock may not send a use-in-air for passive items. This separate
+            // explicit gesture never takes over ordinary container/door interactions.
+            playerClockSurface=bus.emplaceListener<ll::event::PlayerInteractBlockEvent>(
+                [handbookAccess](ll::event::PlayerInteractBlockEvent& e) {
+                    try {
+                        if(e.isCancelled())return;
+                        const auto access=handbookAccess.lock();
+                        if(!access)return;
+                        const std::lock_guard lock(access->mutex);
+                        auto* owner=access->owner;
+                        if(!owner || !owner->active || !owner->host.onBoundThread() ||
+                           !e.self().isSneaking() || !ordinaryClock(e.item()))return;
+                        const auto& where=e.blockPos();
+                        const auto& source=e.self().getDimensionBlockSourceConst();
+                        if(where.y<source.getMinHeight() || where.y>=source.getMaxHeight() ||
+                           !source.getChunkAt(where))return;
+                        const auto& block=source.getBlock(where);
+                        if(!player_menu::surface(e.self().isSneaking(),block.getTypeName()))return;
+                        if(const auto hit=e.block(); hit && hit->getTypeName()!=block.getTypeName())return;
+                        if(owner->openPlayerClock(e.self(),e.item()))e.cancel();
                     }catch(...){}
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

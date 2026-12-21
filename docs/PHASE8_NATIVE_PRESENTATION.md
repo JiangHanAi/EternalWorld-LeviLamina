@@ -9,6 +9,14 @@
 
 关闭界面不产生操作。子页的返回按钮重新查询已启用服务；它只允许本地资源包路径的图标。打开与每次回调都由 Host 守护有效生命周期，不保留模块服务指针或玩家指针。主界面不显示未接入的余额、声望、称号、签到状态，也不读取管理配置、待发布文稿或其他玩家数据。该命令不替代 Phase 6 的 `/eternal handbook`。
 
+## 玩家普通时钟与总菜单
+
+Presentation 管理 `player_clock_menu` 开关（默认关）。Host 监听锁定版 LeviLamina 的 [PlayerUseItemEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerUseItemEvent.cpp) 和独立的 [PlayerInteractBlockEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerInteractBlockEvent.cpp)。下列手势只是 UI 路由，不是管理、奖励或资产权限。Core 不依赖表单。普通钟只认 `minecraft:clock`、正常数量/辅助值、无自定义数据，事件物品与当前选中物品均须符合；受审管理钟和受保护指南针不会回落到普通菜单。未命中不取消交互。
+
+- 对空使用依赖客户端发送原生事件。另支持潜行时对已加载的普通石头或圆石使用；不接手箱、门、讲台、NPC。只有通过身份、配置、存活及表单检查后才消费原手势。不靠发放钟、监听所有点击包或执行聊天命令。
+- 与 `/eternalmenu` 共用一个会话门闩。关闭后短暂防抖，未关闭不能叠加同一总菜单；过期可重开。回包再验 Core、本人会话、当前窗口，旧窗口回包不能操作新窗口。直接进入今日签到仅展示其原表单，驿站只显示当前已注册、可供普通玩家传送的免费地标，使用原有落点/存档/权限核查。原 NPC 菜单继续校验 NPC 身份及距离。
+- [服主和玩家操作](SERVER_QUICKSTART.md#玩家怎么用钟打开总菜单)。验收时分别试普通钟、改名钟、管理钟、手册、箱/石面、连点、重连、两个不同玩家及触屏。编译/域测试不等于真机验收。
+
 ## 手机快捷菜单
 
 Presentation 启用时，已加载且认证的玩家可由本人客户端使用 `/cd` 或 `/menu` 打开「江湖快捷菜单」。两个短命令只指向独立的 `/eternalmenu`，不接受参数。可进入既有「我的江湖档案」、「江湖手册与公告」、「江湖钱庄」、「悬赏堂」、「江湖集市」、「大侠商铺」、「江湖名望堂」和「风华阁」。新增入口复用原模块权限、隔离交割服务与报价/确认流程，不开放新资产能力；未启用的入口显示暂不可用。选择入口本身不发放或使用指南针、不执行签到、购买、发奖或变更账号。手册仍只读取 Content 当前已发布内容，档案沿用原来的权限和确认流程；可以直接关闭。

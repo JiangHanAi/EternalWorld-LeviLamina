@@ -57,6 +57,9 @@ def main():
                     "Live config in fixture")
             package.extractall(work)
         stage(work, work / "check", "1000")
+        display = work / "check" / PLUGIN / "config/presentation/presentation.json"
+        require(json.loads(display.read_text(encoding="utf-8")).get("player_clock_menu") is True,
+                "Fresh isolated stage did not opt in to the player clock menu")
         require(verify_stage(work / "check" / PLUGIN, work / "isolated.json") == commit,
                 "Real BDS preflight rejected the staged candidate")
         subprocess.run([str(ROOT / "bin/tests/EightModuleTests.exe"), "--staged",

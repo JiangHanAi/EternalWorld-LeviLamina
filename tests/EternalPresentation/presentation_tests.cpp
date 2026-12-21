@@ -2,6 +2,7 @@
 #include "EternalSDK/UI/presentation_abi.h"
 #include "../../modules/EternalPresentation/domain/LoginPoemLedger.hpp"
 #include "../../host/EternalHost/native/FenghuaCadence.hpp"
+#include "../../host/EternalHost/native/PlayerMenuInput.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -130,6 +131,7 @@ int main() try {
     wrong.join();
     REQUIRE(otherThread == EM_WRONG_THREAD);
     const auto theme = json(api.theme);
+    REQUIRE(theme.at("player_clock_menu")==false);
     REQUIRE(theme.at("handbook").at("buttons").size() == 11);
     REQUIRE(theme.at("handbook").at("title") == "永恒世界");
     REQUIRE(theme.at("handbook").at("buttons").at(0).at("id") == "daily");
@@ -182,8 +184,10 @@ int main() try {
 
     scratch.write("presentation.json", R"({"schema_version":1,"revision":1,"revision":2})");
     REQUIRE(EternalModule_Enable() == EM_INVALID_ARGUMENT && api.theme(&out) == EM_NOT_READY);
+    scratch.write("presentation.json", R"({"schema_version":1,"revision":1,"player_clock_menu":"yes"})");
+    REQUIRE(EternalModule_Enable()==EM_INVALID_ARGUMENT && api.theme(&out)==EM_NOT_READY);
     scratch.write("presentation.json", R"({
-      "schema_version":1,"revision":4,
+      "schema_version":1,"revision":4,"player_clock_menu":true,
       "motd":{"lock_id":"special","variants":[{"id":"special","title":"永恒世界","subtitles":["甲","乙"]}]},
       "particles":{"per_player_max":6,"styles":{"breeze":{"effect":"minecraft:example","tier_counts":[1,1,2,2,3]}}}
     })");
@@ -194,6 +198,7 @@ int main() try {
     REQUIRE(EternalModule_Enable() == EM_OK && mock.publications == 2);
     REQUIRE(motd(midnightInJianghu).at("locked") == true);
     REQUIRE(motd(midnightInJianghu).at("subtitle") == motd(midnightInJianghu+day+6000).at("subtitle"));
+    REQUIRE(json(api.theme).at("player_clock_menu")==true);
     auto poem = [&](uint64_t ms) {
         const auto time = frame(ms);
         return json([&](auto* o) { return api.poem(&time, o); });
@@ -242,7 +247,30 @@ int main() try {
     REQUIRE(!sample(63ms)&&!cadence.budget());
     REQUIRE(sample(58ms)&&cadence.budget()==1);
     REQUIRE(!cadence.observe(start)&&!cadence.budget());
-    std::cout << "Presentation: 3 groups passed\n";
+    {
+        using namespace eternal::adapter::player_menu;
+        REQUIRE(entries.front().route==Route::Checkin && entries.size()==10);
+        for (std::size_t i=0;i<entries.size();++i)
+            for(std::size_t j=0;j<i;++j) REQUIRE(entries[i].route!=entries[j].route);
+        REQUIRE(plainClock("minecraft:clock",1,0,false));
+        REQUIRE(plainClock("minecraft:clock",64,0,false));
+        REQUIRE(!plainClock("minecraft:clock",1,0,true)); // sealed, named or otherwise tagged
+        REQUIRE(!plainClock("minecraft:clock",0,0,false) && !plainClock("minecraft:clock",1,1,false));
+        REQUIRE(!plainClock("minecraft:compass",1,0,false));
+        REQUIRE(surface(true,"minecraft:stone") && surface(true,"minecraft:cobblestone"));
+        REQUIRE(!surface(false,"minecraft:stone"));
+        REQUIRE(!surface(true,"minecraft:chest") && !surface(true,"minecraft:oak_door") && !surface(true,"minecraft:lectern"));
+        Gate gate;
+        auto t=Gate::Clock::now();
+        auto first=gate.open(t);
+        REQUIRE(first && !gate.open(t) && !gate.open(t+2s)); // duplicate holds/alias while shown
+        REQUIRE(gate.close(first) && !gate.close(first) && !gate.open(t+100ms));
+        auto second=gate.open(t+1s);
+        REQUIRE(second && second!=first && !gate.accepts(first,t+2s));
+        REQUIRE(!gate.close(first) && !gate.open(t+3s));
+        REQUIRE(!gate.accepts(second,t+122s) && gate.open(t+122s)!=0);
+    }
+    std::cout << "Presentation: 4 groups passed\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "FAIL PresentationTests " << e.what() << '\n';

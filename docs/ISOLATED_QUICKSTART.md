@@ -1,5 +1,8 @@
 # 永恒世界 · 八模块隔离测试版
 
+**试玩家时钟：** 使用包含本功能的新包生成新目录后，主手选中普通原版时钟，潜行并对准石头或圆石按使用，即可请求个人总菜单。不会授予管理员权限；手机对空使用不保证上报。详见[玩家操作说明](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/SERVER_QUICKSTART.md#玩家怎么用钟打开总菜单)。
+
+
 <!-- eternal:generated -->
 
 Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户端 **1.26.60.5**

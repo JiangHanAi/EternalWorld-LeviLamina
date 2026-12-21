@@ -1960,7 +1960,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             input->arguments.reserved || (input->arguments.length && !input->arguments.data))
             return EC_INVALID_ARGUMENT;
         if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin &&
-                     action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan &&
+                     action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan && action!=Action::CheckinReceipts &&
                      action!=Action::StarterHandbook && action!=Action::Titles && action!=Action::Progress)
             if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
@@ -2065,9 +2065,16 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             return replyText(output,checkinDate(shanghaiCycle(now).day)+" 签到申请已登记 ｜ 私密回执 "+
                              result.receipt+" ｜ 奖励尚未结算。");
         } else if constexpr(action==Action::CheckinReceipts) {
+            const bool panel=input->arguments.length==5 && std::string_view(input->arguments.data,5)=="panel";
+            if(input->arguments.length&&!panel)return EC_INVALID_ARGUMENT;
             const auto page=life->recentCheckinReceipts(player,now);
             status=ec(page.status);
             if (status!=EC_OK) return replyText(output,"签到回执暂不可用。",status);
+            if(panel) {
+                std::string result="v1";
+                for(const auto& row:page.rows)result+="|"+checkinDate(row.day)+(row.settled?":1:":":0:")+row.receipt;
+                return replyText(output,result);
+            }
             if (page.rows.empty()) return replyText(output,"暂无签到登记回执。");
             std::string text="近期签到登记回执（不是到账凭证）。用 check-in-plan <本人回执> 查询冻结计划。";
             for (const auto& row:page.rows)

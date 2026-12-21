@@ -1,5 +1,6 @@
 #pragma once
 #include "ContactsPanel.hpp"
+#include "CheckinReceiptHistory.hpp"
 #include "EternalSDK/Core/phase2_abi.h"
 #include "EternalSDK/Life/honorary_titles.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
@@ -68,7 +69,7 @@ inline std::string command(const Request& request) {
     case Action::HandbookState:return "invoke life starter-handbook state";
     case Action::AttachHandbook:return "invoke life starter-handbook attach";
     case Action::CheckinPanel:return "invoke life check-in-panel";
-    case Action::CheckinReceipts:return "invoke life check-in-receipts";
+    case Action::CheckinReceipts:return "invoke life check-in-receipts panel";
     case Action::Progress:return "invoke life progress";
     default:return {};
     }
@@ -295,28 +296,45 @@ inline bool starterHandbook(Player& player,Invoke invoke) noexcept {
         return true;
     }catch(...){return false;}
 }
-inline bool finalizeMyCheckin(Player& player,Invoke invoke,const CheckinView& current) noexcept {
+inline std::optional<checkin_history::Page> receiptHistory(Player& player,const Invoke& invoke) {
+    if(!invoke||player.isSimulated())return {};
+    const auto reply=invoke(player,{Action::CheckinReceipts});
+    if(!reply||reply->result!=EC_OK)return {};
+    return checkin_history::parse(reply->text);
+}
+inline bool finalizeMyCheckin(Player& player,Invoke invoke,const CheckinView& current,std::string originalDate={}) noexcept {
     try {
         if (current.state!=CheckinDisplay::Pending || current.day<=0 || !exactReceipt(current.receipt))
             return false;
-        ll::form::SimpleForm form("核验今日签到",
+        const bool historical=!originalDate.empty();
+        const auto context=historical?"原服务日："+originalDate:settledStreak(current.streak);
+        ll::form::SimpleForm form(historical?"核验原日签到":"核验今日签到",
             "本回执已登记，但只有银两与声望、独立经验存档，以及冻单需领取的物资都被证实后，才结算并计入连签。\n"+
-            settledStreak(current.streak)+"\n\n请先按原回执完成各项核验。本操作不会发放或补发任何奖励。\n私密回执："+current.receipt);
+            context+"\n\n请先按原回执完成各项核验。本操作不会发放或补发任何奖励。\n私密回执："+current.receipt);
         form.appendButton("核验并结算这张回执");
         form.appendButton("返回江湖档案");
         const auto used=std::make_shared<std::atomic_bool>(false);
-        form.sendTo(player,[invoke=std::move(invoke),current,used](
+        form.sendTo(player,[invoke=std::move(invoke),current,used,originalDate=std::move(originalDate)](
             Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
                 if (reason || (choice!=0 && choice!=1) || used->exchange(true)) return;
                 if (choice==1) {if (!open(sender,invoke)) unavailable(sender);return;}
+                if(!originalDate.empty()) {
+                    const auto fresh=receiptHistory(sender,invoke);
+                    const auto* row=fresh?checkin_history::find(*fresh,current.day,current.receipt):nullptr;
+                    if(!row){unavailable(sender);return;}
+                    if(row->settled) {
+                        if(!show(sender,invoke,"原日签到",originalDate+" 已结算，没有重复操作。"))unavailable(sender);
+                        return;
+                    }
+                }
                 const auto reply=invoke(sender,{Action::FinalizeCheckin,current.day,{},current.receipt});
                 if (!reply) {unavailable(sender);return;}
                 std::string content;
                 if (reply->result==EC_OK && reply->text==std::to_string(current.day)) {
                     content="这张回执对应的原服务日已结算。没有再次发放任何奖励。";
                     const auto after=checkinView(sender,invoke);
-                    if (after && after->day==current.day && after->state==CheckinDisplay::Settled)
+                    if (after && (after->day>current.day || (after->day==current.day && after->state==CheckinDisplay::Settled)))
                         content+="\n"+settledStreak(after->streak);
                     else content+="\n最新连签未能复核，请返回档案查看。";
                 } else if (reply->result==EC_PENDING) {
@@ -333,6 +351,32 @@ inline bool finalizeMyCheckin(Player& player,Invoke invoke,const CheckinView& cu
         });
         return true;
     } catch (...) {return false;}
+}
+inline bool openReceipts(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto page=receiptHistory(player,invoke);
+        if(!page)return false;
+        if(page->empty())return show(player,std::move(invoke),"签到回执","还没有签到登记回执。");
+        ll::form::SimpleForm form("我的签到回执","最近 14 张本人回执。点待核验记录可核对原服务日，不是补签，也不会补发。");
+        for(const auto& row:*page)form.appendButton(row.date+(row.settled?" · 已结算":" · 待核验"));
+        form.appendButton("返回江湖档案");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),rows=*page,used](Player& sender,int choice,ll::form::FormCancelReason reason) {
+            try {
+                if(reason||choice<0||static_cast<std::size_t>(choice)>rows.size()||used->exchange(true))return;
+                if(static_cast<std::size_t>(choice)==rows.size()){if(!open(sender,invoke))unavailable(sender);return;}
+                const auto& picked=rows[static_cast<std::size_t>(choice)];
+                const auto fresh=receiptHistory(sender,invoke);
+                const auto* row=fresh?checkin_history::find(*fresh,picked.day,picked.receipt):nullptr;
+                if(!row){unavailable(sender);return;}
+                const bool shown=row->settled?
+                    show(sender,invoke,"原日签到",row->date+" 已结算，无需重复核验。"):
+                    finalizeMyCheckin(sender,invoke,{CheckinDisplay::Pending,row->day,0,row->receipt},row->date);
+                if(!shown)unavailable(sender);
+            }catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
 }
 inline bool checkin(Player& player,Invoke invoke,bool inn) noexcept {
     try {
@@ -525,7 +569,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 4:opened=readPage(sender,invoke,{Action::Progress},"已核验悬赏进度");break;
             case 5:opened=openContacts(sender,invoke);break;
             case 6:opened=starter(sender,invoke);break;
-            case 7:opened=readPage(sender,invoke,{Action::CheckinReceipts},"签到登记回执");break;
+            case 7:opened=openReceipts(sender,invoke);break;
             case 8:opened=starterHandbook(sender,invoke);break;
             case 9:opened=titleWardrobe(sender,invoke);break;
             default:return;

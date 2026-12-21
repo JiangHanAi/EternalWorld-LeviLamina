@@ -2110,7 +2110,7 @@ struct WorldValidation::State {
                 const auto who=owner->actor(sender);
                 if (!who || !sameTravelSession(*who,opened) || used->exchange(true)) return;
                 if (std::chrono::steady_clock::now()>=expires || !lease(sender)) {
-                    owner->sendStationResult(opened,"驿站菜单已失效，请回到原驿站重新打开。");
+                    owner->sendStationResult(opened,"驿站菜单已失效，请从原入口重新打开。");
                     return;
                 }
                 const auto result=owner->moveToLandmark(choices[static_cast<std::size_t>(choice)],sender,&lease);
@@ -2650,6 +2650,11 @@ std::optional<EcId128> WorldValidation::acquisitionWorld(Player& player) noexcep
         return s.instance;
     }catch(...){return {};}
 }
+bool WorldValidation::openPublicStation(Player& player,std::function<bool(Player&)> session) noexcept {
+    try { return state_ && state_->openStation(player,std::move(session),state_); }
+    catch (...) {return false;}
+}
+
 std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player) noexcept {
     try {
         auto& state=*state_;
