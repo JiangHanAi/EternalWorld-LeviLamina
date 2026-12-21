@@ -2,9 +2,15 @@
 
 [版本与依赖](DEPENDENCY.md) · [隔离服指南](docs/ISOLATED_QUICKSTART.md) · [测试分类](TESTING.md) · [故障排查](tools/BUILD.md)
 
+## 先看运行了哪些检查
+
+- `repository` 检查文档和依赖锁定信息，并扫描 Git 跟踪的公开内容。仅改白名单中的说明、协作模板或前置检查时，`windows` 可以跳过，这次运行不生成新包。
+- `windows` 执行原生编译、分类测试和打包。源码、配置、迁移、打包所用文档、Windows 步骤有变化，或无法确认差异时，均需完整构建。手动构建与发布工作流调用也会完整执行。
+- 两项结果都要核对。`skipped` 只表示跳过。需要产物时，从 `windows` **实际执行并通过**的运行中选取，确认版本、提交及摘要。实机验收单独记录。
+
 ## 选择安装包
 
-从 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)选择目标提交，确认整个工作流成功后再下载。每个包里的 `resources/build-info.json` 都记录实际构建提交、引擎和工具版本。PR 构建可能使用 GitHub 生成的合并提交，可核对它和分支提交的文件树。
+从 [Windows 构建](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml)选择目标提交，确认整个工作流成功后再下载。每个包里的 `resources/build-info.json` 都记录实际构建提交、引擎和工具版本。PR 构建可能使用 GitHub 生成的合并提交，可核对它和分支提交的文件树。
 
 | Actions 产物 | 用途 | 注意事项 |
 |---|---|---|

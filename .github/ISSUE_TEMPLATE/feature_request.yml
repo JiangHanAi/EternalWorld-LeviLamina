@@ -1,6 +1,7 @@
 name: Feature / 功能建议
 description: Propose a capability within the modular architecture / 提出模块功能建议
 title: "[Feature] "
+labels: ["enhancement"]
 body:
   - type: textarea
     id: problem
@@ -30,3 +31,5 @@ body:
     attributes:
       label: Acceptance / 验收方式
       description: Distinguish CI tests from real BDS and client tests.
+    validations:
+      required: true

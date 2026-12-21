@@ -1,0 +1,39 @@
+name: 验收记录 / Acceptance
+description: 记录独立测试实例上的可复现结果或尚缺条件
+title: "[验收] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        已有验收任务时请直接更新原单。只提交脱敏结果，勿上传原始日志、身份、私有路径、配置或存档。
+  - type: input
+    id: candidate
+    attributes:
+      label: 候选版本
+      description: 填写构建链接、实际提交和内层 ZIP 摘要，缺失时写明缺项。
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: 真实联机验收结果
+      options:
+        - 未执行或条件不足
+        - 部分完成
+        - 未通过
+        - 已通过并附脱敏证据
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 环境、步骤和证据
+      description: 分开记录自动化、BDS 与真实客户端。写明预期、实际、未覆盖项和后续动作。
+      placeholder: |
+        环境和版本
+        操作步骤及预期
+        自动检查结果
+        BDS 和双人实测结果
+        未执行项与阻塞原因
+    validations:
+      required: true
