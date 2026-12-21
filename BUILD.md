@@ -10,6 +10,10 @@
 
 ## 选择安装包
 
+新包的插件目录是 `JiangHuWorld`，入口为 `JiangHuWorldHost.dll`，Core 的配置路径为 `modules/JiangHuWorldCore.dll`。隔离包把同一批 `JiangHuWorldCoreValidation.dll` 放到该核心路径。业务模块 ID、SDK 导出和数据库格式不变。
+
+Windows 构建 58 保持原名。使用该批次时，请使用随包脚本和[当时的指南](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/blob/474993bec4d19e132ae6e52c1147227f1fc0f157/docs/ISOLATED_QUICKSTART.md)。不同批次的 DLL、配置和验证结果分开保留。
+
 从 [Windows 构建](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml)选择目标提交，确认整个工作流成功后再下载。每个包里的 `resources/build-info.json` 都记录实际构建提交、引擎和工具版本。PR 构建可能使用 GitHub 生成的合并提交，可核对它和分支提交的文件树。
 
 | Actions 产物 | 用途 | 注意事项 |
@@ -17,7 +21,7 @@
 | `JiangHuWorld-isolated-windows-x64` | 八模块隔离联调 | 包内有说明、离线配置生成器和校验清单。Core、Commerce、Management 为验证版 |
 | `JiangHuWorld-windows-x64` | 常规插件包 | 一个 Host 和八个模块 DLL。默认仅启用 Core，生产资产能力保持关闭 |
 | `JiangHuWorld-classified-test-evidence` | 对照测试结果 | 按 `source_commit` 和 `workflow_run_id` 找回同一构建 |
-| `EternalPhase2Validation-windows-x64` | 早期 Core 消费者专项回归 | 不具备八模块测试环境 |
+| `JiangHuWorldPhase2Validation-windows-x64` | 早期 Core 消费者专项回归 | 不具备八模块测试环境 |
 
 先解压 Actions 外层文件。在包含内层 ZIP 和同名 `.sha256` 文件的空目录中运行下列 PowerShell。命令只检查文件，不安装插件。
 
@@ -58,7 +62,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Isolated package failed' }
 | 位置 | 内容 |
 |---|---|
 | `artifacts/ci` | 配置日志、构建日志、`test-manifest.json` 和生产隔离扫描结果 |
-| `bin/Eternal` | Host 和内部模块 DLL |
+| `bin/JiangHuWorld` | Host 和内部模块 DLL |
 | `bin/validation` | 独立编译的验证 DLL |
 | `dist` | 常规 ZIP 与 SHA-256 |
 | `dist/isolated` | 已解压回读和运行八模块测试的隔离包 |

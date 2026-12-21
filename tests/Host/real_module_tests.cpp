@@ -20,10 +20,10 @@ const EternalCoreApi* query(eternal::host::Host& host) {
 }
 int main(int argc, char** argv) {
     try {
-        require(argc == 2, "Usage: ModuleArtifactTests <package Eternal directory>");
+        require(argc == 2, "Usage: ModuleArtifactTests <package JiangHuWorld directory>");
         const auto base = std::filesystem::absolute(argv[1]);
         const std::array<std::pair<const char*, const char*>, 8> modules{{
-            {"core", "EternalCore"}, {"commerce", "EternalCommerce"}, {"life", "EternalLife"},
+            {"core", "JiangHuWorldCore"}, {"commerce", "EternalCommerce"}, {"life", "EternalLife"},
             {"world", "EternalWorld"}, {"content", "EternalContent"}, {"management", "EternalManagement"},
             {"presentation", "EternalPresentation"}, {"encounters", "EternalEncounters"},
         }};
@@ -41,6 +41,10 @@ int main(int argc, char** argv) {
                 && descriptor->struct_version == EM_STRUCT_VERSION && descriptor->abi_major == EM_ABI_MAJOR
                 && descriptor->abi_minor == EM_ABI_MINOR
                 && std::string_view(descriptor->id.data, descriptor->id.length) == id;
+            if (descriptor && std::string_view(id) == "core") {
+                valid = valid && descriptor->display_name.data && descriptor->display_name.length == std::string_view(name).size()
+                    && std::string_view(descriptor->display_name.data, descriptor->display_name.length) == name;
+            }
             if (descriptor) {
                 const bool planned = (descriptor->flags & EM_MODULE_PLANNED) != 0;
                 const bool expectedPlanned =

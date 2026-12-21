@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from prepare_isolated import require, stage
+from prepare_isolated import MODULES, MODULE_PATHS, PLUGIN, require, stage
 from real_bds_smoke import verify_stage
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,16 +20,16 @@ def pack(commit, output):
     require(Path(str(package) + ".sha256").read_text(encoding="ascii").strip() == digest + "  " + name,
             "Production archive digest mismatch")
     with ZipFile(package) as source:
-        require(len(source.namelist()) == 53 and all(p.startswith("Eternal/") for p in source.namelist()),
+        require(len(source.namelist()) == 53 and all(p.startswith(PLUGIN + "/") for p in source.namelist()),
                 "Production archive shape")
-        payload = {p.removeprefix("Eternal/"): source.read(p) for p in source.namelist()}
+        payload = {p.removeprefix(PLUGIN + "/"): source.read(p) for p in source.namelist()}
     meta = json.loads(payload["resources/build-info.json"].decode("utf-8-sig"))
     require(meta["source_commit"] == commit, "Wrong source commit")
     meta.update(isolated_validation=True, validation_modules=list(VARIANTS))
     payload["resources/build-info.json"] = json.dumps(meta, indent=2).encode()
     for module in VARIANTS:
-        data = (ROOT / "bin/validation" / f"Eternal{module}Validation.dll").read_bytes()
-        key = f"modules/Eternal{module}.dll"
+        data = (ROOT / "bin/validation" / f"{MODULES[module.lower()]}Validation.dll").read_bytes()
+        key = MODULE_PATHS[module.lower()]
         require(data.startswith(b"MZ") and data != payload[key], "Invalid validation variant")
         payload[key] = data
     index = {"mode": "eight-module-isolated-v1", "source_commit": commit,
@@ -57,10 +57,10 @@ def main():
                     "Live config in fixture")
             package.extractall(work)
         stage(work, work / "check", "1000")
-        require(verify_stage(work / "check/Eternal", work / "isolated.json") == commit,
+        require(verify_stage(work / "check" / PLUGIN, work / "isolated.json") == commit,
                 "Real BDS preflight rejected the staged candidate")
         subprocess.run([str(ROOT / "bin/tests/EightModuleTests.exe"), "--staged",
-                        str(work / "check/Eternal")], check=True)
+                        str(work / "check" / PLUGIN)], check=True)
     digest = sha256(out.read_bytes()).hexdigest()
     Path(str(out) + ".sha256").write_text(digest + "  " + out.name + "\n", encoding="ascii")
     print("PASS isolated ZIP readback and eight-module lifecycle", digest)

@@ -1,5 +1,9 @@
 # 当前状态与历史验收
 
+## 当前命名与测试批次
+
+新包使用 `JiangHuWorld`、`JiangHuWorldHost.dll` 和 `JiangHuWorldCore.dll`。下文 Windows 构建 58 的证据只属于改名前的隔离包。继续该批次时，按[原版指南](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/blob/474993bec4d19e132ae6e52c1147227f1fc0f157/docs/ISOLATED_QUICKSTART.md)和包内脚本操作。换批次时另建实例并重新登记提交和摘要。
+
 ## 2026-12-21 · Alpha 主线与验收
 
 八模块和 [26.60 系列](DEPENDENCY.md)适配已通过 [PR #5](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/pull/5) 合入 `main`，合并提交为 [`e97b33c`](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/commit/e97b33c461636f9ede2c59f56b935a65f5c2049f)。后续开发从最新主线单独建分支。

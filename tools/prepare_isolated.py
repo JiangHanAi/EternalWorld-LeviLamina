@@ -7,7 +7,15 @@ from pathlib import Path
 import re
 import tempfile
 
-MODULES = ("core", "commerce", "life", "world", "content", "management", "presentation", "encounters")
+PLUGIN = "JiangHuWorld"
+HOST_DLL = PLUGIN + "Host.dll"
+# Module IDs remain stable for service discovery and per-module storage.
+MODULES = {
+    "core": "JiangHuWorldCore", "commerce": "EternalCommerce", "life": "EternalLife",
+    "world": "EternalWorld", "content": "EternalContent", "management": "EternalManagement",
+    "presentation": "EternalPresentation", "encounters": "EternalEncounters",
+}
+MODULE_PATHS = {key: f"modules/{binary}.dll" for key, binary in MODULES.items()}
 CAPS = ("core.player.read.v1", "core.permission.check.v1", "core.transaction.money.v1",
         "core.transaction.reputation.v1", "core.audit.write.v1", "core.events.v1")
 
@@ -30,6 +38,14 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def check_plugin(root, info):
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8-sig"))
+    require(manifest.get("name") == info.get("plugin_name") == PLUGIN
+            and manifest.get("entry") == info.get("plugin_entry") == HOST_DLL
+            and manifest.get("type") == "native" and manifest.get("platform") == "server",
+            "Wrong JiangHuWorld plugin or entry point. Use the scripts shipped with this build.")
+
+
 def stage(base, dest, owner):
     private = policy(owner)
     dest = dest.absolute()
@@ -41,9 +57,10 @@ def stage(base, dest, owner):
     require(manifest["mode"] == "eight-module-isolated-v1" and
             re.fullmatch("[0-9a-f]{40}", manifest["source_commit"]), "Bad isolated manifest")
     files = manifest["files"]
-    require(len(files) == 53 and sum(k.endswith(".dll") for k in files) == 9, "Unexpected package shape")
+    require(len(files) == 53 and {p for p in files if p.lower().endswith(".dll")} ==
+            {HOST_DLL, *MODULE_PATHS.values()}, "Unexpected package shape or DLL layout")
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
-        root = Path(temp) / "Eternal"
+        root = Path(temp) / PLUGIN
         for name, digest in files.items():
             parts = name.split("/")
             require(all(re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_.-]*", p) and not p.endswith(".") for p in parts),
@@ -58,18 +75,19 @@ def stage(base, dest, owner):
             with target.open("xb") as output:
                 output.write(data)
         info = json.loads((root / "resources/build-info.json").read_text(encoding="utf-8-sig"))
+        check_plugin(root, info)
         require(info["source_commit"] == manifest["source_commit"] and info["isolated_validation"] is True,
                 "Mismatched candidate")
         modules = json.loads((root / "config/modules.example.json").read_text(encoding="utf-8-sig"))
-        require(tuple(m["id"] for m in modules["modules"]) == MODULES, "Unexpected module order")
+        require(tuple(m["id"] for m in modules["modules"]) == tuple(MODULES), "Unexpected module order")
         for item in modules["modules"]:
-            expected = "modules/Eternal" + item["id"].capitalize() + ".dll"
+            expected = MODULE_PATHS[item["id"]]
             require(item["path"] == expected and expected in files, "Unexpected DLL mapping")
             item["enabled"] = item["required"] = True
         write_json(root / "config/modules.json", modules)
         write_json(root / "config/core/core.json", private)
         dest.mkdir()
-        root.rename(dest / "Eternal")
+        root.rename(dest / PLUGIN)
 
 
 if __name__ == "__main__":

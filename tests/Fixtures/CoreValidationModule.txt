@@ -1,11 +1,11 @@
 CoreValidationModule is a temporary public-SDK validation fixture, not a game module.
-It requires EternalHost module ABI 1.0 and EternalCore public Phase2 API 1.3.
+It requires JiangHuWorldHost module ABI 1.0 and JiangHuWorldCore public Phase2 API 1.3.
 Its module ID is core-validation. It declares Core capabilities but receives no authority from that declaration.
 The check route supports authenticated identity, roles, permission, money/reputation reads, one fixed money addition, receipt and outbox queries. It cannot modify roles.
 The fixed addition is 100 minor units (1 liang), with reason sdk-route-test.
-Production feature bits remain zero. Asset validation requires the separately compiled EternalCoreValidation.dll, explicit isolated configuration and Core-issued authorization.
+Production feature bits remain zero. Asset validation requires the separately compiled JiangHuWorldCoreValidation.dll, explicit isolated configuration and Core-issued authorization.
 The command argument is exactly 32 lowercase hexadecimal characters, nonzero: an idempotency key, never an identity or permission claim.
-Temporary installation ONLY in a separate disposable validation server: use EternalCoreValidation.dll as modules/EternalCore.dll and copy CoreValidationModule.dll to Eternal/modules, then append an enabled core-validation entry. Never install both Core variants at once or replace a production Core in a live server.
+Temporary installation ONLY in a separate disposable validation server: use JiangHuWorldCoreValidation.dll as modules/JiangHuWorldCore.dll and copy CoreValidationModule.dll to JiangHuWorld/modules, then append an enabled core-validation entry. Never install both Core variants at once or replace a production Core in a live server.
 In the isolated Core private configuration, explicitly enable developmentValidation and allow core-validation the six public Core module capability names. The client opt-in is not authorization.
 From a genuinely authenticated player with money-adjust permission, invoke:
 /ecore native invoke core-validation check abcdefabcdefabcdefabcdefabcdefab

@@ -77,12 +77,12 @@ try {
         & $nativeLinker @nativeLinkerArguments ('/OUT:'+ $executable) @objects @testLibraries
         if ($LASTEXITCODE -ne 0) { throw "Test link failed: $($case.name)" }
         $argumentMap = @{
-            'ModuleArtifactTests'      = @('bin/Eternal')
-            'EightModuleTests'         = @('bin/Eternal','bin/validation')
-            'ValidationModuleTests'    = @('bin/Eternal','bin/validation/CoreValidationModule.dll')
-            'ConsumerModuleTests'      = @('bin/Eternal','bin/validation/EternalCoreValidation.dll','bin/validation/EternalTestConsumer.dll')
-            'ProductionIsolationTests' = @('bin/Eternal/modules/EternalCore.dll','bin/validation/EternalCoreValidation.dll')
-            'CommerceModuleTests'      = @('bin/Eternal','bin/validation/EternalCoreValidation.dll','bin/validation/EternalCommerceValidation.dll')
+            'ModuleArtifactTests'      = @('bin/JiangHuWorld')
+            'EightModuleTests'         = @('bin/JiangHuWorld','bin/validation')
+            'ValidationModuleTests'    = @('bin/JiangHuWorld','bin/validation/CoreValidationModule.dll')
+            'ConsumerModuleTests'      = @('bin/JiangHuWorld','bin/validation/JiangHuWorldCoreValidation.dll','bin/validation/EternalTestConsumer.dll')
+            'ProductionIsolationTests' = @('bin/JiangHuWorld/modules/JiangHuWorldCore.dll','bin/validation/JiangHuWorldCoreValidation.dll')
+            'CommerceModuleTests'      = @('bin/JiangHuWorld','bin/validation/JiangHuWorldCoreValidation.dll','bin/validation/EternalCommerceValidation.dll')
         }
         $arguments = @()
         if ($argumentMap.ContainsKey($case.name)) { $arguments = $argumentMap[$case.name] }

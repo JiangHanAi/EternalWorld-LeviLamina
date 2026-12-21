@@ -6,10 +6,10 @@ if (-not $Commit) {
     if ($LASTEXITCODE -ne 0) { throw 'A Git commit is required to name the release archive' }
 }
 if ($Commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Commit must be a full 40-character Git SHA' }
-$manifest = Join-Path $projectRoot 'packaging/Eternal/manifest.json'
+$manifest = Join-Path $projectRoot 'packaging/JiangHuWorld/manifest.json'
 $metadata = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
-if ($metadata.name -ne 'Eternal' -or $metadata.entry -ne 'EternalHost.dll' -or $metadata.type -ne 'native') {
-    throw 'Invalid Eternal Host manifest'
+if ($metadata.name -ne 'JiangHuWorld' -or $metadata.entry -ne 'JiangHuWorldHost.dll' -or $metadata.type -ne 'native') {
+    throw 'Invalid JiangHuWorld Host manifest'
 }
 $buildLock = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'build-lock.json') | ConvertFrom-Json
 function Read-VersionMacro([string]$relative, [string]$macro) {
@@ -27,6 +27,8 @@ $buildInfoPath = Join-Path $projectRoot 'artifacts/packaging/build-info.json'
 New-Item -ItemType Directory -Path (Split-Path -Parent $buildInfoPath) -Force | Out-Null
 [pscustomobject]@{
     source_commit=$Commit.ToLowerInvariant()
+    plugin_name=$metadata.name
+    plugin_entry=$metadata.entry
     eternal_version=$metadata.version
     sdk_core_api=$coreApi
     sdk_phase2_api=$phase2Api
@@ -45,30 +47,30 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $buildInfoPath) -Force | 
     bds_validation='REAL BDS TEST REQUIRED'
 } | ConvertTo-Json | Set-Content -LiteralPath $buildInfoPath -Encoding utf8
 $files = @(
-    @{source='bin/Eternal/EternalHost.dll';entry='Eternal/EternalHost.dll'},
-    @{source='packaging/Eternal/manifest.json';entry='Eternal/manifest.json'},
-    @{source='config/modules.example.json';entry='Eternal/config/modules.example.json'},
-    @{source='config/core.example.json';entry='Eternal/config/core/core.example.json'},
-    @{source='LICENSE';entry='Eternal/LICENSE'},
-    @{source='NOTICE';entry='Eternal/NOTICE'},
-    @{source='THIRD_PARTY_NOTICES.md';entry='Eternal/THIRD_PARTY_NOTICES.md'},
-    @{source='artifacts/packaging/build-info.json';entry='Eternal/resources/build-info.json'}
+    @{source='bin/JiangHuWorld/JiangHuWorldHost.dll';entry='JiangHuWorld/JiangHuWorldHost.dll'},
+    @{source='packaging/JiangHuWorld/manifest.json';entry='JiangHuWorld/manifest.json'},
+    @{source='config/modules.example.json';entry='JiangHuWorld/config/modules.example.json'},
+    @{source='config/core.example.json';entry='JiangHuWorld/config/core/core.example.json'},
+    @{source='LICENSE';entry='JiangHuWorld/LICENSE'},
+    @{source='NOTICE';entry='JiangHuWorld/NOTICE'},
+    @{source='THIRD_PARTY_NOTICES.md';entry='JiangHuWorld/THIRD_PARTY_NOTICES.md'},
+    @{source='artifacts/packaging/build-info.json';entry='JiangHuWorld/resources/build-info.json'}
 )
 foreach ($license in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'third_party/licenses') -Recurse -File) {
     $relative = $license.FullName.Substring($projectRoot.Length+1).Replace([char]92,[char]47)
-    $files += @{source=$relative;entry=('Eternal/'+$relative)}
+    $files += @{source=$relative;entry=('JiangHuWorld/'+$relative)}
 }
-foreach ($name in @('EternalCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')) {
-    $files += @{source=('bin/Eternal/modules/'+$name+'.dll');entry=('Eternal/modules/'+$name+'.dll')}
+foreach ($name in @('JiangHuWorldCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')) {
+    $files += @{source=('bin/JiangHuWorld/modules/'+$name+'.dll');entry=('JiangHuWorld/modules/'+$name+'.dll')}
 }
 # Ship original optional Fenghua resources as data only. No default server
 # installation or required-pack setting is added; no broad directory copy.
 $packRoot = 'resources/EternalFenghua'
-$files += @{source=($packRoot+'/manifest.json');entry=('Eternal/'+$packRoot+'/manifest.json')}
+$files += @{source=($packRoot+'/manifest.json');entry=('JiangHuWorld/'+$packRoot+'/manifest.json')}
 foreach ($style in @('breeze','ember','frost','gold','ink','sakura')) {
     foreach ($relative in @(('particles/eternal_fenghua_'+$style+'.json'),('textures/eternal_fenghua/'+$style+'.png'))) {
         $path = $packRoot+'/'+$relative
-        $files += @{source=$path;entry=('Eternal/'+$path)}
+        $files += @{source=$path;entry=('JiangHuWorld/'+$path)}
     }
 }
 if (@($files | Where-Object { $_.entry.EndsWith('.dll') }).Count -ne 9 -or $files.Count -ne 53) { throw 'Production package must contain exactly 9 DLLs / 53 allowlisted files' }
@@ -115,7 +117,7 @@ try {
         }
     }
     Write-Output "PASS production ZIP readback: $($seen.Count) paths and SHA256 digests matched"
-    if (@($names | Where-Object { $_ -notlike 'Eternal/*' -or $_ -match '(?i)(?:validation|testconsumer|corevalidation|(?:^|/)(?:data|logs|worlds|private|artifacts)/|\.(?:pdb|db|log)$)' }).Count) { throw 'Non-production content leaked into the release ZIP' }
+    if (@($names | Where-Object { $_ -notlike 'JiangHuWorld/*' -or $_ -match '(?i)(?:validation|testconsumer|corevalidation|(?:^|/)(?:data|logs|worlds|private|artifacts)/|\.(?:pdb|db|log)$)' }).Count) { throw 'Non-production content leaked into the release ZIP' }
     if (@($names | Where-Object { $_.EndsWith('.dll') }).Count -ne 9) { throw 'Production ZIP DLL count changed' }
 } finally { $archive.Dispose() }
 $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()

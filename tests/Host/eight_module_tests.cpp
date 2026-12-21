@@ -34,7 +34,7 @@ struct Scratch {
 };
 struct Module {const char* id;const char* binary;bool validation;};
 constexpr Module modules[]{
-    {"core","EternalCore",true},{"commerce","EternalCommerce",true},
+    {"core","JiangHuWorldCore",true},{"commerce","EternalCommerce",true},
     {"life","EternalLife",false},{"world","EternalWorld",false},{"content","EternalContent",false},
     {"management","EternalManagement",true},{"presentation","EternalPresentation",false},
     {"encounters","EternalEncounters",false}

@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import sys
 
+from prepare_isolated import HOST_DLL, MODULE_PATHS, PLUGIN
+
 ROOT = Path(__file__).resolve().parents[1]
 START = "<!-- eternal:generated -->"
 END = "<!-- /eternal:generated -->"
@@ -36,14 +38,15 @@ def api_version(source, key):
 
 def check_inputs(lock, manifest):
     xmake = read("xmake.lua")
-    for setting in (f'set_version("{manifest["version"]}")',
+    for setting in (f'set_project("{PLUGIN}")', f'target("{Path(HOST_DLL).stem}")',
+                    f'set_version("{manifest["version"]}")',
                     f'add_requires("levilamina {lock["levilamina"]}"',
                     f'add_requires("levibuildscript {lock["levibuildscript"]}"',
                     f'add_requires("symbolprovider v{lock["symbolprovider"]}"',
                     f'add_requires("nlohmann_json v{lock["nlohmann_json"]}"',
                     f'local sqlite = "{lock["sqlite"]["source"]}"'):
         require(setting in xmake, f"xmake.lua is missing {setting}")
-    require(lock["platform"] == "windows-x64" and manifest["entry"] == "EternalHost.dll",
+    require(lock["platform"] == "windows-x64" and manifest["name"] == PLUGIN and manifest["entry"] == HOST_DLL,
             "Review platform and entry point before updating documentation")
     require(lock["bds"].startswith("1.") and lock["bedrockdata"]["version"].startswith(
         "v" + lock["bds"][2:] + "-server."), "BDS and server runtime data disagree")
@@ -65,6 +68,8 @@ def check_inputs(lock, manifest):
     require(used == set(actions), "Unused or missing action pins")
     modules = load("config/modules.example.json")["modules"]
     ids = [row["id"] for row in modules]
+    require(ids == list(MODULE_PATHS) and all(row["path"] == MODULE_PATHS[row["id"]] for row in modules),
+            "Module paths and isolated package mappings disagree")
     require(len(ids) == len(set(ids)) == 8 and
             [m["id"] for m in modules if m["enabled"] or m["required"]] == ["core"] and
             all(m["enabled"] == m["required"] for m in modules), "Review module defaults")
@@ -76,7 +81,7 @@ def check_inputs(lock, manifest):
 
 def render():
     lock = load("tools/build-lock.json")
-    manifest = load("packaging/Eternal/manifest.json")
+    manifest = load("packaging/JiangHuWorld/manifest.json")
     ids = check_inputs(lock, manifest)
     core = api_version(read("sdk/EternalSDK/Core/core_abi.h"), "EC_API")
     abi = api_version(read("sdk/EternalSDK/Module/module_abi.h"), "EM_ABI")
@@ -90,7 +95,7 @@ def render():
     en = f'{versions} · Bedrock client **{lock["client"]}**'
     reference = [
         "| 项目 | 构建目标 | 核对位置 |", "|---|---|---|",
-        f'| Eternal | {manifest["version"]} / {lock["platform"]} | [插件清单](packaging/Eternal/manifest.json) |',
+        f'| {manifest["name"]} | {manifest["version"]} / {lock["platform"]} | [插件清单](packaging/JiangHuWorld/manifest.json) |',
         f'| 服务端与客户端 | BDS {lock["bds"]} / 客户端 {lock["client"]} | [官方版本对照](https://levimc.org/LeviLamina/versions/) |',
         f'| LeviLamina | {lock["levilamina"]} | [锁定源码](https://github.com/LiteLDev/LeviLamina/tree/{lock["levilamina_commit"]}) |',
         f'| 服务端符号数据 | {lock["bedrockdata"]["version"]} / prelink {lock["prelink"]} | [上游发布](https://github.com/LiteLDev/bedrock-runtime-data/releases/tag/{lock["bedrockdata"]["version"]}) |',
@@ -111,7 +116,7 @@ def render():
         require(steps and all(p.name.startswith(f"{i:03d}_") for i, p in enumerate(steps, 1)),
                 f"Missing or nonsequential migrations in {name}")
         last = steps[-1]
-        db.append(f"| {name} | {len(steps)} | [{last.name}]({last.relative_to(ROOT).as_posix()}) |")
+        db.append(f"| {Path(MODULE_PATHS[module]).stem} | {len(steps)} | [{last.name}]({last.relative_to(ROOT).as_posix()}) |")
         total += len(steps)
     db += ["", f"共 {total} 份编号 SQL。此处统计仓库脚本，不含模块单独维护的辅助数据库。"]
     suites = load("tools/test-suites.json")["suites"]
