@@ -328,6 +328,15 @@ struct CommissionRewardClaim {
     CommissionAward award;
     std::int64_t preparedAt{};
 };
+enum class RewardProofState { NotRequired, Pending, Verified };
+struct CommissionRewardStatus {
+    std::string key;
+    std::int64_t version{}, startsAt{};
+    CommissionAward award;
+    RewardProofState wallet{},experience{};
+    bool finalized{};
+};
+struct CommissionRewardHistory { Status status{Status::StorageError}; std::vector<CommissionRewardStatus> rows; };
 struct CommissionCoreOriginal {
     std::string claimId,scopeId,orderId,receiptId;
     std::int64_t version{},startsAt{},endsAt{},coinMinor{},reputation{},committedAt{};
@@ -518,6 +527,7 @@ public:
     CommissionRewardClaim prepareCommissionReward(std::string_view world,std::string_view player,
         const CommissionPin&,const CommissionAward&,std::int64_t now,CommissionProof proof=CommissionProof::HostileDefeat);
     CommissionRewardClaim commissionRewardClaim(std::string_view world,std::string_view player,std::string_view claim) const;
+    CommissionRewardHistory recentCommissionRewards(std::string_view world,std::string_view player,std::int64_t now) const;
     Status linkCommissionReward(std::string_view world,std::string_view player,const CommissionCoreOriginal&,std::int64_t now);
     CommissionClosure finalizeCommissionReward(std::string_view world,std::string_view player,std::string_view claim,
         const CommissionCoreOriginal* freshWalletProof,std::int64_t now);

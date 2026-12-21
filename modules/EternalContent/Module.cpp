@@ -3,6 +3,7 @@
 #include "EternalSDK/Core/Phase2Client.hpp"
 #include "EternalSDK/UI/content_editor.hpp"
 #include "domain/Content.hpp"
+#include "EternalSDK/Content/event_ticket_abi.h"
 #include <sqlite3.h>
 #include <algorithm>
 #include <charconv>
@@ -363,6 +364,7 @@ EcStatus editorCommand(std::string_view args,const EcPhase2Invocation& call,EcUt
     return reply(out,editor::receipt(input->action,result.version));
 }
 
+#include "EventTicketRoutes.inc"
 EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffer *out) noexcept {
     if (!enabled || !canHandle(call,out))
         return EC_NOT_READY;
@@ -373,6 +375,7 @@ EcStatus EM_CALL editCommand(void *, const EcPhase2Invocation *call, EcUtf8Buffe
         std::string_view args(call->arguments.data ? call->arguments.data : "", call->arguments.length);
         const auto operation = token(args);
         if(operation=="panel") return editorCommand(args,*call,*out);
+        if(operation=="event-pass") return issueTicketCommand(args,*call,*out);
         const auto kind = kindOf(token(args));
         const auto key = token(args);
         if (!validKey(kind, key))
@@ -728,6 +731,8 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             cleanup(registered);
             return result;
         }
+        const EmServiceOffer tickets{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EW_EVENT_TICKET_SERVICE),1,0,0,&eventTicketApi,sizeof(eventTicketApi),0};
+        if(const auto result=host.publish_service(host.instance,&tickets);result!=EM_OK){cleanup(registered);return result;}
         enabled = true;
         return EM_OK;
     } catch (...) {

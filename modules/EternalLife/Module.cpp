@@ -1951,7 +1951,7 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     return replyText(output,"知己操作：code、rotate、request、accept、reject、withdraw、unfriend、block、unblock、hide、presence。",EC_INVALID_ARGUMENT);
 }
 
-enum class Action { Profile, PanelStatus, CheckinPanel, Welcome, StarterView, ClaimStarter, StarterHandbook, Checkin, CheckinReceipts, CheckinPlan, Makeup, Progress, Titles, Friends };
+enum class Action { Profile, PanelStatus, CheckinPanel, Welcome, StarterView, ClaimStarter, StarterHandbook, Checkin, CheckinReceipts, CheckinPlan, Makeup, Progress, CommissionRewardStatus, Titles, Friends };
 template<Action action>
 EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output) noexcept {
     try {
@@ -2159,6 +2159,26 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             }
             if (text.empty()) return replyText(output,"当前周期尚无经核验的悬赏进度。");
             return replyText(output,"江湖悬赏 · "+text+" ｜ 不发放奖励。");
+        } else if constexpr(action==Action::CommissionRewardStatus) {
+            if (!commissionWorld.low&&!commissionWorld.high)
+                return replyText(output,"当前尚未核验悬赏存档，不能查看奖励原单。",EC_NOT_READY);
+            const auto history=life->recentCommissionRewards(playerKey(commissionWorld),player,now);
+            if(history.status!=Status::Ok)return replyText(output,"本人原单暂不可核验。",ec(history.status));
+            if(history.rows.empty())return replyText(output,"尚无本人已准备的悬赏奖励原单；这不代表没有可完成的悬赏。");
+            std::string result="本存档最近 8 笔本人原单。这里只读，不补发奖励。";
+            const auto leg=[](RewardProofState p) {
+                switch(p){
+                case RewardProofState::NotRequired:return "原单不含";
+                case RewardProofState::Verified:return "已登记原凭证";
+                default:return "待核验";
+                }
+            };
+            for(const auto& row:history.rows) {
+                result+=" ｜ "+row.key+" v"+std::to_string(row.version)+" · "+
+                    checkinDate(shanghaiCycle(row.startsAt).day)+"批次 · "+(row.finalized?"整单已结算":"整单未结算")+
+                    " ｜ 银两／声望："+leg(row.wallet)+"；经验存档："+leg(row.experience)+"。";
+            }
+            return replyText(output,result);
         } else if constexpr(action==Action::Titles) {
             auto args=input->arguments.length?
                 std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
@@ -2398,7 +2418,8 @@ constexpr Route routes[]{
     {"makeup-window",identity,run<Action::Makeup>},
     {"makeup-original",identity,historicalMakeupRoute},
     {"makeup-xp-audit",op(EC_P2_OP_ROLE_READ),checkinXpOwnerRoute<false,true>},
-    {"progress",identity,run<Action::Progress>}, {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
+    {"progress",identity,run<Action::Progress>}, {"commission-reward-status",identity,run<Action::CommissionRewardStatus>},
+    {"titles",identity|op(EC_P2_OP_ASSET_READ),run<Action::Titles>},
     {"friends",identity|op(EC_P2_OP_ASSET_READ),run<Action::Friends>},
 };
 void removeRoutes(size_t count) noexcept {

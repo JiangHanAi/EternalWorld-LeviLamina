@@ -13,6 +13,8 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 使用独立且可丢弃的测试服，自备匹配的服务端与加载器。旧版 26.51 的 DLL、存档和数据库请留在原实例。更换版本前先停服，完整备份并验证能恢复。
 
+**备份或排查已有新版隔离服：** [服主运维指南](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/OWNER_READINESS.md)提供可选的只读体检、停服快照与独立目录恢复演练。此工具从仓库另行下载，不在内层 ZIP 中，也不替代本包的离线预检。
+
 ## 先核对构建批次
 
 本指南适用于清单中 `name` 为 `Eternal`、`entry` 为 `EternalHost.dll` 的新包。`config/modules.json` 中的 `core` 必须指向 `modules/EternalCore.dll`。

@@ -214,11 +214,13 @@ struct Content::Impl {
                 execute(db, detail::schemaV1.data());
                 execute(db, detail::schemaV2.data());
                 execute(db, detail::schemaV3.data());
+                execute(db, detail::schemaV4.data());
             } else {
-                if (application != 0x4557434e || version < 1 || version > 3)
+                if (application != 0x4557434e || version < 1 || version > 4)
                     throw std::runtime_error("Unrecognized Content store schema");
                 if (version==1) execute(db,detail::schemaV2.data());
                 if (version<=2) execute(db,detail::schemaV3.data());
+                if (version<=3) execute(db,detail::schemaV4.data());
             }
             if (scalar(db, "SELECT count(*) FROM pragma_foreign_key_check"))
                 throw std::runtime_error("Foreign key failure in Content store");
@@ -238,6 +240,7 @@ struct Content::Impl {
 };
 Content::Content(const std::string &filename) : impl_(std::make_unique<Impl>(filename)) {}
 Content::~Content() = default;
+#include "EventTickets.inc"
 
 Result Content::change(const Write &input) {
     auto w=input;

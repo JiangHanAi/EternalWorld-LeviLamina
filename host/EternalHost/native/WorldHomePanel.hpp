@@ -1,6 +1,6 @@
 #pragma once
 
-#include "EternalSDK/Core/core_abi.h"
+#include "EternalSDK/Core/phase2_abi.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
 #include <algorithm>
@@ -18,13 +18,13 @@
 #include <vector>
 
 namespace eternal::adapter::home_panel {
-enum class Action { Main, Private, Remove, Inspect, Share, Ride };
+enum class Action { Main, Private, Remove, Inspect, Share, Ride, Atlas };
 struct Slot {
     unsigned number{}, flags{};
     std::string revision;
     bool operator==(const Slot&) const = default;
 };
-struct Mutation { Action action; Slot expected; };
+struct Mutation { Action action; Slot expected; std::int64_t after{}; };
 struct Reply { EcStatus status; std::string text; bool canPublish{}, canRide{}; };
 using Invoke=std::function<std::optional<Reply>(Player&,std::optional<Mutation>)>;
 
@@ -55,6 +55,10 @@ inline std::string command(EcId128 savedWorld,const std::optional<Mutation>& edi
     if (!key(target)) return {};
     std::string result="invoke world homes panel "+target;
     if (!edit) return result;
+    if (edit->action==Action::Atlas) {
+        if (edit->after<0) return {};
+        return "invoke world land atlas "+target+(edit->after?" "+std::to_string(edit->after):std::string{});
+    }
     const auto& slot=edit->expected;
     if (slot.number<1 || slot.number>4 || slot.flags>3 || !key(slot.revision)) return {};
     switch (edit->action) {
@@ -112,6 +116,51 @@ inline bool detail(Player&,Invoke,Slot) noexcept;
 inline bool confirm(Player&,Invoke,Mutation) noexcept;
 inline bool inspect(Player&,Invoke,Slot) noexcept;
 
+// Personal, text-only X/Z map. No player positions, particle broadcast, block edits
+// or cursor-controlled SQL. Each next/return is reauthenticated by the existing lease.
+inline bool atlas(Player& player,Invoke run,std::int64_t after=0) noexcept {
+    try {
+        const auto reply=run(player,Mutation{Action::Atlas,{},after});
+        if (!reply || reply->status!=EC_OK || reply->text.size()>2048) return false;
+        const auto data=nlohmann::json::parse(reply->text,nullptr,false);
+        if (!data.is_object() || data.size()!=3 || data.value("v",0)!=1 ||
+            !data.contains("rows") || !data["rows"].is_array() || data["rows"].size()>4 ||
+            !data.contains("next") || !data["next"].is_number_integer()) return false;
+        std::string body="仅列出当前存档中你拥有或受托的宅地。边界坐标包含两端，俯视示意：北在上，东在右。宅地占用下列 X/Z 范围。";
+        std::int64_t last=after;
+        for (const auto& row:data["rows"]) {
+            if (!row.is_array() || row.size()!=7 ||
+                !std::all_of(row.begin(),row.end(),[](const auto& n){return n.is_number_integer();})) return false;
+            const auto id=row[0].get<std::int64_t>(), dim=row[1].get<std::int64_t>(),
+                x=row[2].get<std::int64_t>(),z=row[3].get<std::int64_t>(),
+                east=row[4].get<std::int64_t>(),south=row[5].get<std::int64_t>(),role=row[6].get<std::int64_t>();
+            if(id<=last || dim<0 || dim>2 || role<1 || role>3 ||
+                x < -30000000 || z < -30000000 || east>=30000000 || south>=30000000 ||
+                x>east || z>south || east-x!=south-z || (east-x!=31 && east-x!=47 && east-x!=63 && east-x!=95))
+                return false;
+            last=id;
+            const std::string width=std::to_string(east-x+1);
+            const auto label=role==3?"庄主：管理成员；扩建另需满足条件":role==2?"共同管理：建造、箱柜、邀请新建造者":"受托建造：可建造，不含箱柜与成员管理";
+            body+="\n\n宅地 "+std::to_string(id)+" · "+(dim==0?"主世界":dim==1?"下界":"末地")+" · "+label+
+                "\n西北 ("+std::to_string(x)+", "+std::to_string(z)+")   →   东南 ("+
+                std::to_string(east)+", "+std::to_string(south)+") · "+width+"×"+width;
+        }
+        if (data["rows"].empty()) body+="\n目前没有可查看的宅地。";
+        const auto next=data["next"].get<std::int64_t>();
+        if (next && (data["rows"].size()!=4 || next!=last)) return false;
+        ll::form::SimpleForm form("宅地边界与我的权限",body);
+        if (next) form.appendButton("下一页");
+        form.appendButton("返回我的居所");
+        auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[run=std::move(run),next,used](Player& who,int choice,ll::form::FormCancelReason reason) {
+            if (reason || choice<0 || choice>(next?1:0) || used->exchange(true)) return;
+            const bool shown=next && !choice ? atlas(who,run,next) : open(who,run);
+            if (!shown) expired(who);
+        });
+        return true;
+    } catch (...) {return false;}
+}
+
 inline bool open(Player& player,Invoke run) noexcept {
     try {
         auto rows=read(player,run);
@@ -119,13 +168,16 @@ inline bool open(Player& player,Invoke run) noexcept {
         auto used=std::make_shared<std::atomic_bool>(false);
         ll::form::SimpleForm form("我的居所",rows->empty()
             ?"当前隔离存档没有居所标记。可在获准位置使用 /ecore home-mark <1–4>。"
-            :"这里只管理当前存档中你的标记。不会显示位置、传送或扣费。");
+            :"这里只管理当前存档中你的标记。查看不会公开坐标、传送或扣费。");
         for (const auto& row:*rows) form.appendButton(title(row));
+        form.appendButton("宅地边界与我的权限");
         form.appendButton("关闭");
         form.sendTo(player,[run=std::move(run),rows=std::move(*rows),used=std::move(used)](
             Player& sender,int choice,ll::form::FormCancelReason reason) {
-            if (reason || choice<0 || static_cast<std::size_t>(choice)>=rows.size() || used->exchange(true)) return;
-            if (!detail(sender,run,rows[static_cast<std::size_t>(choice)])) expired(sender);
+            if (reason || choice<0 || static_cast<std::size_t>(choice)>rows.size() || used->exchange(true)) return;
+            const bool shown=static_cast<std::size_t>(choice)==rows.size() ? atlas(sender,run) :
+                detail(sender,run,rows[static_cast<std::size_t>(choice)]);
+            if (!shown) expired(sender);
         });
         return true;
     } catch (...) {return false;}

@@ -868,6 +868,40 @@ Result World::land(EcPlayerId player,EcRequestId request,Text args,Time now) {
         return {EC_OK,result.empty() ? "尚未立下宅地，首块为三十二格见方。" : "我的宅地"+result};
     }
     const auto action=next(args);
+    // A bounded, non-enumerating atlas: only owned parcels and active grants.
+    // The home form supplies its already-verified world; no caller identity is accepted.
+    if (action=="atlas") {
+        const auto world=next(args);
+        Time after{};
+        if (!playerKey(world) || (!args.empty() && !positive(args,after)))
+            return {EC_INVALID_ARGUMENT,"宅地图范围或页码无效。"};
+        if (!hasPlayer(db,who)) return {EC_DENIED,"宅地身份未就绪。"};
+        Query rows(db,"SELECT id,dimension,x0,z0,width,kind FROM ("
+            "SELECT id,dimension,x0,z0,width,3 AS kind FROM lands WHERE owner=? AND world=? AND id>? "
+            "UNION ALL SELECT l.id,l.dimension,l.x0,l.z0,l.width,CASE WHEN m.role IN (1,2) THEN m.role ELSE 0 END AS kind "
+            "FROM members m JOIN lands l ON l.id=m.land WHERE m.member=? AND l.owner<>? AND l.world=? AND l.id>?) "
+            "ORDER BY id LIMIT 5");
+        rows.put(1,who); rows.put(2,world); rows.put(3,after);
+        rows.put(4,who); rows.put(5,who); rows.put(6,world); rows.put(7,after);
+        std::string result=R"({"v":1,"rows":[)";
+        Time last=after; unsigned shown=0; bool more=false;
+        while (rows.row()) {
+            if (shown==4) {more=true;break;}
+            const auto id=rows.num(0),dim=rows.num(1),x=rows.num(2),z=rows.num(3),
+                       w=rows.num(4),grant=rows.num(5);
+            if (id<=last || dim<0 || dim>2 || grant<Builder || grant>Owner ||
+                std::none_of(std::begin(tiers),std::end(tiers),[&](auto t){return t.width==w;}) ||
+                x < -blockLimit || z < -blockLimit || x > blockLimit-w || z > blockLimit-w)
+                return {EC_STORAGE_FAILURE,"宅地边界无法核验。"};
+            if (shown++) result+=',';
+            // Inclusive final block, not the exclusive boundary of the next parcel.
+            result+='['+std::to_string(id)+','+std::to_string(dim)+','+std::to_string(x)+','+
+                std::to_string(z)+','+std::to_string(x+w-1)+','+std::to_string(z+w-1)+','+
+                std::to_string(grant)+']';
+            last=id;
+        }
+        return {EC_OK,result+R"(],"next":)"+std::to_string(more?last:0)+"}"};
+    }
     if (action=="trusted") {
         Time after=0;
         if (!args.empty() && !positive(args,after)) return {EC_INVALID_ARGUMENT,"受托宅地分页游标无效。"};

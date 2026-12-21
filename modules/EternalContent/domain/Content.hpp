@@ -119,6 +119,10 @@ struct NoticeAuditDetail {
     NoticeAuditEvent event;
     std::string title, body, reason;
 };
+enum class TicketState : unsigned { Invalid, Registered, Already, PersonLimit, Full, Busy, Error };
+struct TicketResult { TicketState state{TicketState::Invalid}; std::string key; std::int64_t version{}; };
+struct TicketReceipt {std::string key;std::int64_t version{},seats{},lastAt{};};
+
 class Content {
   public:
     explicit Content(const std::string &filename);
@@ -152,6 +156,11 @@ class Content {
     std::optional<CommissionRecord> activeCommission(std::string_view key, std::int64_t nowMs) const;
     std::vector<CommissionRecord> listActiveCommissions(CommissionPeriod period, std::string_view after,
                                                         std::size_t count, std::int64_t nowMs) const;
+    Status issueTicket(std::string_view key,std::int64_t version,std::int64_t starts,std::int64_t ends,
+                       std::int64_t total,std::int64_t perPerson,std::string_view digest,
+                       std::string_view authorizedIssuer,std::int64_t now);
+    TicketResult useTicket(std::string_view authenticatedPlayer,std::string_view digest,std::int64_t now);
+    std::vector<TicketReceipt> myTickets(std::string_view authenticatedPlayer) const;
     // Only previously published versions are visible here; never expose a draft.
     std::optional<CommissionRecord> releasedCommission(std::string_view key, std::int64_t version) const;
     std::optional<CommissionReward> releasedCommissionReward(std::string_view key,std::int64_t version) const;

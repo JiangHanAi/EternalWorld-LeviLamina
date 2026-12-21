@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PresentationOverlay.hpp"
+#include "CompactHudState.hpp"
 #include "EternalSDK/Core/core_abi.h"
 #include "EternalSDK/Life/native_hud_abi.h"
 #include "mc/world/level/Level.h"
@@ -26,7 +27,7 @@ struct Session {
     bool valid() const noexcept { return generation && (id.low || id.high); }
 };
 enum class Enable { Ok, Unavailable, Full };
-enum class Mode { On, Checkin, Off, Status };
+enum class Mode { On, Checkin, Off, Status, Compact };
 
 class PersonalHud final {
     using Clock=std::chrono::steady_clock;
@@ -34,7 +35,8 @@ class PersonalHud final {
         Session session{};
         std::uint64_t epoch{};
         Mode mode{Mode::Off};
-        Clock::time_point walletUntil{};
+        Clock::time_point walletUntil{},compactNext{};
+        CompactReading compact{};
     };
     static constexpr size_t maxPerSlice=8, slices=4;
     static constexpr auto interval=std::chrono::milliseconds(300);
@@ -75,7 +77,7 @@ class PersonalHud final {
         return ms>=259200000 && ms<=253402271999999ULL ?
             static_cast<std::int64_t>((ms+14400000)/86400000) : -1;
     }
-    std::string_view checkinPulse(Session viewer,const EpFrame& frame) const {
+    CompactReading readCheckin(Session viewer,const EpFrame& frame,Clock::time_point now) const {
         const auto* api=checkinApi();
         ElHudCheckin result{sizeof(result),EL_HUD_NATIVE_VERSION};
         if(!api || api->today(viewer.id,&result)!=EC_OK ||
@@ -83,11 +85,31 @@ class PersonalHud final {
            result.reserved || result.service_day<0 || result.service_day!=serviceDay(frame.unix_ms) ||
            result.service_day!=serviceDay(presentation::now().unix_ms)) return {};
         switch(result.state) {
-        case EL_HUD_UNREQUESTED: return "今日尚未签到  ｜  /ecore life";
-        case EL_HUD_AWAITING_SETTLEMENT: return "今日签到已登记  ｜  奖励待结算";
-        case EL_HUD_SETTLED: return "今日已签到";
+        case EL_HUD_UNREQUESTED: return {CheckinSignal::Unrequested,result.service_day,now};
+        case EL_HUD_AWAITING_SETTLEMENT: return {CheckinSignal::Pending,result.service_day,now};
+        case EL_HUD_SETTLED: return {CheckinSignal::Settled,result.service_day,now};
         default: return {};
         }
+    }
+    static std::string_view checkinPulse(CheckinSignal signal) noexcept {
+        switch(signal) {
+        case CheckinSignal::Unrequested: return "今日尚未签到  ｜  /ecore life";
+        case CheckinSignal::Pending: return "今日签到已登记  ｜  奖励待结算";
+        case CheckinSignal::Settled: return "今日已签到";
+        default: return {};
+        }
+    }
+    CompactReading revisitCompact(Session session,std::uint64_t epoch,
+                                   const CompactReading* sample,bool& enabled) {
+        std::lock_guard lock(mutex_);
+        enabled=false;
+        if(!active_.load(std::memory_order_acquire)) return {};
+        for (auto& row:slots_) if (row.epoch==epoch && row.session==session && row.mode==Mode::Compact) {
+            enabled=true;
+            if(sample) row.compact=*sample; // Drop a previous success if the new query fails.
+            return row.compact;
+        }
+        return {};
     }
 
     static std::string currentStats(Player& player) {
@@ -145,13 +167,14 @@ public:
     Enable add(Session session,std::uint64_t epoch,Mode mode) {
         if(!session.valid() || !epoch || !host_.onBoundThread() ||
            !active_.load(std::memory_order_acquire) || !presentation::readApi(host_) ||
-           (mode!=Mode::On && mode!=Mode::Checkin) || (mode==Mode::Checkin && !checkinApi()))
+           (mode!=Mode::On && mode!=Mode::Checkin && mode!=Mode::Compact) || (mode==Mode::Checkin && !checkinApi()))
             return Enable::Unavailable;
         std::lock_guard lock(mutex_);
         if(!active_.load(std::memory_order_acquire)) return Enable::Unavailable;
         Slot* available=nullptr;
         for(auto& row:slots_) {
             if(row.epoch==epoch && row.session==session) {
+                if (row.mode!=mode) row.compact={}; // Never restore another mode's displayed state.
                 row.mode=mode; // Changing views does not restart the sample timer.
                 return Enable::Ok;
             }
@@ -219,10 +242,15 @@ public:
                 for(size_t n=0;n<maxPerSlice;++n) {
                     const auto index=(first+n)%maxPerSlice;
                     const auto position=slice+index*slices;
-                    const auto& slot=slots_[position];
+                    auto& slot=slots_[position];
                     if(slot.epoch!=epoch || !slot.session.valid() || when<slot.walletUntil) continue;
+                    if(slot.mode==Mode::Compact) {
+                        if(when<slot.compactNext) continue;
+                        slot.compactNext=when+compactCadence;
+                    }
                     due[count++]=slot.session;
-                    if(!sample.valid() && slot.mode==Mode::Checkin && when>=nextCheckin_[position]) {
+                    if(!sample.valid() && (slot.mode==Mode::Checkin || slot.mode==Mode::Compact) &&
+                        when>=nextCheckin_[position]) {
                         sample=slot.session;
                         nextCheckin_[position]=when+std::chrono::seconds(20);
                         cursor_[slice]=(index+1)%maxPerSlice;
@@ -253,12 +281,28 @@ public:
                 const auto mode=setting(*authenticated,epoch);
                 if(mode==Mode::Off || !player.isPlayerInitialized() || player.isLoading() ||
                    &player.getLevel()!=&level) return remaining!=0;
-                auto text=currentStats(player);
+                if(!player.isInWorld() || !player.isAlive()) return remaining!=0;
+                std::string text;
+                if(mode==Mode::Compact) {
+                    CompactReading update{};
+                    const auto apply=sample==*authenticated;
+                    if(apply) {
+                        update=readCheckin(*authenticated,frame,when);
+                        if(resolve(player,true)!=authenticated) return remaining!=0;
+                    }
+                    bool stillEnabled{};
+                    const auto read=revisitCompact(*authenticated,epoch,apply?&update:nullptr,stillEnabled);
+                    if(!stillEnabled)return remaining!=0;
+                    text=compactCaption(read,serviceDay(presentation::now().unix_ms),when);
+                    const auto health=player.getHealth(),maxHealth=player.getMaxHealth();
+                    if(maxHealth>0 && health>=0 && health<=maxHealth)
+                        text+="  ｜  生命 "+std::to_string(health)+"/"+std::to_string(maxHealth);
+                } else text=currentStats(player);
                 if(text.empty()) return remaining!=0;
                 if(mode==Mode::Checkin && sample==*authenticated) {
                     // Replace one normal frame; do not add packets, persist
                     // personal state or replay stale reminders after signing.
-                    const auto pulse=checkinPulse(*authenticated,frame);
+                    const auto pulse=checkinPulse(readCheckin(*authenticated,frame,when).signal);
                     if(resolve(player,true)!=authenticated || setting(*authenticated,epoch)!=mode)
                         return remaining!=0;
                     if(!pulse.empty()) text=pulse;

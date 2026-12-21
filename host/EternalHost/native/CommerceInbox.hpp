@@ -28,9 +28,16 @@ struct PickupTarget {
     std::string item;
     bool operator==(const PickupTarget&) const = default;
 };
+struct PickupOutcome {
+    EcStatus status; bool full{};
+    PickupOutcome(EcStatus code,bool noFreeSlot=false):status(code),full(noFreeSlot){}
+};
 struct PickupActions {
     std::function<std::optional<std::string>(Player&,std::int64_t)> inspect;
-    std::function<EcStatus(Player&,const PickupTarget&)> submit;
+    std::function<PickupOutcome(Player&,const PickupTarget&)> submit;
+    // Pure lookup: the UI can only submit the server-selected original order id.
+    // Kept independent of pickup so readers can reconcile without inventory access.
+    std::function<std::optional<std::string>(Player&,std::int64_t)> inspectOrder;
     explicit operator bool() const {return inspect&&submit;}
 };
 using Json=nlohmann::json;
@@ -61,16 +68,19 @@ inline std::optional<std::string_view> string(const Json& object,const char* key
 }
 inline std::string_view label(Section section,std::string_view state) {
     if(section==Section::Parcels||section==Section::Orders) {
-        if(state=="available")return "待领取";
+        if(state=="available")return "可取件 · 领到背包后仍须存档核验";
+        if(state=="inventory-review")return "暂停取件 · 先核对本人先前的背包操作";
         if(state=="received")return "已领取并复核";
         if(state=="delivery-review")return "交割待核验，勿重复取件";
         if(section==Section::Parcels)return {};
-        if(state=="quoted")return "未付款";
+        if(state=="quoted")return "报价待确认 · 尚未付款";
+        if(state=="paid-awaiting-parcel")return "已确认扣款 · 原包裹尚未生成，勿再买";
+        if(state=="rejected-review")return "原扣款已拒绝 · 待核对关闭，不必再付";
         if(state=="expired")return "报价已过期";
         if(state=="quote-unavailable")return "审批已失效，请重新报价";
         if(state=="rejected-closed")return "扣款被拒 · 原单已关闭";
     }
-    if(state=="payment-review")return "款项待核对";
+    if(state=="payment-review")return "款项待核对 · 目前不能判断是否已到账";
     if(section==Section::Acquisitions) {
         if(state=="collection-open")return "待收货或审批";
         if(state=="paid")return "收购已付款";
@@ -102,11 +112,15 @@ inline std::optional<PickupTarget> pickupTarget(std::string_view bytes,std::int6
        item->find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_:./-")!=item->npos)return {};
     return PickupTarget{id,*attempt,std::string(*item)};
 }
-inline void pickupResult(Player& player,EcStatus status) {
-    switch(status) {
+inline void pickupResult(Player& player,PickupOutcome result) {
+    if(result.full){
+        player.sendMessage("你的物品栏没有空槽，本次未提交取件。腾出一个空槽，再从原包裹领取。");
+        return;
+    }
+    switch(result.status) {
     case EC_OK: player.sendMessage("这件包裹已完成复核，没有重复发放。");break;
     case EC_PENDING: player.sendMessage("包裹交割待存档复核。未确认到账，请勿重领。");break;
-    case EC_NOT_READY: player.sendMessage("暂不能领取，请确认验证服务可用、背包有空位。");break;
+    case EC_NOT_READY: player.sendMessage("本次未能开始取件。先确认有空槽、且服主已启用背包验证；该提示不证明背包已满。");break;
     case EC_EXPIRED: case EC_REVOKED: case EC_CONFLICT: case EC_NOT_FOUND:
         player.sendMessage("会话、包裹状态或领取尝试已变，请重新打开取件箱确认。");break;
     default: player.sendMessage("未确认领取结果。请先查取件箱，不要重复提交。");break;
@@ -149,7 +163,7 @@ inline bool open(Player& player,Read read,Page requested={},PickupActions pickup
         const auto rows=json.find("rows");
         if(!next||rows==json.end()||!rows->is_array()||rows->size()>pageSize)return false;
         std::string content;
-        std::vector<std::int64_t> eligible;
+        std::vector<std::int64_t> eligible, orderIds;
         std::int64_t previous=requested.before;
         for(const auto& row:*rows) {
             if(!row.is_object()||row.size()!=6)return false;
@@ -166,6 +180,7 @@ inline bool open(Player& player,Read read,Page requested={},PickupActions pickup
             if(requested.section!=Section::Parcels&&(!*qty||!*amount))return false;
             if(requested.section==Section::Acquisitions&&*parcel)return false;
             previous=*id;
+            if(pickup.inspectOrder&&requested.section==Section::Orders)orderIds.push_back(*id);
             if(pickup&&requested.section==Section::Parcels&&*state=="available")eligible.push_back(*id);
             content+="#"+std::to_string(*id)+" "+std::string(*item);
             if(*qty)content+=" × "+std::to_string(*qty)+" ｜ "+silver(*amount);
@@ -179,6 +194,7 @@ inline bool open(Player& player,Read read,Page requested={},PickupActions pickup
                         "此处仅查看；可用时请使用 /ecore custody claim <编号>。";
         ll::form::SimpleForm form(titles[index],content);
         for(const auto id:eligible)form.appendButton("领取包裹 #"+std::to_string(id));
+        for(const auto id:orderIds)form.appendButton("核对购买单 #"+std::to_string(id)+"（只读）");
         std::vector<Page> buttons;
         for(std::size_t i=0;i<titles.size();++i) {
             if(i==index)continue;
@@ -204,13 +220,13 @@ inline bool open(Player& player,Read read,Page requested={},PickupActions pickup
             buttons.push_back({requested.section,0,{}});
             form.appendButton("回到最新");
         } else {
-            buttons.push_back(std::move(requested));
+            buttons.push_back(requested);
             form.appendButton("刷新");
         }
         form.appendButton("关闭");
         auto claimed=std::make_shared<std::atomic_bool>(false);
         form.sendTo(player,[read=std::move(read),buttons=std::move(buttons),
-                            pickup=std::move(pickup),eligible=std::move(eligible),claimed](
+                            pickup=std::move(pickup),eligible=std::move(eligible),orderIds=std::move(orderIds),requested,claimed](
                 Player& sender,int selected,ll::form::FormCancelReason cancelled) {
             if(claimed->exchange(true)||cancelled||selected<0)return;
             const auto chosen=static_cast<std::size_t>(selected);
@@ -218,7 +234,25 @@ inline bool open(Player& player,Read read,Page requested={},PickupActions pickup
                 confirmPickup(sender,pickup,eligible[chosen]);
                 return;
             }
-            const auto navigation=chosen-eligible.size();
+            const auto orderIndex=chosen-eligible.size();
+            if(orderIndex<orderIds.size()){
+                try {
+                    const auto id=orderIds[orderIndex];
+                    const auto evidence=pickup.inspectOrder(sender,id);
+                    if(!evidence){unavailable(sender);return;}
+                    ll::form::SimpleForm detail("本人购买单 #"+std::to_string(id),
+                        *evidence+"\n\n此页只查原单，不重新扣款、建包裹或发货。");
+                    detail.appendButton("返回我的购买单");
+                    detail.appendButton("关闭");
+                    const auto once=std::make_shared<std::atomic_bool>(false);
+                    detail.sendTo(sender,[read,requested,pickup,once](Player& back,int select,ll::form::FormCancelReason why){
+                        if(once->exchange(true)||why||select!=0)return;
+                        if(!open(back,read,requested,pickup))unavailable(back);
+                    });
+                }catch(...){unavailable(sender);}
+                return;
+            }
+            const auto navigation=orderIndex-orderIds.size();
             if(navigation<buttons.size()&&!open(sender,read,buttons[navigation],pickup))unavailable(sender);
         });
         return true;

@@ -2,6 +2,8 @@
 #include "Schema.hpp"
 #include "EternalSDK/Content/commissions_abi.h"
 #include <chrono>
+#include <barrier>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -287,6 +289,7 @@ int main() {
             definition.goal=0;
             require(!validCommission(definition),"Zero goal accepted");
         });
+#include "event_ticket_tests.inc"
         std::cout << "Content Domain: " << groups << " groups passed\n";
         return 0;
     } catch (const std::exception &e) {

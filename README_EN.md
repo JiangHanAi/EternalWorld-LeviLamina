@@ -23,6 +23,8 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **
 - **First install:** the [public Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) uses the historical folder `JiangHuWorld`; newer [Windows builds](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) use `Eternal`. Do not mix files from the two layouts.
 - **Gameplay testing:** standard packages enable Core only. For the other modules, use an [isolated test package](docs/ISOLATED_QUICKSTART.md) and a separate test world. Live multiplayer and reward delivery still need separate acceptance checks.
 
+- **Optional server-owner tools for new builds:** the [health, backup and recovery guide (Chinese)](docs/OWNER_READINESS.md) links to the optional tool for read-only configuration checks, offline snapshots and recovery drills in a new directory. Standard installation does not require Python.
+
 [Status](CURRENT_STATUS.md) · [Build and package](BUILD.md) · [Dependencies](DEPENDENCY.md) · [Changes](CHANGELOG.md)
 
 ## What to test

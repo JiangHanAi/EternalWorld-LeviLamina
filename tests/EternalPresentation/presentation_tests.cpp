@@ -3,6 +3,8 @@
 #include "../../modules/EternalPresentation/domain/LoginPoemLedger.hpp"
 #include "../../host/EternalHost/native/FenghuaCadence.hpp"
 #include "../../host/EternalHost/native/PlayerMenuInput.hpp"
+#include "../../host/EternalHost/native/CompactHudState.hpp"
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -249,7 +251,10 @@ int main() try {
     REQUIRE(!cadence.observe(start)&&!cadence.budget());
     {
         using namespace eternal::adapter::player_menu;
-        REQUIRE(entries.front().route==Route::Checkin && entries.size()==10);
+        REQUIRE(entries.front().route==Route::Checkin && entries.size()==13);
+        REQUIRE(entries.back().route==Route::Compact && entries.back().module=="presentation");
+        REQUIRE(std::any_of(entries.begin(),entries.end(),
+            [](const auto& entry){return entry.route==Route::Orders && entry.module=="commerce";}));
         for (std::size_t i=0;i<entries.size();++i)
             for(std::size_t j=0;j<i;++j) REQUIRE(entries[i].route!=entries[j].route);
         REQUIRE(plainClock("minecraft:clock",1,0,false));
@@ -264,13 +269,28 @@ int main() try {
         auto t=Gate::Clock::now();
         auto first=gate.open(t);
         REQUIRE(first && !gate.open(t) && !gate.open(t+2s)); // duplicate holds/alias while shown
+        REQUIRE(gate.state(t)==Gate::State::Open);
         REQUIRE(gate.close(first) && !gate.close(first) && !gate.open(t+100ms));
+        REQUIRE(gate.state(t+100ms)==Gate::State::Cooling);
+        REQUIRE(gate.state(t+1s)==Gate::State::Ready);
         auto second=gate.open(t+1s);
         REQUIRE(second && second!=first && !gate.accepts(first,t+2s));
         REQUIRE(!gate.close(first) && !gate.open(t+3s));
         REQUIRE(!gate.accepts(second,t+122s) && gate.open(t+122s)!=0);
     }
-    std::cout << "Presentation: 4 groups passed\n";
+    {
+        using namespace eternal::adapter::personal_hud;
+        const auto now=HudClock::now();
+        REQUIRE(compactCaption({},123,now)=="签到待核对");
+        REQUIRE(compactCaption({CheckinSignal::Unrequested,123,now},123,now)=="签到未登记");
+        REQUIRE(compactCaption({CheckinSignal::Pending,123,now},123,now+1s)=="签到奖励待结算");
+        REQUIRE(compactCaption({CheckinSignal::Settled,123,now},123,now+29s)=="签到已结算");
+        REQUIRE(compactCaption({CheckinSignal::Settled,123,now},123,now+30s)=="签到待核对");
+        REQUIRE(compactCaption({CheckinSignal::Settled,123,now},124,now+1s)=="签到待核对");
+        REQUIRE(compactCaption({CheckinSignal::Settled,123,now},123,now-1s)=="签到待核对");
+        REQUIRE(compactCadence>=2400ms);
+    }
+    std::cout << "Presentation: 5 groups passed\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "FAIL PresentationTests " << e.what() << '\n';

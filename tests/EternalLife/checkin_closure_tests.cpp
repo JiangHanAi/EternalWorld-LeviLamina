@@ -3,6 +3,7 @@
 #include "../../host/EternalHost/native/HarvestPolicy.hpp"
 #include "../../host/EternalHost/native/CheckinReceiptHistory.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -323,6 +324,48 @@ void harvestReplay() {
     const auto claim=award(store,player);
     require(!claim.empty() && award(store,player)==claim,"Harvest claim was not unique");
 }
+void commissionRewardHistory() {
+    Scratch tmp;
+    const std::string player(32,'1'),peer(32,'2');
+    const auto now=wall(),start=(now+serviceShift)/dayMs*dayMs-serviceShift;
+    if (now+4>=start+dayMs) throw DayRolled{};
+    const life::CommissionPin coin{"commission-test-coin",1,1,start,start+dayMs,life::Period::Daily};
+    const life::CommissionPin mixed{"commission-test-mixed",1,1,start,start+dayMs,life::Period::Daily};
+    const life::VerifiedMatureWheat fact{world,player,now,20,64,31,{coin,mixed}};
+    life::Life store(tmp.file("commission.sqlite3"));
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"Record synthetic progress");
+    require(store.recentCommissionRewards(world,player,now).rows.empty(),"Progress alone is not a reward order");
+    const auto c=store.prepareCommissionReward(world,player,coin,{100,0,0},now,life::CommissionProof::MatureWheat);
+    const auto m=store.prepareCommissionReward(world,player,mixed,{100,0,40},now,life::CommissionProof::MatureWheat);
+    using Proof=life::RewardProofState;
+    const auto pick=[](const life::CommissionRewardHistory& h,std::string_view key) {
+        const auto it=std::find_if(h.rows.begin(),h.rows.end(),[&](const auto& p){return p.key==key;});
+        require(it!=h.rows.end(),"Expected an exact reward projection row"); return *it;
+    };
+    const auto pending=store.recentCommissionRewards(world,player,now);
+    require(pending.status==life::Status::Ok&&pending.rows.size()==2&&!c.claimId.empty()&&!m.claimId.empty(),
+            "Show the exact two frozen claims");
+    require(pick(pending,coin.key).wallet==Proof::Pending&&pick(pending,coin.key).experience==Proof::NotRequired&&
+            pick(pending,mixed.key).experience==Proof::Pending&&!pick(pending,mixed.key).finalized,"Pending and absent differ");
+    require(store.recentCommissionRewards(world,peer,now).rows.empty()&&
+            store.recentCommissionRewards(otherWorld,player,now).rows.empty(),"No other account or save");
+    // Evidence injection is through the same Life domain contracts, not a real Core post or BDS save.
+    const auto wallet=[&](const auto& claim,const auto& pin,char unique) {
+        return life::CommissionCoreOriginal{claim.claimId,std::string(32,'a'),std::string(32,unique),
+            std::string(32,unique+1),pin.version,pin.startsAt,pin.endsAt,100,0,now+1};
+    };
+    const auto cProof=wallet(c,coin,'3'),mProof=wallet(m,mixed,'5');
+    require(store.linkCommissionReward(world,player,cProof,now+1)==life::Status::Ok&&
+            store.linkCommissionReward(world,player,mProof,now+1)==life::Status::Ok,"Link synthetic exact wallet originals");
+    const auto first=store.finalizeCommissionReward(world,player,c.claimId,&cProof,now+2);
+    require(first.finalized&&!store.finalizeCommissionReward(world,player,m.claimId,&mProof,now+2).finalized,
+            "Only wallet-only order can close without XP");
+    life::Life reopened(tmp.file("commission.sqlite3"));
+    const auto next=reopened.recentCommissionRewards(world,player,now+3);
+    require(next.status==life::Status::Ok&&pick(next,coin.key).finalized&&pick(next,coin.key).wallet==Proof::Verified&&
+            !pick(next,mixed.key).finalized&&pick(next,mixed.key).wallet==Proof::Verified&&pick(next,mixed.key).experience==Proof::Pending,
+            "Reopen retains evidence, not inferred XP or closure");
+}
 void test(const char* label,void (*run)()) {
     for(unsigned retries=0;retries<3;++retries) {
         try { run(); std::cout<<"PASS "<<label<<'\n';return; }
@@ -340,7 +383,8 @@ int main() {
         test("mature crop opt-in and cross-player cell replay after restart",harvestReplay);
         test("private receipt selection and bounded history format",checkinHistoryView);
         test("same-day replay and missing originals never issue",sameDayAndMissingOriginal);
-        std::cout<<"Life Check-in Domain: 6 groups passed\n";
+        test("original commission reward status is private and never infers XP or closure",commissionRewardHistory);
+        std::cout<<"Life Check-in Domain: 7 groups passed\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<"FAIL "<<error.what()<<'\n';

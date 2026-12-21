@@ -12,12 +12,12 @@
 | EternalCommerce | 32 | [032_streak_package_deliveries.sql](migrations/EternalCommerce/032_streak_package_deliveries.sql) |
 | EternalLife | 38 | [038_streak_package_lifecycle.sql](migrations/EternalLife/038_streak_package_lifecycle.sql) |
 | EternalWorld | 2 | [002_land_expansion_originals.sql](migrations/EternalWorld/002_land_expansion_originals.sql) |
-| EternalContent | 3 | [003_commission_reward_terms.sql](migrations/EternalContent/003_commission_reward_terms.sql) |
+| EternalContent | 4 | [004_event_tickets.sql](migrations/EternalContent/004_event_tickets.sql) |
 | EternalManagement | 2 | [002_case_triage.sql](migrations/EternalManagement/002_case_triage.sql) |
 | EternalPresentation | 2 | [002_login_poem_delivery.sql](migrations/EternalPresentation/002_login_poem_delivery.sql) |
 | EternalEncounters | 12 | [012_isolated_spawn_shape.sql](migrations/EternalEncounters/012_isolated_spawn_shape.sql) |
 
-共 121 份编号 SQL。此处统计仓库脚本，不含模块单独维护的辅助数据库。
+共 122 份编号 SQL。此处统计仓库脚本，不含模块单独维护的辅助数据库。
 
 <!-- /eternal:generated -->
 

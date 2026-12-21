@@ -1782,8 +1782,12 @@ EcStatus marketReceiptCommand(const EcPhase2Invocation& invocation,EcUtf8Buffer*
     if(original.deliveryId)
         message+="。原取件编号："+std::to_string(original.deliveryId);
     else
+#ifdef ETERNAL_COMMERCE_VALIDATION_BUILD
         message+="。尚未生成取件单；可用 market recover "+std::to_string(orderId)+
                  " 登记已付款原单，等待服主确认。本查询不发货。";
+#else
+        message+="。尚未生成取件单，请保留原订单编号交服主核对；当前配置不可恢复发货。";
+#endif
     return replyText(reply,message,EC_OK);
 }
 

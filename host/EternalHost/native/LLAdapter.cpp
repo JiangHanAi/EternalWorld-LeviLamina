@@ -9,6 +9,7 @@
 #include "DefaultTitle.hpp"
 #include "FenghuaPanel.hpp"
 #include "ContentEditorPanel.hpp"
+#include "EventPassForm.hpp"
 #include "ContentHandbook.hpp"
 #include "MobileMenuCommands.hpp"
 #include "PlayerMenuInput.hpp"
@@ -394,6 +395,7 @@ struct LLAdapter::Impl {
             std::chrono::steady_clock::time_point expires;
         };
         std::optional<StreakBundleTicket> streakBundleTicket;
+        std::chrono::steady_clock::time_point eventPassAfter{};
     };
     fenghua::Cadence fenghuaCadence;
     std::size_t fenghuaCursor{};
@@ -1003,6 +1005,35 @@ struct LLAdapter::Impl {
             output.error("Usage: /ecore custody deposit | claim <deliveryId>");
         } catch (...) { output.error("Commerce inventory action not confirmed"); }
     }
+    bool showEventPass(Player& player) {
+        try {
+            auto guard=host.guardTrustedDispatch();
+            if(!guard||!active||!host.onBoundThread()||player.isSimulated()||!player.isPlayerInitialized()||player.isLoading()||!player.isInWorld())return false;
+            const auto session=liveSession(player);const auto* core=session?ingress():nullptr;
+            const auto svc=event_pass::service(host);if(!core||!core->instance_epoch||!svc.api)return false;
+            auto& cooldown=sessions.at(&player).eventPassAfter;
+            const auto now=std::chrono::steady_clock::now();
+            if(now<cooldown){player.sendMessage("请稍候一秒再打开活动报名表。");return true;}
+            cooldown=now+std::chrono::seconds(1);
+            return event_pass::show(player,svc,session->id,[weak=std::weak_ptr<PanelAccess>(panelAccess),s=*session,
+                epoch=core->instance_epoch,provider=svc.generation,until=std::chrono::steady_clock::now()+std::chrono::minutes(2)]
+                (Player& who,std::string_view digest){
+                auto handle=weak.lock();if(!handle)return;
+                const std::lock_guard lock(handle->mutex);auto* self=handle->owner;
+                if(!self||!self->active||!self->host.onBoundThread())return;
+                auto dispatch=self->host.guardTrustedDispatch();if(!dispatch)return;
+                if(!who.isPlayerInitialized()||who.isLoading()||!who.isInWorld()||who.isSimulated())return;
+                const auto current=self->liveSession(who);const auto* api=current?self->ingress():nullptr;
+                const auto service=event_pass::service(self->host);
+                if(!api||api->instance_epoch!=epoch||!service.api||service.generation!=provider||
+                   current->generation!=s.generation||current->id.low!=s.id.low||current->id.high!=s.id.high||
+                   std::chrono::steady_clock::now()>=until){who.sendMessage("活动表单已失效，请重新打开。");return;}
+                uint32_t state=EW_TICKET_ERROR;EwTicketRow row{};
+                if(service.api->use(current->id,handbook::view(digest),&state,&row)!=EM_OK)state=EW_TICKET_ERROR;
+                event_pass::result(who,state,row);
+            });
+        }catch(...){return false;}
+    }
     void openContentEditor(CommandOrigin const& origin,CommandOutput& output) {
         try {
             if(!active || !host.onBoundThread() || origin.getOriginType()!=CommandOriginType::Player) {
@@ -1250,7 +1281,7 @@ struct LLAdapter::Impl {
                     text.data!=storage.data() || text.capacity!=storage.size() || text.required<2 ||
                     text.required>storage.size() || storage[text.required-1]!=0 ||
                     std::memchr(storage.data(),0,text.required-1)) return {};
-                return home_panel::Reply{status,change ? std::string{} : std::string(storage.data(),text.required-1),
+                return home_panel::Reply{status,change && change->action!=home_panel::Action::Atlas ? std::string{} : std::string(storage.data(),text.required-1),
                     !change && self->worldValidation.publicHomesAvailable(sender),
                     !change && self->worldValidation.ordinaryHomeAvailable(sender)};
             };
@@ -2391,14 +2422,15 @@ struct LLAdapter::Impl {
             }
         } catch (...) {output.error("账本结果未确认；仅用 recover 核对原单。");}
     }
-    life_panel::Invoke makeLifeInvoke(Player& player,std::function<bool(Player&)> inn={}) {
+    life_panel::Invoke makeLifeInvoke(Player& player,std::function<bool(Player&)> inn={},
+                                      std::function<bool(Player&)> parentMenu={}) {
         if (!liveActor(player)) return {};
         const auto session=sessions.at(&player);
         const auto* initial=ingress();
         if (!initial || !initial->instance_epoch) return {};
         const auto epoch=initial->instance_epoch;
         const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
-        return [weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires,inn=std::move(inn)](Player& sender,life_panel::Request page)
+        return [weak=std::weak_ptr<PanelAccess>{panelAccess},session,epoch,expires,inn=std::move(inn),parentMenu=std::move(parentMenu)](Player& sender,life_panel::Request page)
                 ->std::optional<life_panel::Reply> {
             auto lease=weak.lock();
             if (!lease) return {};
@@ -2417,6 +2449,8 @@ struct LLAdapter::Impl {
             if (!identity || !api || api->instance_epoch!=epoch ||
                 identity->value.trusted_xuid!=session.xuid ||
                 std::memcmp(&identity->value.client_uuid,&session.client,sizeof(EcUuid))) return {};
+            // A hub child carries a navigation lease, not an NPC restriction.
+            if (parentMenu && !parentMenu(sender)) return {};
             // An Inn form can only check or register today's check-in. At
             // confirmation it must still point to the same verified NPC.
             if (inn && ((page.action!=life_panel::Action::Status &&
@@ -2615,9 +2649,23 @@ struct LLAdapter::Impl {
             if (!current || current->generation!=opened.generation || current->id.low!=opened.id.low ||
                 current->id.high!=opened.id.high || !currentCore || currentCore->instance_epoch!=epoch ||
                 !npc(sender)) return {};
-            if (request.query!=commission_hall::Query::Progress)
+            using CommissionQuery=commission_hall::Query;
+            if(request.query==CommissionQuery::CommissionRewards || request.query==CommissionQuery::BossRewards) {
+                if(request.period||request.version||!request.key.empty())return {};
+                if(request.query==CommissionQuery::CommissionRewards && !self->commissionHooks.rewardWorld(sender.getLevel()))
+                    return commission_hall::Reply{{},"当前存档未通过悬赏奖励验证。此页不改变任何原单。"};
+                const auto cmd=request.query==CommissionQuery::CommissionRewards ?
+                    "invoke life commission-reward-status":"invoke encounters pending-rewards";
+                const auto it=self->sessions.find(&sender);
+                if(it==self->sessions.end())return {};
+                // Both routes bind the current Core identity; no supplied player, amount or receipt can change rewards.
+                const auto reply=self->dispatchCommerceCommand(sender,it->second,epoch,expires,cmd);
+                if(!reply||reply->status!=EC_OK||!life_panel::displayable(reply->text))
+                    return commission_hall::Reply{{},"当前无法核验本人奖励状态。可能未启用此模块或隔离存档；未改变原单。"};
+                return commission_hall::Reply{{},life_panel::formatted(reply->text)};
+            }
+            if (request.query!=CommissionQuery::Progress)
                 return commission_hall::read(self->host,request);
-            // The only personal lookup is the existing self-scoped Life command.
             // No player's ID or computed eligibility can be supplied by a form.
             if (!progress || request.period || request.version || !request.key.empty()) return {};
             const auto reply=progress(sender,{life_panel::Action::Progress});
@@ -2627,24 +2675,39 @@ struct LLAdapter::Impl {
         };
         return commission_hall::open(player,std::move(invoke));
     }
-    bool showPlayerHub(Player& player,bool fromClock) {
+    static eternal::host::ModuleState hubModule(const eternal::host::Snapshot& snapshot,std::string_view id) {
+        const auto found=std::find_if(snapshot.modules.begin(),snapshot.modules.end(),
+            [id](const auto& mod){return mod.id==id;});
+        return found==snapshot.modules.end()?eternal::host::ModuleState::Disabled:found->state;
+    }
+    static std::string_view disabledHubModule(eternal::host::ModuleState state) {
+        using M=eternal::host::ModuleState;
+        if (state==M::Enabled) return {};
+        if (state==M::Disabled || state==M::Unloaded) return "模块未开启";
+        return "模块未就绪";
+    }
+    enum class HubOpen { Requested, NoSession, PresentationOff, PresentationUnavailable, ClockOff, AlreadyOpen, Cooldown, Unavailable };
+    HubOpen showPlayerHub(Player& player,bool fromClock) {
         try {
             auto dispatch=host.guardTrustedDispatch();
             if (!dispatch || !active || !host.onBoundThread() || player.isSimulated() ||
-                !player.isPlayerInitialized() || player.isLoading() || !player.isInWorld()) return false;
+                !player.isPlayerInitialized() || player.isLoading() || !player.isInWorld()) return HubOpen::NoSession;
             const auto opened=liveSession(player);
             const auto* core=opened?ingress():nullptr;
             std::uint64_t provider{};
-            if (!core || !core->instance_epoch || !presentation::readApi(host,&provider) || !provider) {
-                return false;
-            }
+            if (!core || !core->instance_epoch) return HubOpen::NoSession;
+            const auto modules=host.snapshot();
+            if (!presentation::readApi(host,&provider) || !provider)
+                return hubModule(modules,"presentation")==eternal::host::ModuleState::Disabled
+                    ?HubOpen::PresentationOff:HubOpen::PresentationUnavailable;
             auto& state=sessions.at(&player).playerMenu;
             const auto now=std::chrono::steady_clock::now();
-            if (!state.ready(now)) return false;
+            if (state.state(now)==player_menu::Gate::State::Open) return HubOpen::AlreadyOpen;
+            if (!state.ready(now)) return HubOpen::Cooldown;
             const auto theme=presentation::formTheme(host);
-            if (fromClock && !theme.playerClockMenu) return false;
+            if (fromClock && !theme.playerClockMenu) return HubOpen::ClockOff;
             const auto stamp=state.open(now);
-            if (!stamp) return false;
+            if (!stamp) return HubOpen::Cooldown;
             try {
                 const std::weak_ptr<PanelAccess> weak=panelAccess;
                 const auto epoch=core->instance_epoch;
@@ -2669,14 +2732,35 @@ struct LLAdapter::Impl {
                     } catch (...) {return false;}
                 };
                 ll::form::SimpleForm form(presentation::styled("江湖快捷菜单",theme.heading),
-                    presentation::styled("查看本人签到、钱庄、悬赏和公共驿站。选择入口不会自动签到、付款或传送。",theme.body));
-                for (const auto& entry:player_menu::entries) {
-                    if (entry.route==player_menu::Route::Handbook)
-                        handbook::button(form,entry.title,theme.button,theme.noticeIcon);
-                    else handbook::button(form,entry.title,theme.button);
+                    presentation::styled("选择入口不会签到、付款或传送。离开功能页后，用时钟或 /eternalmenu 回到这里。",theme.body));
+                const auto hud=personalHud.setting({opened->id,opened->generation},epoch);
+                std::array<bool,player_menu::entries.size()> listed{};
+                for (std::size_t index=0;index<listed.size();++index) {
+                    const auto& entry=player_menu::entries[index];
+                    auto label=std::string(entry.title);
+                    const auto unavailable=disabledHubModule(hubModule(modules,entry.module));
+                    listed[index]=unavailable.empty();
+                    if (!listed[index]) {
+                        label+=" · ";
+                        label+=unavailable;
+                    } else if (entry.route==player_menu::Route::Checkin) {
+                        const auto status=life_panel::checkinView(player,makeLifeInvoke(player,{},mine));
+                        if (!status) label+=" · 暂无法核对";
+                        else switch(status->state) {
+                        case life_panel::CheckinDisplay::Unregistered: label+=" · 未登记";break;
+                        case life_panel::CheckinDisplay::Pending: label+=" · 奖励待结算";break;
+                        case life_panel::CheckinDisplay::Settled: label+=" · 已结算";break;
+                        }
+                    } else if (entry.route==player_menu::Route::Compact) {
+                        using M=personal_hud::Mode;
+                        label=hud==M::Compact?"关闭个人轻量浮条":
+                            (hud==M::Off?"开启个人轻量浮条":"切换到轻量浮条 · 替换当前模式");
+                    }
+                    handbook::button(form,label,listed[index]?theme.button:theme.back,
+                        entry.route==player_menu::Route::Handbook?theme.noticeIcon:std::string{});
                 }
                 handbook::button(form,"关闭",theme.back);
-                form.sendTo(player,[weak,mine,stamp](Player& sender,int choice,ll::form::FormCancelReason reason) {
+                form.sendTo(player,[weak,mine,stamp,listed,hud,epoch,opened=*opened](Player& sender,int choice,ll::form::FormCancelReason reason) {
                     try {
                         const auto lease=weak.lock();
                         if (!lease) return;
@@ -2685,13 +2769,25 @@ struct LLAdapter::Impl {
                         if (!self || !self->active) return;
                         auto guard=self->host.guardTrustedDispatch();
                         if (!guard || !mine(sender) || !self->sessions.at(&sender).playerMenu.close(stamp)) return;
-                        if (reason || choice<0 || static_cast<std::size_t>(choice)>=player_menu::entries.size()) return;
+                        if (reason==ModalFormCancelReason::UserBusy) {
+                            sender.sendMessage("客户端正显示其他界面。关闭后再用时钟或 /eternalmenu；未执行任何操作。");
+                            return;
+                        }
+                        if (reason || choice<0 || static_cast<std::size_t>(choice)>=listed.size()) return;
                         using R=player_menu::Route;
-                        const auto route=player_menu::entries[static_cast<std::size_t>(choice)].route;
+                        const auto selected=static_cast<std::size_t>(choice);
+                        const auto& entry=player_menu::entries[selected];
+                        const auto route=entry.route;
+                        const auto unavailable=disabledHubModule(hubModule(self->host.snapshot(),entry.module));
+                        if (!listed[selected] || !unavailable.empty()) {
+                            sender.sendMessage(unavailable.empty()?"此功能刚恢复，请重开总菜单；本次没有执行。":
+                                std::string(entry.title)+"："+std::string(unavailable)+"。请重开总菜单查看其他服务。");
+                            return;
+                        }
                         bool shown=false;
                         switch (route) {
                         case R::Checkin: case R::Archive: {
-                            auto invoke=self->makeLifeInvoke(sender,mine);
+                            auto invoke=self->makeLifeInvoke(sender,{},mine);
                             shown=invoke && (route==R::Checkin ? life_panel::checkin(sender,std::move(invoke))
                                                              : life_panel::open(sender,std::move(invoke)));
                             break;
@@ -2700,22 +2796,42 @@ struct LLAdapter::Impl {
                         case R::Bank: shown=self->openCommerceBankFor(sender,mine);break;
                         case R::Bounties: shown=self->openServiceNpcCommissions(sender,mine);break;
                         case R::Market: case R::Shop: shown=self->openCommerceMarketFor(sender,route==R::Shop,mine);break;
+                        case R::Orders: shown=self->openCommerceInboxFor(sender,mine);break;
+                        case R::EventPass: shown=self->showEventPass(sender);break;
                         case R::Reputation: shown=self->openReputationFor(sender,mine);break;
                         case R::Fenghua: shown=self->openFenghuaFor(sender,mine);break;
                         case R::Station: shown=self->worldValidation.openPublicStation(sender,mine);break;
+                        case R::Compact: {
+                            using M=personal_hud::Mode;
+                            using E=personal_hud::Enable;
+                            const personal_hud::Session key{opened.id,opened.generation};
+                            if (self->personalHud.setting(key,epoch)!=hud) {
+                                sender.sendMessage("浮条设置已变化，请重开总菜单；本次没有覆盖设置。");
+                                return;
+                            }
+                            if (hud==M::Compact) {
+                                self->personalHud.remove(key);
+                                sender.sendMessage("轻量浮条已关闭。");
+                                return;
+                            }
+                            const auto result=self->personalHud.add(key,epoch,M::Compact);
+                            sender.sendMessage(result==E::Ok?"已开启仅本人可见的轻量浮条；重新打开总菜单可关闭。":
+                                result==E::Full?"浮条名额已满，稍后可再试。":"浮条服务暂不可用，未更改设置。");
+                            return;
+                        }
                         }
                         if (!shown) sender.sendMessage(route==R::Station
                             ?"请先站直并松开潜行；只有本服已开放的免费地标可通过驿站进入。"
                             :"此入口所需模块或隔离配置未就绪。你可以重新打开总菜单选择其他服务。");
                     } catch (...) {}
                 });
-                return true;
+                return HubOpen::Requested;
             } catch (...) {
                 if(auto it=sessions.find(&player);it!=sessions.end() &&
                    it->second.generation==opened->generation)it->second.playerMenu.close(stamp);
                 throw;
             }
-        } catch (...) {return false;}
+        } catch (...) {return HubOpen::Unavailable;}
     }
 
     static bool ordinaryClock(const ItemStack& item) {
@@ -2724,7 +2840,7 @@ struct LLAdapter::Impl {
     }
     bool openPlayerClock(Player& player,const ItemStack& gesture) {
         return host.onBoundThread() && active && clockPlayer(player) && ordinaryClock(gesture) &&
-               ordinaryClock(player.getSelectedItem()) && showPlayerHub(player,true);
+               ordinaryClock(player.getSelectedItem()) && showPlayerHub(player,true)==HubOpen::Requested;
     }
 
     void openMobileMenu(CommandOrigin const& origin,CommandOutput& output) {
@@ -2741,8 +2857,15 @@ struct LLAdapter::Impl {
                 !player.isPlayerInitialized() || player.isLoading() || !player.isInWorld()) {
                 output.error("请在本人客户端加载完成后打开菜单。");return;
             }
-            if (showPlayerHub(player,false)) output.success("已请求打开个人总菜单。");
-            else output.error("未能打开：请先关闭已有菜单，并确认 Presentation 已启用。");
+            switch (showPlayerHub(player,false)) {
+            case HubOpen::Requested: output.success("已请求打开个人总菜单。");break;
+            case HubOpen::NoSession: output.error("当前玩家会话无法核验，请在加载完成后重试。");break;
+            case HubOpen::PresentationOff: output.error("呈现模块未开启。仍可通过已开放的原命令进入各功能。");break;
+            case HubOpen::PresentationUnavailable: output.error("呈现模块服务未就绪，暂时无法打开总菜单。");break;
+            case HubOpen::AlreadyOpen: output.error("你的总菜单仍在打开状态：请先关闭；若客户端没有显示，稍后重试。");break;
+            case HubOpen::Cooldown: output.error("菜单操作过快，请稍等一秒再试。");break;
+            default: output.error("菜单暂不可用，未执行任何功能。");break;
+            }
         } catch (...) {output.error("暂无法打开个人总菜单。");}
     }
     bool openProtectedHandbook(Player& player,const ItemStack* gesture=nullptr) {
@@ -2808,7 +2931,7 @@ struct LLAdapter::Impl {
         mobileMenuScanned=true;
         try {
             auto guard=host.guardTrustedDispatch();
-            if (!guard || !presentation::readApi(host)) return;
+            if (!guard) return;
             const std::weak_ptr<PanelAccess> weak=panelAccess;
             const auto installed=mobile_menu::registerAvailable([weak](CommandOrigin const& origin,CommandOutput& output) {
                 const auto lease=weak.lock();
@@ -2816,7 +2939,7 @@ struct LLAdapter::Impl {
                 const std::lock_guard lock(lease->mutex);
                 if (lease->owner) lease->owner->openMobileMenu(origin,output);
                 else output.error("快捷菜单暂不可用。");
-            });
+            },presentation::readApi(host)!=nullptr);
             if (!installed.entry || !installed.alias[0] || !installed.alias[1])
                 log(EM_LOG_INFO,"Mobile menu skipped unavailable/reserved command names; original menu routes are unchanged");
         } catch (...) {
@@ -3022,7 +3145,7 @@ struct LLAdapter::Impl {
         if(!result||result->status!=EC_OK)return {};
         return std::move(result->body);
     }
-    EcStatus confirmCommercePickup(Player& player,const Session& opened,std::uint64_t coreEpoch,
+    commerce_inbox::PickupOutcome confirmCommercePickup(Player& player,const Session& opened,std::uint64_t coreEpoch,
         std::chrono::steady_clock::time_point deadline,const commerce_inbox::PickupTarget& expected) {
         auto dispatch=host.guardTrustedDispatch();
         if(!dispatch||!active||std::chrono::steady_clock::now()>=deadline)return EC_EXPIRED;
@@ -3033,7 +3156,77 @@ struct LLAdapter::Impl {
                                              commerce_inbox::nativePickupRead(expected.id));
         const auto current=bytes?commerce_inbox::pickupTarget(*bytes,expected.id):std::nullopt;
         if(!current||*current!=expected)return EC_CONFLICT;
+        // The native allocator uses the first 36 slots. Only report a full
+        // inventory when we observed all 36, before submitting the claim.
+        auto& inventory=player.getInventory();
+        if(inventory.getContainerSize()>=36){
+            bool hasSpace=false;
+            for(int slot=0;slot<36&&!hasSpace;++slot)hasSpace=inventory.getItem(slot).isNull();
+            if(!hasSpace)return {EC_NOT_READY,true};
+        }
         return claimInventory(player,opened.player,static_cast<std::uint64_t>(expected.id),expected.attempt);
+    }
+    bool openCommerceInboxFor(Player& player,std::function<bool(Player&)> parentLease={}) {
+        try {
+            auto guard=host.guardTrustedDispatch();
+            if(!guard||!active||!host.onBoundThread()||player.isSimulated()||!player.isPlayerInitialized()||
+               player.isLoading()||!player.isInWorld()||(parentLease&&!parentLease(player)))return false;
+            const auto* api=ingress();
+            if(!liveActor(player)||!api||!api->instance_epoch)return false;
+            const auto opened=sessions.at(&player);
+            const auto epoch=api->instance_epoch;
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
+            std::weak_ptr<PanelAccess> weak=panelAccess;
+            auto read=[weak,opened,epoch,deadline,parentLease](Player& sender,commerce_inbox::Section section,
+                                                  std::int64_t before)
+                      ->std::optional<std::string> {
+                // A form may remain in the client after Host disable/destruction.
+                // No original Player*, ingress table, or unguarded Impl* is captured.
+                auto lease=weak.lock();
+                if(!lease)return {};
+                std::lock_guard lock(lease->mutex);
+                if(!lease->owner||(parentLease&&!parentLease(sender)))return {};
+                return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,
+                    commerce_inbox::nativeReadCommand(section,before));
+            };
+            commerce_inbox::PickupActions pickup;
+            pickup.inspectOrder=[weak,opened,epoch,deadline,parentLease](Player& sender,std::int64_t id)
+                                ->std::optional<std::string> {
+                if(id<=0)return {};
+                auto lease=weak.lock();
+                if(!lease)return {};
+                const std::lock_guard lock(lease->mutex);
+                if(!lease->owner||(parentLease&&!parentLease(sender)))return {};
+                // Keep this read route disjoint from recover/close-rejected: those can
+                // write settlement records and must not run from a simple lookup.
+                const auto reply=lease->owner->dispatchCommerceCommand(sender,opened,epoch,deadline,
+                    "invoke commerce market receipt "+std::to_string(id));
+                if(!reply || reply->body.empty() || reply->body.size()>1024)return {};
+                if(reply->status==EC_OK || reply->status==EC_NOT_FOUND || reply->status==EC_CONFLICT)
+                    return reply->body;
+                return {};
+            };
+            if(inventoryMode(player)&&inventoryService(true)){
+                pickup.inspect=[weak,opened,epoch,deadline,parentLease](Player& sender,std::int64_t id)
+                               ->std::optional<std::string> {
+                    auto lease=weak.lock();
+                    if(!lease)return {};
+                    std::lock_guard lock(lease->mutex);
+                    if(!lease->owner||(parentLease&&!parentLease(sender))||!inventoryMode(sender)||!lease->owner->inventoryService(true))return {};
+                    return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,
+                                                             commerce_inbox::nativePickupRead(id));
+                };
+                pickup.submit=[weak,opened,epoch,deadline,parentLease](
+                    Player& sender,const commerce_inbox::PickupTarget& expected)->commerce_inbox::PickupOutcome {
+                    auto lease=weak.lock();
+                    if(!lease)return EC_REVOKED;
+                    std::lock_guard lock(lease->mutex);
+                    if(!lease->owner||(parentLease&&!parentLease(sender)))return EC_REVOKED;
+                    return lease->owner->confirmCommercePickup(sender,opened,epoch,deadline,expected);
+                };
+            }
+            return commerce_inbox::open(player,std::move(read),{},std::move(pickup));
+        }catch(...) {return false;}
     }
     void openCommerceInbox(CommandOrigin const& origin,CommandOutput& output) {
         try {
@@ -3042,48 +3235,11 @@ struct LLAdapter::Impl {
             }
             auto* entity=origin.getEntity();
             if(!entity||!entity->isPlayer()){output.error("请在游戏内打开个人商贸记录。");return;}
-            auto* player=static_cast<Player*>(entity);
-            const auto* api=ingress();
-            if(!liveActor(*player)||!api){output.error("玩家会话不可用，请重新连接。");return;}
-            const auto opened=sessions.at(player);
-            const auto epoch=api->instance_epoch;
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
-            std::weak_ptr<PanelAccess> weak=panelAccess;
-            auto read=[weak,opened,epoch,deadline](Player& sender,commerce_inbox::Section section,
-                                                  std::int64_t before)
-                      ->std::optional<std::string> {
-                // A form may remain in the client after Host disable/destruction.
-                // No original Player*, ingress table, or unguarded Impl* is captured.
-                auto lease=weak.lock();
-                if(!lease)return {};
-                std::lock_guard lock(lease->mutex);
-                if(!lease->owner)return {};
-                return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,
-                    commerce_inbox::nativeReadCommand(section,before));
-            };
-            commerce_inbox::PickupActions pickup;
-            if(inventoryMode(*player)&&inventoryService(true)){
-                pickup.inspect=[weak,opened,epoch,deadline](Player& sender,std::int64_t id)
-                               ->std::optional<std::string> {
-                    auto lease=weak.lock();
-                    if(!lease)return {};
-                    std::lock_guard lock(lease->mutex);
-                    if(!lease->owner||!inventoryMode(sender)||!lease->owner->inventoryService(true))return {};
-                    return lease->owner->readCommerceInbox(sender,opened,epoch,deadline,
-                                                             commerce_inbox::nativePickupRead(id));
-                };
-                pickup.submit=[weak,opened,epoch,deadline](
-                    Player& sender,const commerce_inbox::PickupTarget& expected)->EcStatus {
-                    auto lease=weak.lock();
-                    if(!lease)return EC_REVOKED;
-                    std::lock_guard lock(lease->mutex);
-                    if(!lease->owner)return EC_REVOKED;
-                    return lease->owner->confirmCommercePickup(sender,opened,epoch,deadline,expected);
-                };
-            }
-            if(commerce_inbox::open(*player,std::move(read),{},std::move(pickup)))
-                output.success("个人商贸记录已打开。");
-            else output.error("个人商贸记录暂不可用。");
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||
+               origin.getSourceSubId()!=player.getClientSubId()||!openCommerceInboxFor(player))
+                output.error("个人商贸记录暂不可用。请在本人客户端完成登录后重试。");
+            else output.success("个人商贸记录已打开。");
         } catch(...) { output.error("个人商贸记录暂不可用。"); }
     }
     bool openCommerceBankFor(Player& player,std::function<bool(Player&)> npcValid={}) {
@@ -3240,6 +3396,10 @@ struct LLAdapter::Impl {
             auto* entity=origin.getEntity();
             if(!entity || !entity->isPlayer()) {output.error("此命令需要玩家会话。");return;}
             auto& player=*static_cast<Player*>(entity);
+            if (player.isSimulated() || !(origin.getSourceId()==player.getNetworkIdentifier()) ||
+                origin.getSourceSubId()!=player.getClientSubId()) {
+                output.error("浮条需要本人当前客户端连接。");return;
+            }
             auto dispatch=host.guardTrustedDispatch();
             const auto session=dispatch?liveSession(player):std::nullopt;
             const auto* api=session?ingress():nullptr;
@@ -3250,7 +3410,8 @@ struct LLAdapter::Impl {
                 output.success("个人浮条已关闭。");
             } else if(mode==personal_hud::Mode::Status) {
                 const auto current=personalHud.setting(key,api->instance_epoch);
-                if(current==personal_hud::Mode::Checkin) output.success("个人浮条：坐标、生命及本人签到轮播。");
+                if(current==personal_hud::Mode::Compact) output.success("个人浮条：轻量模式，仅本人可见。");
+                else if(current==personal_hud::Mode::Checkin) output.success("个人浮条：坐标、生命及本人签到轮播。");
                 else if(current==personal_hud::Mode::On) output.success("个人浮条：仅坐标与生命。");
                 else output.success("个人浮条未开启。");
             } else {
@@ -3258,7 +3419,9 @@ struct LLAdapter::Impl {
                 if(outcome==personal_hud::Enable::Ok) {
                     if(mode==personal_hud::Mode::Checkin)
                         output.success("个人浮条已加入本人签到轮播。输入 /ecore hud on 恢复普通模式。");
-                    else output.success("个人浮条仅自己可见。/ecore hud checkin 加入签到轮播，/ecore hud off 关闭。");
+                    else if(mode==personal_hud::Mode::Compact)
+                        output.success("轻量浮条已开启。输入 /ecore hud off 关闭。");
+                    else output.success("个人浮条仅自己可见。/ecore hud compact 切换轻量模式，/ecore hud off 关闭。");
                 } else if(outcome==personal_hud::Enable::Full)
                     output.error("当前浮条名额已满，请稍后尝试。");
                 else if(mode==personal_hud::Mode::Checkin)
@@ -3639,6 +3802,7 @@ struct LLAdapter::Impl {
             };
             bindHud("on",personal_hud::Mode::On);
             bindHud("checkin",personal_hud::Mode::Checkin);
+            bindHud("compact",personal_hud::Mode::Compact);
             bindHud("off",personal_hud::Mode::Off);
             bindHud("status",personal_hud::Mode::Status);
             hud.overload().text("hud").text("ledger").execute(
@@ -3787,6 +3951,20 @@ struct LLAdapter::Impl {
                     const std::lock_guard lock(lease->mutex);
                     if (lease->owner) lease->owner->pairOrderCommand(origin,output,params.request.mText);
                     else output.error("邀约同行原单暂不可查询。");
+                });
+            const std::weak_ptr<PanelAccess> weakTicket=panelAccess;
+            ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                .overload().text("event-pass").execute([weakTicket](CommandOrigin const& origin,CommandOutput& output){
+                    auto h=weakTicket.lock();if(!h)return;const std::lock_guard lock(h->mutex);
+                    if(!h->owner||!h->owner->host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
+                        output.error("请从本人游戏客户端打开。");return;
+                    }
+                    auto* entity=origin.getEntity();if(!entity||!entity->isPlayer()){output.error("需要真实玩家。");return;}
+                    auto& player=*static_cast<Player*>(entity);
+                    if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()||
+                       !h->owner->showEventPass(player)){output.error("请登录并确认 Content 已启用。");return;}
+                    output.success("已请求打开本人活动报名。");
                 });
             const std::weak_ptr<PanelAccess> weakEditor=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(

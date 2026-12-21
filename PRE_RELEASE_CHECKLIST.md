@@ -2,6 +2,8 @@
 
 这份清单是最终人工门槛，不阻塞日常 Phase 开发。未运行的 REAL_CLIENT 项保持 **DEFERRED_REAL_CLIENT**；即使内部测试全部通过，也不能标记 PRODUCTION VALIDATED。仅在准备公开 Beta / 正式开服时统一安排一次，后续客户端相关变更重测受影响项目。
 
+[Windows 服主体检与离线恢复演练](docs/OWNER_READINESS.md)：先在独立副本验证世界、原订单与账本，再安排真人验收。
+
 | 分类 | 项目 | 当前状态 |
 |---|---|---|
 | REAL_CLIENT | 第二个真实玩家认证、独立 XUID / UUID 与重连 | DEFERRED_REAL_CLIENT |
