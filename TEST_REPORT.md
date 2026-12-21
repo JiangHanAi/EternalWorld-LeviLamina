@@ -1,5 +1,25 @@
 # 测试报告
 
+## 2026-12-20 · 26.60 构建与验证
+
+查阅 [PR #5 的检查记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/5/checks)时，请先确认目标提交。PR 构建使用临时合并提交，下载包中的 `resources/build-info.json` 和同次构建的 `test-manifest.json` 应记录相同的构建提交。完整版本组合见[依赖表](DEPENDENCY.md)。
+
+| 检查 | 已取得的证据 |
+|---|---|
+| 旧版 26.51 | [Windows #51](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50591581102) 通过 30 套测试，记录 300 组。仅适用于当次构建 |
+| 26.60 迁移 | [#52](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50601505981) 编译失败，旧区块整体写入接口已移除。[#53](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50619963601) 编译失败，资源包查询需要完整的 `Core::PathView` 定义。[#54](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50621302604) 编译失败，宅地和随机落点改从玩家所在维度的 `BlockSource` 获取区块源 |
+| 26.60 链接 | [#55](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50622574406) 发现 11 个不可用的原生符号。对应的身份、移动、药剂、命令、物品和掉落实服检查见[验收表](docs/ISOLATED_RELEASE_EVIDENCE.md) |
+| 新版 Windows 产物 | 以目标提交的 Windows 任务、分类清单和隔离 ZIP 回读为准。未产出一致的清单与文件时请勿部署 |
+| 本地数据库演练 | Python SQLite 3.55.0 在八个临时空库执行 121 份编号迁移，逐步回滚、备份还原、重放、重开与完整性检查通过。尚未验证历史玩家数据 |
+| 本地离线工具 | 用临时样本验证版本、必需模块、资产开关、文件摘要及可执行文件缺失时的拒绝路径。预检未启动 BDS |
+| 新版真实服务端与客户端 | 尚未验收。需复查天然铁矿的写入来源和区块卸载、风华资源包的来源及显示，再完成[隔离验收表](docs/ISOLATED_RELEASE_EVIDENCE.md) |
+
+文档检查和 SQL 演练在原生编译前独立执行，不计入 30 套注册测试。执行方法见[测试说明](TESTING.md)。
+
+## 早期阶段记录
+
+以下记录按当时的代码和环境保留。
+
 更新：2026-10-04。PASS仅用于真实已执行结果；PLANNED、NOT RUN、BLOCKED与失败必须保留。
 
 当前 Phase 2 的实现、云构建和真实客户端验收单独记录在 [Phase 2 报告](docs/PHASE2_TEST_REPORT.md)。以下 Phase 1 / 1.5 历史记录不改写、不移用为新 DLL 的通过结论。

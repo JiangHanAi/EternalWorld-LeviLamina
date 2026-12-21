@@ -35,7 +35,7 @@ constexpr auto configName="world-service-npcs-validation.json";
 constexpr auto repeatWindow=std::chrono::milliseconds(800);
 constexpr std::int32_t coordLimit=30000000;
 
-enum class Service { Handbook, Bank, Inn, Station, Commissions };
+enum class Service { Handbook, Bank, Inn, Station, Commissions, Market, Stalls, Reputation, Fenghua, Arena };
 struct Binding {
     ActorUniqueID actor{};
     std::string tag;
@@ -91,8 +91,8 @@ std::vector<Binding> settings(const fs::path& directory,std::string_view marker)
         json.at("world_instance_id").get_ref<const std::string&>()!=marker)
         throw std::runtime_error("NPC binding not for this verified isolated save");
     const auto& entries=json.at("bindings");
-    if (!entries.is_array()||entries.empty()||entries.size()>8)
-        throw std::runtime_error("Isolated NPC bindings require one to eight rows");
+    if (!entries.is_array()||entries.empty()||entries.size()>10)
+        throw std::runtime_error("Isolated NPC bindings require one to ten rows");
     std::vector<Binding> result;
     for (const auto& row:entries) {
         if (!row.is_array()||row.size()!=4||!row[0].is_string()||!row[1].is_string()||
@@ -118,6 +118,11 @@ std::vector<Binding> settings(const fs::path& directory,std::string_view marker)
         else if (service=="inn") binding.service=Service::Inn;
         else if (service=="station") binding.service=Service::Station;
         else if (service=="commissions") binding.service=Service::Commissions;
+        else if (service=="market") binding.service=Service::Market;
+        else if (service=="stalls") binding.service=Service::Stalls;
+        else if (service=="reputation") binding.service=Service::Reputation;
+        else if (service=="fenghua") binding.service=Service::Fenghua;
+        else if (service=="arena") binding.service=Service::Arena;
         else throw std::runtime_error("Unknown isolated NPC service");
         for (const auto& other:result) {
             if (other.actor==binding.actor || other.tag==binding.tag ||
@@ -144,8 +149,10 @@ struct WorldServiceNpc::Scope {
     std::string storage;
     TravelValidation::Resolve resolve;
     OpenPanel bank;
-    OpenPanel inn,station,commissions;
+    OpenPanel inn,station,commissions,market,stalls,reputation,fenghua,arena;
     std::vector<Binding> bindings;
+    fs::path markerFile;
+    std::string marker;
     struct Gesture {
         WorldTravelSession session{};
         ActorUniqueID npc{};
@@ -172,8 +179,18 @@ struct WorldServiceNpc::Scope {
         return p.y>=region.getMinHeight()&&p.y<region.getMaxHeight()&&region.getChunkAt(p)?&*binding:nullptr;
     }
 
+    bool markerValid() const noexcept {
+        try {
+            auto value=readBounded(markerFile);
+            if (value.ends_with('\n')) {
+                value.pop_back();
+                if (value.ends_with('\r')) value.pop_back();
+            }
+            return value==marker;
+        } catch (...) { return false; }
+    }
     bool playerReady(Player& player) const {
-        return !player.isSimulated() && player.isPlayerInitialized() && !player.isLoading() &&
+        return markerValid() && !player.isSimulated() && player.isPlayerInitialized() && !player.isLoading() &&
             player.isAlive() && player.isInWorld() && &player.getLevel()==&level &&
             level.getLevelStorage().getFullPath().value==storage;
     }
@@ -204,26 +221,29 @@ struct WorldServiceNpc::Scope {
         if (oldest->until>now) return false; // Do not evict someone else's active cooldown.
         *oldest={*session,binding->actor,now+repeatWindow,false};
         bool opened=false;
-        if (binding->service==Service::Handbook) opened=handbook::home(host,player);
-        else if ((binding->service==Service::Bank && bank) ||
-                 (binding->service==Service::Inn && inn) ||
-                   (binding->service==Service::Station && station) ||
-                   (binding->service==Service::Commissions && commissions)) {
-            const auto service=binding->service;
-            auto lease=[weak=std::move(weak),owner=*session,id=binding->actor,service](Player& sender) {
+        const auto service=binding->service;
+        auto lease=[weak=std::move(weak),owner=*session,id=binding->actor,service,
+                    expires=now+std::chrono::minutes(2)](Player& sender) noexcept {
+            try {
                 const auto current=weak.lock();
                 if (!current || activeNpc.load(std::memory_order_acquire)!=current ||
-                    !current->host.onBoundThread() || !current->playerReady(sender)) return false;
+                    Clock::now()>=expires || !current->host.onBoundThread() ||
+                    !current->playerReady(sender)) return false;
                 const auto live=current->resolve(sender);
                 if (!live || !same(*live,owner)) return false;
                 auto* actor=current->level.fetchEntity(id,false);
                 const auto* attached=actor?current->find(*actor):nullptr;
                 return attached && attached->actor==id && attached->service==service &&
                     current->near(sender,*actor,*attached);
-            };
+            } catch (...) { return false; }
+        };
+        if (service==Service::Handbook) opened=handbook::home(host,player,std::move(lease));
+        else {
             const auto& open=service==Service::Bank?bank:service==Service::Inn?inn:
-                service==Service::Station?station:commissions;
-            opened=open(player,std::move(lease));
+                service==Service::Station?station:service==Service::Commissions?commissions:
+                service==Service::Market?market:service==Service::Stalls?stalls:
+                service==Service::Reputation?reputation:service==Service::Arena?arena:fenghua;
+            if (open) opened=open(player,std::move(lease));
         }
         oldest->handled=opened;
         return opened;
@@ -249,18 +269,23 @@ LL_TYPE_INSTANCE_HOOK(
 } // namespace
 
 WorldServiceNpc::WorldServiceNpc(eternal::host::Host& host,TravelValidation::Resolve resolve,
-                                 OpenPanel bank,OpenPanel inn,OpenPanel commissions)
+                                 OpenPanel bank,OpenPanel inn,OpenPanel commissions,
+                                 OpenPanel market,OpenPanel stalls,OpenPanel reputation,OpenPanel fenghua)
     :host_(host),resolve_(std::move(resolve)),bank_(std::move(bank)),inn_(std::move(inn)),
-     commissions_(std::move(commissions)) {}
+     commissions_(std::move(commissions)),market_(std::move(market)),stalls_(std::move(stalls)),
+     reputation_(std::move(reputation)),fenghua_(std::move(fenghua)) {}
 WorldServiceNpc::~WorldServiceNpc(){disable();}
 void WorldServiceNpc::enable(Level& level,std::string_view storage,EcId128 world,std::string_view marker,
-                             const fs::path& modDirectory,OpenPanel station) {
+                             const fs::path& modDirectory,OpenPanel station,OpenPanel arena) {
     disable();
     if (!host_.onBoundThread()||storage.empty()||marker.empty()||(!world.low&&!world.high)||!resolve_)
         throw std::runtime_error("NPC service requires an identified isolated save");
     auto bindings=settings(modDirectory,marker);
     if (bindings.empty()) return;
-    auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,inn_,std::move(station),commissions_,std::move(bindings)});
+    const auto markerFile=fs::canonical(fs::u8path(storage))/".eternalworld-validation-id";
+    auto proposed=std::make_shared<Scope>(Scope{host_,level,std::string(storage),resolve_,bank_,inn_,
+        std::move(station),commissions_,market_,stalls_,reputation_,fenghua_,std::move(arena),std::move(bindings),markerFile,std::string(marker)});
+    if (!proposed->markerValid()) throw std::runtime_error("NPC save marker no longer matches");
     std::shared_ptr<Scope> expected;
     if (!activeNpc.compare_exchange_strong(expected,proposed,std::memory_order_acq_rel))
         throw std::runtime_error("NPC service hook is already in use");

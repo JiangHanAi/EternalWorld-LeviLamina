@@ -11,7 +11,7 @@ namespace eternal::adapter::native_player_xp {
 // attempts already count only after save review; exclude them from orb XP.
 inline thread_local std::uint64_t directAwardSequence{};
 inline std::uint64_t directAwardEpoch() noexcept {return directAwardSequence;}
-// LeviLamina v26.51.6 Player.cpp uses a normalized EXPERIENCE fraction
+// LeviLamina v26.60.14 Player.cpp uses a normalized EXPERIENCE fraction
 // and the LEVEL attribute. Do not confuse native levels with raw XP points.
 inline std::optional<std::int64_t> total(Player& player) {
     const auto level=player.getAttribute(Player::LEVEL());

@@ -1,2 +1,3 @@
-# EternalSDK
-# See [the SDK documentation](../../README.md). This directory only forwards public include paths to the SDK component headers.
+# EternalSDK include path
+
+Use `sdk/EternalSDK/include` as the include root. It contains forwarding headers and additional service contracts. See the [SDK guide](../../README.md) for versioned interfaces and ownership rules.

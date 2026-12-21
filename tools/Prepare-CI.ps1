@@ -11,10 +11,14 @@ function Get-VerifiedArchive($record, [string]$directory) {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $record.sha256) {
         throw "Dependency archive hash mismatch: $path"
     }
+    if ($record.tree_sha256) {
+        & python -B (Join-Path $PSScriptRoot 'verify_recipe_tree.py') $path $record.commit $record.tree_sha256 | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Official package repository tree verification failed' }
+    }
     return $path
 }
 $xmakeArchive = Get-VerifiedArchive $lock.xmake $dependencyRoot
-$xmakeDirectory = Join-Path $dependencyRoot 'xmake'
+$xmakeDirectory = Join-Path $dependencyRoot ('xmake-'+$lock.xmake.version)
 if (-not (Test-Path -LiteralPath (Join-Path $xmakeDirectory 'xmake/xmake.exe'))) {
     Expand-Archive -LiteralPath $xmakeArchive -DestinationPath $xmakeDirectory -Force
 }
@@ -30,7 +34,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $projectRoot ($lock.sqlite.source+'/
 }
 foreach ($repository in $lock.repositories) {
     $directory = Join-Path $dependencyRoot ('ci-repositories/'+$repository.name)
-    $record = [pscustomobject]@{file=($repository.name+'.zip');url=$repository.url;sha256=$repository.sha256}
+    $record = [pscustomobject]@{file=($repository.name+'-'+$repository.commit+'.zip');url=$repository.url;sha256=$repository.sha256;commit=$repository.commit;tree_sha256=$repository.tree_sha256}
     $archive = Get-VerifiedArchive $record (Join-Path $dependencyRoot 'ci-repositories')
     if (-not (Test-Path -LiteralPath (Join-Path $directory ('xmake-repo-'+$repository.commit+'/packages')))) {
         Expand-Archive -LiteralPath $archive -DestinationPath $directory -Force
@@ -67,16 +71,29 @@ foreach ($name in $lock.recipe_repository.precedence) {
     $source = Join-Path $dependencyRoot ('ci-repositories/'+$name+'/xmake-repo-'+$repository[0].commit)
     Get-ChildItem -LiteralPath $source -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $resolvedRecipeRoot -Recurse -Force }
 }
+$llVersions = Get-Content -LiteralPath (Join-Path $resolvedRecipeRoot 'packages/l/levilamina/versions/versions.txt')
+$bedrockVersions = Get-Content -LiteralPath (Join-Path $resolvedRecipeRoot 'packages/b/bedrockdata/versions.txt')
+if ($llVersions -cnotcontains ($lock.levilamina+' '+$lock.levilamina_commit) -or
+    $bedrockVersions -cnotcontains ('new:'+$lock.bedrockdata.version+' '+$lock.bedrockdata.sha256)) {
+    throw 'The LL source or Bedrock runtime data does not match the selected recipe tree'
+}
+$recipeVersion = $lock.levilamina.Replace('.','_')
+$llRecipe = Get-Content -Raw -LiteralPath (Join-Path $resolvedRecipeRoot "packages/l/levilamina/versions/$recipeVersion.lua")
+$llPackage = Get-Content -Raw -LiteralPath (Join-Path $resolvedRecipeRoot 'packages/l/levilamina/xmake.lua')
+if (-not $llRecipe.Contains('bedrockdata '+$lock.bedrockdata.version+'"') -or
+    -not $llPackage.Contains('ENTT_SPARSE_PAGE='+$lock.entt_sparse_page+'"')) {
+    throw 'Wrong LL server recipe or EnTT layout'
+}
 $env:XMAKE_MAIN_REPO = $resolvedRecipeRoot
 if ($env:GITHUB_ENV) { ('XMAKE_MAIN_REPO='+$resolvedRecipeRoot) | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append }
 & (Join-Path $PSScriptRoot 'Test-Recipes.ps1') -Xmake (Join-Path $xmakeBin 'xmake.exe')
 if (-not $SkipLLVM) {
     $llvmArchive = Get-VerifiedArchive $lock.llvm $dependencyRoot
-    $llvmDirectory = Join-Path $dependencyRoot 'LLVM22'
+    $llvmDirectory = Join-Path $dependencyRoot ('LLVM-'+$lock.llvm.version)
     if (-not (Test-Path -LiteralPath (Join-Path $llvmDirectory 'bin/clang-cl.exe'))) {
         $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
         if (-not (Test-Path -LiteralPath $sevenZip)) { throw '7-Zip is required to extract the official LLVM .tar.xz archive' }
-        $expanded = Join-Path $dependencyRoot 'llvm-extract'
+        $expanded = Join-Path $dependencyRoot ('llvm-extract-'+$lock.llvm.version)
         New-Item -ItemType Directory -Path $expanded,$llvmDirectory -Force | Out-Null
         & $sevenZip 'x' '-y' $llvmArchive ('-o'+$expanded) | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'LLVM XZ extraction failed' }

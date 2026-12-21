@@ -71,11 +71,12 @@ void append(sqlite3* db,const Event& e,Number id,std::string_view before,std::st
     log.bind(5,before); log.bind(6,after); log.bind(7,e.reason); log.bind(8,e.time);
     log.execute();
 }
-Change replay(sqlite3* db,const Event& e) {
-    Query row(db,"SELECT caseId,verb,reason,result FROM case_events WHERE actor=? AND requestId=?");
+Change replay(sqlite3* db,const Event& e,std::optional<std::string_view> expectedPrior={}) {
+    Query row(db,"SELECT caseId,verb,reason,result,prior FROM case_events WHERE actor=? AND requestId=?");
     row.bind(1,e.actor); row.bind(2,e.requestId);
     if (!row.row()) return {};
-    if (row.text(1)!=e.verb || row.text(2)!=e.reason) throw Fault::Conflict;
+    if (row.text(1)!=e.verb || row.text(2)!=e.reason ||
+        (expectedPrior && row.text(4)!=*expectedPrior)) throw Fault::Conflict;
     return {row.integer(0),row.text(3),true};
 }
 
@@ -275,7 +276,7 @@ Change Journal::transition(const Event& e, Number id,std::string_view expectedSt
     validate(e);
     if (id<=0) throw Fault::Invalid;
     Write tx(db_);
-    auto old=replay(db_,e);
+    auto old=replay(db_,e,expectedState);
     if (old.replay) {
         if (old.id!=id) throw Fault::Conflict;
         return old;
@@ -317,7 +318,7 @@ Change Journal::recordTriage(const Event& e,Number id,std::string_view expectedS
     Write tx(db_);
     const auto row=get(id);
     if (row.requester==e.actor || row.player==e.actor) throw Fault::Forbidden;
-    const auto old=replay(db_,e);
+    const auto old=replay(db_,e,expectedState);
     if (old.replay) {
         if (old.id!=id) throw Fault::Conflict;
         return old;

@@ -35,6 +35,7 @@
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/World/native_world_abi.h"
 #include <algorithm>
+#include <vector>
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "ll/api/event/EventBus.h"
@@ -52,6 +53,8 @@
 #include "mc/server/commands/CommandOutput.h"
 #include "mc/server/commands/CommandRawText.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/ShapeType.h"
+#include "mc/world/level/dimension/DimensionType.h"
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/item/Item.h"
 #include "mc/world/item/ItemStack.h"
@@ -129,21 +132,24 @@ bool registeredCheckinPotion(const eternal::sdk::CheckinNativeStack& plan) {
     if (!healing && !nightVision) return false;
 
     const auto& registry=Potion::mPotionsById();
-    const auto& nameRegistry=Potion::mPotionsByName();
     const auto variant=healing?PotionVariant::Heal:PotionVariant::NightVision;
     const auto type=healing?MobEffectIds::Heal:MobEffectIds::NightVision;
     const auto registered=[&](int aux) -> const MobEffectInstance* {
         const auto& potion=registry[static_cast<std::size_t>(aux)];
         if (!potion || potion->mId!=aux || potion->mVar!=variant || potion->mEffects->size()!=1)
             return nullptr;
-        const auto byName=nameRegistry.find(*potion->mNameId);
-        if (byName==nameRegistry.end() || byName->second!=aux) return nullptr;
+        // The 26.60 server exports the ID registry only. Require a unique
+        // name and ID across that live registry, including other variants.
+        const auto& name=potion->mNameId.get();
+        if (name.empty() || std::count_if(registry.begin(),registry.end(),[&](const auto& entry) {
+            return entry && (entry->mId==aux || entry->mNameId.get()==name);
+        })!=1) return nullptr;
         const auto& effect=potion->mEffects->front();
         return effect.mId==static_cast<unsigned>(type) && effect.mAmplifier==0?&effect:nullptr;
     };
     const auto* effect=registered(plan.aux);
     if (!effect) return false;
-    if (healing) return registry[21]==Potion::Healing();
+    if (healing) return true; // Exact ID, variant, effect and base amplifier verified above.
     // Verify that the runtime standard Night Vision is distinct from the
     // extended duration. A missing or remapped registry refuses delivery.
     const auto* longer=registered(6);
@@ -176,7 +182,7 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
                 work.slot >= inventory.getContainerSize() || work.sourceCount < 1 ||
                 work.sourceCount > 64 || encoded.empty()) return EC_COMMERCE_INVENTORY_UNCHANGED;
             const auto& source = inventory.getItem(work.slot);
-            if (source.isNull() || source.mCount != work.sourceCount ||
+            if (source.isNull() || restrictedInventoryItem(source) || source.mCount != work.sourceCount ||
                 source.getTypeName() != std::string_view(item.data,item.length) ||
                 encodeStack(source) != encoded || encodeStack(player.getSelectedItem()) != encoded)
                 return EC_COMMERCE_INVENTORY_UNCHANGED;
@@ -336,7 +342,7 @@ struct Identity {
 };
 std::optional<Identity> authenticated(Player& player) {
     if (player.isSimulated()) return {};
-    const auto* component = UserEntityIdentifierComponent::tryGetFromEntity(player.getEntityContext());
+    const auto component = player.getEntityContext().tryGetComponent<UserEntityIdentifierComponent>();
     if (!component || component->mAuthenticationType != PlayerAuthenticationType::Full) return {};
     const auto& info = component->mTrustedPlayerInfo.get();
     const auto& xuid = info.Xuid.get();
@@ -415,6 +421,18 @@ struct LLAdapter::Impl {
                           },
                           [this](Player& player,std::function<bool(Player&)> lease) {
                               return openServiceNpcCommissions(player,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openCommerceMarketFor(player,false,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openCommerceMarketFor(player,true,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openReputationFor(player,std::move(lease));
+                          },
+                          [this](Player& player,std::function<bool(Player&)> lease) {
+                              return openFenghuaFor(player,std::move(lease));
                           }),
           encountersValidation(host,log,[this](Player& player)->std::optional<EncountersValidation::Session> {
               const auto session=liveSession(player);
@@ -928,6 +946,9 @@ struct LLAdapter::Impl {
                 }
                 InventoryWork work{player,player->getSelectedItemSlot(),true};
                 const auto& stack=player->getSelectedItem();
+                if(restrictedInventoryItem(stack)){
+                    output.error("手册、管理时钟及受保护物品不能托管、收购或寄售。");return;
+                }
                 const auto encoded=encodeStack(stack);
                 if (encoded.empty() || work.slot<0 || work.slot>8) { output.error("Select a supported item stack"); return; }
                 work.sourceCount=stack.mCount;
@@ -2448,8 +2469,70 @@ struct LLAdapter::Impl {
             if ((page.action==life_panel::Action::ActiveTitle || page.action==life_panel::Action::TitleWardrobe ||
                  page.action==life_panel::Action::TitleEquip) &&
                 (!sender.isPlayerInitialized() || sender.isLoading())) return {};
-            // Only fixed, self-scoped Life commands and bounded form parameters.
-            const auto command=life_panel::command(page);
+            // Re-run the range check before dispatch. Candidate IDs stay inside
+            // server-side callbacks and are never included in the client form.
+            using ContactAction=contacts_panel::Action;
+            const auto inReach=[&](Player& other){
+                if(!sender.isAlive()||!other.isAlive()||other.isInvisible()||sender.isInvisible()||
+                   !inventoryMode(sender)||!inventoryMode(other)||static_cast<int>(sender.getDimensionId())!=static_cast<int>(other.getDimensionId()))
+                    return false;
+                const auto eye=sender.getEyePos(),goal=other.getHeadPos();
+                const double x=eye.x-goal.x,y=eye.y-goal.y,z=eye.z-goal.z;
+                return x*x+y*y+z*z<=144.0 && sender.canSee(goal,ShapeType::Collision);
+            };
+            if(page.action==life_panel::Action::Contacts&&page.contacts.action==ContactAction::Nearby) {
+                if(page.parameter||!page.receipt.empty()||page.contacts.number||!page.contacts.code.empty()||
+                   !page.contacts.target.empty()||!sender.isPlayerInitialized()||sender.isLoading()||
+                   !sender.isInWorld()||self->sessions.size()>256)return {};
+                std::vector<std::pair<std::string,std::string>> candidates;
+                sender.getLevel().forEachPlayer([&](Player& other){
+                    if(&other==&sender||other.isSimulated()||!other.isPlayerInitialized()||other.isLoading()||
+                       !other.isInWorld()||!contacts_panel::validName(other.getRealName())||!inReach(other))return true;
+                    const auto peer=self->liveSession(other);
+                    if(peer)candidates.emplace_back(other.getRealName(),commissionIdText(peer->id));
+                    return candidates.size()<12;
+                });
+                auto rows=nlohmann::json::array();
+                for(const auto& [name,id]:candidates){
+                    const auto check=self->dispatchCommerceCommand(sender,session,epoch,expires,
+                        "invoke life friends discover player:"+id);
+                    if(check&&check->status==EC_OK)rows.push_back({{"name",name},{"id",id}});
+                    if(rows.size()>=6)break;
+                }
+                return life_panel::Reply{EC_OK,rows.dump()};
+            }
+            std::string command;
+            if(page.action==life_panel::Action::Contacts &&
+                (page.contacts.action==ContactAction::FindName||page.contacts.action==ContactAction::InviteName||
+                 page.contacts.action==ContactAction::InviteNearby)){
+                const auto& contact=page.contacts;
+                const bool lookup=contact.action==contacts_panel::Action::FindName;
+                if(page.parameter||!page.receipt.empty()||contact.number||!contacts_panel::validName(contact.code)||
+                   (lookup?!contact.target.empty():!contacts_panel::validCode(contact.target))||
+                   !sender.isPlayerInitialized()||sender.isLoading()||!sender.isInWorld()||
+                   self->sessions.size()>256)return {};
+                std::optional<EcPlayerId> found;
+                bool ambiguous=false;
+                sender.getLevel().forEachPlayer([&](Player& candidate){
+                    if(&candidate==&sender||candidate.isSimulated()||!candidate.isPlayerInitialized()||
+                       candidate.isLoading()||!candidate.isInWorld()||candidate.getRealName()!=contact.code||
+                       (contact.action==ContactAction::InviteNearby&&!inReach(candidate)))return true;
+                    const auto resolved=self->liveSession(candidate);
+                    if(!resolved)return true;
+                    if(found){ambiguous=true;return false;}
+                    found=resolved->id;return true;
+                });
+                if(!found||ambiguous)return life_panel::Reply{EC_DENIED,"该知己操作当前不可用。"};
+                const auto pinned=commissionIdText(*found);
+                if(!lookup&&pinned!=contact.target)return life_panel::Reply{EC_CONFLICT,"目标已变更，请重新查找。"};
+                if(lookup){
+                    const auto reply=self->dispatchCommerceCommand(sender,session,epoch,expires,
+                        "invoke life friends discover player:"+pinned);
+                    if(!reply||reply->status!=EC_OK)return life_panel::Reply{EC_DENIED,"该知己操作当前不可用。"};
+                    return life_panel::Reply{EC_OK,pinned};
+                }
+                command="invoke life friends request player:"+pinned;
+            }else command=life_panel::command(page);
             if (command.empty()) return {};
             identity->bindName();
             EcNativeCommandRequest request{sizeof(request),EC_NATIVE_INGRESS_STRUCT_VERSION};
@@ -2464,7 +2547,9 @@ struct LLAdapter::Impl {
             const bool displayableConflict=status==EC_CONFLICT &&
                 ((!inn && page.action==life_panel::Action::TitleEquip) ||
                  (inn && page.action==life_panel::Action::RegisterCheckin));
-            if (status!=response.result || (status!=EC_OK && !displayableConflict) ||
+            const bool contactReply=page.action==life_panel::Action::Contacts&&
+                (status==EC_DENIED||status==EC_INVALID_ARGUMENT||status==EC_CONFLICT||status==EC_LIMIT_EXCEEDED);
+            if (status!=response.result || (status!=EC_OK && !displayableConflict && !contactReply) ||
                 response.struct_size!=sizeof(response) || response.struct_version!=EC_NATIVE_INGRESS_STRUCT_VERSION ||
                 response.reserved || response.pending_action.low || response.pending_action.high ||
                 (response.flags & ~EC_NATIVE_REPLY_DEVELOPMENT_ONLY) ||
@@ -2580,11 +2665,17 @@ struct LLAdapter::Impl {
                 presentation::styled("选择已有入口，不会直接发放物品或更改账号。",theme.body));
             handbook::button(form,"我的江湖档案",theme.button);
             handbook::button(form,"江湖手册与公告",theme.button,theme.noticeIcon);
+            handbook::button(form,"江湖钱庄",theme.button);
+            handbook::button(form,"悬赏堂",theme.button);
+            handbook::button(form,"江湖集市",theme.button);
+            handbook::button(form,"大侠商铺",theme.button);
+            handbook::button(form,"江湖名望堂",theme.button);
+            handbook::button(form,"风华阁",theme.button);
             handbook::button(form,"关闭",theme.back);
             const auto used=std::make_shared<std::atomic_bool>(false);
             form.sendTo(player,[weak,mine,used](Player& sender,int choice,ll::form::FormCancelReason reason) {
                 try {
-                    if (reason || choice<0 || choice>1 || used->exchange(true) || !mine(sender)) return;
+                    if (reason || choice<0 || choice>7 || used->exchange(true) || !mine(sender)) return;
                     const auto lease=weak.lock();
                     if (!lease) return;
                     const std::lock_guard lock(lease->mutex);
@@ -2596,7 +2687,12 @@ struct LLAdapter::Impl {
                     if (choice==0) {
                         auto invoke=self->makeLifeInvoke(sender);
                         shown=invoke && life_panel::open(sender,std::move(invoke));
-                    } else shown=handbook::home(self->host,sender,mine);
+                    } else if (choice==1) shown=handbook::home(self->host,sender,mine);
+                    else if (choice==2) shown=self->openCommerceBankFor(sender,mine);
+                    else if (choice==3) shown=self->openServiceNpcCommissions(sender,mine);
+                    else if (choice==4 || choice==5) shown=self->openCommerceMarketFor(sender,choice==5,mine);
+                    else if (choice==6) shown=self->openReputationFor(sender,mine);
+                    else if (choice==7) shown=self->openFenghuaFor(sender,mine);
                     if (!shown) sender.sendMessage("该入口暂不可用，请稍后重新打开快捷菜单。");
                 } catch (...) {}
             });
@@ -2733,40 +2829,49 @@ struct LLAdapter::Impl {
                     state.fenghuaAsset=style->id;state.fenghuaAssetUntil=when+std::chrono::seconds(3);
                 }
                 if(fenghua::Clock::now()-when<=std::chrono::milliseconds(125))
-                    fenghua::emit(p,proof,pos,moving);
+                    fenghua::emit(p,proof,pos,moving,fenghuaCadence.budget());
                 return false; // One authenticated viewer and at most five packets per admitted sample.
             });
             fenghuaCursor=serviced?fenghuaCursor+1:0;
         } catch (...) {fenghuaCadence.reset();}
     }
-    void openFenghua(CommandOrigin const& origin,CommandOutput& output) {
+    bool openReputationFor(Player& player,std::function<bool(Player&)> npc={}) {
         try {
-            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
-                output.error("风华阁仅对本人认证客户端开放。");return;
-            }
-            auto* entity=origin.getEntity();
-            if(!entity||!entity->isPlayer()){output.error("需要真实玩家身份。");return;}
-            auto& player=*static_cast<Player*>(entity);
-            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
-                output.error("请从本人客户端打开风华阁。");return;
-            }
+            auto guard=host.guardTrustedDispatch();
+            const auto* api=guard?ingress():nullptr;
+            if(!active||!api||!api->instance_epoch||!liveSession(player)||
+               !player.isPlayerInitialized()||player.isLoading()||!player.isInWorld()||
+               (npc&&!npc(player)))return false;
+            const auto opened=sessions.at(&player);
+            const auto reply=dispatchCommerceCommand(player,opened,api->instance_epoch,
+                std::chrono::steady_clock::now()+std::chrono::minutes(2),"reputation-board");
+            if(!reply||reply->status!=EC_OK)return false;
+            const auto theme=presentation::formTheme(host);
+            ll::form::SimpleForm form(presentation::styled("江湖名望堂",theme.heading),
+                handbook::colored(reply->body,theme.body));
+            handbook::button(form,"关闭",theme.back);
+            form.sendTo(player,[](Player&,int,ll::form::FormCancelReason){});
+            return true;
+        }catch(...){return false;}
+    }
+    bool openFenghuaFor(Player& player,std::function<bool(Player&)> npc={}) {
+        try {
+            if(!active||!host.onBoundThread()||!player.isPlayerInitialized()||player.isLoading()||!player.isInWorld())return false;
             const auto session=liveSession(player);
             const auto* api=ingress();
             const auto world=worldValidation.fenghuaWorld(player.getLevel());
-            if(!session||!api||!api->instance_epoch||!world){
-                output.error("当前存档未开放隔离风华阁。");return;
-            }
+            if(!session||!api||!api->instance_epoch||!world||(npc&&!npc(player)))return false;
             const auto epoch=api->instance_epoch;
             const auto expires=fenghua::Clock::now()+std::chrono::minutes(2);
             const auto opened=sessions.at(&player);
             const std::weak_ptr<PanelAccess> weak=panelAccess;
-            auto invoke=[weak,opened,epoch,world=*world,expires](Player& sender,fenghua_panel::Request request)
+            auto invoke=[weak,opened,epoch,world=*world,expires,npc](Player& sender,fenghua_panel::Request request)
                 ->std::optional<fenghua_panel::Reply>{
                 const auto lease=weak.lock();
                 if(!lease)return {};
                 std::lock_guard lock(lease->mutex);
                 auto* self=lease->owner;
-                if(!self||!self->active||fenghua::Clock::now()>=expires)return {};
+                if(!self||!self->active||fenghua::Clock::now()>=expires||(npc&&!npc(sender)))return {};
                 auto guard=self->host.guardTrustedDispatch();
                 auto identity=authenticated(sender);
                 const auto session=self->liveSession(sender);
@@ -2793,7 +2898,21 @@ struct LLAdapter::Impl {
                     request.action,request.style,request.tier,result);
                 return fenghua_panel::Reply{status,result};
             };
-            if(fenghua_panel::open(player,std::move(invoke)))output.success("已请求打开风华阁。");
+            return fenghua_panel::open(player,std::move(invoke));
+        }catch(...){return false;}
+    }
+    void openFenghua(CommandOrigin const& origin,CommandOutput& output) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player){
+                output.error("风华阁仅对本人认证客户端开放。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("需要真实玩家身份。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请从本人客户端打开风华阁。");return;
+            }
+            if(openFenghuaFor(player))output.success("已请求打开风华阁。");
             else output.error("风华阁未启用或暂不可用。");
         }catch(...){output.error("风华阁暂不可用。");}
     }
@@ -2987,34 +3106,18 @@ struct LLAdapter::Impl {
         if(openCommerceBankFor(player))output.success("江湖钱庄已打开。");
         else output.error("钱庄暂不可用。");
     }
-    void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output,bool stalls=false) {
+    bool openCommerceMarketFor(Player& player,bool stalls,std::function<bool(Player&)> npcValid={}) {
         try {
-            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
-                output.error("江湖集市需要已认证的在线玩家。");return;
-            }
-            auto* entity=origin.getEntity();
-            if(!entity||!entity->isPlayer()){output.error("请在游戏内打开江湖集市。");return;}
-            auto& player=*static_cast<Player*>(entity);
-            {
-                auto dispatch=host.guardTrustedDispatch();
-                if(!dispatch||!(origin.getSourceId()==player.getNetworkIdentifier())||
-                   origin.getSourceSubId()!=player.getClientSubId()){
-                    output.error("请由本人客户端打开江湖集市。");return;
-                }
-                if(!inventoryMode(player)||!player.isPlayerInitialized()||player.isLoading()||
-                   !inventoryService(true)){
-                    output.error("隔离集市暂不可用。请使用生存或冒险模式，并确认交割验证服务已启用。");return;
-                }
-            }
-            const auto* api=ingress();
-            if(!liveActor(player)||!api||!api->instance_epoch) {
-                output.error("玩家会话不可用，请重新连接。");return;
-            }
+            auto dispatch=host.guardTrustedDispatch();
+            const auto* api=dispatch?ingress():nullptr;
+            if(!active||!api||!api->instance_epoch||!liveActor(player)||!inventoryMode(player)||
+               !player.isPlayerInitialized()||player.isLoading()||!player.isInWorld()||
+               !inventoryService(true)||(npcValid&&!npcValid(player)))return false;
             const auto opened=sessions.at(&player);
             const auto epoch=api->instance_epoch;
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(2);
             std::weak_ptr<PanelAccess> weak=panelAccess;
-            auto invoke=[weak,opened,epoch,deadline,stalls](Player& sender,std::string_view command)
+            auto invoke=[weak,opened,epoch,deadline,stalls,npcValid](Player& sender,std::string_view command)
                     ->std::optional<commerce_market::Reply> {
                 if(stalls){
                     if(command!="invoke commerce stalls ui catalog"&&
@@ -3027,15 +3130,30 @@ struct LLAdapter::Impl {
                 const std::lock_guard lock(lease->mutex);
                 auto* self=lease->owner;
                 if(!self||!self->active||!self->host.onBoundThread()||!inventoryMode(sender)||
-                   !sender.isPlayerInitialized()||sender.isLoading()||!self->inventoryService(true))return {};
-                // Re-authenticate the exact session on every dispatch. A stale
-                // form cannot rebind to a reconnected player or restarted Core.
+                   !sender.isPlayerInitialized()||sender.isLoading()||!sender.isInWorld()||
+                   !self->inventoryService(true)||(npcValid&&!npcValid(sender)))return {};
+                // Re-authenticate on every dispatch, including NPC proximity
+                // and the exact original isolated save when supplied.
                 return self->dispatchCommerceCommand(sender,opened,epoch,deadline,command);
             };
-            const auto openedPanel=stalls?commerce_consignments::open(player,std::move(invoke)):
-                                         commerce_market::open(player,std::move(invoke));
-            if(openedPanel)output.success(stalls?"大侠商铺已打开。":"江湖集市已打开。");
-            else output.error(stalls?"大侠商铺暂不可用。":"江湖集市暂不可用。");
+            return stalls?commerce_consignments::open(player,std::move(invoke)):
+                          commerce_market::open(player,std::move(invoke));
+        } catch(...) {return false;}
+    }
+    void openCommerceMarket(CommandOrigin const& origin,CommandOutput& output,bool stalls=false) {
+        try {
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
+                output.error("江湖集市需要已认证的在线玩家。");return;
+            }
+            auto* entity=origin.getEntity();
+            if(!entity||!entity->isPlayer()){output.error("请在游戏内打开江湖集市。");return;}
+            auto& player=*static_cast<Player*>(entity);
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||
+               origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请由本人客户端打开江湖集市。");return;
+            }
+            if(openCommerceMarketFor(player,stalls))output.success(stalls?"大侠商铺已打开。":"江湖集市已打开。");
+            else output.error(stalls?"大侠商铺暂不可用。":"江湖集市暂不可用；请确认隔离交割服务。");
         } catch(...) {output.error("江湖集市暂不可用。");}
     }
     void openCommerceAudit(CommandOrigin const& origin,CommandOutput& output) {

@@ -17,18 +17,21 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace eternal::adapter::contacts_panel {
 enum class Section { Connected, Incoming, Outgoing, Blocked };
 enum class Action {
     Lease, Home, List, Detail, OwnCode, Rotate, Invite, Accept, Decline,
-    Withdraw, Remove, BlockEntry, BlockCode, Unblock, Hide, Reveal, EnablePresence, DisablePresence
+    Withdraw, Remove, BlockEntry, BlockCode, Unblock, Hide, Reveal, EnablePresence, DisablePresence,
+    FindName, InviteName, Nearby, InviteNearby
 };
 struct Request {
     Action action{Action::Home};
     Section section{Section::Connected};
     std::int64_t number{};
     std::string code{};
+    std::string target{}; // Host-resolved identity captured privately by the form.
 };
 struct Reply {EcStatus result;std::string text;};
 using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
@@ -47,7 +50,7 @@ inline bool validCode(std::string_view value) {
            value.find_first_not_of('0')!=value.npos;
 }
 inline std::string command(const Request& r) {
-    if (r.number<0) return {};
+    if (r.number<0 || !r.target.empty()) return {};
     constexpr std::string_view prefix="invoke life friends ";
     const auto base=std::string(prefix);
     switch (r.action) {
@@ -125,6 +128,7 @@ inline bool list(Player&,Menu,Section,std::int64_t) noexcept;
 inline bool detail(Player&,Menu,Section,std::int64_t,std::int64_t) noexcept;
 inline bool privacy(Player&,Menu) noexcept;
 inline bool enterCode(Player&,Menu,Action) noexcept;
+inline bool enterName(Player&,Menu) noexcept;
 
 inline bool result(Player& player,Menu menu,Request request) noexcept {
     try {
@@ -191,6 +195,68 @@ inline bool enterCode(Player& player,Menu menu,Action action) noexcept {
         });
         return true;
     } catch (...) {return false;}
+}
+inline bool validName(std::string_view name) {
+    return !name.empty()&&name.size()<=128&&name.front()!=' '&&name.back()!=' '&&
+        name.find("§")==name.npos&&std::none_of(name.begin(),name.end(),[](unsigned char c){return c<32||c==127;});
+}
+inline bool enterName(Player& player,Menu menu) noexcept {
+    try {
+        if(!hasLease(player,menu))return false;
+        auto used=std::make_shared<std::atomic_bool>(false);
+        ll::form::CustomForm form("查找江湖好友");
+        form.appendInput("name","输入当前在线玩家的完整游戏名称（不列出在线玩家）。");
+        form.setSubmitButton("查找");
+        form.sendTo(player,[menu=std::move(menu),used](Player& sender,ll::form::CustomFormResult const& response,
+                ll::form::FormCancelReason reason){
+            try{
+                if(reason||!response||used->exchange(true)||!hasLease(sender,menu))return;
+                const auto it=response->find("name");
+                const auto* name=it==response->end()?nullptr:std::get_if<std::string>(&it->second);
+                if(!name||!validName(*name)){sender.sendMessage("请输入完整、有效的玩家名称。");return;}
+                const auto found=menu.invoke(sender,{Action::FindName,Section::Connected,0,*name});
+                if(!found||found->result!=EC_OK||!validCode(found->text)){
+                    sender.sendMessage("未找到可递交书帖的玩家。");return;
+                }
+                if(!confirm(sender,menu,{Action::InviteName,Section::Connected,0,*name,found->text},
+                    "确认递出结交书帖","向刚刚核验的同一玩家递出书帖？对方必须接受才会成为知己。"))
+                    unavailable(sender);
+            }catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
+}
+inline bool nearby(Player& player,Menu menu) noexcept {
+    try {
+        auto reply=menu.invoke(player,{Action::Nearby});
+        if(!reply||reply->result!=EC_OK||reply->text.size()>4096)return false;
+        const auto rows=Json::parse(reply->text,nullptr,false);
+        if(!rows.is_array()||rows.size()>6)return false;
+        ll::form::SimpleForm form("附近的侠士",rows.empty()?"附近暂无可结交的侠士。":
+            "仅显示 12 格内、视线可达且允许被查找的侠士。选择后还需确认。");
+        std::vector<Request> invites;
+        for(const auto& row:rows){
+            const auto name=row.at("name").get<std::string>(),id=row.at("id").get<std::string>();
+            if(!validName(name)||!validCode(id))return false;
+            invites.push_back({Action::InviteNearby,Section::Connected,0,name,id});
+            form.appendButton(name);
+        }
+        form.appendButton("返回知己名录");
+        auto once=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[menu=std::move(menu),invites=std::move(invites),once](
+                Player& sender,int choice,ll::form::FormCancelReason reason){
+            try {
+                if(reason||choice<0||once->exchange(true))return;
+                const auto index=static_cast<std::size_t>(choice);
+                if(index==invites.size()){if(!open(sender,menu))unavailable(sender);return;}
+                if(index>invites.size())return;
+                const auto& selected=invites[index];
+                const auto prompt="向「"+selected.code+"」递出结交书帖？提交时会再次核验距离、身份与隐私设置。";
+                if(!confirm(sender,menu,selected,"确认递出书帖",prompt.c_str()))unavailable(sender);
+            } catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
 }
 inline bool privacy(Player& player,Menu menu) noexcept {
     try {
@@ -332,6 +398,8 @@ inline bool open(Player& player,Menu menu) noexcept {
         }
         form.appendButton("查看或生成我的知己码");
         form.appendButton("凭知己码递出书帖");
+        form.appendButton("按完整名称查找在线侠士");
+        form.appendButton("查找附近的侠士");
         form.appendButton("隐世与知己码设置");
         form.appendButton("返回江湖档案");
         form.sendTo(player,[menu=std::move(menu)](Player& sender,int choice,ll::form::FormCancelReason reason) {
@@ -344,8 +412,10 @@ inline bool open(Player& player,Menu menu) noexcept {
                     switch (choice) {
                     case 4:opened=result(sender,menu,{Action::OwnCode});break;
                     case 5:opened=enterCode(sender,menu,Action::Invite);break;
-                    case 6:opened=privacy(sender,menu);break;
-                    case 7:opened=menu.back&&menu.back(sender);break;
+                    case 6:opened=enterName(sender,menu);break;
+                    case 7:opened=nearby(sender,menu);break;
+                    case 8:opened=privacy(sender,menu);break;
+                    case 9:opened=menu.back&&menu.back(sender);break;
                     default:return;
                     }
                 }

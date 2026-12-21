@@ -998,7 +998,7 @@ bool historicalXpPlayer(Player& player,const EcNativePlayerIdentity& identity,Le
         return false;
     const auto mode=player.getPlayerGameType();
     if(mode!=GameType::Survival&&mode!=GameType::Adventure)return false;
-    const auto* c=UserEntityIdentifierComponent::tryGetFromEntity(player.getEntityContext());
+    const auto c = player.getEntityContext().tryGetComponent<UserEntityIdentifierComponent>();
     if(!c||c->mAuthenticationType!=PlayerAuthenticationType::Full)return false;
     const auto& trusted=c->mTrustedPlayerInfo.get();
     const auto uuid=[](const EcUuid& id){

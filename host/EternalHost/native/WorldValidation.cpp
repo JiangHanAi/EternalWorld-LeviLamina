@@ -14,6 +14,8 @@
 #include "WorldDuelValidation.hpp"
 #include "WorldExplosionValidation.hpp"
 #include "WorldFireValidation.hpp"
+#include "WorldAutomationValidation.hpp"
+#include "MaintenanceAdmission.hpp"
 #include "WorldDeathValidation.hpp"
 #include "WorldRemainsValidation.hpp"
 #include "WorldCleanupPreview.hpp"
@@ -584,6 +586,8 @@ struct WorldValidation::State {
     WorldDuelValidation duel;
     WorldExplosionValidation explosions;
     WorldFireValidation fire;
+    WorldAutomationValidation automation;
+    MaintenanceAdmission maintenance;
     WorldDeathValidation deathLog;
     WorldRemainsValidation remains;
     WorldCleanupPreview cleanupPreview;
@@ -649,10 +653,13 @@ struct WorldValidation::State {
     ll::event::ListenerPtr use;
 
     State(eternal::host::Host& host_,eternal::host::LogSink log_,ResolveActor actor_,IssueRequest issue_,
-          OpenNpcPanel openNpcBank,OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions)
+          OpenNpcPanel openNpcBank,OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions,
+          OpenNpcPanel openNpcMarket,OpenNpcPanel openNpcStalls,
+          OpenNpcPanel openNpcReputation,OpenNpcPanel openNpcFenghua)
         : host(host_),log(std::move(log_)),actor(std::move(actor_)),issue(std::move(issue_)),
           travel(host,log,actor,issue),duel(host,actor),explosions(host),
-          serviceNpc(host,actor,std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions)),
+          serviceNpc(host,actor,std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions),
+                     std::move(openNpcMarket),std::move(openNpcStalls),std::move(openNpcReputation),std::move(openNpcFenghua)),
           runtimeMotd(host,log) {}
 
     bool isBoundSave(Player& player) const {
@@ -2071,17 +2078,20 @@ struct WorldValidation::State {
         }
     }
 
-    bool openStation(Player& player,WorldServiceNpc::NpcLease lease,std::weak_ptr<State> access) {
+    bool openStation(Player& player,WorldServiceNpc::NpcLease lease,std::weak_ptr<State> access,bool arenaOnly=false) {
         if (!lease || !host.onBoundThread() || !active.load(std::memory_order_acquire) ||
             !readyForFreeTravel(player) || !lease(player) || !findPolicy(host)) return false;
         const auto session=actor(player);
         if (!session || !session->generation) return false;
         std::array<std::size_t,freeLandmarks.size()> choices{};
         std::size_t count=0;
-        ll::form::SimpleForm form("江湖驿站 · 隔离地标",
-            "选择后会立即尝试传送。仅列此隔离存档已启用的免费验证地标；抵达前会重新核对落点。");
+        ll::form::SimpleForm form(arenaOnly?"演武场接引":"江湖驿站 · 隔离地标",
+            arenaOnly?"确认后免费前往演武场。传送不会打开你的切磋开关。":
+            "选择后会立即尝试传送。仅列此隔离存档已启用的免费验证地标。抵达前会重新核对落点。");
         for (std::size_t index=0;index<freeLandmarks.size();++index) {
             if (!landmarkAvailable(index)) continue;
+            if (arenaOnly && (!freeLandmarks[index].warp ||
+                std::string_view(freeLandmarks[index].warp)!="arena")) continue;
             choices[count++]=index;
             form.appendButton(freeLandmarks[index].stationLabel);
         }
@@ -2577,9 +2587,12 @@ struct WorldValidation::State {
 
 WorldValidation::WorldValidation(eternal::host::Host& host,eternal::host::LogSink log,ResolveActor actor,
                                  IssueRequest issue,OpenNpcPanel openNpcBank,
-                                 OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions)
+                                 OpenNpcPanel openNpcInn,OpenNpcPanel openNpcCommissions,
+                                 OpenNpcPanel openNpcMarket,OpenNpcPanel openNpcStalls,
+          OpenNpcPanel openNpcReputation,OpenNpcPanel openNpcFenghua)
     : state_(std::make_shared<State>(host,std::move(log),std::move(actor),std::move(issue),
-                                     std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions))) {}
+                                     std::move(openNpcBank),std::move(openNpcInn),std::move(openNpcCommissions),
+                                     std::move(openNpcMarket),std::move(openNpcStalls),std::move(openNpcReputation),std::move(openNpcFenghua))) {}
 WorldValidation::~WorldValidation() { disable(); }
 void WorldValidation::disable() noexcept {
     state_->runtimeMotd.revoke();
@@ -2588,6 +2601,8 @@ void WorldValidation::disable() noexcept {
     state_->duel.disable();
     state_->explosions.disable();
     state_->fire.disable();
+    state_->automation.disable();
+    state_->maintenance.disable();
     state_->deathLog.disable();
     state_->remains.disable();
     state_->cleanupPreview.disable();
@@ -3138,6 +3153,10 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
             state.explosions.enable(*live,state.rawStorage,state.instance,state.publicTerrain);
         if (fireOptIn(modDirectory,configured->instanceText))
             state.fire.enable(state.host,*live,state.rawStorage,state.instance,state.publicTerrain);
+        if (identified && homeOptIn(modDirectory,configured->instanceText,"world-automation-validation.id"))
+            state.automation.enable(state.host,*live,state.rawStorage,state.instance,state.publicTerrain);
+        if (identified)
+            state.maintenance.enable(state.host,modDirectory,configured->instanceText);
         state.duel.enable(modDirectory,configured->instanceText,state.instance,*live,state.rawStorage);
         if (identified && findPolicy(state.host))
             state.log(EM_LOG_INFO,"Isolated World validation: block break and place policies armed");
@@ -3160,8 +3179,18 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                 const auto saved=storage/".eternalworld-remains-validation-id";
                 if(fs::symlink_status(enabled).type()==fs::file_type::regular&&
                    fs::symlink_status(saved).type()==fs::file_type::regular&&
-                   matchesMarkerFile(enabled,configured->instanceText)&&matchesMarkerFile(saved,configured->instanceText))
-                    state.remains.enable(state.host,state.log,*live,state.rawStorage,state.actor);
+                   matchesMarkerFile(enabled,configured->instanceText)&&matchesMarkerFile(saved,configured->instanceText)) {
+                    EcId128 durable{};
+                    try {
+                        const auto policy=modDirectory/"config"/"world-remains-reload-validation.id";
+                        const auto marker=storage/".eternalworld-remains-reload-validation-id";
+                        if(fs::symlink_status(policy).type()==fs::file_type::regular&&
+                           fs::symlink_status(marker).type()==fs::file_type::regular&&
+                           matchesMarkerFile(policy,configured->instanceText)&&
+                           matchesMarkerFile(marker,configured->instanceText))durable=state.instance;
+                    }catch(...){state.log(EM_LOG_WARNING,"Invalid isolated remains reload marker");}
+                    state.remains.enable(state.host,state.log,*live,state.rawStorage,state.actor,durable);
+                }
             }catch(...){state.remains.disable();}
             state.cleanupPreview.enable(state.host,state.log,modDirectory,storage,*live,state.rawStorage,
                 configured->instanceText,state.actor);
@@ -3204,6 +3233,10 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
                     [access](Player& player,WorldServiceNpc::NpcLease lease) {
                         if (auto owner=access.lock()) return owner->openStation(player,std::move(lease),access);
                         return false;
+                    },
+                    [access](Player& player,WorldServiceNpc::NpcLease lease) {
+                        if (auto owner=access.lock()) return owner->openStation(player,std::move(lease),access,true);
+                        return false;
                     });
             } catch (...) {
                 state.serviceNpc.disable();
@@ -3216,6 +3249,8 @@ bool WorldValidation::enable(const fs::path& modDirectory) {
         state.duel.disable();
         state.explosions.disable();
         state.fire.disable();
+        state.automation.disable();
+        state.maintenance.disable();
         state.deathLog.disable();
         state.remains.disable();
         state.cleanupPreview.disable();

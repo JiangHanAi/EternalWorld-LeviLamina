@@ -216,8 +216,14 @@ std::optional<native_management_clock::Original> readFor(const fs::path& mod,Pla
     const auto serial=key(selected->serial);
     for(int i=0;i<size;++i)
         if(i!=slot&&hasSerial(inventory.getItem(i),profile,serial))return {};
-    if(&profile==&clockItem&&(hasSerial(player.getOffhandSlot(),profile,serial)||
-                              !ItemLockHelper::shouldKeepOnDeath(player,current)))return {};
+    if(&profile==&clockItem){
+        // Check the bound player and both live views of the item. 26.60
+        // exposes only the item overload of shouldKeepOnDeath.
+        if(player.isSimulated()||player.isLoading()||!player.isPlayerInitialized()||
+           !player.isInWorld()||!player.isAlive()||player.isDead()||
+           hasSerial(player.getOffhandSlot(),profile,serial)||
+           !ItemLockHelper::shouldKeepOnDeath(player.getSelectedItem()))return {};
+    }
     auto proof=reviewed(mod,*selected,bytes,profile);
     if(proof.empty())return {};
     return native_management_clock::Original{world,selected->claim,selected->serial,std::move(proof)};
@@ -262,6 +268,15 @@ std::optional<EcId128> clockWorld(const fs::path& mod,Level& level) {
     return *markerFile==marker?id:std::nullopt;
 }
 } // namespace
+
+bool restrictedInventoryItem(const ItemStack& stack) noexcept {
+    try {
+        if(stack.isNull())return false;
+        if(stack.mUserData&&(stack.mUserData->contains(clockItem.sealTag)||
+           stack.mUserData->contains(handbookProfile.sealTag)||stack.mUserData->contains(lockTag)))return true;
+        return ItemLockHelper::shouldKeepOnDeath(stack);
+    }catch(...){return true;}
+}
 
 namespace native_handbook {
 bool hasSeal(const ItemStack& stack) noexcept { return hasSealFor(stack,handbookProfile); }

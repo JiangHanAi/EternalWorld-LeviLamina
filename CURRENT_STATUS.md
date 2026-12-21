@@ -1,8 +1,21 @@
 # 当前状态与历史验收
 
-> **当前批次**：见 [项目介绍](README.md)、[功能整合](docs/FUNCTIONAL_INTEGRATION.md) 和 [发布收尾清单](docs/RELEASE_CLOSURE.md)。以下旧版记录只证明其注明的提交、产物与运行范围；本批次另以同一提交的 Windows Actions 记录与隔离实测为准。
+## 2026-12-20 · 八模块隔离内测
+
+当前开发工作在 [PR #5](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/5)。本轮把 Windows 构建目标升级到 [26.60 系列](DEPENDENCY.md)。下载前先核对构建的提交和结果，再按包内版本准备新实例。
+
+| 问题 | 结论与入口 |
+|---|---|
+| 现在能做什么 | 使用 [八模块隔离包](docs/ISOLATED_QUICKSTART.md)测试联动。普通包只默认启用 Core，生产资产能力保持关闭 |
+| 代码实现到哪里 | [P3–P9 实现范围](docs/FUNCTIONAL_INTEGRATION.md)及[剩余工作](docs/RELEASE_CLOSURE.md) |
+| 有哪些可验证结果 | [构建和测试记录](TEST_REPORT.md)。历史 26.51 结论只适用于当时的产物 |
+| 距离开服还有什么 | [同一构建的实服验收](docs/ISOLATED_RELEASE_EVIDENCE.md)、[客户端和发布检查](PRE_RELEASE_CHECKLIST.md)、迁移对账、恢复与负载测试 |
+| 开发从哪里继续 | [交接](docs/HANDOFF.md)、[优先事项](TODO.md)、[构建步骤](BUILD.md) |
 
 ## 历史记录
+
+以下是各阶段原始结论。文中的“当前”“尚未实现”等表述只对应所在批次。
+
 
 2026-12-14 · Phase 3 结算修复。转账按总额扣款、净额入账，差额在 Core 回执中单列为税款，未新增收税账户。寄售、伴礼和转账仅在确认付款后提交业务状态。Commerce 迁移 006 保存结算请求，结果不明时保留原请求等待同键重试或对账。升级前应备份数据库，历史异常单据需另行核对。合成身份的[验证版 DLL 测试](tests/Host/commerce_module_tests.cpp)覆盖四项回归，未进行本版实服或真实客户端验收。正式资产写入仍关闭。
 

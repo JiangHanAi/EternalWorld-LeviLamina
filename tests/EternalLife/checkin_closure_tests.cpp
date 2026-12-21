@@ -1,5 +1,6 @@
 #include "Core.hpp"
 #include "Life.hpp"
+#include "../../host/EternalHost/native/HarvestPolicy.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -206,6 +207,80 @@ void requiredMaterialWithoutSavedProof() {
     f.checkCoreUnchanged(10000);
 }
 
+void friendPrivacyAndReopen() {
+    Scratch tmp;
+    const std::string a(32,'a'),b(32,'b'),outsider(32,'c');
+    const auto now=wall();
+    std::int64_t relation{};
+    {
+        life::Life store(tmp.file("friends.sqlite3"));
+        auto action=[&](const std::string& who,char id,life::FriendAction verb,std::string_view operand={}){
+            return store.friendsAct(who,std::string(32,id),verb,operand,30,now);
+        };
+        auto code=action(b,'1',life::FriendAction::Code);
+        require(code.status==life::FriendStatus::Ok&&!code.code.empty(),"Issue private friend code");
+        auto request=action(a,'2',life::FriendAction::Request,code.code);
+        require(request.status==life::FriendStatus::Ok&&request.id>0,"Request relationship");
+        relation=request.id;
+        require(action(outsider,'3',life::FriendAction::Accept,std::to_string(relation)).status!=life::FriendStatus::Ok,
+                "Unrelated actor accepted another person's request");
+        require(action(b,'4',life::FriendAction::Accept,std::to_string(relation)).status==life::FriendStatus::Ok,"Accept");
+        require(store.presenceMatch(a,b).status!=life::FriendStatus::Ok,"Default presence leaked");
+        require(action(a,'5',life::FriendAction::Presence,"on").status==life::FriendStatus::Ok,"First consent");
+        require(action(b,'6',life::FriendAction::Presence,"on").status==life::FriendStatus::Ok,"Second consent");
+        require(store.presenceMatch(a,b).status==life::FriendStatus::Ok,"Mutual consent");
+        require(store.friendDiscoveryAllowed(a,b)==life::FriendStatus::Ok,"Visible identity cannot be selected");
+        require(action(b,'7',life::FriendAction::Hide,"on").status==life::FriendStatus::Ok,"Hide");
+        require(store.presenceMatch(a,b).status!=life::FriendStatus::Ok,"Hidden member leaked presence");
+        require(store.friendDiscoveryAllowed(a,b)!=life::FriendStatus::Ok,"Hidden identity discoverable");
+        require(action(outsider,'9',life::FriendAction::Request,"player:"+b).status==life::FriendStatus::Unavailable,
+                "Hidden target accepted direct identity invitation");
+        require(action(b,'a',life::FriendAction::Hide,"off").status==life::FriendStatus::Ok,"Reveal");
+        const auto discovered=action(outsider,'b',life::FriendAction::Request,"player:"+b);
+        require(discovered.status==life::FriendStatus::Ok&&discovered.id>0&&discovered.code.empty(),"Discovery failed or leaked code");
+        require(action(outsider,'b',life::FriendAction::Request,"player:"+b).id==discovered.id,"Invitation replay");
+        require(action(outsider,'b',life::FriendAction::Request,"player:"+a).status==life::FriendStatus::Conflict,"Replayed request retargeted");
+        require(action(b,'8',life::FriendAction::Block,std::to_string(relation)).status==life::FriendStatus::Ok,"Block");
+    }
+    life::Life reopened(tmp.file("friends.sqlite3"));
+    require(reopened.presenceMatch(a,b).status!=life::FriendStatus::Ok &&
+            reopened.travelInvitationPolicy(a,b)!=life::FriendStatus::Ok,"Block lost after restart");
+    require(reopened.friends(a).connected.empty(),"Blocked relationship survived");
+}
+void harvestReplay() {
+    using eternal::adapter::harvest::eligible;
+    require(eligible("minecraft:wheat",7,false),"Wheat default");
+    for(auto id:{"minecraft:carrots","minecraft:potatoes","minecraft:beetroot"}) {
+        require(!eligible(id,7,false)&&eligible(id,7,true),"Crop opt-in");
+        require(!eligible(id,6,true)&&!eligible(id,8,true),"Maturity check");
+    }
+    require(!eligible("minecraft:potato",7,true)&&!eligible("minecraft:pumpkin_stem",7,true),"Invalid crop");
+    Scratch tmp;
+    const std::string player(32,'1'),other(32,'2');
+    const auto now=wall(),start=(now+serviceShift)/dayMs*dayMs-serviceShift;
+    const life::CommissionPin pin{"commission-harvest",1,2,start,start+dayMs,life::Period::Daily};
+    life::VerifiedMatureWheat fact{world,player,now,20,64,31,{pin}};
+    const auto award=[&](life::Life& store,const std::string& who) {
+        auto claim=store.prepareCommissionReward(world,who,pin,{100,0,0},now,life::CommissionProof::MatureWheat);
+        require(claim.status==life::Status::Ok,"Crop award lookup");return claim.claimId;
+    };
+    {
+        life::Life store(tmp.file("crops.sqlite3"));
+        require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"First harvest");
+        require(store.applyMatureWheat({&fact,1})==life::Status::Ok&&award(store,player).empty(),"Same cell replay");
+    }
+    life::Life store(tmp.file("crops.sqlite3"));
+    fact.player=other;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"Replanted cell lookup");
+    ++fact.x;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok&&award(store,other).empty(),"Another player reused a cell");
+    ++fact.x;fact.player=player;fact.observedAt=pin.endsAt;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Invalid,"Expired harvest");
+    fact.observedAt=now;
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"Second cell");
+    const auto claim=award(store,player);
+    require(!claim.empty() && award(store,player)==claim,"Harvest claim was not unique");
+}
 void test(const char* label,void (*run)()) {
     for(unsigned retries=0;retries<3;++retries) {
         try { run(); std::cout<<"PASS "<<label<<'\n';return; }
@@ -219,7 +294,9 @@ int main() {
     try {
         test("extra purse closes exact original after late saved XP and restores contiguous streak only",extraPurseAndLateStreak);
         test("an original required item lacking saved proof remains pending",requiredMaterialWithoutSavedProof);
-        std::cout<<"Life Check-in Domain: 2 groups passed\n";
+        test("friend consent, hidden presence and blocks survive reopen",friendPrivacyAndReopen);
+        test("mature crop opt-in and cross-player cell replay after restart",harvestReplay);
+        std::cout<<"Life Check-in Domain: 4 groups passed\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<"FAIL "<<error.what()<<'\n';

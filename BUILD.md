@@ -1,35 +1,63 @@
-# 构建与打包
+# Windows 构建与打包
 
-公开源码不包含 BDS/LL 二进制或工具链。请先核对 DEPENDENCY.md 与 docs/toolchain-lock.json，单独获取固定版本的官方依赖。本工程目标为 Windows x64；源码和脚本使用项目相对路径，不需要运营者的本地目录。
+[版本与依赖](DEPENDENCY.md) · [隔离服指南](docs/ISOLATED_QUICKSTART.md) · [测试分类](TESTING.md) · [故障排查](tools/BUILD.md)
 
-## Phase 1.5 目标流程
+## 选择安装包
 
-在仓库根目录使用 PowerShell。Phase 1.5 的正式构建、测试与安装包已通过实际 GitHub Actions；下载产物的真实BDS生命周期也已通过，详见 TEST_REPORT.md。其他版本和玩家玩法仍需各自验收。
+从 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)选择目标提交，确认整个工作流成功后再下载。每个包里的 `resources/build-info.json` 都记录实际构建提交、引擎和工具版本。PR 构建可能使用 GitHub 生成的合并提交，可核对它和分支提交的文件树。
 
-```powershell
-& '.\tools\Build-Release.ps1'
-& '.\tools\Test-Release.ps1'
-& '.\tools\Test-PublicTree.ps1' -Staged
-& '.\tools\Package-Release.ps1'
-```
+| Actions 产物 | 用途 | 注意事项 |
+|---|---|---|
+| `JiangHuWorld-isolated-windows-x64` | 八模块隔离联调 | 包内有说明、离线配置生成器和校验清单。Core、Commerce、Management 为验证版 |
+| `JiangHuWorld-windows-x64` | 常规插件包 | 一个 Host 和八个模块 DLL。默认仅启用 Core，生产资产能力保持关闭 |
+| `JiangHuWorld-classified-test-evidence` | 对照测试结果 | 按 `source_commit` 和 `workflow_run_id` 找回同一构建 |
+| `EternalPhase2Validation-windows-x64` | 早期 Core 消费者专项回归 | 不具备八模块测试环境 |
 
-Build-Release 以顶层 xmake 为正式构建入口；Prepare-CI 固定官方 LLVM/SQLite 等来源并验证摘要。Build-Portable 是本地官方 LLVM/MSVC payload 环境的回归通道，不能把便携 MinGW 当作 Host 发布编译器。构建/测试脚本的参数和帮助以真实文件为准。
-
-Host 使用官方 LL 版本匹配的 clang-cl/MSVC ABI、C++20、动态 CRT 及 LL 链接规则。内部 DLL 只面向 EternalSDK，不反向链接 Host/Core 的私有实现。SQLite 事务域与接口测试可在无 LL 环境独立执行；它们不替代 Host 真实加载。
-
-## 验证与发布
-
-检查 DLL 导出、导入和实例握手；确保只有 Host 为 LL 插件，内部模块可被 Host 验证且无旧运行时依赖。部署必须停服，不覆盖已加载 DLL。真实 BDS 回归包括加载、诊断、依赖错误、停用/恢复、正常 stop、完整重启；玩家功能另有客户端验收。
-
-运行包使用显式 allowlist，仅包含自研 Host与八个内部DLL、配置示例和许可证通知；SDK公共头与开发说明保留在源码仓库。配置示例在包内 Eternal/config/modules.example.json：Core必需并默认启用，其余业务模块默认停用（EternalCommerce 已进入 Phase 3 实施，其余六个仍 PLANNED）。不要把所有enabled改为true当作业务实现完成。
-
-不得递归复制 server、.deps、世界、玩家数据、日志、运营配置、微软工具链或原版资源。PDB/构建 receipt 保留为本地证据，未审查路径与来源前不进入公开包。
-
-公开前分别扫描 staged tree 与拟推送 public-main：
+先解压 Actions 外层文件。在包含内层 ZIP 和同名 `.sha256` 文件的空目录中运行下列 PowerShell。命令只检查文件，不安装插件。
 
 ```powershell
-& '.\tools\Test-PublicTree.ps1' -Staged
-& '.\tools\Test-PublicTree.ps1' -Treeish public-main
+$archives = @(Get-ChildItem -LiteralPath . -File -Filter 'JiangHuWorld-*.zip')
+if ($archives.Count -ne 1) { throw 'Expected one candidate ZIP' }
+$archive = $archives[0]
+$expected = (Get-Content -Raw -LiteralPath ($archive.FullName + '.sha256')).Trim()
+$actual = (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($expected -cne ($actual + '  ' + $archive.Name)) { throw 'Package verification failed' }
+Write-Output $actual
 ```
 
-扫描通过不代表完整安全审计或许可证合规。必须同时复核第三方声明、公开分支祖先和 CI/真实运行证据。
+## 从源码构建
+
+使用干净的 Windows x64 工作目录。准备 PowerShell 7、Git、Python 3.10 或更新版本、MSVC C++ 工具、Windows SDK、7-Zip 和 Windows tar。准备脚本会下载锁定的构建依赖，需要联网。BDS 运行程序与世界存档由测试服另外提供。
+
+在仓库根目录的同一 PowerShell 会话中执行。每步都应正常结束。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+python -B tools/sync_docs.py
+if ($LASTEXITCODE -ne 0) { throw 'Documentation check failed' }
+python -B tools/test_migrations.py
+if ($LASTEXITCODE -ne 0) { throw 'Migration check failed' }
+./tools/Prepare-CI.ps1
+./tools/Test-PublicTree.ps1 -Staged
+./tools/Build-Release.ps1
+./tools/Test-Release.ps1
+./tools/Package-Release.ps1
+./tools/Package-Validation.ps1
+python -B tools/package_isolated.py
+if ($LASTEXITCODE -ne 0) { throw 'Isolated package failed' }
+```
+
+[Prepare-CI](tools/Prepare-CI.ps1)核对下载内容并准备固定的 Xmake 配方。[Build-Release](tools/Build-Release.ps1)按顶层 [xmake.lua](xmake.lua) 构建。[Test-Release](tools/Test-Release.ps1)执行分类测试，单个程序失败会汇总报告并阻止后续打包。依赖缺失或编译失败会立即终止。
+
+| 位置 | 内容 |
+|---|---|
+| `artifacts/ci` | 配置日志、构建日志、`test-manifest.json` 和生产隔离扫描结果 |
+| `bin/Eternal` | Host 和内部模块 DLL |
+| `bin/validation` | 独立编译的验证 DLL |
+| `dist` | 常规 ZIP 与 SHA-256 |
+| `dist/isolated` | 已解压回读和运行八模块测试的隔离包 |
+| `dist/validation` | Phase 2 专项测试文件 |
+
+## 部署前
+
+套件通过后仍需逐项完成[真实服务端与客户端检查](docs/ISOLATED_RELEASE_EVIDENCE.md)。启动前核对独立实例、服务端版本、加载器版本与测试包来源。停服后再替换文件。配置、世界、数据库、日志、工具链、BDS 及第三方运行库都不随插件公开发布。

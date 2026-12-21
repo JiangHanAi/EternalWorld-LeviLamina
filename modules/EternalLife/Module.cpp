@@ -1888,6 +1888,12 @@ EcStatus friendRoute(const EcPhase2Invocation& in,std::string_view player,std::i
     const auto verb=args.substr(0,split);
     const auto operand=split==args.npos?std::string_view{}:args.substr(split+1);
     if (verb=="panel") return friendPanel(player,operand,output);
+    if (verb=="discover") {
+        if(!operand.starts_with("player:"))return replyText(output,"该知己操作当前不可用。",EC_DENIED);
+        const auto eligible=life->friendDiscoveryAllowed(player,operand.substr(7));
+        return replyText(output,eligible==FriendStatus::Ok?"可递交书帖。":"该知己操作当前不可用。",
+                         friendStatus(eligible));
+    }
     for(const auto& command:socialVerbs) {
         if(command.name!=verb)continue;
         unsigned capacity=friendCapacity(0);

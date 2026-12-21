@@ -1,5 +1,5 @@
 {
-  "verified_via": "Official GitHub release and Git tag REST API, 2026-10-04",
+  "verified_via": "Official GitHub releases and tag commits, 2026-12-20",
   "actions": [
     {
       "repository": "actions/checkout",
@@ -8,19 +8,19 @@
     },
     {
       "repository": "actions/upload-artifact",
-      "release": "v7.0.1",
-      "sha": "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+      "release": "v7.0.2",
+      "sha": "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
     },
     {
       "repository": "actions/download-artifact",
-      "release": "v8.0.1",
-      "sha": "3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
+      "release": "v8.0.2",
+      "sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333"
     }
   ],
   "workflow_validation": {
     "tool": "rhysd/actionlint",
     "version": "1.7.12",
     "asset_sha256": "6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9",
-    "result": "PASS local validation, cloud workflow not yet executed"
+    "result": "Historical actionlint check only. Consult the Windows workflow run for the checked-out revision."
   }
 }

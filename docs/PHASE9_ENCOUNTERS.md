@@ -19,7 +19,7 @@
 
 `encounters.native.ingress.v1` 是 Host 控制器专用，不是模块公共 ABI。Host 的普通模块查询必须拒绝 `encounters.native.*`；没有守卫时不得启用模块。在引擎实际生成指定实体后，Host 给该次实体生成独立且稳定的实例键和生成键，不复用临时 Runtime ID。只从实际已应用伤害的服务器端事件获取稳定、唯一伤害键、认证玩家、观测时间及实际伤害。环境伤害、未知投射源、无法证明归因、测试模拟玩家、取消事件与非敌对流程不能伪装成有效命中。当前 ABI 只接受直接伤害或已验证归属的玩家投射物。
 
-原生入口只接收有界数据并复制到内部工作队列；专用线程按提交顺序写 SQLite。返回 `EC_PENDING` 仅代表队列接收，须轮询票据。队列拒绝、失序或不确定结果时不能当成功；使用原始实例、伤害事件与终态标识重放。死亡前先确认该实例的所有批次提交。有归因的实际致死伤害必须是该实体已提交的最后伤害（同毫秒以 Host 的实际致死事件为准）；无法验证击杀或实体消失用 abort，永不发放。下文提供隔离存档中单个已载入实体的窄接线；未接入生产召唤及首领战斗到悬赏。
+原生入口只接收有界数据并复制到内部工作队列；专用线程按提交顺序写 SQLite。返回 `EC_PENDING` 仅代表队列接收，须轮询票据。队列拒绝、失序或不确定结果时不能当成功；使用原始实例、伤害事件与终态标识重放。死亡前先确认该实例的所有批次提交。有归因的实际致死伤害必须是该实体已提交的最后伤害（同毫秒按有序工作队列的提交顺序区分）；新命中不允许早于上一笔已提交时间，完全相同的旧命中重放仍可幂等查询；无法验证击杀或实体消失用 abort，永不发放。下文提供隔离存档中单个已载入实体的窄接线；未接入生产召唤及首领战斗到悬赏。
 
 隔离 Host 为每个已接收的待确认写入暂存原始命中批次或终态，与后续观测分离。仅当回执过期不可查或仍在等待且已超时，并且实际存档、标记、模块代次仍一致时，允许对相同数据重新提交一次；控制台停止还必须匹配原运营服务代次。不创建新事件键或时间，不重放预留、实体注册或引擎召唤。已明确拒绝的结果不重投；任一命中批次仍无法确认时不提交击杀，原隔离存档仍可核验时可记录监测中止。已经排队的终态如果最终回执不明，关停本轮观察，由控制台按原回合查询，不猜测结果、不补发，也不以另一个终态覆盖。进程重启不保留这份内存暂存，不自动恢复实体或资产操作。
 
@@ -33,12 +33,12 @@
 
 `EncountersValidation` 不安装默认钩子，不改变伤害或死亡逻辑，也不发奖励。此处的既有实体观察模式不召唤实体。启用该模式需运营者在 Host 私有 `config/encounters-validation.json` 放入完整的 `mode="isolated-test"`、绝对 `storage_path`、`world_instance_id`、`round_key`、`actor_unique_id`、`template_key`、`template_revision` 和 `entity_type`。标识及版本必须使用十进制字符串，唯 `world_instance_id` 与 `round_key` 为 32 位小写十六进制；每个验证实例使用新的 `round_key`，末 4 位必须为 `0000`（给其不可变的事实键预留空间）。该回合键和世界标记不得相同。目标必须是已在隔离测试副本中真实加载的指定敌对实体，类型、唯一 ID、运行 ID 与当前 Level 都匹配；仅配置名称不会生成实体。适配器要求世界根目录已有普通文件 `.eternalworld-encounters-validation-id` 与配置精确一致，且实际 BDS 存储路径指向该测试副本。此处没有示例坐标、预设生物或生产配置。
 
-该适配器使用 LeviLamina [v26.51.6 固定源](https://github.com/LiteLDev/LeviLamina/tree/32fcaa02baa38371b705358801c7d185c284233e) 的 `Mob::$_hurt`，测量原生调用前后生命属性实际下降，不采用可取消的 `ActorHurtEvent::damage()` 名义数值。`MobDieEvent` 发生在原生死亡方法之前，仅记录同一伤害调用内的死亡线索；原方法返回后仍须能重新核验同一实体、看到实际死亡标志及正向生命损失，且伤害归因一致，才允许转发终态。零损失不会记为命中，单独的死亡事件或生命归零也不能替代整条证据。
+该适配器使用 LeviLamina [v26.60.14 固定源](https://github.com/LiteLDev/LeviLamina/tree/9a5a19c926acf78118e0bb93c5e02276d64f114b) 的 `Mob::$_hurt`，测量原生调用前后生命属性实际下降，不采用可取消的 `ActorHurtEvent::damage()` 名义数值。`MobDieEvent` 发生在原生死亡方法之前，仅记录同一伤害调用内的死亡线索；原方法返回后仍须能重新核验同一实体、看到实际死亡标志及正向生命损失，且伤害归因一致，才允许转发终态。零损失不会记为命中，单独的死亡事件或生命归零也不能替代整条证据。
 
 两种隔离模式均只接受同一世界、同一维度内存活、由 `LLAdapter::liveSession` 核验的生存或冒险模式真人。拒绝创造、世界构建者来源和模拟玩家。
 
 - 直接命中限非子实体的 `EntityAttack`，即时来源和责任实体必须指向同一玩家，写入 `EE_NATIVE_DIRECT`。
-- 箭矢命中限原生 `Projectile` 子实体来源。与隔离比武一致，要求[伤害源](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/ActorDamageSource.h)的实体为箭、[责任实体](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/ActorDamageByChildActorSource.h)为玩家，实际加载的 `minecraft:arrow` 的 [getSourceUniqueID()](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/projectile/AbstractArrow.h) 也必须指向该玩家。只写入既有 `EE_NATIVE_OWNED_PROJECTILE`，不从距离、最后攻击者或玩家输入推断归属。
+- 箭矢命中限原生 `Projectile` 子实体来源。与隔离比武一致，要求[伤害源](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/ActorDamageSource.h)的实体为箭、[责任实体](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/ActorDamageByChildActorSource.h)为玩家，实际加载的 `minecraft:arrow` 的 [getSourceUniqueID()](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/projectile/AbstractArrow.h) 也必须指向该玩家。只写入既有 `EE_NATIVE_OWNED_PROJECTILE`，不从距离、最后攻击者或玩家输入推断归属。
 
 在伤害前、同次死亡回调（若有）及实际扣血后，重新解析参与实体。三处须匹配同一实体 ID、运行 ID、维度、伤害类别、Core 玩家 ID 和会话代次；不向后台传递引擎指针或会话。发生实际扣血但无法核验（例如箭已移除、射手重连、未知投射物、环境伤害、归因冲突）时中止整轮，不能跳过该笔缩小分摊分母。嵌套归因不明确、不可靠时钟/缓冲或队列失败也会保守放弃。该轮仍须逐条等待持久化回执；已失去世界或模块绑定的实例不会自动恢复、复制或发奖。
 
@@ -50,7 +50,7 @@
 
 - 仅 BDS 专用服务器控制台可显式执行 `ecore encounter-spawn`；玩家、命令方块和非专用控制台来源不接受。此命令只能提交请求，不能替代后续原生引擎确认。普通启动、玩家加入、重载配置和后台轮询均不自行发起召唤。
 - Encounters 私有迁移 002 为 `round_key` / 生成键和当前启用的模板键、版本及实体类型保留一次性名额。必须收到一个**新的、已持久化**的成功回执后才调用引擎；重放、结果不明、服务撤销或代次变化、锚点移动和存档标记变化不允许继续。预留永久消耗同一验证键，即使没有成功生成或注册，也不会自动改键重试。
-- 原生调用为固定 LeviLamina 源码的 [Level::getSpawner](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/Level.h#L471) 与 [Spawner::spawnMob](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/Spawner.h#L69)。仅在 BDS 返回真实可查询的不同实体、环境仍吻合、且符合已批准的非玩家敌对模板后，才提交该实体的验证绑定。若引擎效果和持久绑定无法同时确认，保留预留，由运营者检查隔离存档；不猜测删除实体、不重发、不发奖励。
+- 原生调用为固定 LeviLamina 源码的 [Level::getSpawner](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/Level.h) 与 [Spawner::spawnMob](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/Spawner.h)。仅在 BDS 返回真实可查询的不同实体、环境仍吻合、且符合已批准的非玩家敌对模板后，才提交该实体的验证绑定。若引擎效果和持久绑定无法同时确认，保留预留，由运营者检查隔离存档；不猜测删除实体、不重发、不发奖励。
 - 普通已存在实体模式不能抢占已经为隔离召唤预留的标识。Host 权限只用于校验测试演练，不放开 Core 资产；没有下述显式健康计划时使用引擎自然属性。不提供生产默认值。
 
 ### 单次隔离召唤：批准初始与最大生命
@@ -58,7 +58,7 @@
 仅 `isolated-spawn-test` 可以在原私有配置同时提供 `spawn_initial_health` 和 `spawn_maximum_health`。两者必须是正整数十进制字符串，初始值不能超过上限；最多 `16777216` 是原生 float 的精确整数输入边界，不是首领配置推荐值。两者均省略时不改自然属性；普通已存在实体模式不受此功能修改。依然需要原私有锚点、隔离存档标记、明确的同一模板版本与回合键，且不从玩家命令读取属性参数。
 
 - 迁移 011 在一次性预留的同一事务持久化确切生命计划、存档标记及规范路径。只有全新预留回执才可触发原生召唤；已消耗的回合不得重投引擎动作，不能通过旧绑定入口绕过生命核验。
-- 对刚由原生 Spawner 注册、同一 Level 的准确新敌对实体才调用固定 LeviLamina [BaseAttributeMap 实现](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/attribute/BaseAttributeMap.cpp) 的 `setMaxValue` 和 `setCurrentValue`。已有临时增益或属性修正的实体不适用。调低上限需要时先把当前值调到有效范围；逐步重新解析同一实体及运行 ID，读回当前值、有效上限和默认上限，最后用 [Actor 原生封装](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.cpp) 交叉核验，不以填入配置或单个调用返回 true 当成功。
+- 对刚由原生 Spawner 注册、同一 Level 的准确新敌对实体才调用固定 LeviLamina [BaseAttributeMap 实现](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/attribute/BaseAttributeMap.cpp) 的 `setMaxValue` 和 `setCurrentValue`。已有临时增益或属性修正的实体不适用。调低上限需要时先把当前值调到有效范围；逐步重新解析同一实体及运行 ID，读回当前值、有效上限和默认上限，最后用 [Actor 原生封装](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.cpp) 交叉核验，不以填入配置或单个调用返回 true 当成功。
 - 实测读回与原计划完全相等并与原实体绑定同事务提交后，控制台审计才显示登记时的生命证据，绝不作为实时血量。属性、实体、世界或服务代次不明就停止；可能已有局部引擎变化，不猜测回滚、不删实体、不再召唤、不记击杀或发奖。监测期间无法再确认原上限也中止，不以不同的战斗条件计奖。
 
 未提供实际生命数值、首领实体或坐标配置；未在 Windows/BDS 实测。没有声明技能、移动或攻击伤害已经可配或验收。
@@ -68,7 +68,7 @@
 可在同一私有健康计划中成对明确提供 `spawn_width_sixteenths` 和 `spawn_height_sixteenths`。每项是十进制正整数字符串，单位为 1/16 格，隔离上限 256 单位（技术范围，不是默认数值）；宽同时用于横向两轴。必须已显式批准上文初始及最大生命，不能改写普通已有实体、旧回合或正在战斗的实体。两项均省略则沿用引擎尺寸。没有视觉模型比例、AI、攻击或技能脚本修改。
 
 - 迁移 012 将宽高与原一次性生命计划一起预留；只有宽高和健康实际读回同事务绑定，才登记带尺寸的原回合。旧健康或通用入口不能替代带尺寸的原绑定。
-- Host 仅对同一真实新敌对实体调用固定 LL [`Actor::synchronousSetSize`](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.h)。先核验同一锚点和已加载空间；预测与实际碰撞盒都必须无阻挡、无液体，不能绕过其他实体（仅排除已核验的盔甲架锚点和当前新实体）。写后核验原运行 ID、世界、位置未变、[`mBBDim`](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/deps/vanilla_components/AABBShapeComponent.h) 精确等于原批准值并验证真实 AABB 三轴宽高，只容许坐标浮点表示的舍入，不接受精度不足的位置。
+- Host 仅对同一真实新敌对实体调用固定 LL [`Actor::synchronousSetSize`](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.h)。先核验同一锚点和已加载空间；预测与实际碰撞盒都必须无阻挡、无液体，不能绕过其他实体（仅排除已核验的盔甲架锚点和当前新实体）。写后核验原运行 ID、世界、位置未变、[`mBBDim`](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/deps/vanilla_components/AABBShapeComponent.h) 精确等于原批准值并验证真实 AABB 三轴宽高，只容许坐标浮点表示的舍入，不接受精度不足的位置。
 - `encounter-audit` 区分只预留和已登记引擎读回。监测期间生命上限或碰撞读回偏离即中止，不再计击杀或 P9 奖励；未知/部分效果不重新设置、不删除、不重召。程序不声称客户端模型变大，也不把 `ATTACK_DAMAGE` 字段存在当作实际攻击命中或伤害已经受控。未运行 Windows 构建、BDS 或客户端验收。
 
 ## 控制台：查证演练和明确停止
@@ -122,3 +122,17 @@
 移交选择只在击败后首个服务端 Tick 向真实 Content 取仍有效并早于击败时刻发布的敌对击败定义；使用原击败时间检查半开周期，跨边界或没有可核验定义时宁可不记录，不借用后来出现的政策。迁移 007 将准确版本、目标、周期、原击败时间、真人尾击身份与原存档的持久实体 ID 同 P9 击杀终态一起提交。进程在该事务前中断不会补造凭据，落盘后即使换日、换周或重载也不重新挑选定义。
 
 同一存档的专用服务器控制台运行 `ecore encounter-sync-commission <原回合键> confirm`，从原绑定中取回已落盘的完整事实，再让 Life 同样核验隔离存档及标记。Life 先保存已接收的普通观察，随后复用同一个 `commission_facts` 事务和完全相同的「世界 ID + 持久受击实体 ID」键；普通监听先记过、重复命令、重启后按原单重试均不会再加进度，也不会改原归属。回复仅确认接收或去重，不公开玩家和攻击资料，不发银两、声望、经验、物资或首领奖励。待集中验证 BDS、跨周期原单重试、两个监听同场及真实数据库迁移。
+
+## 可选近战反击
+
+仅在原有 isolated-spawn-test 的生命值计划中，允许同时增加两个十进制字符串字段。counter_warning_ms 为 1000 至 5000 毫秒，counter_cooldown_ms 为 5000 至 120000 毫秒。不填两项时维持原有行为。没有默认伤害或奖励。
+
+已登记的首领受到真实直接近战伤害且原生目标正是该玩家时，才为这一人准备一次反击。先给玩家发文字预警。预警期间必须保持同一会话、维度、目标、可攻击状态、三格距离及视线。移动离开、换目标或延迟超过 250 毫秒会取消该次出招。实际攻击前再次核对存档，先消费本次机会，再调用原生 attack，由引擎决定是否命中。反击不直接写生命值、不修改掉落或发奖规则，重启不恢复半途攻击。
+
+本地时序测试覆盖预警、冷却、目标切换、重复 tick 和卡顿取消。仍需隔离 BDS 验证原版 AI、护甲、伤害事件、反伤及停用时序。
+
+### 可选的低血量变招
+
+在完整反击与生命值配置基础上，可以同时提供三个十进制字符串字段。例如 `counter_low_health_percent` 为 `"40"`、`counter_low_warning_ms` 为 `"1000"`、`counter_low_cooldown_ms` 为 `"7000"`。示例仅供隔离实测，没有内置生效数值。阈值限定为 1 至 99，两个时间参数沿用常规反击的范围，缺少任何一项都会拒绝配置。
+
+真实直击结算后，当前生命值不超过已核验最大生命值的指定百分比时，下一次成功准备的反击采用低血量时序及专用预警。已经发出的预警、目标和恢复时间不因后续命中而缩短。原版攻击、视线和距离条件继续生效。

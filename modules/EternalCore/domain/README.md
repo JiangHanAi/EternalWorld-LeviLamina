@@ -1,4 +1,6 @@
-这是第二阶段的纯 C++20/SQLite 事务域原型，独立于 LeviLamina/LSE。它已经通过便携编译器的域测试，但尚未接入真实原生玩家身份认证、调用者 scope/capability 链、UI 或资产投影。外部资产 API 仍应返回 unsupported；不能把域测试通过表述为原生插件交易功能已上线。
+# EternalCore 事务域
+
+本目录提供 C++20 与 SQLite 事务实现。Host 负责原生认证，Core Runtime 校验身份、会话和操作范围，域层持久化原账与回执。其他模块通过 [EternalSDK](../../../sdk/EternalSDK/README.md) 请求服务。生产资产能力仍关闭，实际验收见[测试报告](../../../TEST_REPORT.md)。以下为早期接口与测试说明。
 
 `Core.hpp` 是内部实际接口。`Core(dbPath, ownerXuid)` 的服主 XUID 必须由 native glue 的可信本地配置传入，不在源码中预置运营者身份。测试只用合成身份。所有资产使用 `int64_t`，coin 的单位是分，100 分为一两；reputation 是整数声望点，没有浮点金额。
 
@@ -21,7 +23,7 @@
 
 pending_receipt 的 `pending_projection` 表示资产已经提交，UI/记分板投影尚未全部确认。它不是未完成的资产事务。最后一个 outbox 事件确认后删去 pending_receipt，正式 receipts 永久保留，重放不重新创建已确认事件。未来 Worker 必须在执行投影时重新读取当前 Core 权威余额/职司，再设置并确认；历史事件 payload 仅作变更通知，不能覆盖较新的余额。单个目标的投影应串行执行；若改成并发投影，则须维护资产 eventId 的单调版本并拒绝旧投影，避免早先读取的值晚于新值写入。当前没有实现投影 Worker。
 
-唯一编号 SQL 位于 `migrations/EternalCore/001_initial.sql`，`Schema.hpp` 包含运行时嵌入版本。测试按内容逐字核对二者，schema_migration 保存版本、SQL SHA-256 与应用时间。启动拒绝更高版本、未知现存表结构、不同持久化服主或 migration checksum 不符的数据库。未来迁移必须按编号增加，不能编辑已经应用的 001。
+编号 SQL 位于 [migrations/EternalCore](../../../migrations/EternalCore)，`001_initial.sql` 为最初结构。新增迁移需同步更新运行时的 [Schema.hpp](Schema.hpp)，保持脚本内容和校验值一致。见[完整迁移清单](../../../DATABASE.md)。
 
 首次创建不存在的 Native 数据库时，直接在事务中建立 schema，不备份空库；已存在且没有业务表的 Native 空数据库，首次迁移前才生成 `dbPath.pre-migration-001-时间.sqlite` 在线备份。未来已有 schema 的编号升级同样必须先在线备份。迁移事务内及启动完成前执行 integrity_check、foreign_key_check。在线备份目标同样验证后，记录 `.sha256` 旁文件。失败可能留下候选文件；只有旁文件内容完整、重新计算 SHA-256 匹配并重新验证数据库完整性与外键的备份才可恢复，不能只凭文件存在。失败后同一个目标路径会被拒绝，必须使用新路径，避免覆盖不明确的候选快照。此代码和测试没有打开旧 BDS 数据库或导入旧脚本数据。
 

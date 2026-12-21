@@ -29,4 +29,4 @@ MOTD 按上海 04:00 的同一日界轮换标题；每天从首条副标开始�
 
 ## 汇总验收入口
 
-`xmake b PresentationTests` 然后 `xmake r PresentationTests`。覆盖生命周期/失败重试、配置验证、缓冲边界、服务日、6 秒副标/静态锁定、HUD 开关与降级、诗笺稳定轮换、文本过滤及风华限额。此模块交接阶段未执行构建、测试或部署。
+`xmake b PresentationTests` 然后 `xmake r PresentationTests`。覆盖生命周期/失败重试、配置验证、缓冲边界、服务日、6 秒副标/静态锁定、HUD 开关与降级、诗笺稳定轮换、文本过滤及风华限额。当前风华预算由 Host 采样 20 个 tick 间隔。低于 18 TPS 时限流，低于 16 TPS 时暂停发送。见[频率实现](../../host/EternalHost/native/FenghuaCadence.hpp)与[测试记录](../../TEST_REPORT.md)。

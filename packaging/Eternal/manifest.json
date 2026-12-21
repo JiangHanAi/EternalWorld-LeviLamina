@@ -4,6 +4,6 @@
   "type": "native",
   "platform": "server",
   "version": "0.1.0-alpha.1",
-  "description": "江湖世界原生 Host 与内部模块（Phase 1.5 原型）",
+  "description": "江湖世界原生 Host 与八个内部模块",
   "author": "JiangHuWorld contributors"
 }

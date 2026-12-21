@@ -1,5 +1,13 @@
 {
-  "classifications": ["UNIT", "DOMAIN", "SYNTHETIC_INTEGRATION", "REAL_DLL", "REAL_BDS", "CLOUD_CI", "REAL_CLIENT"],
+  "classifications": [
+    "UNIT",
+    "DOMAIN",
+    "SYNTHETIC_INTEGRATION",
+    "REAL_DLL",
+    "REAL_BDS",
+    "CLOUD_CI",
+    "REAL_CLIENT"
+  ],
   "suites": {
     "SDKLayoutChecks": "UNIT",
     "SDKCppTests": "UNIT",
@@ -12,7 +20,11 @@
     "Phase2DomainTests": "DOMAIN",
     "CommerceDomainTests": "DOMAIN",
     "ContentDomainTests": "DOMAIN",
+    "EncountersDomainTests": "DOMAIN",
+    "ManagementDomainTests": "DOMAIN",
+    "WorldDomainTests": "DOMAIN",
     "LifeCheckinClosureTests": "DOMAIN",
+    "PresentationTests": "SYNTHETIC_INTEGRATION",
     "Phase2RuntimeTests": "SYNTHETIC_INTEGRATION",
     "ProductionRuntimeIsolationTests": "SYNTHETIC_INTEGRATION",
     "HostRuntimeTests": "SYNTHETIC_INTEGRATION",
@@ -20,10 +32,12 @@
     "ConfigTests": "SYNTHETIC_INTEGRATION",
     "SyntheticMultiUserTests": "SYNTHETIC_INTEGRATION",
     "ModuleArtifactTests": "REAL_DLL",
+    "EightModuleTests": "REAL_DLL",
     "ValidationModuleTests": "REAL_DLL",
     "ConsumerModuleTests": "REAL_DLL",
     "CommerceModuleTests": "REAL_DLL",
     "ProductionIsolationTests": "REAL_DLL",
-    "ProductionArtifactScan": "REAL_DLL"
+    "ProductionArtifactScan": "REAL_DLL",
+    "MarketRecipeCertificateTests": "UNIT"
   }
 }

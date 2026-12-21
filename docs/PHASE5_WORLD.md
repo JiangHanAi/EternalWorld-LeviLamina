@@ -6,7 +6,7 @@
 
 - 模块只使用 Core 的身份读取能力，绑定由 Host 申请、由 Core 私有策略批准。认证玩家通过 `/ecore native invoke world` 调用下列子命令。身份取本次 Invocation 授权，不接受命令指定执行者。
 - `duel [on|off]` 查询 / 记录本人意愿；无记录默认关闭。此标记不是引擎已拦截伤害的证明。
-- `land [mine]`、`land quote <宅地号>` 查本人宅地和下一阶报价；`land grant <宅地号> <成员键> builder|manager`、`land revoke <宅地号> <成员键>` 仅对已有可信记录的成员生效。开发接口的成员键取 Core 稳定玩家 ID 的小写 32 位十六进制部分，未来界面应由知己选择器解析，不向玩家广播。共同管理者只能增加新建造成员；庄主可以调整、撤销，不能改写唯一所有者。变更及请求号一同落库。
+- `land [mine]`、`land quote <宅地号>` 查本人宅地和下一阶报价；`land trusted [宅地号游标]` 仅查本人受托宅地及角色；`land members <宅地号> [成员键游标]` 仅限该宅地庄主/共同管理者查信任名册，最多八条一页，私下返回可用于撤销的稳定成员键，不向访客或受托建造成员公开；`land grant <宅地号> <成员键> builder|manager`、`land revoke <宅地号> <成员键>` 仅对已有可信记录的成员生效。开发接口的成员键取 Core 稳定玩家 ID 的小写 32 位十六进制部分，未来界面应由知己选择器解析，不向玩家广播。共同管理者只能增加新建造成员；庄主可以调整、撤销，不能改写唯一所有者。变更及请求号一同落库。
 - `homes` 查询私人标记，`homes main|private|remove <1–4>` 设置主居所、撤销公开、移除标记。公开化只能在 Host 取得本人对当前指定标记的确认后发出可信事件，不能在聊天中提交任意坐标。位置变化清除公开标记；下文仅在显式隔离启用后开放定向公开查询。
 - `deaths` 仅查询本人最近十条可信死亡记录，显示北京时间与维度坐标。隔离存档的记录接入见下；未启用入口不自动记录。
 - 身份签发、权限、货币与声望仍归 Core；没有新建余额副本或新增写权限。额外宅地仅计价；下文隔离扩建入口可只读核验候选足迹及本人资格，但不预留、不收费、不改边界。上限按项目公开需求为四块，扩建不扣声望。
@@ -54,7 +54,7 @@
 
 通过锁定版 LeviLamina 的 `PlayerDestroyBlockEvent` 和 `PlayerPlacingBlockEvent` 使用游戏线程上的已认证玩家、实际维度及引擎给出的操作坐标，按当次 World API 决策取消。没有滞留玩家引用，没有跨停启缓存模块表，停用时撤销接入。这里覆盖上述两个可取消事件，不代表已验证所有原版多方块连带效果、命令或其他插件的直接改图路径。初始领地必须经可信 `EW_OBS_FIRST_LAND` 接入，不能跳过全足迹边界及禁区证据。隔离首块宅地入口见下。未运行构建、BDS、客户端或自动测试。
 
-锁定版事件来源：[破坏](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerDestroyBlockEvent.cpp)、[放置](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerPlaceBlockEvent.cpp)。
+锁定版事件来源：[破坏](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerDestroyBlockEvent.cpp)、[放置](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerPlaceBlockEvent.cpp)。
 
 ## 隔离存档：主城及公共建筑地形保护
 
@@ -67,8 +67,8 @@
 宅地申领排除条件，不会被静默升级成禁止施工。当前文件不存在时不增加拦截；已绑定
 隔离存档中若提供了无效文件，不启用缺少边界证明的 World 验证。
 
-- [固定版玩家破坏](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerDestroyBlockEvent.cpp)
-  与 [固定版玩家放置前置](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerPlaceBlockEvent.cpp)
+- [固定版玩家破坏](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerDestroyBlockEvent.cpp)
+  与 [固定版玩家放置前置](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerPlaceBlockEvent.cpp)
   依据引擎给出的事件位置而不是玩家脚下位置拦截。宅地主人、建造授权或当前玩家的
   名称不能覆盖公共保护。申领首块宅地也核对整个矩形，碰到公共边界时拒绝登记，
   不会撤销或移动已经登记的地块。
@@ -208,7 +208,7 @@ Host 私有 `config/world-land-paid-route-validation.id` 和 Core 校验构建�
 来源已处于落点时不重复调用，五个地标共用同一会话的 2 秒传送冷却，不能通过切换目的地绕开。
 
 确认后只调用一次锁定版
-[LeviLamina Actor::teleport](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.cpp)，
+[LeviLamina Actor::teleport](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.cpp)，
 该入口使用原生 TeleportCommand 实现。此调用不返回确认；仅当同线程从当前 Level
 重新找到原认证会话并实际观察到它的脚位处于落点才提示成功。其他情况只提示没有确认
 抵达，不自动重复、不发任何资产或扣款，不报告坐标。接线未构建、未运行实服或客户端。
@@ -239,8 +239,8 @@ Host 私有 `config/world-land-paid-route-validation.id` 和 Core 校验构建�
 - 仅有这些旧条件时维持观察模式：到期精确取消，不因两个位置样本相同推进
   READY、付款或位移。新的付费链路须同时满足下方的原生观察与私有启用条件。
 
-原生依据：[固定版 Player::die 前置通知](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerDieEvent.cpp#L14-L24)、
-[固定版 ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/world/ServerLevelTickEvent.cpp)。
+原生依据：[固定版 Player::die 前置通知](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerDieEvent.cpp)、
+[固定版 ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/world/ServerLevelTickEvent.cpp)。
 
 ### 付费链路：严格原生观察，不使用客户端坐标
 
@@ -251,10 +251,10 @@ Host 私有 `config/world-land-paid-route-validation.id` 和 Core 校验构建�
 `/ecore travel invite-paid <精确角色名>` 明确确认，再由收帖人于 60 秒内答复。
 
 - 接受后，两位本人认证玩家都必须保持相同地面位置至少 5 秒。代码只接受锁定版
-  [引擎服务器移动周期](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/common/Globals.h)
-  的实际玩家状态向量与同一周期前置位置，不使用客户端报位或两个 tick 的端点推断。
+  [服务端玩家更新](../host/EternalHost/native/NativeMovementSample.hpp)
+  时本人实体的移动前位置与当前状态向量，不使用客户端报位。新版本还需验证真实的组件刷新时序，尤其要测试单次更新内移动又返回的情况。
   拒绝非严格移动、非正常姿态、位移或输入、缺失周期、回放状态不明、超时，
-  以及 [原生传送入口](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/server/commands/standard/TeleportCommand.h#L68)
+  以及 [原生传送入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/server/commands/standard/TeleportCommand.h)
   或既有死亡与离线撤销。若原生回调不能提供五秒连续有效记录，不获得付费许可。
 - 同一隔离主世界，支持真实载入的接收者站位及其周围 3 格的候选位置；两个足迹
   都须不落入私人宅地或已配置保留区，3×3 地面及两层净空必须适宜。只用一处精确
@@ -280,12 +280,12 @@ Host 私有 `config/world-land-paid-route-validation.id` 和 Core 校验构建�
 包括北京时间（到秒）、维度和 X/Y/Z 方块坐标；不会向公屏、他人或事件日志披露。
 没有新增查询他人或从文本指定死亡身份的入口。
 
-固定版 [PlayerDieEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerDieEvent.cpp#L14-L24)
+固定版 [PlayerDieEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerDieEvent.cpp)
 在原生 `Player::die` 前触发，因此这里只记录候选：从真实玩家脚位向下取整并保存
 事件时刻、已认证会话和查看到的 World 服务代数。后续
-[ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/world/ServerLevelTickEvent.cpp#L6-L8)
+[ServerLevelTickEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/world/ServerLevelTickEvent.cpp)
 必须在同一存档和维度观察到同一认证会话已进入
-[引擎死亡状态](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.cpp#L268)
+[引擎死亡状态](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.cpp)
 才通过既有 `EW_OBS_DEATH` 写入。持续验证的同一会话中，重生前的重复回调不会
 创建独立条目。挂起队列与写入预算有上限；存储瞬时失败只用原事件键重试，身份或
 模块版本变更、断线、换档或三秒内未确认则不补造记录。
@@ -356,8 +356,11 @@ Core 校验构建及开发资产配置还需在其私有配置目录放置
   每个地区为四元组 `[x0,z0,x1,z1]`，整格闭区间，边长 4～1024 格，最多 24 个。
   地区应由服主选择在现有隔离存档中，本功能不加载、生成或常驻这些区块。配置内容
   如被修改立即停止该功能，须重新启用；正在核验的原单不可以换点。
-- 每次确认最多抽取 96 个按地域面积分布的列，全服与每会话分别做短时限流。只从
-  [锁定版已存在且载入的区块](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/chunk/ChunkSource.cpp#L4-L10)
+- 每次确认最多抽取 96 个按地域面积分布的列，全服与每会话分别做短时限流。
+  26.60 版的随机落点和宅地边界检查都从玩家当前维度的
+  [BlockSource](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/BlockSource.h)
+  获取区块源，核对载入状态和区块对象身份。随机落点只从
+  [锁定版已存在且载入的区块](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/chunk/ChunkSource.cpp)
   读顶层候选；仍须实查 3×3 的三层完整天然支撑、空脚/头空间与无额外流体，排除
   边界、静态保护区、禁建保留区及任何已有宅地。岩浆、深水、空中候选不是可回退
   位置；未确认有安全落点便结束，不创建费用原单。
@@ -398,9 +401,9 @@ Core 校验构建及开发资产配置还需在其私有配置目录放置
   界面中后续写入、其他插件或命令直接打开容器、自定义多方块储物拓扑。
   未运行构建、BDS 或客户端测试。
 
-固定版本证据：[LL 可取消右击路径](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerInteractBlockEvent.cpp)、
-[原生箱体配对字段](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/actor/ChestBlockActor.h)、
-[上游按 Chest 类型解析另一半](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/actor/BlockActor.cpp)。
+固定版本证据：[LL 可取消右击路径](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerInteractBlockEvent.cpp)、
+[原生箱体配对字段](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/actor/ChestBlockActor.h)、
+[上游按 Chest 类型解析另一半](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/actor/BlockActor.cpp)。
 
 ## 隔离存档：私有居所标记
 
@@ -424,9 +427,9 @@ World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的�
 不能当作将来加载、落地点安全、待付费用或传送授权。本提交未运行构建、BDS、
 客户端或自动测试。
 
-锁定版依据：[引擎脚位与站稳判定](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/actor/Actor.cpp)、
-[方块碰撞形状](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/BlockType.h)、
-[区块加载状态](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/chunk/LevelChunk.h)。
+锁定版依据：[引擎脚位与站稳判定](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.cpp)、
+[方块碰撞形状](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/BlockType.h)、
+[区块加载状态](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/chunk/LevelChunk.h)。
 
 ## 隔离宅地：床、门与部分玩家手动机关
 
@@ -434,11 +437,11 @@ World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的�
 `config/world-fixture-validation.id` 时启用。关闭或不配置时不增加行为；仓库不含默认存档或配置。
 
 - 右键原版床、橡木门、铁门、拉杆、石/橡木按钮时，Host 在固定版
-  [原生使用前置事件](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/ll/api/event/player/PlayerInteractBlockEvent.cpp)
+  [原生使用前置事件](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerInteractBlockEvent.cpp)
   核对实际存档、在线认证和 World 权限。只授权已核实的方块；非主世界或引擎不允许床重生的维度不授权使用床。这不代替全世界爆炸保护。
 - 床或门的使用、直接破坏均校验两格。在原生
-  [BedBlock](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/BedBlock.h)
-  和 [DoorBlock](https://github.com/LiteLDev/LeviLamina/blob/v26.51.6/src/mc/world/level/block/DoorBlock.h)
+  [BedBlock](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/BedBlock.h)
+  和 [DoorBlock](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/DoorBlock.h)
   数据中互相确认另一半，相关区块已加载且状态明确才交给权限判断。如果床跨宅地，能在一侧操作的玩家不因此得到另一侧权限。
 - 此切片只保护明确列出的原版组件和实际接入的点击/破坏路径。前置右键可能在原版选择动作之前拦下整个受保护块的点击；不推定跨界放置、其他门变体、支撑连锁破坏、自动红石传播、活塞、火焰或其他爆炸均已覆盖。未运行构建、BDS 或客户端。
 
@@ -448,8 +451,8 @@ World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的�
 `config/world-explosion-validation.id`。源码不附默认文件。不配置不安装 hook；
 已匹配到隔离存档但此配置无效、标记不可核实或 hook 安装失败时，不通过 Host 启用。
 
-固定版本 [原生可变爆炸事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/events/ExplosionStartedEvent.h)
-由 [BlockEventCoordinator](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/events/BlockEventCoordinator.h)
+固定版本 [原生可变爆炸事件](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/events/ExplosionStartedEvent.h)
+由 [BlockEventCoordinator](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/events/BlockEventCoordinator.h)
 传递。[官方 Bedrock 前置脚本接口](https://learn.microsoft.com/en-us/minecraft/creator/scriptapi/minecraft/server/explosionbeforeevent?view=minecraft-bedrock-stable)
 允许取消爆炸或改写受影响方块；支持同一 BDS 版本的
 [Endstone v0.11.13](https://github.com/EndstoneMC/endstone/blob/v0.11.13/src/endstone/runtime/bedrock_hooks/script_block_gameplay_handler.cpp)
@@ -469,14 +472,14 @@ World 仍会在写入时依据实际宅地权限拒绝访客。这里核验的�
 拦截；只匹配文件而未匹配真实存档、标记或游戏线程，不会为其他存档开启行为。
 
 接入固定版
-[FireBlock::checkBurn](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/block/FireBlock.h#L49-L57)
+[FireBlock::checkBurn](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/FireBlock.h)
 收到的真实目标方块和火源方块，并从同一个原生 `BlockSource` 取得实际存档与维度。
 Host 在游戏线程调用现有 World `EW_FIRE`：两列都不属于任何宅地才执行原来的
 燃烧检查；涉及宅地或无法取得可信策略时跳过这次检查。没有坐标猜测、凭玩家判断
 火源归属、主动读取区块、重写方块或调整全局游戏规则。获准的调用原参数照常传递。
 
 同一开关还接入固定版
-[LeviLamina FireSpreadEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/world/FireSpreadEvent.cpp#L16-L45)：
+[LeviLamina FireSpreadEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/world/FireSpreadEvent.cpp)：
 只在引擎 `FireBlock::onPlace` 范围内已通过原版 `mayPlace` 后发布，取消会使该次
 引擎落点检查返回失败。该事件只给出实际目标与区块源，不提供火源；因此单独走
 1.3 的 `EW_FIRE_PLACEMENT`，只检查目标宅地，绝不伪造来源。保留此前取消状态；
@@ -491,7 +494,7 @@ Host 在游戏线程调用现有 World `EW_FIRE`：两列都不属于任何宅�
 
 当真正匹配克隆存档的 `world-validation.json` 及同一存档标记后，运营者可另行配置 `world-pvp-validation.json`：版本字段 `schema_version` 必须为 1，`world_instance_id` 必须匹配已核验标记；`safe_bounds` 至少有一条已人工核验的主城等安全界线，按 `[dimension,x0,z0,x1,z1]` 表达半开横向边界，覆盖所有高度。`arena_windows` 可留空；每个显式开放的演武场窗口为 `[dimension,x0,z0,x1,z1,opensUnixMs,closesUnixMs]`（开始含、结束不含）。未提供此文件不新增拦截，已明确启用但无法核验的配置不会当作可用授权。仓库不提供默认坐标、时间或生产设置。
 
-对固定 [LeviLamina v26.51.6 的可取消伤害前置事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/entity/ActorHurtEvent.cpp#L22-L36)，只有在伤害发生时能从同一隔离存档识别直接玩家，或核实下列间接伤害的实际责任玩家，才交给 World 的 `EW_DUEL`：
+对固定 [LeviLamina v26.60.14 的可取消伤害前置事件](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/entity/ActorHurtEvent.cpp)，只有在伤害发生时能从同一隔离存档识别直接玩家，或核实下列间接伤害的实际责任玩家，才交给 World 的 `EW_DUEL`：
 
 - **箭矢命中：**事件必须报告原生子实体箭矢和负责的玩家；实时箭实体独立提供的射手 ID 也必须与伤害记录一致。不能用距离、箭的朝向或最近攻击者代替。
 - **驯服狼近战：**事件须能找回同一只伤害实体，读取它当前的驯服状态和主人 ID。主人无法确认或不在线时不予放行；无主人且未驯服的野狼伤害维持原引擎行为。
@@ -554,7 +557,7 @@ World 的受信 Host 私有服务 1.1 按当前认证属主查询现行主居所
 免费核心地标共享传送尝试冷却，不会扣费、自动重试或发布通告。
 
 已经在落点时不移动；否则只调用一次锁定版
-[LeviLamina Actor::teleport](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/Actor.cpp#L182-L189)。
+[LeviLamina Actor::teleport](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Actor.cpp)。
 只有从真实 Level 观察到同一会话到达目标脚位才提示抵达；结果不明只报未确认。
 本命令不提供跨维度、非主居所付费返回、公众传送或卸载区块加载。本切片为源码
 接线，未构建、未执行测试或在 BDS/客户端运行。集中验收须覆盖更换主居所、
@@ -630,27 +633,46 @@ Host 日志就是同一 Core 持久事务和原单状态，不并行维护容易
 
 只在已核验现有 World 隔离存档后，同时显式提供 `config/world-remains-validation.id` 和实际存档里的 `.eternalworld-remains-validation-id`，内容都须是同一实际世界标识。默认不钩保护，也不创建任何文件。
 
-[死亡装备原生入口](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/player/Player.h) 内，必须同一确证玩家这一轮原生死亡，并由 [原生生成器](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/level/Spawner.h) 收到该玩家作为源、实际返回一个新物品实体。取同次死亡前的确切物品存档快照；掉落后只认同一实体地址、持久 ID、运行时 ID、实际维度、[原生来源 ID](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/item/ItemActor.h)、等量和完整存档快照。禁止用位置、时间邻近或材质近似标记，不重写或再次生成任何物品。
+26.60 只导出 [Mob 装备掉落入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/Mob.h)。只有在同一玩家的 `Player::die` 内实际经过该入口才采集。未经过的路径不签发保护记录。需在实服逐项验证玩家、怪物和嵌套死亡的区别。
+
+在该入口内，必须同一确证玩家这一轮原生死亡，并由 [原生生成器](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/Spawner.h) 收到该玩家作为源、实际返回一个新物品实体。取同次死亡前的确切物品存档快照；掉落后只认同一实体地址、持久 ID、运行时 ID、实际维度、[原生来源 ID](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/item/ItemActor.h)、等量和完整存档快照。禁止用位置、时间邻近或材质近似标记，不重写或再次生成任何物品。
 
 从该次真实原生死亡开始，最多 600 秒只允许同一认证 Core 玩家通过已覆盖的玩家拾取入口取到原实体。原主人仍走原版拾取，包括容量限制；陌生或未经认证玩家不获准从该入口拾取该确证实体。有效期届满解除守卫。正常死亡掉落、一般扔物、普通实体和证据不足的路径保持原样。
 
-**这不是保证物品存活 600 秒。** 不更改原版自然消失、合并、火焰、销毁或清理行为；不保护未知来源、后续堆叠变化、分流装备、漏斗、其他插件直取、命令或跨区重新加载后的实体。重启/停用不恢复观察，不创建坟墓或补发物品。项目现有清扫计划没有实际已核验的原生移除入口，未把清扫意图当作拦截。仍待 Windows/BDS 实机确认原生来源链和每个拾取路径。
+**这不是保证物品存活 600 秒。** 不更改原版自然消失、合并、火焰、销毁或清理行为；在原生 Hopper 的 _tryMoveInItem 传入具体物品实体时也核对遗物，拒绝吸入仍受保护的原件。不保护未知来源、后续堆叠变化、分流装备、其他插件直取、命令或跨区重新加载后的实体。重启/停用不恢复观察，不创建坟墓或补发物品。项目现有清扫计划没有实际已核验的原生移除入口，未把清扫意图当作拦截。仍待 Windows/BDS 实机确认原生来源链和每个拾取路径。
 
+
+## 可选的原件重载保护
+
+启用上述遗物保护后，如需跨重启核验，请另在配置目录提供 `world-remains-reload-validation.id`，在隔离存档提供 `.eternalworld-remains-reload-validation-id`，两者都须精确匹配同一世界标识。未提供时延续单次运行的保护。
+
+World 在自己的数据目录按需创建 `remains.sqlite3`，同次死亡的原件以一次事务登记。每次最多 48 份，全库最多 512 份，每份原始物品序列化数据不超过 4096 字节。数据库含私有物品和身份信息，随测试存档私下保管。到期记录在后续写入时清理。写入冲突整批回滚，本次运行仍保留已确认的内存保护。
+
+重新启用后，只在剩余保护时间内匹配相同隔离存档、持久实体、来源、维度及完整物品字节。重新取得的实体还须通过引擎反查。运行期对象地址和临时 ID 不会落盘。600 秒按最初死亡时间计算。该功能不改变原版销毁时限，不创建魂冢或补发物品。世界中的实体重载、合并、漏斗和拾取仍需真实 BDS 验证。
 
 ## 隔离存档：清扫预演，不执行删除（§60–63）
 
 私有 `config/world-cleanup-preview.json` 只在既有隔离 World 校验路径成立时读取，并须在同一实际存档保存 `.eternalworld-cleanup-preview-id`，内容恰好为该世界 ID。配置恰有五个字段：`mode` 为 `isolated-preview-only`，`world_instance_id` 和实际世界完全相同，`box` 为 `[维度,x0,y0,z0,x1,y1,z1]` 的左闭右开盒（每边最多 64 格），`observe_types` 从石头、泥土、圆石三个原版物品 ID 中挑 1–3 种，`minimum_native_age` 为 1–6000 的原生 Age 字段阈值（不把它当成现实秒数）。必须有已认证玩家在盒内且服务器已完整加载该范围，才读取实体；不主动加载区块、不扫全世界、不写玩家或存档。没有内置坐标、私配或跨服默认行为。
 
 - 正常预演约每 900 秒；以真实 tick 发出约 30 秒和约 10 秒两次明确的“预演”通知。晚来的 tick 不合并两次通知：最后一次提示后至少再等 10 秒；不并发两种预演。
-- 低 TPS 使用[固定版 ServerLevel 原生 tick 事件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/world/ServerLevelTickEvent.cpp) 和 `getCurrentServerTick` 的连续唯一 ID，在单调时钟的非重叠窗口中数实际推进。至少连续 10 秒的完整窗口都严格低于 15 TPS 才安排预演，预告过程中恢复或断样则取消；该入口至少 450 秒冷却。重复、跳号、乱序或间隔超过 1 秒中断低速判定，不把缺样说成低速，不补造或推算 tick。
-- 只读[固定版 ItemActor](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/item/ItemActor.cpp) 和原生经验球。可确证遗物、有原件变化或缺证据的遗物、带来源物、带存档数据/命名/Lore/附魔、堆叠和名单外物品均保留；只按“归属未核实的名单物品”统计外观及元数据一致的石土等，不称“无主”或“可删除”。贵重装备、矿物、道具、不可交互的受保护实体和任何其他生物/载具不进入删除候选。超过 512 个合计观察对象或没有已加载现场，不作部分统计。
+- 低 TPS 使用[固定版 ServerLevel 原生 tick 事件](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/world/ServerLevelTickEvent.cpp) 和 `getCurrentServerTick` 的连续唯一 ID，在单调时钟的非重叠窗口中数实际推进。至少连续 10 秒的完整窗口都严格低于 15 TPS 才安排预演，预告过程中恢复或断样则取消；该入口至少 450 秒冷却。重复、跳号、乱序或间隔超过 1 秒中断低速判定，不把缺样说成低速，不补造或推算 tick。
+- 只读[固定版 ItemActor](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/item/ItemActor.cpp) 和原生经验球。可确证遗物、有原件变化或缺证据的遗物、带来源物、带存档数据/命名/Lore/附魔、堆叠和名单外物品均保留；只按“归属未核实的名单物品”统计外观及元数据一致的石土等，不称“无主”或“可删除”。贵重装备、矿物、道具、不可交互的受保护实体和任何其他生物/载具不进入删除候选。超过 512 个合计观察对象或没有已加载现场，不作部分统计。
 - 实际删除始终为 0。单独统计观察到的经验球数量，不计算未经证明的经验值，不合并或移除经验球。不执行移除、清扫、丢失回收、掉落降权或维护进出。此处只是预演与本地汇总审计，不声称原版清扫或 §62/63 全部执行。未运行 Windows 构建、测试或 BDS。
 
 
 ### §63 原版经验球合并的只读观测
 
-[Mojang 的 Bedrock 发布说明](https://www.minecraft.net/en-us/article/1-19-60-update-available-bedrock)记载了同一方块内生成的经验球原版合并及引擎上限。项目固定的 [ExperienceOrb 原生声明](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/world/actor/item/ExperienceOrb.h#L75-L87)仅暴露生成时尝试合并的函数：输入区域位置和名义 XP，只有布尔结果，没有接收量、余量、旧/新实体身份关联、耐久修补分配或重载证明。不能用这个返回值安全合并两颗已存在的球，也不能据此声称数量守恒或任何性能增益。
+**26.60.14 暂不可用。** 当前服务端未导出合并函数。即使存在下述标记也只提示此项不可用，不会报告合并成功或零次合并。只读清扫盘点、经验球数量和 Life 拾取验证独立保留。以下是支持该接口时的观测规则。
+
+[Mojang 的 Bedrock 发布说明](https://www.minecraft.net/en-us/article/1-19-60-update-available-bedrock)记载了同一方块内生成的经验球原版合并及引擎上限。项目固定的 [ExperienceOrb 原生声明](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/item/ExperienceOrb.h)仅暴露生成时尝试合并的函数：输入区域位置和名义 XP，只有布尔结果，没有接收量、余量、旧/新实体身份关联、耐久修补分配或重载证明。不能用这个返回值安全合并两颗已存在的球，也不能据此声称数量守恒或任何性能增益。
 
 在上述隔离预演已正确绑定时，另有由服主实际放置的 `.eternalworld-native-orb-merge-watch-id`（普通文件，内容同一世界 ID）才启用观测。范围仅限已核准预演盒中**发起尝试的位置**，目标经验球位置和身份未知。引擎函数按原参数执行一次并原样返回。在游戏线程仅用两个饱和计数保留最外层观测调用数和原生返回 `true` 的次数；冷却预演时写本服日志，不逐次广播，不保留 XP 数或玩家标识。默认关闭；删除独立标记后在真实 tick 定期发现并停用，重启不续计。
 
 此观测不发起合并、不增减球或玩家经验、不记录扣减或守恒结果，也不输入 Life019。Life019 仍以实际等级/点数正增量及已消费球原 ID 去重；经历原版合并的单个物理球不能据此外推为哪个原始掉落或已有几个源。只读源未构建或实机验证；§63 的额外优化仍未开放。
+
+
+## 隔离机械边界（活塞及方块漏斗）
+
+新增独立私有开关 `config/world-automation-validation.id`，内容须与已核验隔离世界标识相同，默认不启用。使用固定 LeviLamina 源码的 `PistonBlockActor::_checkAttachedBlocks` 原生规划结果、`getFacingDir`、附着与破坏列表，以及 `HopperBlockActor::_tick`。活塞只有在原生规划返回成功、实际方块及相关已载入位置均处于同一地籍（或均无宅地）时才返回许可；对方向未确认的伸缩，两侧候选都检查。方块漏斗保守检查本格、六邻格及已确认箱柜足迹，防止跨地籍自动搬运；不推定实际选中的容器。任何公共保护区、未加载或不明确位置均拒绝该次机械操作。此保守策略可能暂停贴边但本次没有跨界的装置；不加载新区块，不修改原生物品、列表或存档。矿车漏斗、其它间接搬运和活塞运行中断/重启的全路径尚需独立接入或实测。
+
+固定头文件：[PistonBlockActor](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/actor/PistonBlockActor.h)、[HopperBlockActor](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/level/block/actor/HopperBlockActor.h)。新增 World 原生接口 1.5 的容器自动搬运查询，未改变结构大小或旧接口版本要求。尚未完成真实 BDS 原生调用时序及边界测试，不能标为全部机械保护已验收。

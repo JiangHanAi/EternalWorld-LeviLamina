@@ -581,6 +581,9 @@ class Core {
     RapidGainPage rapidGainHistory(const Actor& operatorActor,std::int64_t before) const;
     std::optional<unsigned> reserveRapidGainNotices();
     BalanceResult balance(std::string_view uuid, Asset asset = Asset::Coin) const;
+    // A fully authenticated pre-join account is not yet a player session.
+    // Read the current staff membership only. This never creates a player.
+    bool maintenanceStaff(std::string_view trustedXuid) const;
     bool hasRole(const Actor &actor, Role role) const;
     // Action capability only. Runtime must additionally enforce self/target scopes.
     bool hasPermission(const Actor &actor, Permission permission) const;

@@ -1,8 +1,9 @@
 param([string]$Directory = 'bin/Eternal', [string]$Report = 'artifacts/production-isolation.json')
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'BuildPaths.ps1')
 $root = Join-Path $projectRoot $Directory
-$llvm = Join-Path $projectRoot '.deps/LLVM22/bin'
+$llvm = $llvmBinPath
 $modules = @('EternalCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
 $expected = @('EternalHost.dll') + @($modules | ForEach-Object { 'modules/'+$_.ToString()+'.dll' })
 $actual = @((Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.dll').FullName | ForEach-Object { $_.Substring($root.Length+1).Replace([char]92,[char]47) })
@@ -20,7 +21,7 @@ foreach ($relative in $expected) {
     } elseif ($inspectionText -match 'Name: (?:ll_mod_load|LeviLamina\.dll|bedrock_runtime\.dll)') {
         throw "Internal production module unexpectedly depends on LL/BDS entry points: $relative"
     }
-    if ($inspectionText -match '(?i)Name: (?:EternalCoreValidation|CoreValidationModule|EternalTestConsumer|LiteLoader|LegacyScriptEngine|LegacyMoney|LegacyRemoteCall).*\.dll') { throw "Validation/legacy DLL dependency leaked: $relative" }
+    if ($inspectionText -match '(?i)Name: (?:EternalCoreValidation|EternalCommerceValidation|EternalManagementValidation|CoreValidationModule|EternalTestConsumer|LiteLoader|LegacyScriptEngine|LegacyMoney|LegacyRemoteCall).*\.dll') { throw "Validation/legacy DLL dependency leaked: $relative" }
     $pdb = [IO.Path]::ChangeExtension($dll, '.pdb')
     if (-not (Test-Path -LiteralPath $pdb -PathType Leaf)) { throw "Production debug symbols required for test-hook scan: $relative" }
     $symbols = & (Join-Path $llvm 'llvm-pdbutil.exe') 'dump' '--publics' '--globals' $pdb 2>&1

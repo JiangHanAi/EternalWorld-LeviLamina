@@ -14,6 +14,10 @@
 #include <string>
 
 namespace eternal::adapter {
+// The pinned 26.60 server has no public merge-result API. Never infer
+// merge success from spawn calls or XP changes. The previous observer
+// requires a build whose server API exports the exact merge function.
+#if defined(ETERNAL_LL_HAS_ORB_MERGE_RESULT)
 namespace {
 struct Scope {
     eternal::host::Host& host;
@@ -100,4 +104,17 @@ std::optional<NativeOrbMergeWatch::Counts> NativeOrbMergeWatch::read(Level& leve
     }catch(...){}
     return {};
 }
+#else
+struct NativeOrbMergeWatch::Impl {};
+NativeOrbMergeWatch::NativeOrbMergeWatch()=default;
+NativeOrbMergeWatch::~NativeOrbMergeWatch()=default;
+void NativeOrbMergeWatch::enable(eternal::host::Host&,eternal::host::LogSink log,Level&,
+        std::string_view,int,const AABB&) noexcept {
+    try{log(EM_LOG_WARNING,"当前加载器不提供经验球合并结果，未启用此观测。清扫预演仍只读。");}catch(...){}
 }
+void NativeOrbMergeWatch::disable() noexcept {}
+std::optional<NativeOrbMergeWatch::Counts> NativeOrbMergeWatch::read(Level&) const noexcept {
+    return std::nullopt;
+}
+#endif
+} // namespace eternal::adapter

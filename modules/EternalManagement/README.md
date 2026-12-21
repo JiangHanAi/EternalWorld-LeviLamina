@@ -76,9 +76,9 @@
 
 Core 只在新伴礼原单出资和手续费扣款前检查，暂停时不扣款、不建立托管，也不写入永久拒付回执或占用该请求键。已办理原单确认、领取和到期退款均不受这条策略影响。管理预警历史区分曾经记录的伴礼范围和当前实际受限状态。没有其他消费限制、寄售/提现拦截或自动处罚。
 
-### 江湖整修：未接入引擎准入
+### 江湖整修：隔离服维护准入
 
-锁定的 LeviLamina v26.51.6 [PlayerConnectEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerConnectEvent.cpp#L21-L37) 拦的是已有 `ServerPlayer` 的登录消息方法，取消只是不发该消息。[PlayerJoinEvent](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/ll/api/event/player/PlayerJoinEvent.cpp#L11-L28) 接到的是既有玩家的本地初始化包，取消不能证明连接已清理或玩家未进入世界。固定版 [网络处理器头文件](https://github.com/LiteLDev/LeviLamina/blob/32fcaa02baa38371b705358801c7d185c284233e/src/mc/network/ServerNetworkHandler.h#L613-L695) 声明了认证与裁决方法，但未公开实现，不能据此确认统一拒绝入口、副客户端覆盖或原生清理顺序。不安装这些钩子充当整修；不会踢出在线玩家、修改原版登录行为或假称已经开放或关闭服务器。
+锁定的 LeviLamina v26.60.14 [PlayerConnectEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerConnectEvent.cpp) 拦的是已有 `ServerPlayer` 的登录消息方法，取消只是不发该消息。[PlayerJoinEvent](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/ll/api/event/player/PlayerJoinEvent.cpp) 接到的是既有玩家的本地初始化包，取消不能证明连接已清理或玩家未进入世界。固定版 [网络处理器头文件](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/network/ServerNetworkHandler.h) 声明了认证与裁决方法，但未公开实现，不能据此确认统一拒绝入口、副客户端覆盖或原生清理顺序。当前 [Host 适配](../../host/EternalHost/native/MaintenanceAdmission.cpp)在已核验的隔离档监听主客户端和分屏的原生认证入口，并核对初始名单、当前名单和 Core 当前职司。此流程不踢出在线玩家。撤权、分屏拒绝与连接清理仍需实服验收。详见[维护配置](../../docs/PHASE7_CLOCK_AND_ENFORCEMENT.md)。
 
 ### 快速入账预警（Core 024，仅隔离钱包）
 

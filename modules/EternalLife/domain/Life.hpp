@@ -511,6 +511,7 @@ public:
     FriendPage friends(std::string_view player) const;
     // Read the live symmetric privacy decision without sharing Life data.
     FriendStatus travelInvitationPolicy(std::string_view first, std::string_view second) const;
+    FriendStatus friendDiscoveryAllowed(std::string_view requester,std::string_view target) const;
     // Only the game-thread trusted Host asks this for its already-verified live actors.
     FriendStatus presenceReady(std::string_view actor) const;
     FriendResult presenceMatch(std::string_view subject,std::string_view receiver) const;

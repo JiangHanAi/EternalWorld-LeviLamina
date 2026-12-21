@@ -1,4 +1,8 @@
 #include "Host.hpp"
+#include "EternalSDK/Content/content_abi.h"
+#include "EternalSDK/Content/commissions_abi.h"
+#include "EternalSDK/Content/commission_rewards_abi.h"
+#include "EternalSDK/UI/presentation_abi.h"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/Life/world_invite_policy_abi.h"
 #include <algorithm>
@@ -151,7 +155,14 @@ struct Host::Impl {
             if(n->phase!=Phase::Enabling)return EM_NOT_READY;
             if(!header(offer)||!valid(offer->id,128)||!identifier(view(offer->id))||!offer->api_major||!offer->table||!offer->table_size||offer->table_size>65536||offer->reserved)return EM_INVALID_ARGUMENT;
             std::string id(view(offer->id));
-            const bool own=id.starts_with(n->report.id+".") || (n->report.id==EM_CORE_MODULE_ID && (id==EM_CORE_SERVICE_ID || id==EC_PHASE2_SERVICE_ID));
+            // Public SDK service IDs predate the lower-case module namespaces.
+            // Only the exact contract's owner may publish an SDK alias.
+            const auto& owner=n->report.id;
+            const bool own=id.starts_with(owner+".") ||
+                (owner==EM_CORE_MODULE_ID && (id==EM_CORE_SERVICE_ID || id==EC_PHASE2_SERVICE_ID)) ||
+                (owner=="content" && (id==ETERNAL_CONTENT_SERVICE_ID || id==ETERNAL_COMMISSIONS_SERVICE_ID ||
+                    id==ETERNAL_COMMISSION_REWARDS_SERVICE_ID)) ||
+                (owner=="presentation" && id==EP_SERVICE_ID);
             if(!own)return EM_CONFLICT;
             if(h.services.contains(id))return EM_CONFLICT;
             auto count=std::count_if(h.services.begin(),h.services.end(),[&](auto& x){return x.second.owner==n;});

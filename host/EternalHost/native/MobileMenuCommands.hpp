@@ -23,11 +23,11 @@ inline bool sameName(std::string_view left,std::string_view right) noexcept {
 
 // Read only, from the exact registry used by the server registrar. A
 // disabled signature or one end of an alias also reserves the name.
-inline bool vacant(const CommandRegistry& registry,const std::string& name) {
-    if (registry.findCommand(name)) return false;
-    auto parsed=registry.getCommandName(name);
-    if (!parsed.empty() && parsed.front()=='/') parsed.erase(0,1);
-    if (!parsed.empty() && !sameName(parsed,name)) return false;
+inline bool vacant(CommandRegistry& registry,const std::string& name) {
+    // All three candidates are bare, lowercase ASCII literals. Refuse command
+    // lines, prefixes and arguments before checking signatures and alias ends.
+    if (name.empty() || !std::all_of(name.begin(),name.end(),[](char c){return c>='a'&&c<='z';}) ||
+        registry.findCommand(name)) return false;
     if (std::any_of(registry.mSignatures.begin(),registry.mSignatures.end(),[&](const auto& pair) {
         return sameName(pair.first,name);
     })) return false;
@@ -40,7 +40,7 @@ struct Registered { bool entry{}; std::array<bool,2> alias{}; };
 template<class Callback>
 Registered registerAvailable(Callback&& callback) {
     Registered result{};
-    const auto server=ll::service::getCommandRegistry(false);
+    auto server=ll::service::getCommandRegistry(false);
     const auto mod=ll::mod::NativeMod::current();
     const std::string name(primary);
     if (!server || !mod || !vacant(*server,name)) return result;

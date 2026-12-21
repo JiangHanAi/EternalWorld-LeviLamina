@@ -1,15 +1,14 @@
 #include "LifeCommissionHooks.hpp"
+#include "HarvestPolicy.hpp"
 #include "EternalSDK/Content/commissions_abi.h"
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/entity/MobDieEvent.h"
+#include "NativeMovementSample.hpp"
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
-#include "mc/common/Globals.h"
 #include "mc/deps/core/file/PathBuffer.h"
-#include "mc/entity/components/ActorOwnerComponent.h"
 #include "mc/entity/components/MoveInputComponent.h"
 #include "mc/entity/components/MobHurtTimeComponent.h"
-#include "mc/entity/components/PlayerPreMobTravelComponent.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/world/gamemode/SurvivalMode.h"
 #include "mc/world/level/BlockPos.h"
@@ -23,7 +22,6 @@
 #include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/PlayerMovementSettings.h"
-#include "mc/world/actor/provider/PlayerMovement.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/Tick.h"
 #include "mc/world/level/dimension/DimensionType.h"
@@ -166,7 +164,12 @@ struct WheatScope {
     fs::path path;
     EcId128 world;
     LifeCommissionHooks::LiveActor actor;
-    struct Candidate {Player* player; EcPlayerId id; BlockPos pos;};
+    bool moreCrops{};
+    struct Candidate {Player* player; EcPlayerId id; BlockPos pos; bool extra;};
+    bool approved(bool extra) const {
+        return fs::equivalent(path,fs::canonical(fs::u8path(raw)))&&wheatMarker(path,marker)&&
+            (!extra||(moreCrops&&markerMatches(path,".eternalworld-commission-crops-id",marker)));
+    }
 
     bool inSave(Player& player) const {
         const auto live=ll::service::getLevel();
@@ -188,19 +191,22 @@ struct WheatScope {
     std::optional<Candidate> before(Player& player,const BlockPos& pos) const {
         if (!inSave(player)) return {};
         const auto* block=loadedCell(player,pos);
-        if (!block||block->getTypeName()!="minecraft:wheat") return {};
+        if (!block) return {};
+        const auto& type=block->getTypeName();
+        if (!harvest::eligible(type,7,moreCrops)) return {};
+        const bool extra=type!="minecraft:wheat";
         const auto* state=block->getBlockType().getBlockState(HashedString{std::string_view{"growth"}});
-        if (!state||block->getState<int>(*state)!=7) return {};
+        if (!state||!harvest::eligible(type,block->getState<int>(*state).value_or(-1),moreCrops)) return {};
         const auto eye=player.getEyePos();
         const Vec3 center{static_cast<float>(pos.x)+.5f,static_cast<float>(pos.y)+.5f,static_cast<float>(pos.z)+.5f};
         const double dx=static_cast<double>(eye.x)-center.x,dy=static_cast<double>(eye.y)-center.y,
                      dz=static_cast<double>(eye.z)-center.z;
         const auto distance=dx*dx+dy*dy+dz*dz;
         if (!std::isfinite(distance)||distance>36.0||!player.canSee(center,ShapeType::Collision)) return {};
-        if (!fs::equivalent(path,fs::canonical(fs::u8path(raw)))||!wheatMarker(path,marker)) return {};
+        if (!approved(extra)) return {};
         const auto current=actor(player);
         if (!current||(!current->low&&!current->high)) return {};
-        return Candidate{&player,*current,pos};
+        return Candidate{&player,*current,pos,extra};
     }
     void after(const Candidate& observed) const {
         // Never dereference the pre-break Player after an engine callback.
@@ -211,7 +217,7 @@ struct WheatScope {
             if (&candidate!=observed.player||!inSave(candidate)) return true;
             const auto current=actor(candidate);
             const auto* block=loadedCell(candidate,observed.pos);
-            if (current&&sameId(*current,observed.id)&&block&&block->isAir()) {
+            if (current&&sameId(*current,observed.id)&&block&&block->isAir()&&approved(observed.extra)) {
                 if (const auto* api=wheatApi(host)) {
                     const ElVerifiedMatureWheat proof{sizeof(proof),EL_COMMISSIONS_NATIVE_VERSION,world,*current,
                         wall(),observed.pos.x,observed.pos.y,observed.pos.z,0};
@@ -488,20 +494,14 @@ LL_TYPE_INSTANCE_HOOK(
         scope->finishWrite(*witness,after.isAir(),ironKind(after));
     } catch (...) {try {scope->forget(this);} catch (...) {}}
 }
+// 26.60 removed the legacy numeric-ID setter. Invalidate evidence on both
+// sides of a volume replacement, even if individual writes are not reported.
 LL_TYPE_INSTANCE_HOOK(
     IsolatedIronChunkReplace,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setBlockVolume,void,
     BlockVolume const& blocks,uint yOffset
 ) {
     if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
     origin(blocks,yOffset);
-    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
-}
-LL_TYPE_INSTANCE_HOOK(
-    IsolatedIronChunkLegacyReplace,ll::memory::HookPriority::Normal,LevelChunk,&LevelChunk::setAllBlockTypeIDAndData,void,
-    buffer_span<BlockID> ids,buffer_span<NibblePair> data
-) {
-    if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
-    origin(std::move(ids),std::move(data));
     if (const auto scope=activeIron.load(std::memory_order_acquire)) try {scope->forget(this);} catch (...) {}
 }
 LL_TYPE_INSTANCE_HOOK(
@@ -596,11 +596,11 @@ struct WalkingScope {
         const auto& context=player.getEntityContext();
         const auto input=context.tryGetComponent<MoveInputComponent>();
         const auto hurt=context.tryGetComponent<MobHurtTimeComponent>();
-        const auto position=PlayerMovement::getPositionMode(context);
+        const auto position=context.tryGetComponent<PlayerPositionModeComponent>();
         if ((mode!=GameType::Survival&&mode!=GameType::Adventure)||
             !settings.mPlayerTickConfig.get().mIsStrictMovement||
             settings.mReplay.get().mMode==ReplayStateMode::Off||
-            position!=PlayerPositionModeComponent::PositionMode::Normal||
+            !position||position->mPositionMode!=PlayerPositionModeComponent::PositionMode::Normal||
             !input||(hurt&&hurt->mValue>0)) {unprime();return;}
         const auto& desired=input->mMove.get();
         const auto intent=desired.x*desired.x+desired.y*desired.y;
@@ -668,24 +668,16 @@ struct WalkingScope {
     }
 };
 std::atomic<std::shared_ptr<WalkingScope>> activeWalking{};
-LL_STATIC_HOOK(
-    IsolatedOverworldTravel,ll::memory::HookPriority::Normal,&doPlayerMovementStatsEventSystem,void,
-    StrictEntityContext& context,ActorOwnerComponent& owner,
-    PlayerPreMobTravelComponent const& pre,StateVectorComponent const& state
-) {
-    // This is the native movement stats system's pre-travel position and
-    // current server state, not client positions or two sampled tick endpoints.
+LL_TYPE_INSTANCE_HOOK(IsolatedOverworldTravel,ll::memory::HookPriority::Normal,
+    Player,&Player::$normalTick,void) {
     const auto scope=activeWalking.load(std::memory_order_acquire);
-    if (scope&&scope->host.onBoundThread()) {
+    if (scope && scope->host.onBoundThread()) {
         try {
-            auto* self=owner.mActor.get();
-            // The ECS travel output must be the actual active server
-            // actor's state vector, never a detached simulation snapshot.
-            if (self&&!self->isClientSide()&&self->isPlayer() && &state.mPos.get()==&self->getPosition())
-                scope->record(static_cast<Player&>(*self),pre.mPos.get());
+            if (const auto start=eternal::adapter::movement::travelStart(*this)) scope->record(*this,*start);
+            else if (auto route=scope->routes.find(this);route!=scope->routes.end()) route->second.primed=false;
         } catch (...) {}
     }
-    origin(context,owner,pre,state);
+    origin();
 }
 } // namespace
 
@@ -706,7 +698,6 @@ struct LifeCommissionHooks::Impl {
         IronHook{[](){return IsolatedIronChunkSet::hook();},[](){return IsolatedIronChunkSet::unhook();}},
         IronHook{[](){return IsolatedIronChunkSetSimple::hook();},[](){return IsolatedIronChunkSetSimple::unhook();}},
         IronHook{[](){return IsolatedIronChunkReplace::hook();},[](){return IsolatedIronChunkReplace::unhook();}},
-        IronHook{[](){return IsolatedIronChunkLegacyReplace::hook();},[](){return IsolatedIronChunkLegacyReplace::unhook();}},
         IronHook{[](){return IsolatedIronChunkUnload::hook();},[](){return IsolatedIronChunkUnload::unhook();}},
         IronHook{[](){return IsolatedNaturalIronBreak::hook();},[](){return IsolatedNaturalIronBreak::unhook();}},
         IronHook{[](){return IsolatedOreFeature::hook();},[](){return IsolatedOreFeature::unhook();}},
@@ -742,6 +733,11 @@ struct LifeCommissionHooks::Impl {
     void armWheat(Level& level) {
         if (!wheatApi(host)||!wheatMarker(optedStorage,optedMarker)) return;
         auto scope=std::make_shared<WheatScope>(WheatScope{host,level,rawStorage,optedMarker,optedStorage,optedInstance,liveActor});
+        std::error_code error;
+        if (fs::symlink_status(optedStorage/".eternalworld-commission-crops-id",error).type()==fs::file_type::regular) {
+            try { scope->moreCrops=markerMatches(optedStorage,".eternalworld-commission-crops-id",optedMarker); }
+            catch (...) { warning("Unverified additional crop marker, keeping only wheat"); }
+        }
         std::shared_ptr<WheatScope> expected;
         if (!activeWheat.compare_exchange_strong(expected,scope,std::memory_order_acq_rel)) return;
         try {
@@ -749,7 +745,8 @@ struct LifeCommissionHooks::Impl {
             wheat.store(scope,std::memory_order_release);
             wheatHooked.store(true,std::memory_order_release);
             if (!active.load(std::memory_order_acquire)) {stopWheat();return;}
-            try {log(EM_LOG_INFO,"Life mature wheat observer active for one isolated save");} catch (...) {}
+            try {log(EM_LOG_INFO,scope->moreCrops?"Life mature crop observer active for one isolated save":
+                "Life mature wheat observer active for one isolated save");} catch (...) {}
         } catch (...) {
             (void)activeWheat.compare_exchange_strong(scope,{},std::memory_order_acq_rel);
             warning("Life could not enable the mature wheat observer");

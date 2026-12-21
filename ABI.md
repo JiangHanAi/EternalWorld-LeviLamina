@@ -34,6 +34,23 @@ Unload 后不得使用已复制的上下文字段或 instance 调用 Host。当�
 
 验证分为 C11 与 C++20 头/布局编译、真实 DLL 导出和调用、版本/结构大小错误测试、停用/卸载和完整 BDS 重启。任一层通过都不能代替其他层。便携 MinGW 只用于无 LL 的域/契约测试，不用于最终 LL Host DLL。
 
-Phase 2 保留上述旧布局，独立 Core API 1.4 为 312 字节表，前 240 / 264 / 296 字节保留完整 1.1 / 1.2 / 1.3 契约。新增路由、Invocation 和消费者仍使用 POD、size/version 和 Core 专属不透明票据；1.3 追加四个 consumer 函数，1.4 再追加公开角色名榜与本人流水只读函数，不改变 ABI major。Host 分别检查请求 minor 所需最小长度、provider 实际 minor 和完整函数指针尾部，旧 provider 不能满足新 consumer 请求。128 字节 native ingress 属于 Host 私有协议，模块查询路径禁止访问；公开模块从真实调用路由取得授权，不能直接伪造身份。详见 [契约](docs/PHASE2_API.md) 和权威 [头文件](sdk/EternalSDK/Core/phase2_abi.h)。合成测试专属的私有 C++ hooks 不在 SDK、运行配置、正式 DLL 或服务表中。
+## Core 扩展表
+
+[Phase 2 独立服务](sdk/EternalSDK/Core/phase2_abi.h)沿用原 96 字节 Core 1.0 前缀，按版本在表尾增加函数。以下为 Windows x64 的完整表长。
+
+| 版本 | 字节 | 关键能力 |
+|---|---:|---|
+| 1.1 | 240 | 身份、能力、事务与回执 |
+| 1.2 | 264 | 命令路由与调用上下文 |
+| 1.3 | 296 | 后台消费者注册、查询、确认与重试 |
+| 1.4 | 312 | 银两榜与本人账簿 |
+| 1.5 | 320 | 伴礼托管 |
+| 1.6 | 328 | 集市扣款 |
+| 1.7 | 336 | 集市扣款回执查询 |
+| 1.8 | 344 | 收购入账凭证查询 |
+
+C++ 客户端从 1.3 开始发现服务。调用新增接口前还要核对实际 minor、表长和对应函数指针。缺失能力时返回不支持。停用后丢弃旧表，启用时重新发现。详见[服务契约](docs/PHASE2_API.md)。
+
+Host 的 `core.native.maintenance.v1` 和 `world.native.remains.v1` 是各自独立的原生服务。业务模块不可查询这些接口，不能凭自报身份取得权限。
 
 验证变体通过 ETERNAL_CORE_VALIDATION_BUILD 编译隔离，测试 Runtime hooks 则另用 ETERNAL_CORE_RUNTIME_TESTING，后者禁止进入任何模块 DLL。正式 Core 无验证 marker / 消费者测试控制导出，配置不能开启验证入口。测试工具通过独立 Artifact 分发；正式 ZIP 的实际二进制及内容扫描是发布门槛。

@@ -33,7 +33,7 @@ inline bool leaseOnly(const Request& request) {
     if (request.parameter || !request.receipt.empty()) return false;
     return request.action==Action::Lease ||
            (request.action==Action::Contacts && request.contacts.action==contacts_panel::Action::Lease &&
-            !request.contacts.number && request.contacts.code.empty());
+            !request.contacts.number && request.contacts.code.empty() && request.contacts.target.empty());
 }
 inline bool exactReceipt(std::string_view receipt) {
     return receipt.size()==32 && receipt.find_first_not_of("0123456789abcdef")==receipt.npos &&

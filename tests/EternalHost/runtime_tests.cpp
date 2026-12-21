@@ -108,6 +108,16 @@ int main(int argc,char**) {
         test("failed Load cleans failing module and earlier dependencies",[]{depend(1,0);f[1].throw_load=true;auto h=host();std::string e;require(!h.load(candidates(),e),"Load exception falsely passed");require(f[0].disables==1&&f[1].disables==1&&f[0].unloads==1&&f[1].unloads==1&&f[0].closes==1&&f[1].closes==1,"Incomplete failure cleanup");});
         test("failed Enable cleans published services and allows retry",[]{depend(1,0);f[1].enable_result=EM_INTERNAL_ERROR;auto h=host();std::string e;require(h.load(candidates(),e)&&!h.enable(e),"Enable failure not handled");require(h.snapshot().service_count==0&&!h.snapshot().enabled,"Half-ready service leaked");f[1].enable_result=EM_OK;require(h.enable(e),e.c_str());});
         test("loader exception cannot escape Host boundary",[]{auto loader=std::make_unique<FakeLoader>();loader->throw_open=true;Host h(std::move(loader));std::string e;require(!h.load(candidates(),e)&&!e.empty(),"Loader exception escaped or passed");});
+        test("foreign modules cannot publish Content or Presentation SDK names",[]{
+            for(const char* id:{"EternalContent.Published","EternalContent.Commissions",
+                                "EternalContent.CommissionRewards","EternalPresentation.Render"}){
+                f[1].service=id;
+                auto h=host();std::string e;
+                require(h.load(candidates(),e),e.c_str());
+                require(!h.enable(e)&&h.snapshot().service_count==0,"Foreign alias published");
+                require(h.shutdown(e),e.c_str());
+            }
+        });
         test("service namespace and declared dependencies prevent provider spoof",[]{auto h=host();std::string e;require(h.load(candidates(),e)&&h.enable(e),e.c_str());auto r=reference();auto req=request("core.status");require(f[1].context.query_service(f[1].context.instance,&req,&r)==EM_CONFLICT,"Undeclared provider accessed");require(h.disable(e),e.c_str());f[1].service=EM_CORE_SERVICE_ID;require(!h.enable(e)&&h.snapshot().service_count==0,"Core provider spoof accepted");});
         test("synchronous event mutation and payload limits",[]{depend(1,0);f[0].subscribe=true;f[1].subscribe=true;f[0].self_unsubscribe=true;auto h=host();std::string e;require(h.load(candidates(),e)&&h.enable(e),e.c_str());require(h.publishEvent(event())==EM_OK&&h.publishEvent(event())==EM_OK,"Event dispatch failed");require(f[0].events==1&&f[1].events==2,"Unsubscribe mutation unsafe");auto huge=event();huge.data_size=65537;require(h.publishEvent(huge)==EM_INVALID_ARGUMENT,"Payload limit not enforced");});
         test("event recursion budget and bound module thread including unsubscribe",[]{f[0].subscribe=true;f[0].loop=true;auto h=host();std::string e;require(h.load(candidates(),e)&&h.enable(e),e.c_str());require(h.publishEvent(event())==EM_OK&&f[0].events==8,"Recursion budget failed");EmStatus result=EM_OK,removed=EM_OK;std::thread worker([&]{result=f[0].context.log(f[0].context.instance,EM_LOG_INFO,view("worker"));removed=f[0].context.unsubscribe(f[0].context.instance,f[0].token);});worker.join();require(result==EM_WRONG_THREAD&&removed==EM_WRONG_THREAD&&h.snapshot().subscription_count==1,"Foreign thread accepted or removed subscription");require(f[0].context.unsubscribe(f[0].context.instance,f[0].token)==EM_OK&&h.snapshot().subscription_count==0,"Owner thread cannot unsubscribe");});
@@ -175,9 +185,9 @@ int main(int argc,char**) {
         for(auto id:{"core","addon","extra"})std::filesystem::remove(folder/(std::string(id)+".dll"));
         std::filesystem::remove(folder);
 #ifdef _WIN32
-        std::cout<<"PASS: 23 Host runtime behavior groups (mock modules; no BDS claim)\n";
+        std::cout<<"PASS: 24 Host runtime behavior groups (mock modules; no BDS claim)\n";
 #else
-        std::cout<<"PASS: 20 Host runtime behavior groups (mock modules; terminal handoff unsupported; no BDS claim)\n";
+        std::cout<<"PASS: 21 Host runtime behavior groups (mock modules; terminal handoff unsupported; no BDS claim)\n";
 #endif
         return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}

@@ -89,6 +89,15 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
         };
         const auto nativeResult = host.publish_service(host.instance, &ingress);
         if (nativeResult != EM_OK) { runtime->disable(); return nativeResult; }
+        if (const auto* staff=runtime->maintenanceApi()) {
+            const EmServiceOffer maintenance{sizeof(maintenance), EM_STRUCT_VERSION,
+                view(EC_MAINTENANCE_SERVICE, sizeof(EC_MAINTENANCE_SERVICE)-1),
+                EC_MAINTENANCE_MAJOR, EC_MAINTENANCE_MINOR, 0, staff, sizeof(*staff), 0};
+            if (const auto status=host.publish_service(host.instance,&maintenance); status!=EM_OK) {
+                runtime->disable();
+                return status;
+            }
+        }
         if (const auto* firstJoin=runtime->firstJoinApi()) {
             const EmServiceOffer joinOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,
                 view(EC_FIRST_JOIN_SERVICE,sizeof(EC_FIRST_JOIN_SERVICE)-1),

@@ -3291,6 +3291,14 @@ bool blockedPair(sqlite3* db,std::string_view first,std::string_view second) {
     q.bind(1,first);q.bind(2,second);q.bind(3,second);q.bind(4,first);
     return q.row();
 }
+bool discoverable(sqlite3* db,std::string_view player,std::string_view target) {
+    if(player==target||blockedPair(db,player,target))return false;
+    Statement q(db,"SELECT EXISTS(SELECT 1 FROM profiles WHERE player=?) "
+                   "AND EXISTS(SELECT 1 FROM profiles WHERE player=?) "
+                   "AND NOT EXISTS(SELECT 1 FROM friendPrivacy WHERE player=? AND hidden=1)");
+    q.bind(1,player);q.bind(2,target);q.bind(3,target);
+    return q.row()&&q.integer(0)==1;
+}
 FriendResult applyFriend(sqlite3* db,std::string_view player,FriendAction action,
                          std::string_view operand,unsigned capacity,I now) {
     constexpr auto ok=FriendStatus::Ok, unavailable=FriendStatus::Unavailable,
@@ -3320,8 +3328,10 @@ FriendResult applyFriend(sqlite3* db,std::string_view player,FriendAction action
         return sqlite3_changes(db)==1?FriendResult{ok,0,{}}:FriendResult{unavailable,0,{}};
     }
     if(action==FriendAction::Request) {
-        const auto target=peerCode(db,operand);
-        if(target.empty()||target==player||blockedPair(db,player,target))return {unavailable,0,{}};
+        const bool selected=operand.starts_with("player:");
+        const auto target=selected?std::string(operand.substr(7)):peerCode(db,operand);
+        if(target.empty()||target==player||blockedPair(db,player,target)||
+           (selected&&!discoverable(db,player,target)))return {unavailable,0,{}};
         const auto [low,high]=ordered(player,target);
         Statement active(db,"SELECT id,state,sender FROM friendCases WHERE low=? AND high=? AND state IN (1,2)");
         active.bind(1,low);active.bind(2,high);
@@ -3387,7 +3397,7 @@ FriendResult applyFriend(sqlite3* db,std::string_view player,FriendAction action
 bool operandValid(FriendAction action,std::string_view operand) {
     switch(action) {
     case FriendAction::Code: case FriendAction::Rotate: return operand.empty();
-    case FriendAction::Request: return hexKey(operand);
+    case FriendAction::Request: return hexKey(operand)||(operand.starts_with("player:")&&hexKey(operand.substr(7)));
     case FriendAction::Hide: case FriendAction::Presence: return operand=="on"||operand=="off";
     case FriendAction::Block: return hexKey(operand)||caseNumber(operand)>0;
     case FriendAction::Accept: case FriendAction::Reject: case FriendAction::Withdraw:
@@ -3450,6 +3460,12 @@ FriendPage Life::friends(std::string_view player) const {
     } catch(const std::runtime_error&) {return {};}
 }
 
+FriendStatus Life::friendDiscoveryAllowed(std::string_view requester,std::string_view target) const {
+    if(!hexKey(requester)||!hexKey(target)||requester==target)return FriendStatus::Invalid;
+    std::lock_guard lock(impl_->mutex);
+    try{return discoverable(impl_->db,requester,target)?FriendStatus::Ok:FriendStatus::Unavailable;}
+    catch(...){return FriendStatus::StorageError;}
+}
 FriendStatus Life::travelInvitationPolicy(std::string_view first,std::string_view second) const {
     if (!hexKey(first) || !hexKey(second) || first==second) return FriendStatus::Invalid;
     std::lock_guard lock(impl_->mutex);

@@ -8,48 +8,40 @@ JiangHuWorld builds on vanilla exploration, construction, and survival, with a b
 
 This repository contains the native **C++20 server plugin and SDK for LeviLamina**. It does not provide a public server to join, a world download, or a complete dedicated-server installation.
 
-> **Source, validation, and deployment are separate**
->
-> This page describes the implementation in this repository. Check the [Windows Actions run](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) for the exact commit; isolated BDS, real-client, storage and launch acceptance require separate evidence. The sample configuration enables Core only. Gameplay features require their own permissions and isolated-world settings.
+## Testing all eight modules
 
-## Gameplay and implementation status
+<!-- eternal:generated -->
 
-| Area | Current development source | Still open |
+Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **1.26.60.5**
+
+<!-- /eternal:generated -->
+
+Choose the target commit in [Windows builds](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml). For the eight-module test, download **`JiangHuWorld-isolated-windows-x64`** and follow the [isolated setup guide](docs/ISOLATED_QUICKSTART.md). The standard `JiangHuWorld-windows-x64` package enables only Core by default. Keep the two sets of DLLs separate.
+
+This is an alpha build. Use a disposable instance separate from any 26.51 world. Check the [test report](TEST_REPORT.md) for the exact revision. Server restarts, two authenticated clients and persistence still require validation on that artifact.
+
+[Status](CURRENT_STATUS.md) · [Next steps](TODO.md) · [Build guide](BUILD.md) · [Dependencies](DEPENDENCY.md) · [Changes](CHANGELOG.md)
+
+## What to test
+
+| Module | Implemented paths | Acceptance focus |
 |---|---|---|
-| **Banking and trade** | Private balances and ledgers, a wealth board, and confirmation that rechecks the online recipient and fee. Authorized isolated-world flows cover original gift records, verified stock acquisition, and a single seller return parcel for eligible expired listings. | Production pricing and recipe review, migration, and physical-item verification through full inventories, disconnects, and restarts. |
-| **Daily check-ins and progression** | An ordinary check-in counts toward its original service day and streak only after coin, reputation, saved XP, and any required item are accounted for. An isolated observer counts positive XP from confirmed vanilla orb pickups. | Historical make-up check-ins support preflight and explicit payment confirmation in an authorized isolated world, with original reward evidence and saved-world reviews required before completion. Milestone rewards and other XP sources are unfinished. |
-| **Homes and travel** | Free entry points for the primary home and major landmarks. In an isolated world, a confirmed trip to a secondary private home reserves five liang and settles only on observed arrival. Some native interaction and terrain protection is in place. Paid pair travel requires observed stillness and an actual arrival. | Verified death drops can be owner-only while the original item exists. Durable remains, lifetime extension, and indirect interactions such as pistons are still open. Isolated death return can reserve 150 liang for a confirmed original death in the current session and settle on observed arrival. |
-| **Commissions and bosses** | The isolated flow can track verified hostile defeats, ripe wheat, and ground travel in the Overworld. The isolated iron-ore path counts only ore with observed native generation evidence. Authorized originals can reconcile commission coin, reputation and XP, or boss coin, reputation and eligible items. | Other commission sources, production bosses and skills, two-player attribution, and saved-world recovery. |
-| **Administration and presentation** | Versioned notices, selected town NPC interfaces, a personal HUD, the reputation board, and honors backed by finalized check-ins or commissions. Isolated paid titles can be equipped from verified purchase receipts; reputation is an eligibility threshold, not a payment. Private validation policies can temporarily hold new outbound transfers or gift funding. Isolated Fenghua effects require the mandatory pack and verified tick-rate limits. | Real-client acceptance for paid titles, production cosmetics and maintenance admission, other moderation actions, and a verified independent second MOTD field on the pinned runtime. |
+| Core | Authenticated sessions, roles, ledgers, receipts and event delivery | Identity changes, replay and balance reconciliation |
+| Commerce | Banking, gifts, acquisition and consignment. Transfer confirmation rechecks recipient and fees | Prices and recipes, full inventories, disconnects and restart recovery |
+| Life | Onboarding, daily and make-up check-ins, friendships, streaks and commission progress | Saved XP and inventory, duplicate claims and service-day boundaries |
+| World | Land, travel, duels and selected piston and hopper protections. Isolated recovery checks the original item and entity before restoring the remaining protection time | Chunk reload, despawn, changed stacks, automatic transfers and settlement |
+| Content | Versioned notices, guides, NPCs and commissions. Rewards follow the published version | Progress sources, period changes and actual delivery |
+| Management | Warnings, appeals, approvals and audit. Maintenance admission checks both the allowlist and current Core roles | Revocation before login, enforcement and receipts |
+| Presentation | Mobile menus, HUD, titles and poems. Fenghua reduces particle traffic below 18 TPS and stops below 16 TPS | Mobile display, resource packs, server title and restoration |
+| Encounters | Boss spawning, damage attribution, reward review and an optional low-health counterattack phase | Two-player kills, warning timing, restart and duplicate payout prevention |
 
-See [feature integration](docs/FUNCTIONAL_INTEGRATION.md) and [release closure](docs/RELEASE_CLOSURE.md) for detailed scope and unresolved requirements.
+Some features require separate authorization and world markers. See [integration notes](docs/FUNCTIONAL_INTEGRATION.md), [remaining work](docs/RELEASE_CLOSURE.md) and [server evidence](docs/ISOLATED_RELEASE_EVIDENCE.md).
 
 ## Architecture
 
-```text
-Minecraft BDS + LeviLamina
-└─ EternalHost.dll                 ← the only direct LeviLamina plugin
-   ├─ EternalCore.dll              ← identity, permissions, assets, ledger, receipts
-   ├─ EternalCommerce.dll          ← bank, gifts, market, acquisitions, consignments
-   ├─ EternalLife.dll              ← check-ins, XP, friendships, commission progress
-   ├─ EternalWorld.dll             ← land, homes, travel, protection, death records
-   ├─ EternalContent.dll           ← notices, guides, events, commission definitions
-   ├─ EternalManagement.dll        ← staff roles, cases, approvals, operations audit
-   ├─ EternalPresentation.dll      ← menus, HUD, themes, poems, title display
-   └─ EternalEncounters.dll        ← bosses, attribution, rewards
-```
+LeviLamina loads only `EternalHost.dll`. The Host handles engine events, native integration and internal module lifecycles. Eight internal DLLs communicate through the versioned EternalSDK C ABI. They own their respective data. Coin, XP and physical items are reconciled against the original orders, receipts and saved-world evidence.
 
-Host owns engine integration, module lifecycle, and service registration. The eight internal DLLs use EternalSDK's versioned C ABI and event bus. They do not share SQLite handles or read each other's private databases. Core owns player identity, permissions, and the wallet ledger. If a cross-module result is unknown, the original stays pending instead of issuing a second payment, delivery, or move.
-
-[Architecture](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [Module development](MODULE_DEVELOPMENT.md)
-
-## Build and validate in isolation
-
-1. Check the [build guide](BUILD.md) and [toolchain lock](tools/build-lock.json). The pinned target is **Windows x64 / BDS 1.26.51.1 / LeviLamina 26.51.6**, built with xmake and the locked LLVM toolchain.
-2. Use the [Windows Actions artifact](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) for the exact source commit and verify its SHA-256. A successful build from older source does not certify newer development work.
-3. Start with the [sample module configuration](config/modules.example.json) in an isolated world. Provide your own verified operator identity and scoped private policies. Do not enable all modules by default or replace loaded DLLs.
-
-The release gate separates **candidate build and suite results, the same artifact running on isolated BDS, and real-client evidence** for disconnects, reloads, inventories and original receipts. See [testing](TESTING.md), the [pre-release checklist](PRE_RELEASE_CHECKLIST.md), and the [isolated evidence matrix](docs/ISOLATED_RELEASE_EVIDENCE.md).
+[Architecture](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [Databases](DATABASE.md) · [Handoff](docs/HANDOFF.md)
 
 ## Contributing and licensing
 
