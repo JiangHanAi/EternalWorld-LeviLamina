@@ -14,7 +14,7 @@ VARIANTS = ("Core", "Commerce", "Management")
 
 
 def pack(commit, output):
-    name = f"JiangHuWorld-{commit}-windows-x64.zip"
+    name = f"EternalWorld-{commit}-windows-x64.zip"
     package = ROOT / "dist" / name
     digest = sha256(package.read_bytes()).hexdigest()
     require(Path(str(package) + ".sha256").read_text(encoding="ascii").strip() == digest + "  " + name,
@@ -46,7 +46,7 @@ def pack(commit, output):
 
 def main():
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    out = ROOT / "dist/isolated" / f"JiangHuWorld-{commit}-isolated.zip"
+    out = ROOT / "dist/isolated" / f"EternalWorld-{commit}-isolated.zip"
     out.parent.mkdir(exist_ok=True)
     pack(commit, out)
     with tempfile.TemporaryDirectory() as temp:

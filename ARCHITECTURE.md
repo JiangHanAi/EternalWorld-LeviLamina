@@ -1,15 +1,15 @@
 # 架构
 
-目标运行图为 BDS → LeviLamina → JiangHuWorldHost → 八个内部 DLL。LeviLamina 只发现 Host；业务 DLL 由 Host 发现、验证和调度，不作为八个 LL 插件注册。EternalSDK 是公共接口与辅助头，不是第九个业务模块。此目标属于 Phase 1.5，状态以 CURRENT_STATUS 与测试证据为准。
+目标运行图为 BDS → LeviLamina → EternalHost → 八个内部 DLL。LeviLamina 只发现 Host；业务 DLL 由 Host 发现、验证和调度，不作为八个 LL 插件注册。EternalSDK 是公共接口与辅助头，不是第九个业务模块。此目标属于 Phase 1.5，状态以 CURRENT_STATUS 与测试证据为准。
 
-加载器识别的插件名是 `JiangHuWorld`。源码目录 `host/EternalHost` 和 `modules/EternalCore` 保留原名。部署时由 `JiangHuWorldHost.dll` 读取 `config/modules.json`，将 `core` 映射到 `modules/JiangHuWorldCore.dll`。服务名 `EternalCore.CoreApi` 和 `EternalCore.Phase2Api` 继续兼容已有消费者。
+加载器识别的插件名是 `Eternal`。源码目录 `host/EternalHost` 和 `modules/EternalCore` 保留原名。部署时由 `EternalHost.dll` 读取 `config/modules.json`，将 `core` 映射到 `modules/EternalCore.dll`。服务名 `EternalCore.CoreApi` 和 `EternalCore.Phase2Api` 继续兼容已有消费者。
 
 ## 边界与数据所有权
 
 | 组件 | 职责 | 不得接管 |
 |---|---|---|
-| JiangHuWorldHost | LL/BDS 适配、模块发现、依赖排序、生命周期、服务注册和事件分发 | 钱包、职司、业务规则 |
-| JiangHuWorldCore | 可信身份、权限、coin/声望、资产事务、账本、回执、审计、迁移 | 签到、商店、土地、Boss 业务 |
+| EternalHost | LL/BDS 适配、模块发现、依赖排序、生命周期、服务注册和事件分发 | 钱包、职司、业务规则 |
+| EternalCore | 可信身份、权限、coin/声望、资产事务、账本、回执、审计、迁移 | 签到、商店、土地、Boss 业务 |
 | EternalCommerce | 钱庄、税、伴礼、商店、收购、寄售 | 另建权威余额 |
 | EternalLife | 首入、签到/补签、成长、玩家任务进度、知己与资格 | 直接发行资产 |
 | EternalWorld | 传送、死亡/遗物、道具、NPC、PVP、清扫、维护、原生宅地 | 复制 Core 权限或钱包 |

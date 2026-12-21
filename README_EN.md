@@ -1,14 +1,14 @@
 [简体中文](README.md) · [English](README_EN.md)
 
-# JiangHuWorld · LeviLamina
+# EternalWorld · LeviLamina
 
 **A martial-arts-inspired world for long-term Minecraft Bedrock survival.**
 
-JiangHuWorld builds on vanilla exploration, construction, and survival, with a bank, homes, commissions, friendships, and boss encounters. The goal is a persistent world where players can earn, trade, build, and travel together at their own pace.
+EternalWorld builds on vanilla exploration, construction, and survival, with a bank, homes, commissions, friendships, and boss encounters. The goal is a persistent world where players can earn, trade, build, and travel together at their own pace.
 
 This repository contains the native **C++20 server plugin and SDK for LeviLamina**. It does not provide a public server to join, a world download, or a complete dedicated-server installation.
 
-[Issues](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) · [Project board](https://github.com/users/JiangHanAi/projects/1) · [Milestones](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones) · [Contributing](CONTRIBUTING.md) · [AI workflow](AGENTS.md)
+[Issues](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues) · [Project board](https://github.com/users/JiangHanAi/projects/1) · [Milestones](https://github.com/JiangHanAi/EternalWorld-LeviLamina/milestones) · [Contributing](CONTRIBUTING.md) · [AI workflow](AGENTS.md)
 
 ## Testing all eight modules
 
@@ -18,9 +18,9 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **
 
 <!-- /eternal:generated -->
 
-Choose the target commit in [Windows builds](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml). For the eight-module test, download **`JiangHuWorld-isolated-windows-x64`** and follow the [isolated setup guide](docs/ISOLATED_QUICKSTART.md). The standard `JiangHuWorld-windows-x64` package enables only Core by default. Keep the two sets of DLLs separate.
+Choose the target commit in [Windows builds](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml). For the eight-module test, download **`EternalWorld-isolated-windows-x64`** and follow the [isolated setup guide](docs/ISOLATED_QUICKSTART.md). The standard `EternalWorld-windows-x64` package enables only Core by default. Keep the two sets of DLLs separate.
 
-New builds use `plugins/JiangHuWorld`. Windows build 58 uses `plugins/Eternal`. Follow the instructions and scripts bundled with that build in its own test instance. Do not rename or mix the files.
+Current source uses EternalWorld branding and the `Eternal` plugin ID. [The first public Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) keeps its historical `JiangHuWorld` package names; do not mix the two layouts.
 
 This is an alpha build. Use a disposable instance separate from any 26.51 world. Check the [test report](TEST_REPORT.md) for the exact revision. Server restarts, two authenticated clients and persistence still require validation on that artifact.
 
@@ -43,7 +43,7 @@ Some features require separate authorization and world markers. See [integration
 
 ## Architecture
 
-LeviLamina loads `JiangHuWorldHost.dll` as the entry point for `JiangHuWorld`. The Host loads `modules/JiangHuWorldCore.dll` for the core module. The Host handles engine events, native integration and internal module lifecycles. Eight internal DLLs communicate through the versioned EternalSDK C ABI. They own their respective data. Coin, XP and physical items are reconciled against the original orders, receipts and saved-world evidence.
+LeviLamina loads `EternalHost.dll` as the entry point for `Eternal`. The Host loads `modules/EternalCore.dll` for the core module. The Host handles engine events, native integration and internal module lifecycles. Eight internal DLLs communicate through the versioned EternalSDK C ABI. They own their respective data. Coin, XP and physical items are reconciled against the original orders, receipts and saved-world evidence.
 
 [Architecture](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [Databases](DATABASE.md) · [Handoff](docs/HANDOFF.md)
 
@@ -51,4 +51,4 @@ LeviLamina loads `JiangHuWorldHost.dll` as the entry point for `JiangHuWorld`. T
 
 Include the branch, commit SHA, environment, and observed behavior in reports. Do not post real player information, saves, credentials, or production configuration. See [contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md).
 
-Original code is [MIT licensed](LICENSE). Upstream components keep their own licenses, listed in [third-party notices](THIRD_PARTY_NOTICES.md). This repository does not distribute BDS, LeviLamina binaries, Microsoft tooling, or vanilla game assets. JiangHuWorld is not affiliated with Mojang, Microsoft, or upstream LeviLamina.
+Original code is [MIT licensed](LICENSE). Upstream components keep their own licenses, listed in [third-party notices](THIRD_PARTY_NOTICES.md). This repository does not distribute BDS, LeviLamina binaries, Microsoft tooling, or vanilla game assets. EternalWorld is not affiliated with Mojang, Microsoft, or upstream LeviLamina.

@@ -158,17 +158,17 @@ jobs:
           }
       - name: Run classified SDK, domain, synthetic, actual DLL and production-isolation checks
         run: ./tools/Test-Release.ps1
-      - name: Package JiangHuWorld only
+      - name: Package Eternal only
         env:
           BUILD_COMMIT: ${{ steps.identity.outputs.commit }}
         run: ./tools/Package-Release.ps1 -Commit $env:BUILD_COMMIT
       - name: Upload release candidate and SHA256
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: JiangHuWorld-windows-x64
+          name: EternalWorld-windows-x64
           path: |
-            dist/JiangHuWorld-*-windows-x64.zip
-            dist/JiangHuWorld-*-windows-x64.zip.sha256
+            dist/EternalWorld-*-windows-x64.zip
+            dist/EternalWorld-*-windows-x64.zip.sha256
           if-no-files-found: error
           retention-days: 14
       - name: Package isolated Phase2 validation fixture
@@ -176,10 +176,10 @@ jobs:
       - name: Upload isolated Phase2 validation fixture
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: JiangHuWorldPhase2Validation-windows-x64
+          name: EternalPhase2Validation-windows-x64
           path: |
             dist/validation/CoreValidationModule.dll
-            dist/validation/JiangHuWorldCoreValidation.dll
+            dist/validation/EternalCoreValidation.dll
             dist/validation/EternalTestConsumer.dll
             dist/validation/README.txt
             dist/validation/validation-manifest.json
@@ -190,10 +190,10 @@ jobs:
       - name: Upload isolated eight-module package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: JiangHuWorld-isolated-windows-x64
+          name: EternalWorld-isolated-windows-x64
           path: |
-            dist/isolated/JiangHuWorld-*-isolated.zip
-            dist/isolated/JiangHuWorld-*-isolated.zip.sha256
+            dist/isolated/EternalWorld-*-isolated.zip
+            dist/isolated/EternalWorld-*-isolated.zip.sha256
           if-no-files-found: error
           retention-days: 14
       - name: Verify and bind classified test evidence
@@ -227,7 +227,7 @@ jobs:
       - name: Upload classified evidence for this candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: JiangHuWorld-classified-test-evidence
+          name: EternalWorld-classified-test-evidence
           path: artifacts/ci/test-manifest.json
           if-no-files-found: error
           retention-days: 14

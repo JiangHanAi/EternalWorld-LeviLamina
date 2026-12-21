@@ -4,7 +4,7 @@
 
 ## 从任务到合并
 
-1. 先找[现有 Issue](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues)，避免重复建单。记录范围、完成条件、优先级和[里程碑](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones)。P0 优先处理当前验收，P1 对应下一阶段开发或维护，P2 用于后续准备。P3–P10 是路线图阶段号。
+1. 先找[现有 Issue](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues)，避免重复建单。记录范围、完成条件、优先级和[里程碑](https://github.com/JiangHanAi/EternalWorld-LeviLamina/milestones)。P0 优先处理当前验收，P1 对应下一阶段开发或维护，P2 用于后续准备。P3–P10 是路线图阶段号。
 2. 从最新 `main` 拉短分支，同一分支只由一个人或会话写入。功能用 `feature/编号-主题`，缺陷用 `fix/编号-主题`，紧急修复用 `hotfix/编号-主题`，重构用 `refactor/编号-主题`，文档和维护用 `docs/` 或 `chore/`。例如 `fix/7-signin-streak`。
 3. 提交及 PR 标题采用 Conventional Commits，格式为 `类型(范围): 摘要`。例如 `fix(life): 避免重连后重复计算连签`。常用类型为 `feat`、`fix`、`refactor`、`docs`、`test`、`ci` 和 `chore`。
 4. 工作未完成时开草稿 PR。说明变化、影响和风险，列出检查证据。仍需实测时写 `Refs #7`，验收条件全部满足且希望合并时自动关单才写 `Closes #7`。在[看板](https://github.com/users/JiangHanAi/projects/1)上从待规划、待开发、开发中推进到待验收，满足条件再标为已完成。

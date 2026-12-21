@@ -8,7 +8,7 @@ Module ABI **1.0** · Core API **1.0** · EternalCore.Phase2Api **1.8**
 
 <!-- /eternal:generated -->
 
-SDK 是编译期头文件与本模块内 C++ 辅助，不是运行时插件，不加载 LL、脚本引擎或数据库。JiangHuWorldHost 是唯一交给 LeviLamina 加载的 DLL；Host 按配置加载八个内部模块。内部模块只使用 SDK 公共接口，不能包含 Host/其他模块私有源码。
+SDK 是编译期头文件与本模块内 C++ 辅助，不是运行时插件，不加载 LL、脚本引擎或数据库。EternalHost 是唯一交给 LeviLamina 加载的 DLL；Host 按配置加载八个内部模块。内部模块只使用 SDK 公共接口，不能包含 Host/其他模块私有源码。
 
 目录的权威实现位于 `abi/`、`cpp/`、`Module/`、`Core/`、`Events/`、`UI/`、`Types/`、`DTO/`、`Version/`；`include/EternalSDK/` 是标准 include 路径，包含转发头和独立服务契约。使用 `-I sdk/EternalSDK/include`，例如 `#include <EternalSDK/Module/module_abi.h>`。原 `EternalSDK/abi.h` 仍转发到 Core 原始 C ABI，字段、状态和 100 分 = 1 两语义不变。
 

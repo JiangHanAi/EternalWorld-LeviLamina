@@ -104,7 +104,7 @@ struct Running {
         std::vector<eternal::host::Candidate> candidates;
         std::string error;
         require(Host::discover(root,
-                               {{"core", "modules/JiangHuWorldCore.dll", true, true},
+                               {{"core", "modules/EternalCore.dll", true, true},
                                 {"commerce", "modules/EternalCommerceValidation.dll", true, true}},
                                candidates, error),
                 error);
@@ -134,7 +134,7 @@ void prepare(const std::filesystem::path &root, const std::filesystem::path &cor
              const std::filesystem::path &commerce) {
     std::filesystem::create_directories(root / "modules");
     std::filesystem::create_directories(root / "config/core");
-    std::filesystem::copy_file(core, root / "modules/JiangHuWorldCore.dll");
+    std::filesystem::copy_file(core, root / "modules/EternalCore.dll");
     std::filesystem::copy_file(commerce, root / "modules/EternalCommerceValidation.dll");
     std::ofstream config(root / "config/core/core.json");
     config << R"({"ownerXuid":"1000","developmentValidation":true,"validatedAssets":false,"moduleCapabilities":{"core":["core.player.read.v1","core.permission.check.v1","core.transaction.money.v1","core.transaction.reputation.v1","core.audit.write.v1","core.events.v1"],"commerce":["core.player.read.v1","core.permission.check.v1","core.transaction.money.v1","core.transaction.reputation.v1","core.audit.write.v1","core.events.v1"]}})";
@@ -360,7 +360,7 @@ void settlementTests(const std::filesystem::path &core, const std::filesystem::p
 int main(int argc, char **argv) {
     try {
         require(argc == 4,
-                "Usage: CommerceModuleTests <JiangHuWorld root> <Validation Core DLL> <Commerce DLL>");
+                "Usage: CommerceModuleTests <Eternal root> <Validation Core DLL> <Commerce DLL>");
         settlementTests(std::filesystem::absolute(argv[2]), std::filesystem::absolute(argv[3]));
         marketQuoteTests(std::filesystem::absolute(argv[2]), std::filesystem::absolute(argv[3]));
         Scratch scratch;

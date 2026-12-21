@@ -20,10 +20,10 @@ const EternalCoreApi* query(eternal::host::Host& host) {
 }
 int main(int argc, char** argv) {
     try {
-        require(argc == 2, "Usage: ModuleArtifactTests <package JiangHuWorld directory>");
+        require(argc == 2, "Usage: ModuleArtifactTests <package Eternal directory>");
         const auto base = std::filesystem::absolute(argv[1]);
         const std::array<std::pair<const char*, const char*>, 8> modules{{
-            {"core", "JiangHuWorldCore"}, {"commerce", "EternalCommerce"}, {"life", "EternalLife"},
+            {"core", "EternalCore"}, {"commerce", "EternalCommerce"}, {"life", "EternalLife"},
             {"world", "EternalWorld"}, {"content", "EternalContent"}, {"management", "EternalManagement"},
             {"presentation", "EternalPresentation"}, {"encounters", "EternalEncounters"},
         }};

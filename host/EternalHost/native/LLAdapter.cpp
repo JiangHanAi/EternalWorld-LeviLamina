@@ -683,9 +683,9 @@ struct LLAdapter::Impl {
     void commandText(CommandOrigin const& origin, CommandOutput& output, std::string_view input) {
         try {
             auto dispatch = host.guardTrustedDispatch();
-            if (!dispatch) { output.error("JiangHuWorldCore is not ready"); return; }
+            if (!dispatch) { output.error("EternalCore is not ready"); return; }
             const auto* api = ingress();
-            if (!api) { output.error("JiangHuWorldCore is not ready"); return; }
+            if (!api) { output.error("EternalCore is not ready"); return; }
             EcNativeCommandRequest request{sizeof(request), EC_NATIVE_INGRESS_STRUCT_VERSION};
             request.request_id = requestId();
             request.command_text = view(input);
@@ -3377,7 +3377,7 @@ struct LLAdapter::Impl {
                     }catch(...){}
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore", "江湖世界核心：身份与权限诊断", CommandPermissionLevel::Any)
+                "ecore", "永恒世界核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload().text("handbook-compass")
                 .execute([handbookAccess](CommandOrigin const& origin,CommandOutput& output){
                     const auto access=handbookAccess.lock();
@@ -3387,11 +3387,11 @@ struct LLAdapter::Impl {
                     else output.error("暂无法查验物理手册。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore", "江湖世界核心：身份与权限诊断", CommandPermissionLevel::Any)
+                "ecore", "永恒世界核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("native").required("request")
                 .execute([this](CommandOrigin const& origin, CommandOutput& output, NativeParams const& params) { commandText(origin, output, params.request.mText); });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore", "江湖世界核心：身份与权限诊断", CommandPermissionLevel::Any)
+                "ecore", "永恒世界核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload().text("reputation-board")
                 .execute([this](CommandOrigin const& origin, CommandOutput& output) {
                     if(origin.getOriginType()!=CommandOriginType::Player) {
@@ -3400,19 +3400,19 @@ struct LLAdapter::Impl {
                     commandText(origin,output,"reputation-board");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore", "江湖世界核心：身份与权限诊断", CommandPermissionLevel::Any)
+                "ecore", "永恒世界核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("custody").required("request")
                 .execute([this](CommandOrigin const& origin, CommandOutput& output, NativeParams const& params) {
                     inventoryCommand(origin, output, params);
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore", "江湖世界核心：身份与权限诊断", CommandPermissionLevel::Any)
+                "ecore", "永恒世界核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload().text("management")
                 .execute([this](CommandOrigin const& origin, CommandOutput& output) {
                     openManagement(origin,output);
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore", "江湖世界核心：身份与权限诊断", CommandPermissionLevel::Any)
+                "ecore", "永恒世界核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload().text("management-clock")
                 .execute([handbookAccess](CommandOrigin const& origin,CommandOutput& output) {
                     const auto access=handbookAccess.lock();
@@ -3422,14 +3422,14 @@ struct LLAdapter::Impl {
                     else output.error("暂不可查验管理时钟。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore", "江湖世界核心：身份与权限诊断", CommandPermissionLevel::Any)
+                "ecore", "永恒世界核心：身份与权限诊断", CommandPermissionLevel::Any)
                 .overload().text("life")
                 .execute([this](CommandOrigin const& origin,CommandOutput& output) {
                     openLife(origin,output);
                 });
             const std::weak_ptr<PanelAccess> weakFenghua=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("fenghua")
                 .execute([weakFenghua](CommandOrigin const& origin,CommandOutput& output) {
                     const auto lease=weakFenghua.lock();
@@ -3439,14 +3439,14 @@ struct LLAdapter::Impl {
                     else output.error("风华阁暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("bank")
                 .execute([this](CommandOrigin const& origin,CommandOutput& output) {
                     openCommerceBank(origin,output);
                 });
             const std::weak_ptr<PanelAccess> weakLifeLedger=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("streak-pack").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3456,7 +3456,7 @@ struct LLAdapter::Impl {
                     else output.error("连签补给包暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-makeup").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3466,7 +3466,7 @@ struct LLAdapter::Impl {
                     else output.error("补签预留暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("streak15").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3476,7 +3476,7 @@ struct LLAdapter::Impl {
                     else output.error("15 日里程碑暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("commission-reward").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3485,7 +3485,7 @@ struct LLAdapter::Impl {
                     if (lease->owner) lease->owner->commissionRewardCommand(origin,output,params);
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("bounty-xp").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3495,7 +3495,7 @@ struct LLAdapter::Impl {
                     else output.error("悬赏经验暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-finalize").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3505,7 +3505,7 @@ struct LLAdapter::Impl {
                     else output.error("签到结算暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-items").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3515,7 +3515,7 @@ struct LLAdapter::Impl {
                     else output.error("隔离签到物资暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-xp").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3525,7 +3525,7 @@ struct LLAdapter::Impl {
                     else output.error("隔离签到经验暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("starter-silver").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3535,7 +3535,7 @@ struct LLAdapter::Impl {
                     else output.error("隔离新手银两暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("starter-items").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3545,7 +3545,7 @@ struct LLAdapter::Impl {
                     else output.error("行囊领取暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("life-ledger").required("request")
                 .execute([weakLifeLedger](CommandOrigin const& origin,CommandOutput& output,NativeParams const& params) {
                     const auto lease=weakLifeLedger.lock();
@@ -3556,7 +3556,7 @@ struct LLAdapter::Impl {
                 });
             const std::weak_ptr<PanelAccess> weakHud=panelAccess;
             auto& hud=ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any);
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any);
             const auto bindHud=[&](const char* text,personal_hud::Mode mode) {
                 hud.overload().text("hud").text(text).execute(
                     [weakHud,mode](CommandOrigin const& origin,CommandOutput& output) {
@@ -3595,7 +3595,7 @@ struct LLAdapter::Impl {
             bindPoem("status",std::nullopt);
             const std::weak_ptr<PanelAccess> weakHomes=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("homes")
                 .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output) {
                     const auto lease=weakHomes.lock();
@@ -3605,7 +3605,7 @@ struct LLAdapter::Impl {
                     else output.error("居所表单暂不可用。");
                 });
             auto& homeOrder=ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any);
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any);
             homeOrder.overload().text("home-order")
                 .execute([weakHomes](CommandOrigin const& origin,CommandOutput& output) {
                     const auto lease=weakHomes.lock();
@@ -3720,7 +3720,7 @@ struct LLAdapter::Impl {
                 });
             const std::weak_ptr<PanelAccess> weakEditor=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("content-editor")
                 .execute([weakEditor](CommandOrigin const& origin,CommandOutput& output) {
                     auto lease=weakEditor.lock();
@@ -3731,7 +3731,7 @@ struct LLAdapter::Impl {
                 });
             const std::weak_ptr<PanelAccess> weakInbox=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("commerce")
                 .execute([weakInbox](CommandOrigin const& origin,CommandOutput& output) {
                     auto lease=weakInbox.lock();
@@ -3743,7 +3743,7 @@ struct LLAdapter::Impl {
                 });
             const std::weak_ptr<PanelAccess> weakMarket=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("market")
                 .execute([weakMarket](CommandOrigin const& origin,CommandOutput& output) {
                     const auto lease=weakMarket.lock();
@@ -3753,7 +3753,7 @@ struct LLAdapter::Impl {
                     else output.error("江湖集市暂不可用。");
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("stalls")
                 .execute([weakMarket](CommandOrigin const& origin,CommandOutput& output) {
                     const auto lease=weakMarket.lock();
@@ -3764,7 +3764,7 @@ struct LLAdapter::Impl {
                 });
             const std::weak_ptr<PanelAccess> weakAcquisition=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("acquisition").required("request")
                 .execute([weakAcquisition](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     const auto lease=weakAcquisition.lock();
@@ -3775,7 +3775,7 @@ struct LLAdapter::Impl {
                 });
             const std::weak_ptr<PanelAccess> weakAudit=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("commerce-audit")
                 .execute([weakAudit](CommandOrigin const& origin,CommandOutput& output) {
                     auto lease=weakAudit.lock();
@@ -3786,7 +3786,7 @@ struct LLAdapter::Impl {
                 });
             const std::weak_ptr<PanelAccess> weakEncounter=panelAccess;
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload().text("encounter-spawn")
                 .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output) {
                     if(origin.getOriginType()!=CommandOriginType::DedicatedServer||origin.getEntity()) {
@@ -3825,19 +3825,19 @@ struct LLAdapter::Impl {
                 } catch(...) {output.error("首领演练请求无效或当前不可用。");}
             };
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("encounter-audit").required("request")
                 .execute([consoleAudit](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     consoleAudit(false,origin,output,params);
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("encounter-halt").required("request")
                 .execute([consoleAudit](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     consoleAudit(true,origin,output,params);
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("encounter-recover").required("request")
                 .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     if(origin.getOriginType()!=CommandOriginType::DedicatedServer||origin.getEntity()) {
@@ -3854,7 +3854,7 @@ struct LLAdapter::Impl {
                     } catch(...) {output.error("原回合封存请求无效或当前不可用。");}
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("encounter-sync-commission").required("request")
                 .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     if(origin.getOriginType()!=CommandOriginType::DedicatedServer||origin.getEntity()) {
@@ -3871,7 +3871,7 @@ struct LLAdapter::Impl {
                     } catch(...) {output.error("隔离委托移交暂不可用。");}
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("encounter-payout").required("request")
                 .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     if(origin.getOriginType()!=CommandOriginType::Player||!origin.getEntity()||!origin.getEntity()->isPlayer()) {
@@ -3914,7 +3914,7 @@ struct LLAdapter::Impl {
                     } catch(...) {output.error("未能确认原账；请只用 recover 核对。");}
                 });
             ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-                "ecore","江湖世界核心：身份与权限诊断",CommandPermissionLevel::Any)
+                "ecore","永恒世界核心：身份与权限诊断",CommandPermissionLevel::Any)
                 .overload<NativeParams>().text("encounter-item").required("request")
                 .execute([weakEncounter](CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
                     if(origin.getOriginType()!=CommandOriginType::Player||!origin.getEntity()||!origin.getEntity()->isPlayer()) {

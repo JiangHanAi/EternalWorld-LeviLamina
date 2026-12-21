@@ -8,7 +8,7 @@
 
 | 模块 | 编号脚本数 | 最近的迁移 |
 |---|---:|---|
-| JiangHuWorldCore | 30 | [030_streak_package_xp_permits.sql](migrations/EternalCore/030_streak_package_xp_permits.sql) |
+| EternalCore | 30 | [030_streak_package_xp_permits.sql](migrations/EternalCore/030_streak_package_xp_permits.sql) |
 | EternalCommerce | 32 | [032_streak_package_deliveries.sql](migrations/EternalCommerce/032_streak_package_deliveries.sql) |
 | EternalLife | 38 | [038_streak_package_lifecycle.sql](migrations/EternalLife/038_streak_package_lifecycle.sql) |
 | EternalWorld | 2 | [002_land_expansion_originals.sql](migrations/EternalWorld/002_land_expansion_originals.sql) |

@@ -66,7 +66,7 @@ bool HostMod::load() {
         if (!eternal::host::loadConfig(base / "config/modules.json", config, error)
             || !eternal::host::Host::discover(base, config, candidates, error)
             || !host_.load(candidates, error)) {
-            self_.getLogger().error("JiangHuWorldHost safely refused startup: {}", error);
+            self_.getLogger().error("EternalHost safely refused startup: {}", error);
             if (host_.snapshot().quarantined) {
                 // A failed module may still hold callback addresses into Host.
                 // Keep this LL image resident, while runtime.enable refuses work.
@@ -75,13 +75,13 @@ bool HostMod::load() {
             }
             return false;
         }
-        self_.getLogger().info("JiangHuWorldHost loaded | module ABI 1.0 | API 1.0 draft");
+        self_.getLogger().info("EternalHost loaded | module ABI 1.0 | API 1.0 draft");
         return true;
     } catch (const std::exception& error) {
-        self_.getLogger().error("JiangHuWorldHost load failed: {}", error.what());
+        self_.getLogger().error("EternalHost load failed: {}", error.what());
         return host_.snapshot().quarantined;
     } catch (...) {
-        self_.getLogger().error("JiangHuWorldHost load failed at the native adapter boundary");
+        self_.getLogger().error("EternalHost load failed at the native adapter boundary");
         return host_.snapshot().quarantined;
     }
 }
@@ -91,13 +91,13 @@ bool HostMod::enable() {
         std::string error;
         if (!firstEnableThreadBound_) {
             if (!host_.bindFirstEnableThread(error)) {
-                self_.getLogger().error("JiangHuWorldHost enable thread handoff failed: {}", error);
+                self_.getLogger().error("EternalHost enable thread handoff failed: {}", error);
                 return false;
             }
             firstEnableThreadBound_ = true;
         }
         if (!host_.enable(error)) {
-            self_.getLogger().error("JiangHuWorldHost enable failed: {}", error);
+            self_.getLogger().error("EternalHost enable failed: {}", error);
             return false;
         }
         if (!native_) native_ = std::make_unique<LLAdapter>(host_, [this](uint32_t level, std::string_view message) {
@@ -107,25 +107,25 @@ bool HostMod::enable() {
         }, self_.getModDir());
         if (!native_->enable()) {
             host_.disable(error);
-            self_.getLogger().error("JiangHuWorldHost authenticated native ingress registration failed");
+            self_.getLogger().error("EternalHost authenticated native ingress registration failed");
             return false;
         }
         auto& command = ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-            "ecore", "江湖世界核心：服务健康检查", CommandPermissionLevel::Any);
+            "ecore", "永恒世界核心：服务健康检查", CommandPermissionLevel::Any);
         command.overload().text("status").execute([this](CommandOrigin const&, CommandOutput& output) {
-            if (!healthy(coreApi(host_))) { output.error("JiangHuWorldCore is not ready"); return; }
-            output.success("JiangHuWorldCore 0.1.0 | API 1.0 | internal module lifecycle ready | business features disabled");
+            if (!healthy(coreApi(host_))) { output.error("EternalCore is not ready"); return; }
+            output.success("EternalCore 0.1.0 | API 1.0 | internal module lifecycle ready | business features disabled");
         });
         command.overload().text("selfcheck").execute([this](CommandOrigin const&, CommandOutput& output) {
-            if (healthy(coreApi(host_))) output.success("JiangHuWorldCore ABI selfcheck PASS (Host service registry; no asset operations)");
-            else output.error("JiangHuWorldCore ABI selfcheck FAIL");
+            if (healthy(coreApi(host_))) output.success("EternalCore ABI selfcheck PASS (Host service registry; no asset operations)");
+            else output.error("EternalCore ABI selfcheck FAIL");
         });
         auto& hostCommand = ll::command::CommandRegistrar::getServerInstance().getOrCreateCommand(
-            "eternal", "江湖世界模块：运行状态", CommandPermissionLevel::Any);
+            "eternal", "永恒世界模块：运行状态", CommandPermissionLevel::Any);
         hostCommand.overload().text("status").execute([this](CommandOrigin const&, CommandOutput& output) {
             const auto snapshot = host_.snapshot();
-            if (!snapshot.enabled) { output.error("JiangHuWorldHost is not ready"); return; }
-            std::string summary = "JiangHuWorldHost | module ABI 1.0";
+            if (!snapshot.enabled) { output.error("EternalHost is not ready"); return; }
+            std::string summary = "EternalHost | module ABI 1.0";
             for (const auto& module : snapshot.modules) {
                 summary += " | " + module.id + ":" + eternal::host::stateName(module.state);
             }
@@ -148,13 +148,13 @@ bool HostMod::enable() {
             });
             handbookCommandRegistered_ = true;
         }
-        self_.getLogger().info("JiangHuWorldHost enabled | ecore status / ecore selfcheck / eternal status");
+        self_.getLogger().info("EternalHost enabled | ecore status / ecore selfcheck / eternal status");
         return true;
     } catch (const std::exception& error) {
         if (native_) native_->disable();
         std::string ignored;
         host_.disable(ignored);
-        self_.getLogger().error("JiangHuWorldHost enable failed: {}", error.what());
+        self_.getLogger().error("EternalHost enable failed: {}", error.what());
         return false;
     } catch (...) {
         if (native_) native_->disable();
@@ -167,7 +167,7 @@ bool HostMod::enable() {
 bool HostMod::disable() {
     try {
         if (host_.onBoundThread() && host_.isDispatching()) {
-            self_.getLogger().warn("JiangHuWorldHost disable refused while a trusted callback is active");
+            self_.getLogger().warn("EternalHost disable refused while a trusted callback is active");
             return false;
         }
         if (native_) native_->disable();
@@ -176,13 +176,13 @@ bool HostMod::disable() {
             // Keep the Host image resident and finish only after the OS handle
             // proves that no server-thread module callback can still execute.
             stopDeferred_.store(true);
-            self_.getLogger().info("JiangHuWorldHost shutdown deferred until server thread exit");
+            self_.getLogger().info("EternalHost shutdown deferred until server thread exit");
             return true;
         }
         std::string error;
         const bool stopped = host_.disable(error);
-        if (!stopped) self_.getLogger().error("JiangHuWorldHost disable failed: {}", error);
-        else self_.getLogger().info("JiangHuWorldHost disabled; module services and subscriptions revoked");
+        if (!stopped) self_.getLogger().error("EternalHost disable failed: {}", error);
+        else self_.getLogger().info("EternalHost disabled; module services and subscriptions revoked");
         return stopped;
     } catch (...) { return false; }
 }
@@ -192,12 +192,12 @@ void HostMod::finishServerStop() noexcept {
     try {
         std::string error;
         if (!host_.finishStopAfterServerThreadExit(error)) {
-            self_.getLogger().error("JiangHuWorldHost stop cleanup FAIL: {}", error);
+            self_.getLogger().error("EternalHost stop cleanup FAIL: {}", error);
             return;
         }
-        self_.getLogger().info("JiangHuWorldHost stop cleanup PASS; internal modules disabled and unloaded");
+        self_.getLogger().info("EternalHost stop cleanup PASS; internal modules disabled and unloaded");
     } catch (...) {
-        self_.getLogger().error("JiangHuWorldHost stop cleanup FAIL at adapter boundary");
+        self_.getLogger().error("EternalHost stop cleanup FAIL at adapter boundary");
     }
 }
 }
