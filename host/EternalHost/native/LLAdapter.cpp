@@ -2660,9 +2660,9 @@ struct LLAdapter::Impl {
                 if(it==self->sessions.end())return {};
                 // Both routes bind the current Core identity; no supplied player, amount or receipt can change rewards.
                 const auto reply=self->dispatchCommerceCommand(sender,it->second,epoch,expires,cmd);
-                if(!reply||reply->status!=EC_OK||!life_panel::displayable(reply->text))
+                if(!reply||reply->status!=EC_OK||!life_panel::displayable(reply->body))
                     return commission_hall::Reply{{},"当前无法核验本人奖励状态。可能未启用此模块或隔离存档；未改变原单。"};
-                return commission_hall::Reply{{},life_panel::formatted(reply->text)};
+                return commission_hall::Reply{{},life_panel::formatted(reply->body)};
             }
             if (request.query!=CommissionQuery::Progress)
                 return commission_hall::read(self->host,request);
