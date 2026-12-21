@@ -68,7 +68,7 @@ class Server:
         shutdown = self.lines[start:]
         if any(f" ERR [{PLUGIN}]" in line or "Wrong Host thread" in line for line in shutdown):
             raise RuntimeError("Host shutdown logged an error despite process exit 0")
-        cleanup = next((line for line in shutdown if "JiangHuWorldHost stop cleanup PASS" in line), None)
+        cleanup = next((line for line in shutdown if "EternalHost stop cleanup PASS" in line), None)
         if cleanup is None:
             raise RuntimeError("Host terminal module cleanup was not confirmed")
         self.evidence.append(cleanup.strip())
@@ -121,7 +121,7 @@ def check_installation(server, manifest):
 
 
 def check_modules(instance, all_modules):
-    summary = instance.command("eternal status", "JiangHuWorldHost | module ABI")
+    summary = instance.command("eternal status", "EternalHost | module ABI")
     actual = re.findall(r"\b([a-z]+):([a-z]+)\b", summary)
     if ("core", "enabled") not in actual:
         raise RuntimeError("Core did not enable")
@@ -163,16 +163,16 @@ def main():
         instance = Server(server, evidence)
         try:
             instance.expect("Server started")
-            status = instance.command("ecore status", "JiangHuWorldCore ")
+            status = instance.command("ecore status", "EternalCore ")
             if "business features disabled" not in status:
                 raise RuntimeError("Unexpected Core health status")
-            instance.command("ecore selfcheck", "JiangHuWorldCore ABI selfcheck PASS")
+            instance.command("ecore selfcheck", "EternalCore ABI selfcheck PASS")
             check_modules(instance, bool(commit))
             instance.command("ll list", f"There are 1 mods: {PLUGIN}")
             if iteration == 1:
                 instance.command(f"ll disable {PLUGIN}", f"Disable mod {PLUGIN} successfully")
                 instance.command(f"ll enable {PLUGIN}", f"Enable mod {PLUGIN} successfully")
-                instance.command("ecore selfcheck", "JiangHuWorldCore ABI selfcheck PASS")
+                instance.command("ecore selfcheck", "EternalCore ABI selfcheck PASS")
                 check_modules(instance, bool(commit))
         finally:
             try:

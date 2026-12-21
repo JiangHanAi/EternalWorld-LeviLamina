@@ -38,7 +38,7 @@ def api_version(source, key):
 
 def check_inputs(lock, manifest):
     xmake = read("xmake.lua")
-    for setting in (f'set_project("{PLUGIN}")', f'target("{Path(HOST_DLL).stem}")',
+    for setting in ('set_project("EternalWorld")', f'target("{Path(HOST_DLL).stem}")',
                     f'set_version("{manifest["version"]}")',
                     f'add_requires("levilamina {lock["levilamina"]}"',
                     f'add_requires("levibuildscript {lock["levibuildscript"]}"',
@@ -81,7 +81,7 @@ def check_inputs(lock, manifest):
 
 def render():
     lock = load("tools/build-lock.json")
-    manifest = load("packaging/JiangHuWorld/manifest.json")
+    manifest = load("packaging/Eternal/manifest.json")
     ids = check_inputs(lock, manifest)
     core = api_version(read("sdk/EternalSDK/Core/core_abi.h"), "EC_API")
     abi = api_version(read("sdk/EternalSDK/Module/module_abi.h"), "EM_ABI")
@@ -95,7 +95,7 @@ def render():
     en = f'{versions} · Bedrock client **{lock["client"]}**'
     reference = [
         "| 项目 | 构建目标 | 核对位置 |", "|---|---|---|",
-        f'| {manifest["name"]} | {manifest["version"]} / {lock["platform"]} | [插件清单](packaging/JiangHuWorld/manifest.json) |',
+        f'| {manifest["name"]} | {manifest["version"]} / {lock["platform"]} | [插件清单](packaging/Eternal/manifest.json) |',
         f'| 服务端与客户端 | BDS {lock["bds"]} / 客户端 {lock["client"]} | [官方版本对照](https://levimc.org/LeviLamina/versions/) |',
         f'| LeviLamina | {lock["levilamina"]} | [锁定源码](https://github.com/LiteLDev/LeviLamina/tree/{lock["levilamina_commit"]}) |',
         f'| 服务端符号数据 | {lock["bedrockdata"]["version"]} / prelink {lock["prelink"]} | [上游发布](https://github.com/LiteLDev/bedrock-runtime-data/releases/tag/{lock["bedrockdata"]["version"]}) |',

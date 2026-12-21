@@ -2,21 +2,21 @@
 
 ## 2026-12-21 · Alpha 验收基线
 
-[Windows 构建 58](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50659335150) 通过 30 套自动化测试，共 300 组。121 份迁移的演练单独统计。分支提交 `474993b`、实际构建提交 `f822de2` 与 PR 合并提交 `e97b33c` 的 Git 文件树相同，均为 `7f988cf3cdec9afdd1730143f9138b7e620df02b`。
+[Windows 构建 58](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50659335150) 通过 30 套自动化测试，共 300 组。121 份迁移的演练单独统计。分支提交 `474993b`、实际构建提交 `f822de2` 与 PR 合并提交 `e97b33c` 的 Git 文件树相同，均为 `7f988cf3cdec9afdd1730143f9138b7e620df02b`。
 
-[八模块隔离产物](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50659335150/artifacts/17380087950) 的**内层 ZIP** 含 53 个文件，SHA-256 为 `76f70b19e1d071ad7270296adcde3b2cc3dc46e16c6908b2f5c17afe58070f66`。复用该包时按[构建指南](BUILD.md)核对摘要和清单。产物失效且无匹配副本时，记录缺失，不能把其他批次的结果记在本次名下。
+[八模块隔离产物](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50659335150/artifacts/17380087950) 的**内层 ZIP** 含 53 个文件，SHA-256 为 `76f70b19e1d071ad7270296adcde3b2cc3dc46e16c6908b2f5c17afe58070f66`。复用该包时按[构建指南](BUILD.md)核对摘要和清单。产物失效且无匹配副本时，记录缺失，不能把其他批次的结果记在本次名下。
 
-**真实 BDS 双人验收尚未执行。** [环境与身份](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/6)、[签到](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/7)、[悬赏](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/8)、[首领](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/9)分别留证。
+**真实 BDS 双人验收尚未执行。** [环境与身份](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues/6)、[签到](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues/7)、[悬赏](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues/8)、[首领](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues/9)分别留证。
 
 ## 2026-12-20 · 26.60 构建与验证
 
-查阅 [PR #5 的检查记录](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/pull/5/checks)时，请先确认目标提交。PR 构建使用临时合并提交，下载包中的 `resources/build-info.json` 和同次构建的 `test-manifest.json` 应记录相同的构建提交。完整版本组合见[依赖表](DEPENDENCY.md)。
+查阅 [PR #5 的检查记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/5/checks)时，请先确认目标提交。PR 构建使用临时合并提交，下载包中的 `resources/build-info.json` 和同次构建的 `test-manifest.json` 应记录相同的构建提交。完整版本组合见[依赖表](DEPENDENCY.md)。
 
 | 检查 | 已取得的证据 |
 |---|---|
-| 旧版 26.51 | [Windows #51](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50591581102) 通过 30 套测试，记录 300 组。仅适用于当次构建 |
-| 26.60 迁移 | [#52](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50601505981) 编译失败，旧区块整体写入接口已移除。[#53](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50619963601) 编译失败，资源包查询需要完整的 `Core::PathView` 定义。[#54](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50621302604) 编译失败，宅地和随机落点改从玩家所在维度的 `BlockSource` 获取区块源 |
-| 26.60 链接 | [#55](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50622574406) 发现 11 个不可用的原生符号。对应的身份、移动、药剂、命令、物品和掉落实服检查见[验收表](docs/ISOLATED_RELEASE_EVIDENCE.md) |
+| 旧版 26.51 | [Windows #51](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50591581102) 通过 30 套测试，记录 300 组。仅适用于当次构建 |
+| 26.60 迁移 | [#52](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50601505981) 编译失败，旧区块整体写入接口已移除。[#53](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50619963601) 编译失败，资源包查询需要完整的 `Core::PathView` 定义。[#54](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50621302604) 编译失败，宅地和随机落点改从玩家所在维度的 `BlockSource` 获取区块源 |
+| 26.60 链接 | [#55](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50622574406) 发现 11 个不可用的原生符号。对应的身份、移动、药剂、命令、物品和掉落实服检查见[验收表](docs/ISOLATED_RELEASE_EVIDENCE.md) |
 | 新版 Windows 产物 | 以目标提交的 Windows 任务、分类清单和隔离 ZIP 回读为准。未产出一致的清单与文件时请勿部署 |
 | 本地数据库演练 | Python SQLite 3.55.0 在八个临时空库执行 121 份编号迁移，逐步回滚、备份还原、重放、重开与完整性检查通过。尚未验证历史玩家数据 |
 | 本地离线工具 | 用临时样本验证版本、必需模块、资产开关、文件摘要及可执行文件缺失时的拒绝路径。预检未启动 BDS |

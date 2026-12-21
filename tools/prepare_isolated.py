@@ -7,11 +7,11 @@ from pathlib import Path
 import re
 import tempfile
 
-PLUGIN = "JiangHuWorld"
+PLUGIN = "Eternal"
 HOST_DLL = PLUGIN + "Host.dll"
 # Module IDs remain stable for service discovery and per-module storage.
 MODULES = {
-    "core": "JiangHuWorldCore", "commerce": "EternalCommerce", "life": "EternalLife",
+    "core": "EternalCore", "commerce": "EternalCommerce", "life": "EternalLife",
     "world": "EternalWorld", "content": "EternalContent", "management": "EternalManagement",
     "presentation": "EternalPresentation", "encounters": "EternalEncounters",
 }
@@ -43,7 +43,7 @@ def check_plugin(root, info):
     require(manifest.get("name") == info.get("plugin_name") == PLUGIN
             and manifest.get("entry") == info.get("plugin_entry") == HOST_DLL
             and manifest.get("type") == "native" and manifest.get("platform") == "server",
-            "Wrong JiangHuWorld plugin or entry point. Use the scripts shipped with this build.")
+            "Wrong Eternal plugin or entry point. Use the scripts shipped with this build.")
 
 
 def stage(base, dest, owner):

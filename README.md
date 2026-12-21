@@ -1,14 +1,14 @@
 [简体中文](README.md) · [English](README_EN.md)
 
-# 江湖世界 · JiangHuWorld
+# 永恒世界 · EternalWorld
 
 **山河万里，皆是江湖。**
 
-《江湖世界》是一个面向 **Minecraft 基岩版专用服务端（BDS）** 的古风武侠长期生存项目。以原版探索、建造和生存为基础，加入钱庄、居所、江湖悬赏、知己与首领等玩法，让玩家能在同一个世界里慢慢积累、经商、结伴和远行。
+《永恒世界》是一个面向 **Minecraft 基岩版专用服务端（BDS）** 的古风武侠长期生存项目。以原版探索、建造和生存为基础，加入钱庄、居所、江湖悬赏、知己与首领等玩法，让玩家能在同一个世界里慢慢积累、经商、结伴和远行。
 
 仓库维护基于 **LeviLamina 的原生 C++20 插件和 SDK**。这里不提供公开服务器地址、世界存档或完整服务端安装包。
 
-[任务](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) · [开发看板](https://github.com/users/JiangHanAi/projects/1) · [里程碑](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones) · [贡献指南](CONTRIBUTING.md) · [AI 协作](AGENTS.md)
+[任务](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues) · [开发看板](https://github.com/users/JiangHanAi/projects/1) · [里程碑](https://github.com/JiangHanAi/EternalWorld-LeviLamina/milestones) · [贡献指南](CONTRIBUTING.md) · [AI 协作](AGENTS.md)
 
 ## 八模块隔离内测
 
@@ -18,9 +18,9 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 <!-- /eternal:generated -->
 
-在 [Windows 构建记录](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml)中选中目标提交。要试用全部八个模块，请下载 **`JiangHuWorld-isolated-windows-x64`**，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)生成本机配置。常规包 `JiangHuWorld-windows-x64` 仅默认启用 Core。两套 DLL 不可混装。
+在 [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)中选中目标提交。要试用全部八个模块，请下载 **`EternalWorld-isolated-windows-x64`**，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)生成本机配置。常规包 `EternalWorld-windows-x64` 仅默认启用 Core。两套 DLL 不可混装。
 
-新构建使用 `plugins/JiangHuWorld`。仍使用 Windows 构建 58 时，按该包内的说明和脚本部署到独立的 `plugins/Eternal`。两个版本请分开测试，勿手动改名或混装。
+当前源码使用「永恒世界 / EternalWorld」。[首个公开 Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 是历史包，保留发布时的 `JiangHuWorld` 文件名；请勿与使用 `Eternal` 目录的新构建混装。
 
 当前为 Alpha。旧版 26.51 存档和新测试实例应保持隔离。核对 [Windows 测试记录](TEST_REPORT.md) 后，仍需在同一产物上完成真实服务端、双客户端和存档验收。
 
@@ -43,7 +43,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 ## 工程结构
 
-LeviLamina 只加载 `JiangHuWorld` 插件的 `JiangHuWorldHost.dll`，核心模块为 `modules/JiangHuWorldCore.dll`。Host 负责引擎事件、原生接口和内部模块生命周期。八个内部 DLL 通过 EternalSDK 的版本化 C 接口通信，各自维护私有数据。跨库的银两、经验和实物按原订单、回执与存盘证据逐项核对。
+LeviLamina 只加载 `Eternal` 插件的 `EternalHost.dll`，核心模块为 `modules/EternalCore.dll`。Host 负责引擎事件、原生接口和内部模块生命周期。八个内部 DLL 通过 EternalSDK 的版本化 C 接口通信，各自维护私有数据。跨库的银两、经验和实物按原订单、回执与存盘证据逐项核对。
 
 [架构](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [数据库](DATABASE.md) · [开发交接](docs/HANDOFF.md)
 

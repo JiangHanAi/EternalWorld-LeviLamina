@@ -1,6 +1,6 @@
 {
   "modules": [
-    { "id": "core", "path": "modules/JiangHuWorldCore.dll", "enabled": true, "required": true },
+    { "id": "core", "path": "modules/EternalCore.dll", "enabled": true, "required": true },
     { "id": "commerce", "path": "modules/EternalCommerce.dll", "enabled": false, "required": false },
     { "id": "life", "path": "modules/EternalLife.dll", "enabled": false, "required": false },
     { "id": "world", "path": "modules/EternalWorld.dll", "enabled": false, "required": false },

@@ -6,7 +6,7 @@ $failures = [Collections.Generic.List[string]]::new()
 if (-not $SourceOnly) {
     $pluginRoot = Join-Path $workspace 'server/plugins'
     foreach ($directory in Get-ChildItem -LiteralPath $pluginRoot -Directory) {
-        if ($directory.Name -notin @('LeviLamina','JiangHuWorld')) { $failures.Add("Unexpected runtime plugin: $($directory.Name)") }
+        if ($directory.Name -notin @('LeviLamina','Eternal')) { $failures.Add("Unexpected runtime plugin: $($directory.Name)") }
         foreach ($file in Get-ChildItem -LiteralPath $directory.FullName -Recurse -File) {
             if ($file.Extension -in @('.js','.lua')) { $failures.Add("Legacy runtime source: $($file.Name)") }
         }

@@ -11,7 +11,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: JiangHuWorld version / commit
+      label: Eternal version / commit
       description: Version, commit SHA and whether this is an Actions artifact.
     validations:
       required: true

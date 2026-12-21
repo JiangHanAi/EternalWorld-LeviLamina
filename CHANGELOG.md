@@ -1,10 +1,10 @@
 # 变更记录
 
-## 未发布 · 主插件和核心名称同步
+## 未发布 · 恢复永恒世界命名
 
-- 主插件和安装目录改为 `JiangHuWorld`，入口改为 `JiangHuWorldHost.dll`，核心改为 `JiangHuWorldCore.dll`。同步状态输出、构建产物、预检和部署说明。
-- `ecore` 与 `eternal` 命令、模块 ID、服务标识、原生导出和数据结构保持兼容。加载器的 `ll enable` 与 `ll disable` 要使用新插件名。
-- 使用独立测试目录。部署工具不会自动搬迁、覆盖旧实例。原 Windows 构建 58 继续按原包验收。
+- 项目统一使用「永恒世界 / EternalWorld」。插件标识与安装目录为 `Eternal`，宿主与核心入口恢复为 `EternalHost.dll`、`EternalCore.dll`。
+- `ecore` 与 `eternal` 命令、八个模块 ID、SDK 服务标识、原生导出和数据库结构不变。
+- 已发布的 `v0.1.0-alpha.1` 仍是当时的 `JiangHuWorld` 产物。新旧包请分开安装；工具不自动迁移旧世界或配置。
 
 ## 未发布 · 2026-12-20 · 八模块隔离内测与 26.60 适配
 

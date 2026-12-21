@@ -40,7 +40,7 @@ struct Running {
     EcNativePlayerIdentity identity{};
     explicit Running(const std::filesystem::path& root){
         host=std::make_unique<Host>();std::vector<eternal::host::Candidate> candidates;std::string error;
-        require(Host::discover(root,{{"core","modules/JiangHuWorldCore.dll",true,true},{"test-consumer","modules/EternalTestConsumer.dll",true,true}},candidates,error),error);
+        require(Host::discover(root,{{"core","modules/EternalCore.dll",true,true},{"test-consumer","modules/EternalTestConsumer.dll",true,true}},candidates,error),error);
         require(host->load(candidates,error)&&host->enable(error),error);
         EmServiceRequest request{sizeof(request),EM_STRUCT_VERSION,{EC_NATIVE_INGRESS_SERVICE_ID,sizeof(EC_NATIVE_INGRESS_SERVICE_ID)-1,0},1,0,0,0};
         EmServiceReference reference{sizeof(reference),EM_STRUCT_VERSION};
@@ -70,7 +70,7 @@ struct Running {
 };
 void prepare(const std::filesystem::path& root,const std::filesystem::path& core,const std::filesystem::path& consumer){
     std::filesystem::create_directories(root/"modules");std::filesystem::create_directories(root/"config/core");
-    std::filesystem::copy_file(core,root/"modules/JiangHuWorldCore.dll");std::filesystem::copy_file(consumer,root/"modules/EternalTestConsumer.dll");
+    std::filesystem::copy_file(core,root/"modules/EternalCore.dll");std::filesystem::copy_file(consumer,root/"modules/EternalTestConsumer.dll");
     std::ofstream config(root/"config/core/core.json");
     config<<R"({"ownerXuid":"1000","developmentValidation":true,"validatedAssets":false,"moduleCapabilities":{"core":["core.player.read.v1","core.permission.check.v1","core.transaction.money.v1","core.transaction.reputation.v1","core.audit.write.v1","core.events.v1"],"test-consumer":["core.audit.write.v1","core.events.v1"]}})";
     require(static_cast<bool>(config),"Synthetic config failed");
@@ -92,7 +92,7 @@ int main(int argc,char** argv){
             Running child(std::filesystem::absolute(argv[2]));child.grant("consumer-crash-event");child.control(TEST_CONSUMER_CRASH_AFTER_COMMIT);child.notice();
             throw std::runtime_error("Consumer failed to crash at durable effect/ACK boundary");
         }
-        require(argc==4,"Usage: ConsumerModuleTests <JiangHuWorld root> <Validation Core DLL> <Consumer DLL>");
+        require(argc==4,"Usage: ConsumerModuleTests <Eternal root> <Validation Core DLL> <Consumer DLL>");
         Scratch scratch;prepare(scratch.path,std::filesystem::absolute(argv[2]),std::filesystem::absolute(argv[3]));
         {
             Running run(scratch.path);

@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: JiangHuWorld-windows-x64
+          name: EternalWorld-windows-x64
           path: release
       - name: Verify packaged SHA256
         env:
@@ -45,25 +45,25 @@ jobs:
           python3 - <<'PY'
           import hashlib, json, os, pathlib, zipfile
           root = pathlib.Path('release')
-          zips = list(root.glob('JiangHuWorld-*-windows-x64.zip'))
+          zips = list(root.glob('EternalWorld-*-windows-x64.zip'))
           assert len(zips) == 1, 'Exactly one release package is required'
           archive = zips[0]
-          assert archive.name == 'JiangHuWorld-'+os.environ['BUILD_COMMIT']+'-windows-x64.zip'
+          assert archive.name == 'EternalWorld-'+os.environ['BUILD_COMMIT']+'-windows-x64.zip'
           expected, filename = pathlib.Path(str(archive)+'.sha256').read_text().split()
           assert filename == archive.name
           assert hashlib.sha256(archive.read_bytes()).hexdigest() == expected
           with zipfile.ZipFile(archive) as package:
-              manifest = json.loads(package.read('JiangHuWorld/manifest.json'))
-              assert (manifest['name'], manifest['entry']) == ('JiangHuWorld', 'JiangHuWorldHost.dll')
-              assert 'JiangHuWorld/modules/JiangHuWorldCore.dll' in package.namelist()
+              manifest = json.loads(package.read('Eternal/manifest.json'))
+              assert (manifest['name'], manifest['entry']) == ('Eternal', 'EternalHost.dll')
+              assert 'Eternal/modules/EternalCore.dll' in package.namelist()
               assert manifest['version'] == os.environ['RELEASE_TAG'][1:], 'Tag and manifest version differ'
-              info = json.loads(package.read('JiangHuWorld/resources/build-info.json'))
+              info = json.loads(package.read('Eternal/resources/build-info.json'))
               assert info['source_commit'] == os.environ['BUILD_COMMIT']
-          notes = (f"江湖世界 {info['eternal_version']} 原生 alpha 原型。\n\n"
+          notes = (f"永恒世界 {info['eternal_version']} 原生 alpha 原型。\n\n"
                    f"EternalSDK Core API {info['sdk_core_api']} / Module ABI {info['sdk_module_abi']}；"
                    f"LeviLamina {info['levilamina']}；BDS {info['bds']}。\n\n"
                    f"LLVM {info['llvm']} / XMake {info['xmake']} / {info['language']} / {info['runtime']}。\n\n"
-                   "只包含 JiangHuWorld 插件目录，不包含 BDS、LeviLamina、玩家数据或日志。"
+                   "只包含 Eternal 插件目录，不包含 BDS、LeviLamina、玩家数据或日志。"
                    "云端产物仍需实际 BDS 测试；完整玩法尚未完成验收。\n")
           (root/'notes.md').write_text(notes, encoding='utf-8')
           PY
@@ -74,5 +74,5 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           gh release create "$RELEASE_TAG" release/*.zip release/*.sha256 --verify-tag --draft --prerelease \
-            --title "江湖世界 $RELEASE_TAG" \
+            --title "永恒世界 $RELEASE_TAG" \
             --notes-file release/notes.md

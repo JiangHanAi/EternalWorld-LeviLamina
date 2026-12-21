@@ -1,4 +1,4 @@
-# 江湖世界 · 八模块隔离测试版
+# 永恒世界 · 八模块隔离测试版
 
 <!-- eternal:generated -->
 
@@ -10,16 +10,16 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 ## 先核对构建批次
 
-本指南适用于清单中 `name` 为 `JiangHuWorld`、`entry` 为 `JiangHuWorldHost.dll` 的新包。`config/modules.json` 中的 `core` 必须指向 `modules/JiangHuWorldCore.dll`。
+本指南适用于清单中 `name` 为 `Eternal`、`entry` 为 `EternalHost.dll` 的新包。`config/modules.json` 中的 `core` 必须指向 `modules/EternalCore.dll`。
 
-仍在测试 Windows 构建 58 时，保留其 `Eternal` 目录、`EternalHost.dll` 和 `EternalCore.dll`。只用包内的说明、脚本及校验文件，不手动改名。换用新包时另建实例，旧目录、配置与数据保留在原处。两个插件不能并存。
+历史 Alpha 1 使用 `JiangHuWorld` 目录，Windows 构建 58 则使用 `Eternal`。两者都应继续使用各自包内的脚本和校验文件，不要手动改名或混装；换用本指南的新包时另建实例，旧目录、配置与数据保持原样。
 
 ## 准备插件
 
-1. 从同一次成功的 Windows 构建下载 `JiangHuWorld-isolated-windows-x64`。解压外层文件，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对内层 ZIP 与同名校验文件，再解压内层 ZIP。主包与历史 Phase 2 验证夹具都不用再装。
+1. 从同一次成功的 Windows 构建下载 `EternalWorld-isolated-windows-x64`。解压外层文件，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对内层 ZIP 与同名校验文件，再解压内层 ZIP。主包与历史 Phase 2 验证夹具都不用再装。
 2. 在含本说明的目录打开 PowerShell，使用 Python 3.10 或更新版本执行下方命令。输出目录必须是全新的，放在服务器目录外。按提示在本机输入隔离服服主的真实 XUID。不要把它写进命令行或发送到聊天。
-3. 生成器验证全部文件并生成 `staging/JiangHuWorld`。其中包含私有身份配置，请勿上传。它不会启动服务器、写入存档或自动替换任何插件。
-4. 在全新、停服且只装有 LeviLamina 的隔离服务器，把生成的 `JiangHuWorld` 目录复制到 `plugins` 下。仅由 LeviLamina 加载 `JiangHuWorldHost.dll`。不要单独注册内部模块。若已有同名目录，请换用空白测试环境。
+3. 生成器验证全部文件并生成 `staging/Eternal`。其中包含私有身份配置，请勿上传。它不会启动服务器、写入存档或自动替换任何插件。
+4. 在全新、停服且只装有 LeviLamina 的隔离服务器，把生成的 `Eternal` 目录复制到 `plugins` 下。仅由 LeviLamina 加载 `EternalHost.dll`。不要单独注册内部模块。若已有同名目录，请换用空白测试环境。
 
 ```powershell
 python .\prepare_isolated.py .\staging
@@ -27,7 +27,7 @@ python .\prepare_isolated.py .\staging
 
 ## 离线预检
 
-以下命令使用内层 ZIP 附带的脚本，直接在解压目录运行。脚本只接受独立的 `MC_BDS_Native/server` 目录，插件目录内仅保留 LeviLamina 和 JiangHuWorld。将下方变量设为实际隔离服路径。
+以下命令使用内层 ZIP 附带的脚本，直接在解压目录运行。脚本只接受独立的 `MC_BDS_Native/server` 目录，插件目录内仅保留 LeviLamina 和 Eternal。将下方变量设为实际隔离服路径。
 
 ```powershell
 $server = Read-Host '请输入 MC_BDS_Native/server 的完整路径'
@@ -44,7 +44,7 @@ python -B ./real_bds_smoke.py --server "$server" --isolated-manifest ./isolated.
 python -B ./real_bds_smoke.py --server "$server" --isolated-manifest ./isolated.json --output ./local-evidence
 ```
 
-1. 检查 `ecore status` 和 `ecore selfcheck` 的输出前缀 `JiangHuWorldCore`。`eternal status` 应显示 `JiangHuWorldHost` 和八个 enabled 模块，`ll list` 中仅有 `JiangHuWorld`。两轮停服都要确认 Host 清理成功。
+1. 检查 `ecore status` 和 `ecore selfcheck` 的输出前缀 `EternalCore`。`eternal status` 应显示 `EternalHost` 和八个 enabled 模块，`ll list` 中仅有 `Eternal`。两轮停服都要确认 Host 清理成功。
 2. 单独启动此测试实例，使用两个独立认证的测试账号验证好友隐藏与恢复、切磋开关、菜单返回和重连。该脚本不会代替玩家登录。
 3. 输入 `stop` 正常停服。记录构建提交、包摘要、运行版本与具体结果，剔除真实账号。还原时恢复同一份测试快照，切勿将验证 DLL 放入普通包。
 
