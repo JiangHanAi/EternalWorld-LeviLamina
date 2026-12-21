@@ -10,7 +10,9 @@
 
 [任务](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues) · [开发看板](https://github.com/users/JiangHanAi/projects/1) · [里程碑](https://github.com/JiangHanAi/EternalWorld-LeviLamina/milestones) · [贡献指南](CONTRIBUTING.md) · [AI 协作](AGENTS.md)
 
-## 八模块隔离内测
+## 先装起来，再选要测的玩法
+
+**第一次用：打开[服主安装指南](docs/SERVER_QUICKSTART.md)**，按「选包 → 核对版本 → 安装 → 启动自检」操作。这里只提供插件，不包含 Minecraft 服务端或现成存档。
 
 <!-- eternal:generated -->
 
@@ -18,13 +20,10 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 <!-- /eternal:generated -->
 
-在 [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)中选中目标提交。要试用全部八个模块，请下载 **`EternalWorld-isolated-windows-x64`**，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)生成本机配置。常规包 `EternalWorld-windows-x64` 仅默认启用 Core。两套 DLL 不可混装。
+- **第一次试装：** [公开 Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的插件目录叫 `JiangHuWorld`；新版 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) 的常规包目录叫 `Eternal`。两种包不要混装。
+- **想试签到、钱庄等模块：** 普通包默认只开核心，另用[八模块隔离测试包](docs/ISOLATED_QUICKSTART.md)和独立测试世界。真实双人联机及奖励验收仍有待完成。
 
-当前源码使用「永恒世界 / EternalWorld」。[首个公开 Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 是历史包，保留发布时的 `JiangHuWorld` 文件名；请勿与使用 `Eternal` 目录的新构建混装。
-
-当前为 Alpha。旧版 26.51 存档和新测试实例应保持隔离。核对 [Windows 测试记录](TEST_REPORT.md) 后，仍需在同一产物上完成真实服务端、双客户端和存档验收。
-
-[项目状态](CURRENT_STATUS.md) · [下一步](TODO.md) · [构建](BUILD.md) · [版本与依赖](DEPENDENCY.md) · [变更记录](CHANGELOG.md)
+[项目状态](CURRENT_STATUS.md) · [构建与打包（开发者）](BUILD.md) · [版本与依赖](DEPENDENCY.md) · [变更记录](CHANGELOG.md)
 
 ## 现在能测试什么
 
