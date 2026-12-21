@@ -11,9 +11,9 @@ PLUGIN = "JiangHuWorld"
 HOST_DLL = PLUGIN + "Host.dll"
 # Module IDs remain stable for service discovery and per-module storage.
 MODULES = {
-    "core": "JiangHuWorldCore", "commerce": "EternalCommerce", "life": "EternalLife",
-    "world": "EternalWorld", "content": "EternalContent", "management": "EternalManagement",
-    "presentation": "EternalPresentation", "encounters": "EternalEncounters",
+    "core": "JiangHuWorldCore", "commerce": "JiangHuWorldCommerce", "life": "JiangHuWorldLife",
+    "world": "JiangHuWorldWorld", "content": "JiangHuWorldContent", "management": "JiangHuWorldManagement",
+    "presentation": "JiangHuWorldPresentation", "encounters": "JiangHuWorldEncounters",
 }
 MODULE_PATHS = {key: f"modules/{binary}.dll" for key, binary in MODULES.items()}
 CAPS = ("core.player.read.v1", "core.permission.check.v1", "core.transaction.money.v1",

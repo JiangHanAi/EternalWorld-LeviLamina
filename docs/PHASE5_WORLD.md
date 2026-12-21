@@ -251,7 +251,7 @@ Host 私有 `config/world-land-paid-route-validation.id` 和 Core 校验构建�
 `/ecore travel invite-paid <精确角色名>` 明确确认，再由收帖人于 60 秒内答复。
 
 - 接受后，两位本人认证玩家都必须保持相同地面位置至少 5 秒。代码只接受锁定版
-  [服务端玩家更新](../host/EternalHost/native/NativeMovementSample.hpp)
+  [服务端玩家更新](../host/JiangHuWorldHost/native/NativeMovementSample.hpp)
   时本人实体的移动前位置与当前状态向量，不使用客户端报位。新版本还需验证真实的组件刷新时序，尤其要测试单次更新内移动又返回的情况。
   拒绝非严格移动、非正常姿态、位移或输入、缺失周期、回放状态不明、超时，
   以及 [原生传送入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/server/commands/standard/TeleportCommand.h)

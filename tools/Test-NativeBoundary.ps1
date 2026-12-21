@@ -1,7 +1,7 @@
 param([string]$Root = (Split-Path -Parent $PSScriptRoot), [switch]$SourceOnly)
 $ErrorActionPreference = 'Stop'
 $workspace = [IO.Path]::GetFullPath($Root)
-$modules = @('EternalCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
+$modules = @('JiangHuWorldCore','JiangHuWorldCommerce','JiangHuWorldLife','JiangHuWorldWorld','JiangHuWorldContent','JiangHuWorldManagement','JiangHuWorldPresentation','JiangHuWorldEncounters')
 $failures = [Collections.Generic.List[string]]::new()
 if (-not $SourceOnly) {
     $pluginRoot = Join-Path $workspace 'server/plugins'
@@ -13,7 +13,7 @@ if (-not $SourceOnly) {
     }
 }
 $components = @((Get-ChildItem -LiteralPath (Join-Path $workspace 'modules') -Directory).FullName)
-$components += Join-Path $workspace 'host/EternalHost'
+$components += Join-Path $workspace 'host/JiangHuWorldHost'
 foreach ($component in $components) {
     $name = Split-Path -Leaf $component
     foreach ($file in Get-ChildItem -LiteralPath $component -Recurse -File) {

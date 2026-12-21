@@ -121,7 +121,10 @@ def check_installation(server, manifest):
 
 
 def check_modules(instance, all_modules):
-    summary = instance.command("eternal status", "JiangHuWorldHost | module ABI")
+    summary = instance.command("jianghu status", "JiangHuWorldHost | module ABI")
+    legacy = instance.command("eternal status", "JiangHuWorldHost | module ABI")
+    if legacy != summary:
+        raise RuntimeError("Legacy /eternal status did not resolve to /jianghu status")
     actual = re.findall(r"\b([a-z]+):([a-z]+)\b", summary)
     if ("core", "enabled") not in actual:
         raise RuntimeError("Core did not enable")

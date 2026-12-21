@@ -4,7 +4,7 @@
 
 ## 公开服务
 
-权威头为 `sdk/EternalSDK/Core/phase2_abi.h`，C++ 包装为 `Core/Phase2Client.hpp`。请求仅携带 Core 签发的 CallerContext、Capability、不透明 PlayerId、requestId、idempotencyKey 和动作参数。请求头的 struct_size 表示整个 DTO 的大小。
+权威头为 `sdk/JiangHuWorldSDK/Core/phase2_abi.h`，C++ 包装为 `Core/Phase2Client.hpp`。请求仅携带 Core 签发的 CallerContext、Capability、不透明 PlayerId、requestId、idempotencyKey 和动作参数。请求头的 struct_size 表示整个 DTO 的大小。
 
 | 接口 | 用途 |
 |---|---|

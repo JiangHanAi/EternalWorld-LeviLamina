@@ -1,6 +1,6 @@
 # 公共 API
 
-EternalSDK 提供 C ABI 和 C++ 辅助接口。真实导出与结构定义以 sdk/EternalSDK 的公共头为准；sdk/EternalSDK/include 提供标准 EternalSDK include 路径的转发头。模块内部 Core.hpp 不是第三方业务 API。Phase 2 的独立 Core 1.8 服务为 344 字节，详见 [Phase 2 契约](docs/PHASE2_API.md)。原 96 字节 API 1.0、Module ABI 1.0、240 字节 Core 1.1、264 字节 1.2、296 字节 1.3、312 字节 1.4、320 字节 1.5、328 字节 1.6 与 336 字节 1.7 前缀保持不变。正式资产能力仍关闭，不能继承 Phase 1.5 的玩家验收结论。
+EternalSDK 提供 C ABI 和 C++ 辅助接口。真实导出与结构定义以 sdk/JiangHuWorldSDK 的公共头为准；sdk/JiangHuWorldSDK/include 提供标准 EternalSDK include 路径的转发头。模块内部 Core.hpp 不是第三方业务 API。Phase 2 的独立 Core 1.8 服务为 344 字节，详见 [Phase 2 契约](docs/PHASE2_API.md)。原 96 字节 API 1.0、Module ABI 1.0、240 字节 Core 1.1、264 字节 1.2、296 字节 1.3、312 字节 1.4、320 字节 1.5、328 字节 1.6 与 336 字节 1.7 前缀保持不变。正式资产能力仍关闭，不能继承 Phase 1.5 的玩家验收结论。
 
 1.5 至 1.8 依次追加 `submit_coin_gift`、`submit_market_debit`、`read_market_debit_receipt` 和 `read_acquisition_credit`。后两项只核对原交易，不能凭查询触发再次扣款或补发。具体入参与权限条件见[服务契约](docs/PHASE2_API.md)。
 

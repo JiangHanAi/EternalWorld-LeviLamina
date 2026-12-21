@@ -2,7 +2,7 @@
 // then replace three with isolated validation variants. Synthetic identities only.
 #include "Host.hpp"
 #include "Config.hpp"
-#include "../../host/EternalHost/native/MaintenanceRole.hpp"
+#include "../../host/JiangHuWorldHost/native/MaintenanceRole.hpp"
 #include "EternalSDK/Core/native_ingress_abi.h"
 #include "EternalSDK/UI/presentation_abi.h"
 #include "EternalSDK/World/native_remains_abi.h"
@@ -34,10 +34,10 @@ struct Scratch {
 };
 struct Module {const char* id;const char* binary;bool validation;};
 constexpr Module modules[]{
-    {"core","JiangHuWorldCore",true},{"commerce","EternalCommerce",true},
-    {"life","EternalLife",false},{"world","EternalWorld",false},{"content","EternalContent",false},
-    {"management","EternalManagement",true},{"presentation","EternalPresentation",false},
-    {"encounters","EternalEncounters",false}
+    {"core","JiangHuWorldCore",true},{"commerce","JiangHuWorldCommerce",true},
+    {"life","JiangHuWorldLife",false},{"world","JiangHuWorldWorld",false},{"content","JiangHuWorldContent",false},
+    {"management","JiangHuWorldManagement",true},{"presentation","JiangHuWorldPresentation",false},
+    {"encounters","JiangHuWorldEncounters",false}
 };
 std::vector<ModuleConfig> prepare(const fs::path& root,const fs::path& production,const fs::path& validation,bool isolated){
     fs::create_directories(root/"modules");

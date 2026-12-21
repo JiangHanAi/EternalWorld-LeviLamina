@@ -83,9 +83,9 @@ def render():
     lock = load("tools/build-lock.json")
     manifest = load("packaging/JiangHuWorld/manifest.json")
     ids = check_inputs(lock, manifest)
-    core = api_version(read("sdk/EternalSDK/Core/core_abi.h"), "EC_API")
-    abi = api_version(read("sdk/EternalSDK/Module/module_abi.h"), "EM_ABI")
-    header = read("sdk/EternalSDK/Core/phase2_abi.h")
+    core = api_version(read("sdk/JiangHuWorldSDK/Core/core_abi.h"), "EC_API")
+    abi = api_version(read("sdk/JiangHuWorldSDK/Module/module_abi.h"), "EM_ABI")
+    header = read("sdk/JiangHuWorldSDK/Core/phase2_abi.h")
     phase = api_version(header, "EC_PHASE2_API")
     size = macro(header, "EC_PHASE2_API_V" + phase.replace(".", "_") + "_SIZE")
     minimum = phase.split(".")[0] + "." + macro(header, "EC_PHASE2_CLIENT_MIN_MINOR")
@@ -110,7 +110,7 @@ def render():
     db = ["| 模块 | 编号脚本数 | 最近的迁移 |", "|---|---:|---|"]
     total = 0
     for module in ids:
-        name = "Eternal" + module.capitalize()
+        name = "JiangHuWorld" + module.capitalize()
         folder = ROOT / "migrations" / name
         steps = sorted(folder.glob("*.sql"))
         require(steps and all(p.name.startswith(f"{i:03d}_") for i, p in enumerate(steps, 1)),
@@ -128,7 +128,7 @@ def render():
         "README.md": cn, "README_EN.md": en,
         "docs/ISOLATED_QUICKSTART.md": cn, "DEPENDENCY.md": "\n".join(reference),
         "DATABASE.md": "\n".join(db), "TESTING.md": "\n".join(suite_table),
-        "sdk/EternalSDK/README.md": sdk + f"\n\n扩展表长 **{size} 字节**。C++ 客户端最低发现版本为 **{minimum}**。",
+        "sdk/JiangHuWorldSDK/README.md": sdk + f"\n\n扩展表长 **{size} 字节**。C++ 客户端最低发现版本为 **{minimum}**。",
     }
 
 

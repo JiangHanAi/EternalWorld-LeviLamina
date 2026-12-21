@@ -16,8 +16,8 @@
 | 需要做的事 | 入口 |
 |---|---|
 | 准备可复现构建 | [构建指南](../BUILD.md)、[依赖](../DEPENDENCY.md)、[工作流](../.github/workflows/build.yml) |
-| 接入原生事件 | [Host](../host/EternalHost)、[引擎接口](../host/EternalHost/native)、[项目架构](../ARCHITECTURE.md) |
-| 增加业务功能 | [模块开发](../MODULE_DEVELOPMENT.md)、[SDK](../sdk/EternalSDK/README.md)、[Core 契约](PHASE2_API.md) |
+| 接入原生事件 | [Host](../host/JiangHuWorldHost)、[引擎接口](../host/JiangHuWorldHost/native)、[项目架构](../ARCHITECTURE.md) |
+| 增加业务功能 | [模块开发](../MODULE_DEVELOPMENT.md)、[SDK](../sdk/JiangHuWorldSDK/README.md)、[Core 契约](PHASE2_API.md) |
 | 调整数据结构 | [数据库](../DATABASE.md)、[迁移说明](../MIGRATION.md)、[编号 SQL](../migrations) |
 | 排查构建和玩家行为差异 | [测试分类](../TESTING.md)、[隔离服启动](ISOLATED_QUICKSTART.md)、[实服证据表](ISOLATED_RELEASE_EVIDENCE.md) |
 

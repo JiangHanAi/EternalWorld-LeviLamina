@@ -10,6 +10,8 @@
 
 [任务](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) · [开发看板](https://github.com/users/JiangHanAi/projects/1) · [里程碑](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones) · [贡献指南](CONTRIBUTING.md) · [AI 协作](AGENTS.md)
 
+新构建的 9 个 DLL 统一使用 `JiangHuWorld` 前缀。新命令写作 `/jianghu`，旧 `/eternal` 为兼容别名。`v0.1.0-alpha.1` 的 `modules.json` 无须手工改写：仅对原装模块路径，新宿主优先读取新命名 DLL。模块 ID、存档与既有接口不变。更新请先停服并备份；不要混用不同版本的 DLL。
+
 ## 八模块隔离内测
 
 <!-- eternal:generated -->
@@ -45,7 +47,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 LeviLamina 只加载 `JiangHuWorld` 插件的 `JiangHuWorldHost.dll`，核心模块为 `modules/JiangHuWorldCore.dll`。Host 负责引擎事件、原生接口和内部模块生命周期。八个内部 DLL 通过 EternalSDK 的版本化 C 接口通信，各自维护私有数据。跨库的银两、经验和实物按原订单、回执与存盘证据逐项核对。
 
-[架构](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [数据库](DATABASE.md) · [开发交接](docs/HANDOFF.md)
+[架构](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/JiangHuWorldSDK/README.md) · [数据库](DATABASE.md) · [开发交接](docs/HANDOFF.md)
 
 ## 贡献与许可证
 

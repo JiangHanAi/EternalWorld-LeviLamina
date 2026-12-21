@@ -20,12 +20,12 @@ function Invoke-ReleaseTest([string]$Name, [string[]]$Arguments = @()) {
 }
 Push-Location -LiteralPath $projectRoot
 try {
-    & $Python 'sdk/EternalSDK/tests/validate_sdk.py' '--clang' (Join-Path $llvmBinPath 'clang.exe')
+    & $Python 'sdk/JiangHuWorldSDK/tests/validate_sdk.py' '--clang' (Join-Path $llvmBinPath 'clang.exe')
     if ($LASTEXITCODE -ne 0) { throw 'Public SDK contract/layout checks failed' }
     foreach ($probe in @('module_abi_layout.c','phase2_abi_layout.c','native_ingress_layout.c')) {
         foreach ($language in @('c','c++')) {
             $standard = if ($language -eq 'c') { 'c11' } else { 'c++20' }
-            & (Join-Path $llvmBinPath 'clang.exe') '--target=x86_64-pc-windows-msvc' '-ffreestanding' '-fsyntax-only' '-Wall' '-Wextra' '-Werror' '-x' $language ('-std='+$standard) ('sdk/EternalSDK/tests/'+$probe)
+            & (Join-Path $llvmBinPath 'clang.exe') '--target=x86_64-pc-windows-msvc' '-ffreestanding' '-fsyntax-only' '-Wall' '-Wextra' '-Werror' '-x' $language ('-std='+$standard) ('sdk/JiangHuWorldSDK/tests/'+$probe)
             if ($LASTEXITCODE -ne 0) { throw "SDK layout checks failed: $probe ($language)" }
         }
     }

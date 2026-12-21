@@ -24,12 +24,12 @@ $numericBoundaries = @('18446744073709551615', '18446744073709551616', '99999999
 # exempt from the text-only policy. Neither other binaries nor replacement
 # content at the same path inherit the exemption.
 $approvedFenghuaSprites = @{
-    'resources/EternalFenghua/textures/eternal_fenghua/breeze.png' = '9030a55ff30c9e9e051ba211203915ca70265e44'
-    'resources/EternalFenghua/textures/eternal_fenghua/ember.png' = 'cd8c04611ab1a24614feb2880f9d593c13927930'
-    'resources/EternalFenghua/textures/eternal_fenghua/frost.png' = 'ef52cbebe2f36c8b5709454360b0e9b54be2941a'
-    'resources/EternalFenghua/textures/eternal_fenghua/gold.png' = '8933f1a765eb62af7de09475469b83559c8e1fbe'
-    'resources/EternalFenghua/textures/eternal_fenghua/ink.png' = 'c1ab2a6e969e120371bf79d7541998511a6766d7'
-    'resources/EternalFenghua/textures/eternal_fenghua/sakura.png' = '5a9b3792b2038f281e629ee15a2e175df77a6fc9'
+    'resources/JiangHuWorldFenghua/textures/eternal_fenghua/breeze.png' = '9030a55ff30c9e9e051ba211203915ca70265e44'
+    'resources/JiangHuWorldFenghua/textures/eternal_fenghua/ember.png' = 'cd8c04611ab1a24614feb2880f9d593c13927930'
+    'resources/JiangHuWorldFenghua/textures/eternal_fenghua/frost.png' = 'ef52cbebe2f36c8b5709454360b0e9b54be2941a'
+    'resources/JiangHuWorldFenghua/textures/eternal_fenghua/gold.png' = '8933f1a765eb62af7de09475469b83559c8e1fbe'
+    'resources/JiangHuWorldFenghua/textures/eternal_fenghua/ink.png' = 'c1ab2a6e969e120371bf79d7541998511a6766d7'
+    'resources/JiangHuWorldFenghua/textures/eternal_fenghua/sakura.png' = '5a9b3792b2038f281e629ee15a2e175df77a6fc9'
 }
 
 function Get-ContentIssues([string]$Text) {
@@ -68,7 +68,7 @@ if ($SelfTest) {
     Assert-Rule ((Get-ContentIssues ('-----BEGIN ' + 'PRIVATE KEY-----')).Count -gt 0) 'key rejection'
     Assert-Rule ((Get-ContentIssues ('max uint64=' + $numericBoundaries[0])).Count -eq 0) 'integer boundary'
     Assert-Rule ((Get-PathIssues 'server/worlds/test/db/000001.ldb').Count -gt 0) 'world rejection'
-    Assert-Rule ((Get-PathIssues 'modules/EternalCore/domain/Core.cpp').Count -eq 0) 'source allowance'
+    Assert-Rule ((Get-PathIssues 'modules/JiangHuWorldCore/domain/Core.cpp').Count -eq 0) 'source allowance'
     Assert-Rule ((Get-ContentIssues ('gh' + 'p_' + ('X' * 24))).Count -gt 0) 'provider token rejection'
     Write-Output 'PASS public scanner: 9 rule groups; no Git mutation'
     exit 0

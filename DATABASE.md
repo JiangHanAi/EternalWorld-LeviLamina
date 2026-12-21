@@ -8,20 +8,20 @@
 
 | 模块 | 编号脚本数 | 最近的迁移 |
 |---|---:|---|
-| JiangHuWorldCore | 30 | [030_streak_package_xp_permits.sql](migrations/EternalCore/030_streak_package_xp_permits.sql) |
-| EternalCommerce | 32 | [032_streak_package_deliveries.sql](migrations/EternalCommerce/032_streak_package_deliveries.sql) |
-| EternalLife | 38 | [038_streak_package_lifecycle.sql](migrations/EternalLife/038_streak_package_lifecycle.sql) |
-| EternalWorld | 2 | [002_land_expansion_originals.sql](migrations/EternalWorld/002_land_expansion_originals.sql) |
-| EternalContent | 3 | [003_commission_reward_terms.sql](migrations/EternalContent/003_commission_reward_terms.sql) |
-| EternalManagement | 2 | [002_case_triage.sql](migrations/EternalManagement/002_case_triage.sql) |
-| EternalPresentation | 2 | [002_login_poem_delivery.sql](migrations/EternalPresentation/002_login_poem_delivery.sql) |
-| EternalEncounters | 12 | [012_isolated_spawn_shape.sql](migrations/EternalEncounters/012_isolated_spawn_shape.sql) |
+| JiangHuWorldCore | 30 | [030_streak_package_xp_permits.sql](migrations/JiangHuWorldCore/030_streak_package_xp_permits.sql) |
+| JiangHuWorldCommerce | 32 | [032_streak_package_deliveries.sql](migrations/JiangHuWorldCommerce/032_streak_package_deliveries.sql) |
+| JiangHuWorldLife | 38 | [038_streak_package_lifecycle.sql](migrations/JiangHuWorldLife/038_streak_package_lifecycle.sql) |
+| JiangHuWorldWorld | 2 | [002_land_expansion_originals.sql](migrations/JiangHuWorldWorld/002_land_expansion_originals.sql) |
+| JiangHuWorldContent | 3 | [003_commission_reward_terms.sql](migrations/JiangHuWorldContent/003_commission_reward_terms.sql) |
+| JiangHuWorldManagement | 2 | [002_case_triage.sql](migrations/JiangHuWorldManagement/002_case_triage.sql) |
+| JiangHuWorldPresentation | 2 | [002_login_poem_delivery.sql](migrations/JiangHuWorldPresentation/002_login_poem_delivery.sql) |
+| JiangHuWorldEncounters | 12 | [012_isolated_spawn_shape.sql](migrations/JiangHuWorldEncounters/012_isolated_spawn_shape.sql) |
 
 共 121 份编号 SQL。此处统计仓库脚本，不含模块单独维护的辅助数据库。
 
 <!-- /eternal:generated -->
 
-[World 遗物记录](modules/EternalWorld/domain/RemainsLedger.hpp)使用单独的 `remains.sqlite3`。明确启用重载保护后，按存档、实体、掉落来源、维度、物主和原始物品核对，最长保护时间自死亡起算 600 秒。备份时一并保存对应世界及辅助库。原实体消失后不会重建物品。
+[World 遗物记录](modules/JiangHuWorldWorld/domain/RemainsLedger.hpp)使用单独的 `remains.sqlite3`。明确启用重载保护后，按存档、实体、掉落来源、维度、物主和原始物品核对，最长保护时间自死亡起算 600 秒。备份时一并保存对应世界及辅助库。原实体消失后不会重建物品。
 
 ## Core 账本与身份
 

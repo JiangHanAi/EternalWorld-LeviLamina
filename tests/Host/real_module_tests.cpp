@@ -23,9 +23,9 @@ int main(int argc, char** argv) {
         require(argc == 2, "Usage: ModuleArtifactTests <package JiangHuWorld directory>");
         const auto base = std::filesystem::absolute(argv[1]);
         const std::array<std::pair<const char*, const char*>, 8> modules{{
-            {"core", "JiangHuWorldCore"}, {"commerce", "EternalCommerce"}, {"life", "EternalLife"},
-            {"world", "EternalWorld"}, {"content", "EternalContent"}, {"management", "EternalManagement"},
-            {"presentation", "EternalPresentation"}, {"encounters", "EternalEncounters"},
+            {"core", "JiangHuWorldCore"}, {"commerce", "JiangHuWorldCommerce"}, {"life", "JiangHuWorldLife"},
+            {"world", "JiangHuWorldWorld"}, {"content", "JiangHuWorldContent"}, {"management", "JiangHuWorldManagement"},
+            {"presentation", "JiangHuWorldPresentation"}, {"encounters", "JiangHuWorldEncounters"},
         }};
         std::vector<eternal::host::ModuleConfig> configs;
         for (const auto& [id, name] : modules) {

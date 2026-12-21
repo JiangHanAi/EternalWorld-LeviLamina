@@ -10,6 +10,8 @@ This repository contains the native **C++20 server plugin and SDK for LeviLamina
 
 [Issues](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) · [Project board](https://github.com/users/JiangHanAi/projects/1) · [Milestones](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones) · [Contributing](CONTRIBUTING.md) · [AI workflow](AGENTS.md)
 
+New builds use the JiangHuWorld prefix for all nine DLLs. Use `/jianghu`; `/eternal` is a compatibility alias. The original Alpha module paths resolve to the renamed DLLs when present. Module IDs, saved data and ABI names are unchanged. Stop and back up the server before upgrading; do not mix DLLs from different releases.
+
 ## Testing all eight modules
 
 <!-- eternal:generated -->
@@ -43,9 +45,9 @@ Some features require separate authorization and world markers. See [integration
 
 ## Architecture
 
-LeviLamina loads `JiangHuWorldHost.dll` as the entry point for `JiangHuWorld`. The Host loads `modules/JiangHuWorldCore.dll` for the core module. The Host handles engine events, native integration and internal module lifecycles. Eight internal DLLs communicate through the versioned EternalSDK C ABI. They own their respective data. Coin, XP and physical items are reconciled against the original orders, receipts and saved-world evidence.
+LeviLamina loads `JiangHuWorldHost.dll` as the entry point for `JiangHuWorld`. The Host loads `modules/JiangHuWorldCore.dll` for the core module. The Host handles engine events, native integration and internal module lifecycles. Eight internal DLLs communicate through the versioned JiangHuWorld SDK C ABI. They own their respective data. Coin, XP and physical items are reconciled against the original orders, receipts and saved-world evidence.
 
-[Architecture](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/EternalSDK/README.md) · [Databases](DATABASE.md) · [Handoff](docs/HANDOFF.md)
+[Architecture](ARCHITECTURE.md) · [API](API.md) · [ABI](ABI.md) · [SDK](sdk/JiangHuWorldSDK/README.md) · [Databases](DATABASE.md) · [Handoff](docs/HANDOFF.md)
 
 ## Contributing and licensing
 

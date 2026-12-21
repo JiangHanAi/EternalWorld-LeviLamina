@@ -16,14 +16,14 @@ foreach ($plugin in Get-ChildItem -LiteralPath $pluginRoot -Directory) {
     if ($plugin.Name -eq 'Eternal') { throw 'Legacy Eternal installation detected. Keep it intact and use a separate, clean JiangHuWorld instance.' }
     if ($plugin.Name -notin @('LeviLamina','JiangHuWorld')) { throw "Remove the obsolete runtime plugin before deployment: $($plugin.Name)" }
 }
-$moduleNames = @('JiangHuWorldCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
+$moduleNames = @('JiangHuWorldCore','JiangHuWorldCommerce','JiangHuWorldLife','JiangHuWorldWorld','JiangHuWorldContent','JiangHuWorldManagement','JiangHuWorldPresentation','JiangHuWorldEncounters')
 foreach ($file in @('JiangHuWorldHost.dll') + @($moduleNames | ForEach-Object { 'modules/'+$_+'.dll' })) {
     if (-not (Test-Path -LiteralPath (Join-Path $build $file) -PathType Leaf)) { throw "Built DLL missing: $file" }
 }
 $target = Join-Path $pluginRoot 'JiangHuWorld'
 if ((Test-Path -LiteralPath (Join-Path $target 'EternalHost.dll')) -or
     (Test-Path -LiteralPath (Join-Path $target 'modules/EternalCore.dll'))) {
-    throw 'Old and new DLL layouts cannot share a directory. Use a clean test instance.'
+    throw 'The pre-JiangHuWorld Host/Core layout cannot be upgraded in place. Use a clean test instance.'
 }
 $existingConfig = Join-Path $target 'config/modules.json'
 if (Test-Path -LiteralPath $existingConfig) {

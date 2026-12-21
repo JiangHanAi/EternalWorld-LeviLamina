@@ -18,18 +18,19 @@ function Read-VersionMacro([string]$relative, [string]$macro) {
     if (-not $match.Success) { throw "SDK version macro missing: $macro" }
     return $match.Groups[1].Value
 }
-$coreHeader = 'sdk/EternalSDK/Core/core_abi.h'
-$moduleHeader = 'sdk/EternalSDK/Module/module_abi.h'
+$coreHeader = 'sdk/JiangHuWorldSDK/Core/core_abi.h'
+$moduleHeader = 'sdk/JiangHuWorldSDK/Module/module_abi.h'
 $coreApi = (Read-VersionMacro $coreHeader 'EC_API_MAJOR')+'.'+(Read-VersionMacro $coreHeader 'EC_API_MINOR')
 $moduleAbi = (Read-VersionMacro $moduleHeader 'EM_ABI_MAJOR')+'.'+(Read-VersionMacro $moduleHeader 'EM_ABI_MINOR')
-$phase2Api = (Read-VersionMacro 'sdk/EternalSDK/Core/phase2_abi.h' 'EC_PHASE2_API_MAJOR')+'.'+(Read-VersionMacro 'sdk/EternalSDK/Core/phase2_abi.h' 'EC_PHASE2_API_MINOR')
+$phase2Api = (Read-VersionMacro 'sdk/JiangHuWorldSDK/Core/phase2_abi.h' 'EC_PHASE2_API_MAJOR')+'.'+(Read-VersionMacro 'sdk/JiangHuWorldSDK/Core/phase2_abi.h' 'EC_PHASE2_API_MINOR')
 $buildInfoPath = Join-Path $projectRoot 'artifacts/packaging/build-info.json'
 New-Item -ItemType Directory -Path (Split-Path -Parent $buildInfoPath) -Force | Out-Null
 [pscustomobject]@{
     source_commit=$Commit.ToLowerInvariant()
     plugin_name=$metadata.name
     plugin_entry=$metadata.entry
-    eternal_version=$metadata.version
+    jianghu_world_version=$metadata.version
+    eternal_version=$metadata.version # legacy consumers
     sdk_core_api=$coreApi
     sdk_phase2_api=$phase2Api
     sdk_module_abi=$moduleAbi
@@ -60,12 +61,12 @@ foreach ($license in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'third_p
     $relative = $license.FullName.Substring($projectRoot.Length+1).Replace([char]92,[char]47)
     $files += @{source=$relative;entry=('JiangHuWorld/'+$relative)}
 }
-foreach ($name in @('JiangHuWorldCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')) {
+foreach ($name in @('JiangHuWorldCore','JiangHuWorldCommerce','JiangHuWorldLife','JiangHuWorldWorld','JiangHuWorldContent','JiangHuWorldManagement','JiangHuWorldPresentation','JiangHuWorldEncounters')) {
     $files += @{source=('bin/JiangHuWorld/modules/'+$name+'.dll');entry=('JiangHuWorld/modules/'+$name+'.dll')}
 }
 # Ship original optional Fenghua resources as data only. No default server
 # installation or required-pack setting is added; no broad directory copy.
-$packRoot = 'resources/EternalFenghua'
+$packRoot = 'resources/JiangHuWorldFenghua'
 $files += @{source=($packRoot+'/manifest.json');entry=('JiangHuWorld/'+$packRoot+'/manifest.json')}
 foreach ($style in @('breeze','ember','frost','gold','ink','sakura')) {
     foreach ($relative in @(('particles/eternal_fenghua_'+$style+'.json'),('textures/eternal_fenghua/'+$style+'.png'))) {

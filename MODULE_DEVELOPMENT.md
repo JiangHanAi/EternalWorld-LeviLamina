@@ -1,6 +1,6 @@
 # 模块开发
 
-先阅读 ARCHITECTURE.md、API.md、ABI.md 和 CURRENT_STATUS.md。业务代码写入 modules/<模块>，只包含 EternalSDK 公共接口，头搜索路径为 sdk/EternalSDK/include；只有 host/EternalHost 接触 LL/BDS 适配。Core 的 domain/api 私有实现不能作为其他模块的头依赖。
+先阅读 ARCHITECTURE.md、API.md、ABI.md 和 CURRENT_STATUS.md。业务代码写入 modules/<模块>，只包含 EternalSDK 公共接口，头搜索路径为 sdk/JiangHuWorldSDK/include；只有 host/JiangHuWorldHost 接触 LL/BDS 适配。Core 的 domain/api 私有实现不能作为其他模块的头依赖。
 
 1. 确定数据所有者和必要依赖。Core 不依赖业务；optional 缺失可降级，required 缺失须拒绝。不能用模块名/玩家名字授权。
 2. 实现实际 Module ABI 的五个导出及静态 POD 描述符。ID、semver、ABI、依赖、能力和 PLANNED 标志必须真实；没有业务的桩不声明已实现能力。

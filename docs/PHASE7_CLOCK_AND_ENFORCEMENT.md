@@ -4,7 +4,7 @@
 
 ## 现有数据能证明什么
 
-- [Management 001 私库](../migrations/EternalManagement/001_cases.sql) 的 `cases` 保存案号、申请人/目标的内部键、类别、拟调整差值、原因、时间和流程状态。非警示案只有 `pending / approved / rejected / withdrawn`；`approved` 表示服主作出了审批决定，**不是已封禁、已解封、已调分或已到账**。
+- [Management 001 私库](../migrations/JiangHuWorldManagement/001_cases.sql) 的 `cases` 保存案号、申请人/目标的内部键、类别、拟调整差值、原因、时间和流程状态。非警示案只有 `pending / approved / rejected / withdrawn`；`approved` 表示服主作出了审批决定，**不是已封禁、已解封、已调分或已到账**。
 - `case_events` 在同一事务追加角色授权的动作，按 `(actor,requestId)` 去重；`audit_cursor` 只跟踪审计文件镜像进度。三张表都没有实际执行尝试、引擎证据、下游回执、处理中的财产或封禁状态。警示申诉中的「维持/撤销」也只改变该警示记录。
 - Management 只声明 Core 玩家读取权限，没有资产执行路由。生产 Core 资产能力位仍为 0；隔离验证权限不能替代正式部署授权。Life 的 `xpEarned` 是经核验的原版累计经验进度，不等于玩家当前经验，也不能凭审批差值直接改库。
 

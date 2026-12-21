@@ -51,7 +51,7 @@ def exercise(folder, temp):
 def main():
     print('Migration rehearsal using Python SQLite', sqlite3.sqlite_version)
     total = 0
-    for folder in sorted(MIGRATIONS.glob('Eternal*')):
+    for folder in sorted(MIGRATIONS.glob('JiangHuWorld*')):
         if folder.is_dir():
             with TemporaryDirectory() as temp:
                 count = exercise(folder, Path(temp).resolve())

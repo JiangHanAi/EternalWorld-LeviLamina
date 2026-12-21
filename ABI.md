@@ -36,7 +36,7 @@ Unload 后不得使用已复制的上下文字段或 instance 调用 Host。当�
 
 ## Core 扩展表
 
-[Phase 2 独立服务](sdk/EternalSDK/Core/phase2_abi.h)沿用原 96 字节 Core 1.0 前缀，按版本在表尾增加函数。以下为 Windows x64 的完整表长。
+[Phase 2 独立服务](sdk/JiangHuWorldSDK/Core/phase2_abi.h)沿用原 96 字节 Core 1.0 前缀，按版本在表尾增加函数。以下为 Windows x64 的完整表长。
 
 | 版本 | 字节 | 关键能力 |
 |---|---:|---|

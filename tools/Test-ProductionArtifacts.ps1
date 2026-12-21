@@ -4,7 +4,7 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'BuildPaths.ps1')
 $root = Join-Path $projectRoot $Directory
 $llvm = $llvmBinPath
-$modules = @('JiangHuWorldCore','EternalCommerce','EternalLife','EternalWorld','EternalContent','EternalManagement','EternalPresentation','EternalEncounters')
+$modules = @('JiangHuWorldCore','JiangHuWorldCommerce','JiangHuWorldLife','JiangHuWorldWorld','JiangHuWorldContent','JiangHuWorldManagement','JiangHuWorldPresentation','JiangHuWorldEncounters')
 $expected = @('JiangHuWorldHost.dll') + @($modules | ForEach-Object { 'modules/'+$_.ToString()+'.dll' })
 $actual = @((Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.dll').FullName | ForEach-Object { $_.Substring($root.Length+1).Replace([char]92,[char]47) })
 if (@(Compare-Object ($expected | Sort-Object) ($actual | Sort-Object)).Count) { throw 'Production output must contain exactly the Host and eight official module DLLs' }
@@ -41,7 +41,7 @@ foreach ($entry in $config.modules) {
 if (@(Compare-Object @($config.modules.path | Sort-Object) @($expected | Where-Object { $_ -ne 'JiangHuWorldHost.dll' } | Sort-Object)).Count) { throw 'Production module example has duplicate or missing modules' }
 foreach ($fixture in Get-ChildItem -LiteralPath (Join-Path $projectRoot 'tests/Fixtures') -Filter '*.cpp' -File) {
     $text = Get-Content -LiteralPath $fixture.FullName -Raw
-    if ($text -match '#\s*include\s*[<"][^>"\r\n]*(?:\b(?:ll|mc)/|Core\.hpp|Runtime\.hpp|ApiService\.hpp|modules/EternalCore/)') { throw 'Validation fixtures must use public SDK and their own SQLite implementation only' }
+    if ($text -match '#\s*include\s*[<"][^>"\r\n]*(?:\b(?:ll|mc)/|Core\.hpp|Runtime\.hpp|ApiService\.hpp|modules/JiangHuWorldCore/)') { throw 'Validation fixtures must use public SDK and their own SQLite implementation only' }
 }
 $reportPath = Join-Path $projectRoot $Report
 New-Item -ItemType Directory -Path (Split-Path -Parent $reportPath) -Force | Out-Null

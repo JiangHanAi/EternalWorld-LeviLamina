@@ -59,7 +59,7 @@ jobs:
               assert manifest['version'] == os.environ['RELEASE_TAG'][1:], 'Tag and manifest version differ'
               info = json.loads(package.read('JiangHuWorld/resources/build-info.json'))
               assert info['source_commit'] == os.environ['BUILD_COMMIT']
-          notes = (f"江湖世界 {info['eternal_version']} 原生 alpha 原型。\n\n"
+          notes = (f"江湖世界 {info['jianghu_world_version']} 原生 alpha 原型。\n\n"
                    f"EternalSDK Core API {info['sdk_core_api']} / Module ABI {info['sdk_module_abi']}；"
                    f"LeviLamina {info['levilamina']}；BDS {info['bds']}。\n\n"
                    f"LLVM {info['llvm']} / XMake {info['xmake']} / {info['language']} / {info['runtime']}。\n\n"

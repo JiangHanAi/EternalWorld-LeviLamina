@@ -11,7 +11,7 @@
 
 | 改动 | 先检查 |
 |---|---|
-| Host、SDK | [Host](host/EternalHost) 负责加载和原生事件。跨模块仅走 [EternalSDK](sdk/EternalSDK)，保留 C ABI 前缀、表长、能力位、线程及撤权检查 |
+| Host、SDK | [Host](host/JiangHuWorldHost) 负责加载和原生事件。跨模块仅走 [EternalSDK](sdk/JiangHuWorldSDK)，保留 C ABI 前缀、表长、能力位、线程及撤权检查 |
 | 业务与资产 | [业务模块](modules) 各自维护领域逻辑。身份来自认证会话，余额、授权和资产回执由 Core 管理。重放原单不得重复发奖 |
 | 存储 | [编号迁移](migrations)和嵌入 SQL 保持逐字节一致。验证回滚、备份还原、重放和重开 |
 | 配置与产物 | 常规配置只默认启用 Core，`validatedAssets` 保持关闭。隔离验证包不能与常规 DLL 混装 |

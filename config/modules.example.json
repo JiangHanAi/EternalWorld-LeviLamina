@@ -1,12 +1,12 @@
 {
   "modules": [
     { "id": "core", "path": "modules/JiangHuWorldCore.dll", "enabled": true, "required": true },
-    { "id": "commerce", "path": "modules/EternalCommerce.dll", "enabled": false, "required": false },
-    { "id": "life", "path": "modules/EternalLife.dll", "enabled": false, "required": false },
-    { "id": "world", "path": "modules/EternalWorld.dll", "enabled": false, "required": false },
-    { "id": "content", "path": "modules/EternalContent.dll", "enabled": false, "required": false },
-    { "id": "management", "path": "modules/EternalManagement.dll", "enabled": false, "required": false },
-    { "id": "presentation", "path": "modules/EternalPresentation.dll", "enabled": false, "required": false },
-    { "id": "encounters", "path": "modules/EternalEncounters.dll", "enabled": false, "required": false }
+    { "id": "commerce", "path": "modules/JiangHuWorldCommerce.dll", "enabled": false, "required": false },
+    { "id": "life", "path": "modules/JiangHuWorldLife.dll", "enabled": false, "required": false },
+    { "id": "world", "path": "modules/JiangHuWorldWorld.dll", "enabled": false, "required": false },
+    { "id": "content", "path": "modules/JiangHuWorldContent.dll", "enabled": false, "required": false },
+    { "id": "management", "path": "modules/JiangHuWorldManagement.dll", "enabled": false, "required": false },
+    { "id": "presentation", "path": "modules/JiangHuWorldPresentation.dll", "enabled": false, "required": false },
+    { "id": "encounters", "path": "modules/JiangHuWorldEncounters.dll", "enabled": false, "required": false }
   ]
 }

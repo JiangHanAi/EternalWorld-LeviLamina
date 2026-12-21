@@ -1,8 +1,8 @@
 # 架构
 
-目标运行图为 BDS → LeviLamina → JiangHuWorldHost → 八个内部 DLL。LeviLamina 只发现 Host；业务 DLL 由 Host 发现、验证和调度，不作为八个 LL 插件注册。EternalSDK 是公共接口与辅助头，不是第九个业务模块。此目标属于 Phase 1.5，状态以 CURRENT_STATUS 与测试证据为准。
+目标运行图为 BDS → LeviLamina → JiangHuWorldHost → 八个内部 DLL。LeviLamina 只发现 Host；业务 DLL 由 Host 发现、验证和调度，不作为八个 LL 插件注册。江湖世界 SDK 是公共接口与辅助头，不是第九个业务模块。此目标属于 Phase 1.5，状态以 CURRENT_STATUS 与测试证据为准。
 
-加载器识别的插件名是 `JiangHuWorld`。源码目录 `host/EternalHost` 和 `modules/EternalCore` 保留原名。部署时由 `JiangHuWorldHost.dll` 读取 `config/modules.json`，将 `core` 映射到 `modules/JiangHuWorldCore.dll`。服务名 `EternalCore.CoreApi` 和 `EternalCore.Phase2Api` 继续兼容已有消费者。
+加载器识别的插件名是 `JiangHuWorld`。宿主源码位于 `host/JiangHuWorldHost`，八个模块源码统一位于 `modules/JiangHuWorld*`。部署时由 `JiangHuWorldHost.dll` 读取 `config/modules.json`，将 `core` 映射到 `modules/JiangHuWorldCore.dll`。服务名 `EternalCore.CoreApi` 和 `EternalCore.Phase2Api` 继续兼容已有消费者。
 
 ## 边界与数据所有权
 
@@ -10,13 +10,13 @@
 |---|---|---|
 | JiangHuWorldHost | LL/BDS 适配、模块发现、依赖排序、生命周期、服务注册和事件分发 | 钱包、职司、业务规则 |
 | JiangHuWorldCore | 可信身份、权限、coin/声望、资产事务、账本、回执、审计、迁移 | 签到、商店、土地、Boss 业务 |
-| EternalCommerce | 钱庄、税、伴礼、商店、收购、寄售 | 另建权威余额 |
-| EternalLife | 首入、签到/补签、成长、玩家任务进度、知己与资格 | 直接发行资产 |
-| EternalWorld | 传送、死亡/遗物、道具、NPC、PVP、清扫、维护、原生宅地 | 复制 Core 权限或钱包 |
-| EternalContent | 规则、公告、活动、委托定义、内容版本与发布 | 玩家进度和奖励结果 |
-| EternalManagement | 管理入口、授权流程、审批、处罚和业务管理页面 | 越过业务 API 写库 |
-| EternalPresentation | 主题、HUD、MOTD、诗笺呈现、中央提示和粒子 | 资产/称号资格权威 |
-| EternalEncounters | Boss 模板/实例、战斗归因、资格和奖励申请 | 自建奖励钱包 |
+| JiangHuWorldCommerce | 钱庄、税、伴礼、商店、收购、寄售 | 另建权威余额 |
+| JiangHuWorldLife | 首入、签到/补签、成长、玩家任务进度、知己与资格 | 直接发行资产 |
+| JiangHuWorldWorld | 传送、死亡/遗物、道具、NPC、PVP、清扫、维护、原生宅地 | 复制 Core 权限或钱包 |
+| JiangHuWorldContent | 规则、公告、活动、委托定义、内容版本与发布 | 玩家进度和奖励结果 |
+| JiangHuWorldManagement | 管理入口、授权流程、审批、处罚和业务管理页面 | 越过业务 API 写库 |
+| JiangHuWorldPresentation | 主题、HUD、MOTD、诗笺呈现、中央提示和粒子 | 资产/称号资格权威 |
+| JiangHuWorldEncounters | Boss 模板/实例、战斗归因、资格和奖励申请 | 自建奖励钱包 |
 
 模块只能打开自己的数据库。Core 是 coin 与声望的唯一写入者；Commerce/Life/Encounters 持久化业务申请，再通过经授权的 Core 接口申请结果。Content 拥有定义，Life 拥有玩家进度；World 拥有坐标、土地几何与成员；Management 只持有流程与结果引用。
 
@@ -78,11 +78,11 @@ Core SQLite 使用 WAL、FULL、外键和原子事务；coin 使用 int64 最小
 ## 目录
 
 ```text
-host/EternalHost/             唯一 LL 适配插件
-modules/EternalCore/{api,domain,runtime}/
+host/JiangHuWorldHost/             唯一 LL 适配插件
+modules/JiangHuWorldCore/{api,domain,runtime}/
 modules/<其余七个模块>/        私有实现和模块入口
-sdk/EternalSDK/               九类公共契约、C++ 辅助头与验证
-sdk/EternalSDK/include/       标准 EternalSDK include 路径的转发头
+sdk/JiangHuWorldSDK/               九类公共契约、C++ 辅助头与验证
+sdk/JiangHuWorldSDK/include/       标准 EternalSDK include 路径的转发头
 migrations/<模块>/            编号 SQL
 tests/                       域、ABI、Host 和集成测试
 tools/                       构建、测试、打包与安全扫描

@@ -253,7 +253,7 @@ Core 014 用认证玩家与漏签服务日锁定唯一固定费用，150 两即 
 
 仅在已经通过 commission-observer.json、物理存档路径及原 .eternalworld-commission-id 核对的隔离存档中可选启用。另需同一存档根目录的常规文件 .eternalworld-commission-walking-id，内容与原世界 ID 完全相同；默认不创建、不启用，不更改 server.properties。运行时要求该玩家的原生严格移动及回放设置实际启用。隔离开关不替代日后 Windows/BDS 验收。
 
-26.60 在玩家原生 `normalTick` 入口读取[移动组件](../host/EternalHost/native/NativeMovementSample.hpp)，检查实体归属、移动前位置和当前状态向量是否绑定本人。缺少组件或无法验证时中断累计。仍需实服核对组件的更新顺序、重放和同一 tick 多次移动。只累计真人认证会话在已加载主世界地面上有输入的连续水平位移；加入、断线、位移起点不连续、非正常位置模式、传送/换维间断都会断开采样。无输入、载具、游泳/水/熔岩、飞行/鞘翅、爬行/攀爬、腾空、可观察受击时间及异常大步长均不计。正常地面疾跑不按状态强制排除；每服务器 tick 至多认可一段、水平每段最多半格，无法证明的回放或异常速度不补计。这些是证据阈值，不是服务器移动规则或完整反作弊。固定来源：[Levi 26.60.14 玩家更新入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/player/Player.h)、[严格移动属性](https://learn.microsoft.com/en-us/minecraft/creator/documents/bedrockserver/server-properties)。
+26.60 在玩家原生 `normalTick` 入口读取[移动组件](../host/JiangHuWorldHost/native/NativeMovementSample.hpp)，检查实体归属、移动前位置和当前状态向量是否绑定本人。缺少组件或无法验证时中断累计。仍需实服核对组件的更新顺序、重放和同一 tick 多次移动。只累计真人认证会话在已加载主世界地面上有输入的连续水平位移；加入、断线、位移起点不连续、非正常位置模式、传送/换维间断都会断开采样。无输入、载具、游泳/水/熔岩、飞行/鞘翅、爬行/攀爬、腾空、可观察受击时间及异常大步长均不计。正常地面疾跑不按状态强制排除；每服务器 tick 至多认可一段、水平每段最多半格，无法证明的回放或异常速度不补计。这些是证据阈值，不是服务器移动规则或完整反作弊。固定来源：[Levi 26.60.14 玩家更新入口](https://github.com/LiteLDev/LeviLamina/blob/9a5a19c926acf78118e0bb93c5e02276d64f114b/src/common/common/mc/world/actor/player/Player.h)、[严格移动属性](https://learn.microsoft.com/en-us/minecraft/creator/documents/bedrockserver/server-properties)。
 
 Host 短批次只提交千分格整数；Life 按已经公开且仍生效的定义/周期暂存，通常约 60 秒、达到目标或真实断线时保存，精确批次不可修改，重复/交叠时间不累计，同角色同原周期封顶。对不确定的发布和过期边界保守丢弃。未落盘的缓存可能在硬退出时丢失。既有奖励准备要求该玩家同周期原生凭证和已持久化进度都达到真实发布目标，不提供自动发奖、示例活动、贡献信誉或委托金额；后续钱包、XP、结单维持现有独立核验。没有同时实现生涯行程或「远行客」头衔。本次未运行构建、真实客户端/BDS 或存档复核。
 
