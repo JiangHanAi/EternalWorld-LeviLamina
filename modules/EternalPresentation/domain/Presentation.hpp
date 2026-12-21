@@ -35,6 +35,7 @@ std::string_view plain(EmUtf8View value, size_t maxBytes, bool optional=false, b
 class Model {
     uint32_t revision_ = 1, poemRevision_ = 0, subtitleSeconds_ = 6;
     uint32_t maxParticles_ = 6;
+    bool playerClockMenu_ = false;
     bool particlesEnabled_ = true, firstLoginPoem_ = false;
     std::string lockedMotd_;
     std::vector<Motd> motd_;

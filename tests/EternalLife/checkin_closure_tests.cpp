@@ -1,7 +1,9 @@
 #include "Core.hpp"
 #include "Life.hpp"
 #include "../../host/EternalHost/native/HarvestPolicy.hpp"
+#include "../../host/EternalHost/native/CheckinReceiptHistory.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -167,6 +169,11 @@ void extraPurseAndLateStreak() {
     const auto freshCycle=f.journal->summary(f.player,f.next+3);
     require(freshCycle.status==life::Status::Ok && freshCycle.streak==0 && freshCycle.lifetimeCheckins==2,
             "After cutoff, yesterday's pending day breaks current contiguous streak");
+    const auto history=f.journal->recentCheckinReceipts(f.player,f.next+3);
+    require(history.status==life::Status::Ok&&history.rows.size()==1&&history.rows[0].day==f.day&&
+            history.rows[0].receipt==f.claim&&!history.rows[0].settled,"Old pending receipt remains selectable after cutoff");
+    require(f.journal->recentCheckinReceipts(std::string(32,'b'),f.next+3).rows.empty(),
+            "History is scoped to original player");
     f.checkCoreUnchanged(15000);
     const auto closed=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,f.next+3);
     require(closed.status==life::Status::Ok && closed.ready && closed.day==f.day && closed.recordedAt==f.next+3,
@@ -175,6 +182,9 @@ void extraPurseAndLateStreak() {
     const auto repeated=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,f.next+100);
     require(repeated.status==life::Status::Ok && repeated.ready && repeated.day==f.day &&
             repeated.recordedAt==closed.recordedAt,"Repeat after reopen must return immutable completion");
+    const auto refreshed=f.journal->recentCheckinReceipts(f.player,f.next+100);
+    require(refreshed.status==life::Status::Ok&&refreshed.rows.size()==1&&refreshed.rows[0].settled&&
+            refreshed.rows[0].day==f.day&&refreshed.rows[0].receipt==f.claim,"Reopened history marks the exact old receipt settled");
     const auto summary=f.journal->summary(f.player,f.next+100);
     require(summary.status==life::Status::Ok && summary.streak==2 && summary.lifetimeCheckins==3 &&
             summary.xpEarned==90 && summary.checkin==life::CheckinState::AwaitingSettlement,
@@ -182,6 +192,22 @@ void extraPurseAndLateStreak() {
     f.checkCoreUnchanged(15000);
 }
 
+void sameDayAndMissingOriginal() {
+    Fixture f(false);
+    const auto when=f.original.committedAt;
+    if(when+4>=f.next)throw DayRolled{};
+    auto absent=f.claim; absent[0]=absent[0]=='1'?'2':'1';
+    const auto before=f.journal->finalizeOrdinaryCheckin(f.player,absent,world,f.originalProof(),nullptr,when+1);
+    require(!before.ready&&!before.recordedAt,"Unknown receipt cannot close the authenticated player's day");
+    f.recordSavedXp(when+1);
+    const auto first=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,when+2);
+    const auto again=f.journal->finalizeOrdinaryCheckin(f.player,f.claim,world,f.originalProof(),nullptr,when+3);
+    const auto view=f.journal->summary(f.player,when+4);
+    require(first.status==life::Status::Ok&&first.recordedAt==when+2&&again.status==life::Status::Ok&&
+            again.recordedAt==first.recordedAt&&view.lifetimeCheckins==1&&view.streak==1&&view.xpEarned==90,
+            "Same-day repeated close counts the original only once");
+    f.checkCoreUnchanged(15000);
+}
 void requiredMaterialWithoutSavedProof() {
     Fixture f(true);
     const auto receipt=f.originalProof();
@@ -247,6 +273,23 @@ void friendPrivacyAndReopen() {
             reopened.travelInvitationPolicy(a,b)!=life::FriendStatus::Ok,"Block lost after restart");
     require(reopened.friends(a).connected.empty(),"Blocked relationship survived");
 }
+void checkinHistoryView() {
+    using namespace eternal::adapter::checkin_history;
+    const std::string a(32,'a'),b(32,'b');
+    const auto empty=parse("v1");
+    require(empty&&empty->empty(),"Empty authenticated view");
+    const auto page=parse("v1|2026-12-21:0:"+a+"|2026-12-20:1:"+b);
+    const auto d=eternal::sdk::makeupDate("2026-12-21").value();
+    require(page&&page->size()==2&&find(*page,d,a)&&!find(*page,d,a)->settled&&
+            find(*page,d-1,b)&&find(*page,d-1,b)->settled,"Select exact row, distinguish pending and settled");
+    require(!find(*page,d,b)&&!find(*page,d-1,a),"Never retarget by day or receipt alone");
+    require(!parse("v1|2026-02-30:0:"+a)&&!parse("v1|2026-12-21:2:"+a)&&!parse("v1|2026-12-21:0:"+std::string(32,'0'))&&
+            !parse("v1|2026-12-21:0:"+a+"|2026-12-20:0:"+a)&&!parse("v1|2026-12-21:0:"+a+"|2026-12-21:1:"+b),
+            "Reject malformed or ambiguous rows");
+    std::string many="v1";
+    for(int i=0;i<15;++i)many+="|2026-12-"+std::to_string(29-i)+":0:"+std::string(32,"123456789abcdef"[i]);
+    require(!parse(many),"Never accept more than 14 rows");
+}
 void harvestReplay() {
     using eternal::adapter::harvest::eligible;
     require(eligible("minecraft:wheat",7,false),"Wheat default");
@@ -281,6 +324,48 @@ void harvestReplay() {
     const auto claim=award(store,player);
     require(!claim.empty() && award(store,player)==claim,"Harvest claim was not unique");
 }
+void commissionRewardHistory() {
+    Scratch tmp;
+    const std::string player(32,'1'),peer(32,'2');
+    const auto now=wall(),start=(now+serviceShift)/dayMs*dayMs-serviceShift;
+    if (now+4>=start+dayMs) throw DayRolled{};
+    const life::CommissionPin coin{"commission-test-coin",1,1,start,start+dayMs,life::Period::Daily};
+    const life::CommissionPin mixed{"commission-test-mixed",1,1,start,start+dayMs,life::Period::Daily};
+    const life::VerifiedMatureWheat fact{world,player,now,20,64,31,{coin,mixed}};
+    life::Life store(tmp.file("commission.sqlite3"));
+    require(store.applyMatureWheat({&fact,1})==life::Status::Ok,"Record synthetic progress");
+    require(store.recentCommissionRewards(world,player,now).rows.empty(),"Progress alone is not a reward order");
+    const auto c=store.prepareCommissionReward(world,player,coin,{100,0,0},now,life::CommissionProof::MatureWheat);
+    const auto m=store.prepareCommissionReward(world,player,mixed,{100,0,40},now,life::CommissionProof::MatureWheat);
+    using Proof=life::RewardProofState;
+    const auto pick=[](const life::CommissionRewardHistory& h,std::string_view key) {
+        const auto it=std::find_if(h.rows.begin(),h.rows.end(),[&](const auto& p){return p.key==key;});
+        require(it!=h.rows.end(),"Expected an exact reward projection row"); return *it;
+    };
+    const auto pending=store.recentCommissionRewards(world,player,now);
+    require(pending.status==life::Status::Ok&&pending.rows.size()==2&&!c.claimId.empty()&&!m.claimId.empty(),
+            "Show the exact two frozen claims");
+    require(pick(pending,coin.key).wallet==Proof::Pending&&pick(pending,coin.key).experience==Proof::NotRequired&&
+            pick(pending,mixed.key).experience==Proof::Pending&&!pick(pending,mixed.key).finalized,"Pending and absent differ");
+    require(store.recentCommissionRewards(world,peer,now).rows.empty()&&
+            store.recentCommissionRewards(otherWorld,player,now).rows.empty(),"No other account or save");
+    // Evidence injection is through the same Life domain contracts, not a real Core post or BDS save.
+    const auto wallet=[&](const auto& claim,const auto& pin,char unique) {
+        return life::CommissionCoreOriginal{claim.claimId,std::string(32,'a'),std::string(32,unique),
+            std::string(32,unique+1),pin.version,pin.startsAt,pin.endsAt,100,0,now+1};
+    };
+    const auto cProof=wallet(c,coin,'3'),mProof=wallet(m,mixed,'5');
+    require(store.linkCommissionReward(world,player,cProof,now+1)==life::Status::Ok&&
+            store.linkCommissionReward(world,player,mProof,now+1)==life::Status::Ok,"Link synthetic exact wallet originals");
+    const auto first=store.finalizeCommissionReward(world,player,c.claimId,&cProof,now+2);
+    require(first.finalized&&!store.finalizeCommissionReward(world,player,m.claimId,&mProof,now+2).finalized,
+            "Only wallet-only order can close without XP");
+    life::Life reopened(tmp.file("commission.sqlite3"));
+    const auto next=reopened.recentCommissionRewards(world,player,now+3);
+    require(next.status==life::Status::Ok&&pick(next,coin.key).finalized&&pick(next,coin.key).wallet==Proof::Verified&&
+            !pick(next,mixed.key).finalized&&pick(next,mixed.key).wallet==Proof::Verified&&pick(next,mixed.key).experience==Proof::Pending,
+            "Reopen retains evidence, not inferred XP or closure");
+}
 void test(const char* label,void (*run)()) {
     for(unsigned retries=0;retries<3;++retries) {
         try { run(); std::cout<<"PASS "<<label<<'\n';return; }
@@ -296,7 +381,10 @@ int main() {
         test("an original required item lacking saved proof remains pending",requiredMaterialWithoutSavedProof);
         test("friend consent, hidden presence and blocks survive reopen",friendPrivacyAndReopen);
         test("mature crop opt-in and cross-player cell replay after restart",harvestReplay);
-        std::cout<<"Life Check-in Domain: 4 groups passed\n";
+        test("private receipt selection and bounded history format",checkinHistoryView);
+        test("same-day replay and missing originals never issue",sameDayAndMissingOriginal);
+        test("original commission reward status is private and never infers XP or closure",commissionRewardHistory);
+        std::cout<<"Life Check-in Domain: 7 groups passed\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<"FAIL "<<error.what()<<'\n';

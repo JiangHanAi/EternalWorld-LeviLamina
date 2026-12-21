@@ -1565,7 +1565,7 @@ SELECT d.id,d.item,
                    ON v.reference=n.reference AND v.decision='taken'
                 WHERE n.reference=substr(d.source,16) AND n.state='returned' AND n.sellerUuid=d.playerUuid
                 AND n.item=d.item AND n.nbt=d.nbt)))
-             THEN 'available' ELSE 'delivery-review' END
+             THEN CASE WHEN ?4=1 THEN 'inventory-review' ELSE 'available' END ELSE 'delivery-review' END
   FROM delivery_requests d
  WHERE d.playerUuid=?1 AND (?2=0 OR d.id<?2) AND (
        ((d.source GLOB 'consignment:*' OR d.source GLOB 'custody-return:native:*') AND d.nbt GLOB 'bds-le1:*')
@@ -1573,6 +1573,7 @@ SELECT d.id,d.item,
  ORDER BY d.id DESC LIMIT ?3
 )SQL");
             q.text(1,player);q.number(2,before);q.number(3,inboxPageSize+1);
+            q.number(4,inventoryReviewPending(db,player)?1:0);
             while(q.row()) {
                 if(result.rows.size()==inboxPageSize){result.next=result.rows.back().id;break;}
                 result.rows.push_back({q.integer(0),q.string(1),q.string(2),0,0,0});
@@ -1587,10 +1588,12 @@ SELECT d.id,d.item,
             Statement q(db,R"SQL(
 SELECT o.id,o.item,o.quantity,o.totalMinor,coalesce(d.id,0),
        CASE WHEN d.status='delivered' THEN 'received'
-            WHEN d.status='pending' THEN 'available'
+            WHEN d.status='pending' THEN CASE WHEN ?6=1 THEN 'inventory-review' ELSE 'available' END
             WHEN o.deliveryId IS NOT NULL THEN 'delivery-review'
-            WHEN EXISTS(SELECT 1 FROM system_market_recoveries r
-              WHERE r.orderId=o.id AND r.rejectedClosedAtMs IS NOT NULL) THEN 'rejected-closed'
+            WHEN r.rejectedClosedAtMs IS NOT NULL THEN 'rejected-closed'
+            WHEN r.rejectedReason IS NOT NULL THEN 'rejected-review'
+            WHEN r.orderId IS NOT NULL AND r.rejectedReason IS NULL AND r.parcelId IS NULL
+                 AND r.recoveredAtMs IS NULL THEN 'paid-awaiting-parcel'
             WHEN EXISTS(SELECT 1 FROM settlements s WHERE s.actor=o.buyer
               AND s.resource='market:'||o.id AND s.committed=0) THEN 'payment-review'
             WHEN o.expiresAtMs<=?3 THEN 'expired'
@@ -1598,10 +1601,13 @@ SELECT o.id,o.item,o.quantity,o.totalMinor,coalesce(d.id,0),
             ELSE 'quoted' END
   FROM system_market_orders o LEFT JOIN delivery_requests d ON d.id=o.deliveryId
                 AND d.playerUuid=o.buyer AND d.source='market:'||o.id
+                AND d.item=o.item AND d.nbt='market-v1:'||o.quantity
+  LEFT JOIN system_market_recoveries r ON r.orderId=o.id
  WHERE o.buyer=?1 AND (?2=0 OR o.id<?2)
  ORDER BY o.id DESC LIMIT ?5
 )SQL");
             q.text(1,player);q.number(2,before);q.number(3,nowMs);q.number(4,active);q.number(5,inboxPageSize+1);
+            q.number(6,inventoryReviewPending(db,player)?1:0);
             while(q.row()) {
                 if(result.rows.size()==inboxPageSize){result.next=result.rows.back().id;break;}
                 result.rows.push_back({q.integer(0),q.string(1),q.string(5),q.integer(2),q.integer(3),q.integer(4)});

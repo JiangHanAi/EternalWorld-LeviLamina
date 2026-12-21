@@ -9,6 +9,7 @@
 #include "EternalSDK/Life/native_life_abi.h"
 #include "EternalSDK/Content/content_abi.h"
 #include "EternalSDK/Content/commissions_abi.h"
+#include "EternalSDK/Content/event_ticket_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include <array>
 #include <chrono>
@@ -146,6 +147,7 @@ void exercise(Host& host,unsigned iteration,bool isolated){
     }
     command(a,"invoke commerce balance",isolated?EC_OK:EC_UNSUPPORTED);
     command(a,"invoke content read");
+#include "event_ticket_dll.inc"
     command(a,"invoke encounters pending-rewards");
     command(a,"invoke management cases mine",isolated?EC_OK:EC_NOT_FOUND);
     command(a,"invoke management cases pending",isolated?EC_DENIED:EC_NOT_FOUND);

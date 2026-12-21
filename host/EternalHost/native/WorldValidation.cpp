@@ -635,7 +635,8 @@ struct WorldValidation::State {
     std::chrono::steady_clock::time_point nextRoamDraw{};
     bool publicHomeRegistered{};
     bool containerProtection{}, fixtureProtection{};
-    std::chrono::steady_clock::time_point nextContainerNotice{};
+    struct ProtectionHint { EcPlayerId player{}; std::chrono::steady_clock::time_point after{}; };
+    std::array<ProtectionHint,64> recentProtectionHints{};
     ll::event::ListenerPtr destroy;
     ll::event::ListenerPtr place;
     std::optional<NoticeBoard> noticeBoard;
@@ -1167,7 +1168,7 @@ struct WorldValidation::State {
                 !equalId(captured.arrival_observation,q.arrival_observation)) {pending();return;}
             notifyTravelSession(*who,"已抵达本人居所，原单 5 两已结算："+code);
         } catch (...) {
-            if (who && presentId(order)) notifyTravelSession(*who,observed?"已观察到抵达，原单结算待核对。":"原单状态未确认，请用 /ecore home-order。");
+            if (who && presentId(order)) notifyTravelSession(*who,std::string(observed?"已观察到抵达，原单结算待查。":"抵达或结算未确认。")+"请核对 /ecore home-order "+orderText(order)+"，不要再发起传送。");
             else if (who) notifyTravelSession(*who,"普通居所暂不可用，没有创建扣款原单。");
         }
     }
@@ -1393,7 +1394,7 @@ struct WorldValidation::State {
                 !equalId(charged.arrival_observation,q.arrival_observation)) {pending();return;}
             notifyTravelSession(*who,"已确认抵达原死亡位置；原单结算 150 两，300 秒冷却已开始："+code);
         } catch (...) {
-            if (who && presentId(order)) notifyTravelSession(*who,"重返故地原单未确认，请用 /ecore death-order 核验。");
+            if (who && presentId(order)) notifyTravelSession(*who,"原单尚未确认。请核对 /ecore death-order "+orderText(order)+"，不要再发起传送。");
             else if (who) notifyTravelSession(*who,"重返故地未通过核验，没有创建费用原单。");
         }
     }
@@ -1638,7 +1639,7 @@ struct WorldValidation::State {
             notifyTravelSession(*who,"山高路远，自此又是一程。前路未明，且行且看。");
             notifyTravelSession(*who,"已结算 60 两，300 秒冷却已开始。游历原单："+code);
         } catch (...) {
-            if (who && presentId(order)) notifyTravelSession(*who,"游历江湖原单未确认，请用 /ecore roam-order 核验。");
+            if (who && presentId(order)) notifyTravelSession(*who,"原单尚未确认。请核对 /ecore roam-order "+orderText(order)+"，不要再发起传送。");
             else if (who) notifyTravelSession(*who,"游历江湖核验暂不可用，没有创建费用原单。");
         }
     }
@@ -2110,7 +2111,7 @@ struct WorldValidation::State {
                 const auto who=owner->actor(sender);
                 if (!who || !sameTravelSession(*who,opened) || used->exchange(true)) return;
                 if (std::chrono::steady_clock::now()>=expires || !lease(sender)) {
-                    owner->sendStationResult(opened,"驿站菜单已失效，请回到原驿站重新打开。");
+                    owner->sendStationResult(opened,"驿站菜单已失效，请从原入口重新打开。");
                     return;
                 }
                 const auto result=owner->moveToLandmark(choices[static_cast<std::size_t>(choice)],sender,&lease);
@@ -2480,11 +2481,20 @@ struct WorldValidation::State {
         return api.check(&query)==EC_OK;
     }
 
-    void containerNotice(Player& player) noexcept {
-        const auto now=std::chrono::steady_clock::now();
-        if (now<nextContainerNotice) return;
-        nextContainerNotice=now+std::chrono::seconds(2);
-        try { player.sendMessage("此处箱柜受保护，或暂无法确认使用权限。"); } catch (...) {}
+    void protectionNotice(Player& player,const char* message) noexcept {
+        try {
+            const auto who=actor(player);
+            if (!who) return;
+            const auto now=std::chrono::steady_clock::now();
+            ProtectionHint* free=nullptr;
+            for (auto& slot:recentProtectionHints) {
+                if (slot.after>now && equalId(who->id,slot.player)) return;
+                if (slot.after<=now && !free) free=&slot;
+            }
+            if (!free) return; // A flood may suppress hints; no policy decisions depend on a hint.
+            *free={who->id,now+std::chrono::seconds(2)};
+            player.sendMessage(message);
+        } catch (...) {}
     }
 
     void enforceUse(ll::event::PlayerInteractBlockEvent& event) noexcept {
@@ -2514,8 +2524,10 @@ struct WorldValidation::State {
                         !policy || (!instance.low && !instance.high) ||
                         !player.isInWorld() || player.isSimulatedPlayer() || !bedAllowed ||
                         std::any_of(proof.cells.begin(),proof.cells.begin()+proof.count,
-                            [&](const BlockPos& at) {return !allowed(*policy,session->id,dimension,action,at);}))
+                            [&](const BlockPos& at) {return !allowed(*policy,session->id,dimension,action,at);})) {
                         event.cancel();
+                        protectionNotice(player,"此设施当前无法使用。请确认操作范围和维度后再试。");
+                    }
                     return;
                 }
             }
@@ -2531,7 +2543,7 @@ struct WorldValidation::State {
                 std::any_of(footprint.cells.begin(),footprint.cells.begin()+footprint.count,
                     [&](const BlockPos& at) {return !allowed(*api,actorSession->id,dimension,EW_OPEN,at);})) {
                 event.cancel();
-                containerNotice(player);
+                protectionNotice(player,"无法确认你有权操作该箱柜的全部格子。建造授权不等于箱柜权限；物品未移交。");
             }
         } catch (...) { if (matched) event.cancel(); }
     }
@@ -2558,7 +2570,9 @@ struct WorldValidation::State {
                 return publicTerrain && publicTerrain->contains(dimension,at.x,at.z);
             };
             if (isPublic(target) || !allowed(*api,live->id,dimension,action,target)) {
-                event.cancel(); return;
+                event.cancel();
+                protectionNotice(player,"这里不允许本次建造操作。请在居所表单核对你自己的宅地边界与授权。");
+                return;
             }
             if (action==EW_BREAK && fixtureProtection) {
                 const auto proof=fixtures::inspect(player.getDimensionBlockSourceConst(),target);
@@ -2566,6 +2580,7 @@ struct WorldValidation::State {
                     (proof.evidence==fixtures::Evidence::Verified && proof.count==2 &&
                      (isPublic(proof.cells[1]) || !allowed(*api,live->id,dimension,EW_BREAK,proof.cells[1])))) {
                     event.cancel();
+                    protectionNotice(player,"无法核验整个设施的操作权限，两部分都须在允许范围内。");
                     return;
                 }
             }
@@ -2578,7 +2593,7 @@ struct WorldValidation::State {
                     std::any_of(footprint.cells.begin(),footprint.cells.begin()+footprint.count,
                         [&](const BlockPos& at) {return isPublic(at) || !allowed(*api,live->id,dimension,EW_TAKE,at);})) {
                     event.cancel();
-                    containerNotice(player);
+                    protectionNotice(player,"无法确认你有权操作该箱柜的全部格子。建造授权不等于箱柜权限；物品未移交。");
                 }
             }
         } catch (...) { if (matched) event.cancel(); }
@@ -2650,6 +2665,11 @@ std::optional<EcId128> WorldValidation::acquisitionWorld(Player& player) noexcep
         return s.instance;
     }catch(...){return {};}
 }
+bool WorldValidation::openPublicStation(Player& player,std::function<bool(Player&)> session) noexcept {
+    try { return state_ && state_->openStation(player,std::move(session),state_); }
+    catch (...) {return false;}
+}
+
 std::optional<PrivateHomeLease> WorldValidation::privateHomeLease(Player& player) noexcept {
     try {
         auto& state=*state_;

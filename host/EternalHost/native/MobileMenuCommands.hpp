@@ -38,7 +38,7 @@ inline bool vacant(CommandRegistry& registry,const std::string& name) {
 
 struct Registered { bool entry{}; std::array<bool,2> alias{}; };
 template<class Callback>
-Registered registerAvailable(Callback&& callback) {
+Registered registerAvailable(Callback&& callback,bool enableShortcuts=true) {
     Registered result{};
     auto server=ll::service::getCommandRegistry(false);
     const auto mod=ll::mod::NativeMod::current();
@@ -48,6 +48,7 @@ Registered registerAvailable(Callback&& callback) {
         name,"永恒世界：移动端快捷菜单",CommandPermissionLevel::Any,CommandFlagValue::NotCheat,mod);
     handle.overload(mod).execute(std::forward<Callback>(callback));
     result.entry=true;
+    if (!enableShortcuts) return result;
     for (std::size_t i=0;i<shortcuts.size();++i) {
         const std::string alias(shortcuts[i]);
         if (!vacant(*server,alias)) continue;

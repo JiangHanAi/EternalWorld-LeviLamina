@@ -2744,6 +2744,47 @@ CommissionRewardClaim Life::commissionRewardClaim(std::string_view world,std::st
     try {return readCommissionClaim(impl_->db,world,player,claim);}
     catch (const std::runtime_error&) {return {Status::StorageError};}
 }
+CommissionRewardHistory Life::recentCommissionRewards(std::string_view world,std::string_view player,I now) const {
+    if (!hexKey(world)||!hexKey(player)||!validTime(now)) return {Status::Invalid,{}};
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        // Scope every row to the same frozen completed run. This projection never prepares an
+        // order, checks another account, mints/reads live assets or tries to repair missing proof.
+        Statement rows(db,R"SQL(
+SELECT c.claimId
+ FROM commission_reward_claims c JOIN commission_runs r USING(world,player,key,period,startsAt)
+ WHERE c.world=? AND c.player=? AND c.preparedAt<=? AND c.version=r.version AND c.endsAt=r.endsAt
+   AND c.target=r.target AND r.done=r.target
+ ORDER BY c.preparedAt DESC,c.claimId DESC LIMIT 8
+)SQL");
+        rows.bind(1,world);rows.bind(2,player);rows.bind(3,now);
+        CommissionRewardHistory result{Status::Ok,{}};
+        while(rows.row()) {
+            const auto claim=rows.string(0);
+            const auto original=readCommissionClaim(db,world,player,claim);
+            const auto plan=frozenCommissionXp(db,player,claim,world,now);
+            if (original.status!=Status::Ok||original.claimId!=claim||!plan.found||plan.status!=Status::Ok)
+                return {Status::Conflict,{}};
+            const bool hasWallet=original.award.coinMinor||original.award.reputation;
+            const auto xp=commissionXpAttempt(db,{},claim);
+            if (xp.status!=Status::Ok || (!original.award.xp&&!xp.attempt.empty())) return {Status::Conflict,{}};
+            Statement closed(db,"SELECT closeId,finalizedAt,coalesce(walletReceipt,''),coalesce(xpAttempt,'') "
+                                "FROM commission_reward_finalizations WHERE claimId=?");
+            closed.bind(1,claim);
+            const bool finalized=closed.row();
+            if (finalized && (!hexKey(closed.string(0))||closed.integer(1)<original.preparedAt||closed.integer(1)>now||
+                closed.string(2)!=plan.coreReceipt||closed.string(3)!=xp.attempt||
+                (hasWallet&&plan.coreReceipt.empty())||(original.award.xp&&!xp.verified))) return {Status::Conflict,{}};
+            const auto leg=[](bool required,bool proof) {
+                return !required?RewardProofState::NotRequired:proof?RewardProofState::Verified:RewardProofState::Pending;
+            };
+            result.rows.push_back({original.pin.key,original.pin.version,original.pin.startsAt,original.award,
+                                  leg(hasWallet,!plan.coreReceipt.empty()),leg(original.award.xp>0,xp.verified),finalized});
+        }
+        return result;
+    } catch (const std::runtime_error&) {return {Status::StorageError,{}};}
+}
 Status Life::linkCommissionReward(std::string_view world,std::string_view player,
         const CommissionCoreOriginal& proof,I now) {
     if (!hexKey(world)||!hexKey(player)||!hexKey(proof.claimId)||!hexKey(proof.scopeId)||

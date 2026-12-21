@@ -151,9 +151,13 @@ Model::Model() {
 Model Model::load(const std::filesystem::path& directory) {
     Model config;
     if (const Json root = readJson(directory / "presentation.json"); !root.is_null()) {
-        keys(root, {"schema_version", "revision", "theme", "icons", "motd", "particles"});
+        keys(root, {"schema_version", "revision", "theme", "icons", "motd", "particles", "player_clock_menu"});
         version(root);
         config.revision_ = number(root.at("revision"), 1, UINT32_MAX);
+        if (root.contains("player_clock_menu")) {
+            require(root.at("player_clock_menu").is_boolean(), "Invalid player clock menu setting");
+            config.playerClockMenu_=root.at("player_clock_menu").get<bool>();
+        }
         if (root.contains("theme")) {
             const auto& theme = root.at("theme");
             require(theme.is_object(), "Invalid theme");
@@ -277,7 +281,7 @@ Json Model::theme() const {
         buttons.push_back({{"id", key}, {"text", label}, {"icon", icon == icons_.end() ? "" : icon->second}});
     }
     const auto back = icons_.find("back");
-    return {{"schema_version", 1}, {"revision", revision_}, {"tokens", tokens},
+    return {{"schema_version", 1}, {"revision", revision_}, {"tokens", tokens}, {"player_clock_menu", playerClockMenu_},
         {"handbook", {{"title", "永恒世界"}, {"subtitle", "山河万里，皆是江湖。"}, {"buttons", buttons}}},
         {"back", {{"text", "返回"}, {"icon", back == icons_.end() ? "" : back->second}}},
         {"hud_defaults", {{"enabled", true}, {"visible_fields", EP_ALL_FIELDS}}}};

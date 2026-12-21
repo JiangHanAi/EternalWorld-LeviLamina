@@ -86,6 +86,11 @@ def stage(base, dest, owner):
             item["enabled"] = item["required"] = True
         write_json(root / "config/modules.json", modules)
         write_json(root / "config/core/core.json", private)
+        # Only the new, empty eight-module test staging folder opts in to player clocks.
+        display = root / "config/presentation/presentation.json"
+        require(not display.exists(), "Refusing to overwrite an existing presentation configuration")
+        display.parent.mkdir(parents=True, exist_ok=True)
+        write_json(display, {"schema_version": 1, "revision": 1, "player_clock_menu": True})
         dest.mkdir()
         root.rename(dest / PLUGIN)
 

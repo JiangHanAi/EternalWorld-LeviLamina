@@ -21,6 +21,7 @@
 #include "EternalSDK/Life/native_makeup_xp_abi.h"
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -134,7 +135,7 @@ EcStatus historicalMakeupClose(eternal::host::Host&,const std::filesystem::path&
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::int64_t missedDay,bool close,
     MakeupSessionProof,void*,MakeupCloseProgress&) noexcept;
 EcStatus finalizeCheckin(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
-                         const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t& day) noexcept;
+                         const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t& day,std::optional<std::int64_t> expectedDay={}) noexcept;
 EcStatus claimCheckinMaterial(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
     const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::int64_t,EcCommercePrepareClaim,
     EcCommerceApplyStack,void*,std::int64_t& day,std::int64_t& original) noexcept;
@@ -152,5 +153,5 @@ enum class Outcome { Invalid, Disabled, NoMatch, Unconfirmed, Linked, OriginalNe
 Outcome applyStarterSilver(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                            const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,bool) noexcept;
 Outcome apply(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
-              const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view) noexcept;
+              const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,std::string_view,std::optional<std::int64_t> expectedDay={}) noexcept;
 }

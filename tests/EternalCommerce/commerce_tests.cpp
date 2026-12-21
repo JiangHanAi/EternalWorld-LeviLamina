@@ -906,6 +906,58 @@ int main() {
                 "Delivery state lost on restart");
     });
 
+    test("private order history separates committed, rejected and unknown original payments", [&] {
+        const auto file=(root/"inbox-orders.sqlite").string();
+        const std::string digest(64,'a'), receipt(32,'b'), refusal(32,'c');
+        std::int64_t paidId{}, refusedId{}, parcel{};
+        {
+            Commerce c(file);
+            equal(c.reviewSystemMarket(digest,true,"owner","audit-1","recipe-test",100),Status::Ok);
+            const auto p=c.quoteSystemOrder("alice","minecraft:bread",1,120,110,digest);
+            const auto r=c.quoteSystemOrder("alice","minecraft:bread",2,240,111,digest);
+            require(p.order&&r.order,"Missing test quotes");
+            paidId=p.order->id;refusedId=r.order->id;
+            const auto state=[&](std::int64_t id,std::int64_t at=120) {
+                const auto page=c.personalInbox("alice",InboxKind::MarketOrders,0,at,digest);
+                equal(page.status,Status::Ok);
+                for(const auto& row:page.rows)if(row.id==id)return row.state;
+                throw std::runtime_error("Missing original order");
+            };
+            require(state(paidId)=="quoted"&&state(paidId,60110)=="expired","Quote/expiry mismatch");
+            for(const auto* original:{&*p.order,&*r.order}){
+                const auto key="market:"+std::to_string(original->id);
+                equal(c.settle("alice",key,key,original->item+" "+std::to_string(original->quantity)+" "+
+                    std::to_string(original->totalMinor),120,[](auto){return Payment::Unknown;}),Status::Busy);
+                require(state(original->id)=="payment-review","Unknown debit shown as paid");
+            }
+            auto held=c.recoverPaidSystemOrder("alice",*p.order,receipt,130);
+            auto denied=c.closeRejectedSystemOrder("alice",*r.order,refusal,MarketRejection::Denied,130);
+            require(held.status==Status::Ok&&!held.deliveryId&&denied.status==Status::Ok&&!denied.closed,
+                    "Original receipts not held for approval");
+            require(state(paidId)=="paid-awaiting-parcel"&&state(refusedId)=="rejected-review",
+                    "Receipt-backed outcomes collapsed");
+            require(c.personalInbox("bob",InboxKind::MarketOrders,0,130,digest).rows.empty(),"Other buyer visible");
+            require(c.personalInbox("alice",InboxKind::Parcels,0,130,digest).rows.empty(),"Read created parcel");
+            equal(c.approveSystemOrderDisposition(paidId,receipt,MarketDisposition::PaidRecovery,"owner","case-1",140),Status::Ok);
+            equal(c.approveSystemOrderDisposition(refusedId,refusal,MarketDisposition::RejectedClosure,"owner","case-2",140),Status::Ok);
+            held=c.recoverPaidSystemOrder("alice",*p.order,receipt,150);
+            require(held.status==Status::Ok&&held.deliveryId>0,"Original parcel missing");parcel=held.deliveryId;
+            require(c.closeRejectedSystemOrder("alice",*r.order,refusal,MarketRejection::Denied,150).closed,"Rejected not closed");
+            require(state(paidId)=="available"&&state(refusedId)=="rejected-closed","Final state mismatch");
+            equal(c.prepareNativeCustody("native:"+std::string(32,'1'),"alice","minecraft:bread","bds-le1:ab",
+                 "bread",0,1,160),Status::Ok);
+            require(state(paidId)=="inventory-review","Conflicting outstanding inventory action ignored");
+            const auto inbox=c.personalInbox("alice",InboxKind::Parcels,0,160,digest);
+            require(inbox.rows.size()==1&&inbox.rows[0].id==parcel&&inbox.rows[0].state=="inventory-review",
+                    "Order and parcel disagree about readiness");
+        }
+        Commerce reopened(file);
+        const auto rows=reopened.personalInbox("alice",InboxKind::MarketOrders,0,190,digest);
+        require(rows.rows.size()==2&&rows.rows[0].id==refusedId&&rows.rows[0].state=="rejected-closed"&&
+                rows.rows[1].id==paidId&&rows.rows[1].parcelId==parcel,"Restart lost original states");
+        require(reopened.personalInbox("bob",InboxKind::Parcels,0,190,digest).rows.empty(),"Other buyer parcel visible");
+    });
+
     test("system market reads an audited snapshot and quotes only configured supplies", [] {
         SystemMarket market;
         require(!market.quote("minecraft:bread", 1), "An empty market must not set default prices");

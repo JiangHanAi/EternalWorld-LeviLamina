@@ -1,5 +1,8 @@
 # 永恒世界 · 八模块隔离测试版
 
+**试玩家时钟：** 使用包含本功能的新包生成新目录后，主手选中普通原版时钟，潜行并对准石头或圆石按使用，即可请求个人总菜单。不会授予管理员权限；手机对空使用不保证上报。详见[玩家操作说明](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/SERVER_QUICKSTART.md#玩家怎么用钟打开总菜单)。
+
+
 <!-- eternal:generated -->
 
 Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户端 **1.26.60.5**
@@ -9,6 +12,8 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 **如果你只是第一次装插件、想确认能开服，先看[服主安装指南](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/SERVER_QUICKSTART.md)。** 这份说明只用于带验证 DLL 的八模块隔离测试包。
 
 使用独立且可丢弃的测试服，自备匹配的服务端与加载器。旧版 26.51 的 DLL、存档和数据库请留在原实例。更换版本前先停服，完整备份并验证能恢复。
+
+**备份或排查已有新版隔离服：** [服主运维指南](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/OWNER_READINESS.md)提供可选的只读体检、停服快照与独立目录恢复演练。此工具从仓库另行下载，不在内层 ZIP 中，也不替代本包的离线预检。
 
 ## 先核对构建批次
 

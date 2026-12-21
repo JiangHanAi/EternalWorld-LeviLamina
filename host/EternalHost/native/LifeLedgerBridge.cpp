@@ -1984,7 +1984,7 @@ EcStatus historicalMakeupClose(eternal::host::Host& host,const fs::path& mod,Pla
 }
 EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
                          const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
-                         std::string_view receipt,std::int64_t& day) noexcept {
+                         std::string_view receipt,std::int64_t& day,std::optional<std::int64_t> expectedDay) noexcept {
     try {
         const auto claim=key(receipt);
         if(!host.onBoundThread()||!claim||!generation||!present(player))return EC_INVALID_ARGUMENT;
@@ -1995,7 +1995,7 @@ EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& le
         if(!world)return EC_DENIED;
         // The existing read-only receipt route compares all Core ledger legs; a missing original
         // never creates a payout, even if Life has old local projections.
-        switch(apply(host,mod,level,ingress,identity,player,generation,"recover "+std::string(receipt))){
+        switch(apply(host,mod,level,ingress,identity,player,generation,"recover "+std::string(receipt),expectedDay)){
         case Outcome::Linked:break;
         case Outcome::Disabled:return EC_DENIED;
         case Outcome::NoMatch:return EC_NOT_FOUND;
@@ -2008,7 +2008,7 @@ EcStatus finalizeCheckin(eternal::host::Host& host,const fs::path& mod,Level& le
         if(found!=EC_OK)return found;
         if(plan.struct_size!=sizeof(plan)||plan.struct_version!=EL_CHECKIN_FINALIZE_VERSION||
            !same(plan.player_id,player)||!same(plan.world_instance,*world)||!same(plan.claim_id,*claim)||
-           !present(plan.core_receipt)||plan.day<0||plan.core_committed_at<=0||
+           !present(plan.core_receipt)||plan.day<0||(expectedDay&&plan.day!=*expectedDay)||plan.core_committed_at<=0||
            static_cast<uint64_t>(plan.core_committed_at)>wall()||plan.material_id<0||
            cycle(static_cast<uint64_t>(plan.core_committed_at))!=plan.day||
            (plan.material_id>0?!eternal::sdk::checkinMaterial(plan.item_code,plan.count):bool(plan.item_code||plan.count)))
@@ -2163,10 +2163,11 @@ Outcome applyStarterSilver(eternal::host::Host& host,const fs::path& mod,Level& 
 }
 Outcome apply(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
               const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
-              std::string_view arguments) noexcept {
+              std::string_view arguments,std::optional<std::int64_t> expectedDay) noexcept {
     try {
         const bool confirm=arguments.starts_with("confirm ");
         const bool recover=arguments.starts_with("recover ");
+        if(expectedDay&&(!recover||*expectedDay<=0))return Outcome::Invalid;
         const auto claim=(confirm||recover)?key(arguments.substr(8)):std::nullopt;
         if (!claim) return Outcome::Invalid;
         if (!host.onBoundThread()||!generation||!present(player)||!ingress.instance_epoch) return Outcome::Disabled;
@@ -2186,6 +2187,8 @@ Outcome apply(eternal::host::Host& host,const fs::path& mod,Level& level,const E
             plan.reserved||plan.plan_version!=1||plan.service_day<0||!same(plan.world_instance,*isolated)||
             !same(plan.player_id,player)||!same(plan.claim_id,*claim)) return Outcome::Unconfirmed;
 
+        // A form selects an original date, never a new payout or another day on that account.
+        if(expectedDay&&plan.service_day!=*expectedDay)return Outcome::NoMatch;
         EcNativeLifeCheckinLedgerRequest request{};
         request.struct_size=sizeof(request);
         request.struct_version=EC_NATIVE_LIFE_CHECKIN_LEDGER_VERSION;

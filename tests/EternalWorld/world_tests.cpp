@@ -49,6 +49,34 @@ int main(){
         require(w.observe(joined)==EC_OK,"join guest");
         const std::string guestKey="000000000000000a0000000000000009";
         require(w.land(a,{20,21},"grant 1 "+guestKey+" builder",3000).code==EC_OK,"grant builder");
+        // Current-save atlas only lists the viewer's active role. Bounds use inclusive
+        // cells; the adjacent parcel starts at 16, not 15. Reading grants no authority.
+        const std::string atlas="atlas 00000000000000020000000000000001";
+        const std::string otherAtlas="atlas 00000000000000040000000000000003";
+        const auto map=[&](EcPlayerId who,const std::string& arg) {return w.land(who,{90,91},arg,3000);};
+        const std::string empty=R"({"v":1,"rows":[],"next":0})";
+        require(map(a,atlas).text==R"({"v":1,"rows":[[1,0,-16,-16,15,15,3]],"next":0})","only owned inclusive bounds");
+        require(map(guest,atlas).text==R"({"v":1,"rows":[[1,0,-16,-16,15,15,1]],"next":0})","builder sees own grant only");
+        require(map(b,atlas).text==R"({"v":1,"rows":[[2,0,16,-16,47,15,3]],"next":0})","adjacent unrelated parcel hidden");
+        require(map(a,otherAtlas).text==empty && map(guest,atlas+" 1").text==empty,"world scope and exclusive cursor");
+        require(map(guest,atlas+" 1 2").code==EC_INVALID_ARGUMENT && map(guest,"atlas not-a-world").code==EC_INVALID_ARGUMENT,
+                "invalid map scope or cursor");
+        require(map({},atlas).code==EC_DENIED,"missing identity");
+        // Fire source/destination, horizontal claim edges, and real action classifications.
+        EwPolicyQuery edge{}; edge.at={save,0,-17,70,0}; edge.other=edge.at; edge.other.x=-16;
+        edge.action=EW_FIRE; require(w.policy(edge)==EC_DENIED,"fire into claim");
+        std::swap(edge.at,edge.other); require(w.policy(edge)==EC_DENIED,"fire from claim");
+        edge.other={}; edge.action=EW_FIRE_PLACEMENT;require(w.policy(edge)==EC_DENIED,"fire placement inside");
+        edge.action=EW_EXPLOSION;require(w.policy(edge)==EC_DENIED,"blast cell inside");
+        edge.at.x=-17;require(w.policy(edge)==EC_OK,"adjacent blast cell not in claim");
+        edge.action=EW_FIRE_PLACEMENT;require(w.policy(edge)==EC_OK,"adjacent initial fire check");
+        edge.at.x=-16;edge.actor=guest;edge.action=EW_BREAK;require(w.policy(edge)==EC_OK,"builder break");
+        edge.action=EW_OPEN;require(w.policy(edge)==EC_DENIED,"builder cannot open storage");
+        edge.action=EW_TAKE;require(w.policy(edge)==EC_DENIED,"builder cannot extract");
+        require(w.land(a,{43,44},"grant 1 "+guestKey+" manager",3000).code==EC_OK,"upgrade own grant");
+        require(map(guest,atlas).text==R"({"v":1,"rows":[[1,0,-16,-16,15,15,2]],"next":0})" &&
+                w.policy(edge)==EC_OK,"role and container policy reflect upgrade");
+        require(w.land(a,{45,46},"grant 1 "+guestKey+" builder",3000).code==EC_OK,"restore builder");
         const auto members=w.land(a,{22,23},"members 1",3001);
         require(members.code==EC_OK&&members.text.find(guestKey)!=std::string::npos,"owner roster");
         require(w.land(guest,{24,25},"members 1",3002).code==EC_DENIED,"builder cannot enumerate members");
@@ -57,6 +85,21 @@ int main(){
         require(w.land(b,{28,29},"members 1",3004).code==EC_DENIED,"unrelated owner enumerated land");
         require(w.land(a,{30,31},"revoke 1 "+guestKey,3005).code==EC_OK,"revoke builder");
         require(w.land(guest,{32,33},"trusted",3006).text=="暂无受托宅地。","revoked land remained visible");
+        require(map(guest,atlas).text==empty,"revoked grant hidden from next view");
+        // More than one page of grants: exclusive cursor, no missing/duplicated last row.
+        for(uint32_t n=0;n<5;++n) {
+            const EcPlayerId donor{100+n,1234};
+            EwObservation o{};o.operation=EW_OBS_FIRST_LAND;o.flags=EW_CHECKED_AREA;
+            o.actor=donor;o.event_id={115+n,2345};o.position={save,0,100+static_cast<int>(n)*48,64,100};o.unix_ms=4000;
+            require(w.observe(o)==EC_OK,"independent new grantable parcel");
+            require(w.land(donor,{288+n,3456},"grant "+std::to_string(n+3)+" "+guestKey+" builder",4001).code==EC_OK,
+                    "bounded grants");
+        }
+        const auto first=map(guest,atlas).text;
+        const auto second=map(guest,atlas+" 6").text;
+        require(first.find(R"(],"next":6})")!=std::string::npos && first.find("[7,0,")==std::string::npos &&
+                second.find("[7,0,")!=std::string::npos && second.find("[6,0,")==std::string::npos &&
+                second.ends_with(R"(],"next":0})"),"atlas page boundary");
         const auto storage=tmp.dir/"remains.sqlite3";
         EwRemainsOriginal row{a,21,22,1000,0,3,{17,0,255}};
         {
@@ -83,6 +126,6 @@ int main(){
                     "restart changed original or failed to roll back batch");
             require(claims.load(save,&out,1,&count,601000)==EC_OK&&!count,"TTL restarted at load");
         }
-        std::cout<<"World Domain: 3 groups passed\n";return 0;
+        std::cout<<"World Domain: 5 groups passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

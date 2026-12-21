@@ -319,6 +319,7 @@ struct Host::Impl {
             // including for Core's own EmHostContext. Trusted Host C++ query remains.
             if(view(request->id).starts_with("core.native.") ||
                view(request->id).starts_with("commerce.native.") ||
+               view(request->id).starts_with("content.native.") ||
                view(request->id).starts_with("life.native.") ||
                view(request->id).starts_with("world.native.") ||
                view(request->id).starts_with("encounters.native.") ||

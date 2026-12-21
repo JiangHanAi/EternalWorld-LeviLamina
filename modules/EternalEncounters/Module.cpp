@@ -555,8 +555,10 @@ std::string pendingDescription(const PendingRewards& pending) {
         reply+=" ｜ "+registeredAt(row.queuedAt)+"："+(row.mode==Mode::FinalHit?"末击资格":"伤害贡献资格")+
             "（本人已核验伤害 "+std::to_string(row.damageMilli/1000)+"."+pad(row.damageMilli%1000,3)+
             "，模板版本 "+std::to_string(row.templateRevision)+"）；";
-        if(row.itemPreparation==PreparationState::Posted&&
-           ((!row.coinMinor&&!row.reputation)||row.preparation==PreparationState::Posted))
+        const auto hasWallet=row.coinMinor||row.reputation;
+        const auto hasItems=row.itemCount>0;
+        if((hasWallet||hasItems)&&(!hasWallet||row.preparation==PreparationState::Posted)&&
+           (!hasItems||row.itemPreparation==PreparationState::Posted))
             reply+="本单全部必要回执已核验；";
         if(row.itemPreparation==PreparationState::Posted)reply+="原物品包裹已核验存盘；";
         else if(row.itemPreparation==PreparationState::Locked)reply+="原物品派发待存盘核验；";

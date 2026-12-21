@@ -11,7 +11,7 @@ foreach ($buildInput in @('host/EternalHost/HostMod.cpp','host/EternalHost/runti
     if (-not (Test-Path -LiteralPath (Join-Path $projectRoot $buildInput) -PathType Leaf)) { throw "Native build input missing: $buildInput" }
 }
 New-Item -ItemType Directory -Path $output,(Join-Path $output 'modules'),$build -Force | Out-Null
-$sources = @((Get-ChildItem -LiteralPath (Join-Path $projectRoot 'host'),(Join-Path $projectRoot 'modules'),(Join-Path $projectRoot 'sdk/EternalSDK') -Recurse -File | Where-Object { $_.Extension -in @('.c','.cpp','.hpp','.h') }).FullName)
+$sources = @((Get-ChildItem -LiteralPath (Join-Path $projectRoot 'host'),(Join-Path $projectRoot 'modules'),(Join-Path $projectRoot 'sdk/EternalSDK') -Recurse -File | Where-Object { $_.Extension -in @('.c','.cpp','.hpp','.h','.inc') }).FullName)
 $sources += @($PSCommandPath,(Join-Path $PSScriptRoot 'NativeToolchain.ps1'))
 $sources += @((Get-ChildItem -LiteralPath (Join-Path $projectRoot 'tests/Fixtures') -File | Where-Object { $_.Extension -in @('.cpp','.hpp','.h') }).FullName)
 $fmtRoot = Split-Path -Parent ($headerLock | Where-Object name -eq 'fmt').include

@@ -15,7 +15,7 @@
 
 namespace eternal::adapter::commission_hall {
 using Host=eternal::host::Host;
-enum class Query { Access, Catalog, Definition, Progress };
+enum class Query { Access, Catalog, Definition, Progress, CommissionRewards, BossRewards };
 struct Request {
     Query query;
     std::uint32_t period{};
@@ -209,6 +209,8 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             "查看当前公开任务和本人已核验进度。仅展示现有记录，不代接任务或发放奖励。");
         for (const auto& period:periods) form.appendButton(period.label);
         form.appendButton("查看本人已核验进度");
+        form.appendButton("查看本人悬赏奖励状态");
+        form.appendButton("查看本人首领奖励状态");
         form.appendButton("关闭");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
@@ -216,9 +218,12 @@ inline bool open(Player& player,Invoke invoke) noexcept {
                 const auto index=static_cast<std::size_t>(choice);
                 if (index<periods.size()) {
                     if (!browse(sender,invoke,periods[index])) unavailable(sender);
-                } else if (index==periods.size()) {
-                    const auto progress=invoke(sender,{Query::Progress});
-                    if (!progress || !show(sender,invoke,"本人已核验进度",*progress)) unavailable(sender);
+                } else if (index>=periods.size() && index<periods.size()+3) {
+                    const auto selected=index-periods.size();
+                    const auto request=selected==0?Query::Progress:selected==1?Query::CommissionRewards:Query::BossRewards;
+                    const auto title=selected==0?"本人已核验进度":selected==1?"本人悬赏奖励状态":"本人首领奖励状态";
+                    const auto reply=invoke(sender,{request});
+                    if (!reply || !show(sender,invoke,title,*reply)) unavailable(sender);
                 }
             } catch (...) {unavailable(sender);}
         });
