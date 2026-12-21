@@ -8,6 +8,8 @@ JiangHuWorld builds on vanilla exploration, construction, and survival, with a b
 
 This repository contains the native **C++20 server plugin and SDK for LeviLamina**. It does not provide a public server to join, a world download, or a complete dedicated-server installation.
 
+[Issues](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) · [Project board](https://github.com/users/JiangHanAi/projects/1) · [Milestones](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones) · [Contributing](CONTRIBUTING.md) · [AI workflow](AGENTS.md)
+
 ## Testing all eight modules
 
 <!-- eternal:generated -->
@@ -16,7 +18,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **
 
 <!-- /eternal:generated -->
 
-Choose the target commit in [Windows builds](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml). For the eight-module test, download **`JiangHuWorld-isolated-windows-x64`** and follow the [isolated setup guide](docs/ISOLATED_QUICKSTART.md). The standard `JiangHuWorld-windows-x64` package enables only Core by default. Keep the two sets of DLLs separate.
+Choose the target commit in [Windows builds](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml). For the eight-module test, download **`JiangHuWorld-isolated-windows-x64`** and follow the [isolated setup guide](docs/ISOLATED_QUICKSTART.md). The standard `JiangHuWorld-windows-x64` package enables only Core by default. Keep the two sets of DLLs separate.
 
 This is an alpha build. Use a disposable instance separate from any 26.51 world. Check the [test report](TEST_REPORT.md) for the exact revision. Server restarts, two authenticated clients and persistence still require validation on that artifact.
 

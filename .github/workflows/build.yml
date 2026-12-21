@@ -19,7 +19,75 @@ concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  repository:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      native: ${{ steps.scope.outputs.native }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check documentation and dependency pins
+        run: python3 -B tools/sync_docs.py
+      - name: Audit tracked content
+        shell: pwsh
+        run: ./tools/Test-PublicTree.ps1 -Staged
+      - name: Determine whether to build native artifacts
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BUILD_REF: ${{ inputs.ref }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          # Only non-shipping documentation and repository forms are lightweight.
+          docs = set(b'''
+              AGENTS.md BUILD.md CHANGELOG.md CONTRIBUTING.md CURRENT_STATUS.md
+              README.md README_EN.md ROADMAP.md TEST_REPORT.md TODO.md docs/HANDOFF.md
+              .github/PULL_REQUEST_TEMPLATE.md .github/ISSUE_TEMPLATE/acceptance.yml
+              .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/feature_request.yml
+          '''.split())
+          workflow = b'.github/workflows/build.yml'
+
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+
+          def native_job(ref):
+              # Compare the workflow header and all Windows runner settings,
+              # outputs and steps, excluding the preflight and its job condition.
+              data = git('show', ref + ':' + workflow.decode())
+              header, jobs = data.split(b'\njobs:\n', 1)
+              windows = (b'\n' + jobs).split(b'\n  windows:\n', 1)[1]
+              guard = b"    needs: repository\n    if: needs.repository.outputs.native != 'false'\n"
+              return header, windows.removeprefix(guard)
+
+          def needs_build():
+              base = os.environ.get('BASE', '')
+              if os.environ.get('BUILD_REF') or os.environ['GITHUB_EVENT_NAME'] not in ('push', 'pull_request'):
+                  return True
+              if not re.fullmatch('[0-9a-f]{40}', base):
+                  return True
+              try:
+                  changes = set(git('diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--').split(b'\0'))
+                  changes.discard(b'')
+                  if not changes or changes - docs - {workflow}:
+                      return True
+                  return workflow in changes and native_job(base) != native_job('HEAD')
+              except (subprocess.CalledProcessError, ValueError, IndexError):
+                  return True
+
+          decision = 'true' if needs_build() else 'false'
+          print('Native build required:', decision)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('native=' + decision, file=output)
+          PY
   windows:
+    needs: repository
+    if: needs.repository.outputs.native != 'false'
     runs-on: windows-2025
     timeout-minutes: 90
     outputs:

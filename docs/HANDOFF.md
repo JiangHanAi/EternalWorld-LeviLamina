@@ -1,6 +1,15 @@
 # 开发交接
 
-先看[当前状态](../CURRENT_STATUS.md)与[待办](../TODO.md)。正在维护 [PR #5](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/5) 的整合分支。以目标提交和构建产物为准，默认分支可能落后于开发分支。
+先看[当前状态](../CURRENT_STATUS.md)、[任务索引](../TODO.md)和 [AI 协作规则](../AGENTS.md)。[PR #5](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/pull/5) 已合入主线，原整合分支已清理。新任务从最新 `main` 开始。接续已有工作时，先确认原作者已停止写入，再比较 PR 的最新提交和交接记录。
+
+## 交接时留下什么
+
+在对应的 Issue 或 PR 更新以下内容，接手人从这里核对进度。
+
+- 任务号、负责人、分支、基线与最新提交，是否已停止写入。
+- 已改文件、待决问题和下一步，跨模块改动注明数据所有者。
+- 自动检查链接、实际构建提交、产物摘要。分列真实 BDS、客户端与未执行项。
+- 若为实机验收，记录脱敏的环境、复现步骤、预期与实际。未验收的事项继续留在看板上。
 
 ## 按目的查找
 

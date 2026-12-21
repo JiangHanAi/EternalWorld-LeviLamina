@@ -1,8 +1,10 @@
 # 当前状态与历史验收
 
-## 2026-12-20 · 八模块隔离内测
+## 2026-12-21 · Alpha 主线与验收
 
-当前开发工作在 [PR #5](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/5)。本轮把 Windows 构建目标升级到 [26.60 系列](DEPENDENCY.md)。下载前先核对构建的提交和结果，再按包内版本准备新实例。
+八模块和 [26.60 系列](DEPENDENCY.md)适配已通过 [PR #5](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/pull/5) 合入 `main`，合并提交为 [`e97b33c`](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/commit/e97b33c461636f9ede2c59f56b935a65f5c2049f)。后续开发从最新主线单独建分支。
+
+[Windows 构建 58](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/runs/50659335150) 已生成八模块隔离包。真实 BDS 双人验收尚未执行，Beta 尚未发布。按[任务顺序](TODO.md)先核对隔离实例和双人身份，再核对签到、悬赏与首领发奖。最新结论以 [Issues](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) 和对应的脱敏记录为准。
 
 | 问题 | 结论与入口 |
 |---|---|

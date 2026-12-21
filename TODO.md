@@ -1,17 +1,30 @@
-# 下一步
+# 开发与验收任务
 
-## 先核对升级后的独立测试服
+在 [Issues](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) 查看完成条件和实际结果。[开发看板](https://github.com/users/JiangHanAi/projects/1)按状态和优先级组织任务，没有看板访问权限时可直接查看[里程碑](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones)。下列链接按执行顺序排列，任务关闭后仍可回查。
 
-- [ ] 从同一条成功的 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)取包，记录产物摘要、源码提交和引擎版本。按[隔离服指南](docs/ISOLATED_QUICKSTART.md)建立空白实例。
-- [ ] 运行两轮真实 BDS 启停。启动、重新启用、重启后分别确认八模块状态，停服时确认 Host 清理成功。检查原生事件注册日志。
-- [ ] 两个真实账号分别验证普通玩家、管理员和撤权后的准入。重连后验证知己隐藏、切磋、NPC 表单与各自身份。
-- [ ] 在新生成区块验证天然铁矿和深层铁矿。原块改写、玩家放置、区块替换与重启后的旧矿均不应计入。
+## [Alpha · 八模块隔离验收](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestone/1)
 
-## 再完成玩法与发布验收
+使用[同一批隔离包](TEST_REPORT.md)，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)创建全新实例。恢复实测后依次执行以下任务。
 
-- [ ] 取得实际物料、配方、参考价格与运营配置。在隔离档核对转账、寄售、收购、伴礼、签到和悬赏。覆盖背包已满、断线、重复确认与重启。
-- [ ] 测试遗物重启保护、宅地边界、首领低血量反击、双人归因及奖励。风华分别测试正常、降频和暂停状态。
-- [ ] 补齐管理时钟、处罚执行和独立回执。核实双字段 MOTD 可用接口。详见[收尾清单](docs/RELEASE_CLOSURE.md)。
-- [ ] 只读导出旧资料，在副本上完成[迁移及回滚](MIGRATION.md)。逐项复核原余额、物品和地契，完成负载测试与[开服检查](PRE_RELEASE_CHECKLIST.md)。
+1. [#6 实例与身份](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/6)　核验两轮启停、八模块和双人重连，复查授权及撤权。
+2. [#7 签到](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/7)　逐项确认实际到账，再核对原服务日的连签。满包、迟到回执和重连都要覆盖。
+3. [#8 悬赏](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/8)　区分天然铁矿、玩家放置与改写的方块，核对结算和重连防重。
+4. [#9 首领](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/9)　核对双人归因、实际物品和重启后是否重复发奖。
 
-测试记录须写明版本、环境、结果与未通过项。公开仓库仅保留脱敏结论。
+公开记录仅保留[脱敏证据](docs/ISOLATED_RELEASE_EVIDENCE.md)。缺少环境、产物或玩家时，写明缺项，保持任务开放。
+
+## [Beta · 玩法与运营闭环](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestone/2)
+
+对照[路线图](ROADMAP.md)与[收尾清单](docs/RELEASE_CLOSURE.md)逐项检查。玩法实测继续覆盖断线、重复确认、满包与重启。
+
+| 范围 | 任务 |
+|---|---|
+| 经济和成长 | [#10 商贸定价和交付](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/10) · [#11 补签和成长](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/11) |
+| 世界和内容 | [#12 宅地、传送和遗物](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/12) · [#13 悬赏和 NPC](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/13) |
+| 管理和展示 | [#14 处罚回执与时钟](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/14) · [#15 移动端、风华和 MOTD](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/15) |
+| 战斗 | [#16 首领模板、反击和奖池](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/16) |
+
+## [正式版 · 发布准备](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestone/3)
+
+- [#17 迁移与回滚](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/17)　在副本按[迁移指南](MIGRATION.md)复核余额、物品和地契。
+- [#18 负载与发布条件](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues/18)　汇总同一候选的证据并核对[开服检查](PRE_RELEASE_CHECKLIST.md)。发布和生产部署另行决定。

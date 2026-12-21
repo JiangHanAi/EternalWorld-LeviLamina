@@ -8,6 +8,8 @@
 
 仓库维护基于 **LeviLamina 的原生 C++20 插件和 SDK**。这里不提供公开服务器地址、世界存档或完整服务端安装包。
 
+[任务](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/issues) · [开发看板](https://github.com/users/JiangHanAi/projects/1) · [里程碑](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/milestones) · [贡献指南](CONTRIBUTING.md) · [AI 协作](AGENTS.md)
+
 ## 八模块隔离内测
 
 <!-- eternal:generated -->
@@ -16,7 +18,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 <!-- /eternal:generated -->
 
-在 [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)中选中目标提交。要试用全部八个模块，请下载 **`JiangHuWorld-isolated-windows-x64`**，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)生成本机配置。常规包 `JiangHuWorld-windows-x64` 仅默认启用 Core。两套 DLL 不可混装。
+在 [Windows 构建记录](https://github.com/JiangHanAi/JiangHuWorld-LeviLamina/actions/workflows/build.yml)中选中目标提交。要试用全部八个模块，请下载 **`JiangHuWorld-isolated-windows-x64`**，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)生成本机配置。常规包 `JiangHuWorld-windows-x64` 仅默认启用 Core。两套 DLL 不可混装。
 
 当前为 Alpha。旧版 26.51 存档和新测试实例应保持隔离。核对 [Windows 测试记录](TEST_REPORT.md) 后，仍需在同一产物上完成真实服务端、双客户端和存档验收。
 
