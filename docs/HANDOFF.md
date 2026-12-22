@@ -1,6 +1,6 @@
 # 开发交接
 
-先看[当前状态](../CURRENT_STATUS.md)、[任务索引](../TODO.md)和 [AI 协作规则](../AGENTS.md)。[PR #5](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/5) 已合入主线，原整合分支已清理。新任务从最新 `main` 开始。接续已有工作时，先确认原作者已停止写入，再比较 PR 的最新提交和交接记录。
+先看[当前状态](../CURRENT_STATUS.md)、[任务索引](../TODO.md)和 [AI 协作规则](../AGENTS.md)。[PR #27](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/27) 已合入主线（10b8fe0），[Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 全部通过；安装预设、入口与返回、宅地预览和新手四站已交付源码。下一步按[当前测试报告](../TEST_REPORT.md)核对同一候选的新隔离服与真实客户端。新任务从最新 main 开始。接续已有工作时，先确认原作者已停止写入，再比较 PR 的最新提交和交接记录。
 
 ## 交接时留下什么
 

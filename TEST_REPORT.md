@@ -1,5 +1,15 @@
 # 测试报告
 
+## 2026-12-22 · 服主与玩家体验候选（PR #27）
+
+[Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 的 PR head 为 8f0628063a632045788476ba1b654c047080e3db，合入 main 的提交为 10b8fe060ec19174e357f65b8bf5586d4b625e87；已比较两提交，文件差异为零。仓库检查、Host 与八个内部模块编译、分类 SDK／领域／合成集成／真实 DLL／生产隔离测试、迁移演练（122 份）和两个发行候选包的校验均通过。
+
+- [普通 Windows x64 包](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848/artifacts/17518872723)：默认只开 Core；可按服主指南生成离线普通钟预设。
+- [八模块隔离包](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848/artifacts/17518383075)：用于新手路线与已配置的玩法联调。必须独立测试世界，不覆盖原服。
+- [分类测试证据](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848/artifacts/17519286440)：以同次包内 build-info.json 的实际构建提交及校验文件为准。PR 包使用临时合并来源，不应替换成之后的文档提交。
+
+本次没有执行真实 BDS 启停、认证玩家联机和发奖验收，也没有发布新的 Alpha/Beta。按[实服证据表](docs/ISOLATED_RELEASE_EVIDENCE.md)记录手机、双人、恢复与原单证据；旧 #58、#70 不为新 DLL 背书。
+
 ## 2026-12-22 · P0–P2 合并后的主线构建
 
 [Windows #70](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50844488134) 由 `main` 合并提交 `58ff728c68fe85484296b03093dde28ecc6e7058` 触发。通过 Host 与八模块构建、实际 DLL 集成、生产隔离检查和 122 份迁移演练。

@@ -19,7 +19,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 本指南适用于清单中 `name` 为 `Eternal`、`entry` 为 `EternalHost.dll` 的新包。`config/modules.json` 中的 `core` 必须指向 `modules/EternalCore.dll`。
 
-历史 Alpha 1 使用 `JiangHuWorld` 目录，Windows 构建 58 则使用 `Eternal`。两者都应继续使用各自包内的脚本和校验文件，不要手动改名或混装；换用本指南的新包时另建实例，旧目录、配置与数据保持原样。
+历史 Alpha 1 使用 JiangHuWorld 目录，Windows 构建 58 及之后的新命名构建使用 Eternal。新手路线候选从 [Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 开始；选择同一提交、实际通过且未过期的隔离包，见[测试报告](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/TEST_REPORT.md)。两者都应继续使用各自包内的脚本和校验文件，不要手动改名或混装；换用本指南的新包时另建实例，旧目录、配置与数据保持原样。
 
 ## 准备插件
 

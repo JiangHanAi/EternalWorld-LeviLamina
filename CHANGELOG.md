@@ -1,5 +1,12 @@
 # 变更记录
 
+## 未发布 · 2026-12-22 · 服主与玩家体验改进
+
+- 新增普通钟表进入总菜单、签到原回执查询、商贸订单查询、活动报名券和服主离线体检／备份演练。
+- 添加新解压普通包的离线钟表预设，默认只启用 Core 的策略保持不变；菜单支持白名单入口排序和部分页面返回，宅地拥有者及成员可查看私人边界预览。
+- 新手四站串联现有手册、签到、免费驿站和第一条在期委托。登录内访问书签不发奖、不代办，仍遵循真实业务回执与权限。
+- [PR #27](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/27) 已合入主线；[Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 全部通过。真实玩家、BDS 和双人发奖尚待验收，历史公开 Alpha 不变。
+
 ## 未发布 · 恢复永恒世界命名
 
 - 项目统一使用「永恒世界 / EternalWorld」。插件标识与安装目录为 `Eternal`，宿主与核心入口恢复为 `EternalHost.dll`、`EternalCore.dll`。

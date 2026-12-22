@@ -4,7 +4,13 @@
 
 当前源码恢复「永恒世界」命名：插件标识 `Eternal`，入口 `EternalHost.dll`，核心 `modules/EternalCore.dll`。历史 [Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 保留当时的 `JiangHuWorld` 命名；不同批次的 DLL、配置、证据不得混用。
 
-## 2026-12-21 · Alpha 主线与验收
+## 2026-12-22 · 主线现状（PR #27）
+
+服主离线预设、普通钟表总菜单、入口顺序和返回、私有宅地预览及新手四站路线已通过 [PR #27](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/27) 合入 main（10b8fe0）。[Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 完整通过：Host 与八模块、实际 DLL 集成、生产隔离、122 份迁移和打包。合并提交与被验证的 PR 候选文件树相同。
+
+玩家从普通钟或 /eternalmenu 进入「新手路线 · 初入永恒」，依次查看手册、签到、已开放的免费驿站与在期委托。引导不自动发奖，访问书签仅限本次登录；普通包仍默认仅开 Core。最新安装、验证及产物入口见[服主指南](docs/SERVER_QUICKSTART.md)和[测试报告](TEST_REPORT.md)。真实 BDS、PC/手机与双人发奖仍待同批实机验收；历史公开 Alpha 未更新。
+
+## 2026-12-21 · Alpha 主线与历史验收基线
 
 八模块和 [26.60 系列](DEPENDENCY.md)适配已通过 [PR #5](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/5) 合入 `main`，合并提交为 [`e97b33c`](https://github.com/JiangHanAi/EternalWorld-LeviLamina/commit/e97b33c461636f9ede2c59f56b935a65f5c2049f)。后续开发从最新主线单独建分支。
 
