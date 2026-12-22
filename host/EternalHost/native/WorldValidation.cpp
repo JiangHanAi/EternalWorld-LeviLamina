@@ -2079,7 +2079,7 @@ struct WorldValidation::State {
         }
     }
 
-    bool openStation(Player& player,WorldServiceNpc::NpcLease lease,std::weak_ptr<State> access,bool arenaOnly=false) {
+    bool openStation(Player& player,WorldServiceNpc::NpcLease lease,std::weak_ptr<State> access,bool arenaOnly=false,std::function<void(Player&)> arrived={},std::function<bool(Player&)> back={}) {
         if (!lease || !host.onBoundThread() || !active.load(std::memory_order_acquire) ||
             !readyForFreeTravel(player) || !lease(player) || !findPolicy(host)) return false;
         const auto session=actor(player);
@@ -2097,13 +2097,13 @@ struct WorldValidation::State {
             form.appendButton(freeLandmarks[index].stationLabel);
         }
         if (!count) return false;
-        form.appendButton("关闭");
+        form.appendButton(back?"返回新手路线":"关闭");
         const auto expires=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         auto used=std::make_shared<std::atomic_bool>(false);
-        form.sendTo(player,[access=std::move(access),lease=std::move(lease),choices,count,expires,opened=*session,used=std::move(used)](
+        form.sendTo(player,[access=std::move(access),lease=std::move(lease),choices,count,expires,opened=*session,used=std::move(used),arrived=std::move(arrived),back=std::move(back)](
                 Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
-                if (reason || choice<0 || static_cast<std::size_t>(choice)>=count) return;
+                if (reason || choice<0 || static_cast<std::size_t>(choice)>count) return;
                 const auto owner=access.lock();
                 if (!owner || !owner->host.onBoundThread()) return;
                 auto dispatch=owner->host.guardTrustedDispatch();
@@ -2114,8 +2114,10 @@ struct WorldValidation::State {
                     owner->sendStationResult(opened,"驿站菜单已失效，请从原入口重新打开。");
                     return;
                 }
+                if(static_cast<std::size_t>(choice)==count){if(back)back(sender);return;}
                 const auto result=owner->moveToLandmark(choices[static_cast<std::size_t>(choice)],sender,&lease);
                 owner->sendStationResult(opened,result.message);
+                if(result.arrived && arrived)arrived(sender);
             } catch (...) { /* Do not report a move without observed evidence. */ }
         });
         return true;
@@ -2665,8 +2667,8 @@ std::optional<EcId128> WorldValidation::acquisitionWorld(Player& player) noexcep
         return s.instance;
     }catch(...){return {};}
 }
-bool WorldValidation::openPublicStation(Player& player,std::function<bool(Player&)> session) noexcept {
-    try { return state_ && state_->openStation(player,std::move(session),state_); }
+bool WorldValidation::openPublicStation(Player& player,std::function<bool(Player&)> session,std::function<void(Player&)> arrived,std::function<bool(Player&)> back) noexcept {
+    try { return state_ && state_->openStation(player,std::move(session),state_,false,std::move(arrived),std::move(back)); }
     catch (...) {return false;}
 }
 

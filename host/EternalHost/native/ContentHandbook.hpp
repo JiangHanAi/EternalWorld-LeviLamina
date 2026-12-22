@@ -1,5 +1,6 @@
 #pragma once
 #include "PresentationTheme.hpp"
+#include "HubNavigation.hpp"
 #include "EternalSDK/Content/content_abi.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
@@ -51,7 +52,7 @@ inline const EternalContentApi* readApi(Host& host) {
 }
 // Existing public callers need no private lease. A private entry may
 // supply a short, same-session verifier for every downstream transition.
-using Access=std::function<bool(Player&)>;
+using Access=hub_navigation::Endpoint<bool(Player&)>;
 inline bool home(Host&, Player&, Access={}) noexcept;
 inline bool browse(Host&, Player&, Section, std::string, Access) noexcept;
 
@@ -134,9 +135,11 @@ inline bool home(Host& host, Player& player,Access access) noexcept {
                 button(form,section.label,theme.button,theme.noticeIcon);
             else button(form,section.label,theme.button);
         }
+        if(access.back)button(form,access.backLabel(),theme.back,theme.backIcon);
         form.sendTo(player,[&host,access=std::move(access)](Player& sender,int selection,ll::form::FormCancelReason reason) {
-            if (reason || selection<0 || static_cast<size_t>(selection)>=sections.size() ||
-                (access && !access(sender))) return;
+            if(reason || selection<0 || (access && !access(sender)))return;
+            if(static_cast<size_t>(selection)==sections.size() && access.back){access.back(sender);return;}
+            if(static_cast<size_t>(selection)>=sections.size())return;
             const auto section=sections[static_cast<size_t>(selection)];
             if (section.kind==ETERNAL_CONTENT_NOTICE) article(host,sender,section,"current",{},access);
             else (void)browse(host,sender,section,{},access);

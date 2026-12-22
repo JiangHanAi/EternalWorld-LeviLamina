@@ -1,5 +1,6 @@
 #pragma once
 #include "ContactsPanel.hpp"
+#include "HubNavigation.hpp"
 #include "CheckinReceiptHistory.hpp"
 #include "EternalSDK/Core/phase2_abi.h"
 #include "EternalSDK/Life/honorary_titles.hpp"
@@ -28,7 +29,7 @@ struct Request {
     std::string receipt; // Only a server-captured exact claim for FinalizeCheckin.
 };
 using Reply=contacts_panel::Reply;
-using Invoke=std::function<std::optional<Reply>(Player&,Request)>;
+using Invoke=hub_navigation::Endpoint<std::optional<Reply>(Player&,Request)>;
 
 inline bool leaseOnly(const Request& request) {
     if (request.parameter || !request.receipt.empty()) return false;
@@ -180,12 +181,15 @@ inline bool starter(Player&,Invoke) noexcept;
 inline bool checkin(Player&,Invoke,bool inn=false) noexcept;
 inline bool makeup(Player&,Invoke) noexcept;
 
+inline bool routeOrArchive(Player& player,const Invoke& invoke) {
+    return invoke.backToGuide && invoke.back?invoke.back(player):open(player,invoke);
+}
 inline bool show(Player& player,Invoke invoke,std::string title,std::string content,bool inn=false) noexcept {
     try {
         ll::form::SimpleForm form(std::move(title),std::move(content));
-        form.appendButton(inn?"关闭":"返回江湖档案");
+        form.appendButton(inn?"关闭":(invoke.backToGuide?invoke.backLabel():"返回江湖档案"));
         form.sendTo(player,[invoke=std::move(invoke),inn](Player& sender,int choice,ll::form::FormCancelReason reason) {
-            if (!inn && !reason && choice==0 && !open(sender,invoke)) unavailable(sender);
+            if (!inn && !reason && choice==0 && !routeOrArchive(sender,invoke)) unavailable(sender);
         });
         return true;
     } catch (...) {return false;}
@@ -214,13 +218,13 @@ inline bool confirm(Player& player,Invoke invoke,Request request,std::string tit
         auto used=std::make_shared<std::atomic_bool>(false);
         ll::form::SimpleForm form(title,std::move(details));
         form.appendButton(std::move(confirmLabel));
-        form.appendButton(inn?"离开，不登记":"返回，不登记");
+        form.appendButton(inn?"离开，不登记":(invoke.backToGuide?"返回新手路线，不登记":"返回，不登记"));
         form.sendTo(player,[invoke=std::move(invoke),request,title=std::move(title),used=std::move(used),inn](
                             Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
                 if (reason || (choice!=0&&choice!=1) || used->exchange(true)) return;
                 if (choice==1) {
-                    if (!inn && !open(sender,invoke)) unavailable(sender);
+                    if (!inn && !routeOrArchive(sender,invoke)) unavailable(sender);
                     return;
                 }
                 const auto reply=invoke(sender,request);
@@ -312,13 +316,13 @@ inline bool finalizeMyCheckin(Player& player,Invoke invoke,const CheckinView& cu
             "本回执已登记，但只有银两与声望、独立经验存档，以及冻单需领取的物资都被证实后，才结算并计入连签。\n"+
             context+"\n\n请先按原回执完成各项核验。本操作不会发放或补发任何奖励。\n私密回执："+current.receipt);
         form.appendButton("核验并结算这张回执");
-        form.appendButton("返回江湖档案");
+        form.appendButton(invoke.backToGuide?invoke.backLabel():"返回江湖档案");
         const auto used=std::make_shared<std::atomic_bool>(false);
         form.sendTo(player,[invoke=std::move(invoke),current,used,originalDate=std::move(originalDate)](
             Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
                 if (reason || (choice!=0 && choice!=1) || used->exchange(true)) return;
-                if (choice==1) {if (!open(sender,invoke)) unavailable(sender);return;}
+                if (choice==1) {if (!routeOrArchive(sender,invoke)) unavailable(sender);return;}
                 if(!originalDate.empty()) {
                     const auto fresh=receiptHistory(sender,invoke);
                     const auto* row=fresh?checkin_history::find(*fresh,current.day,current.receipt):nullptr;
@@ -558,6 +562,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("签到登记回执");
         form.appendButton("我的入门手册");
         form.appendButton("称号阁");
+        if(invoke.back)form.appendButton(invoke.backLabel());
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason) return;
             bool opened=false;
@@ -572,6 +577,7 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 7:opened=openReceipts(sender,invoke);break;
             case 8:opened=starterHandbook(sender,invoke);break;
             case 9:opened=titleWardrobe(sender,invoke);break;
+            case 10:if(invoke.back)invoke.back(sender);return;
             default:return;
             }
             if (!opened) unavailable(sender);

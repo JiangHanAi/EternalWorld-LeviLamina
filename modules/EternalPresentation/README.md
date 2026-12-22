@@ -14,6 +14,12 @@ MOTD 按上海 04:00 的同一日界轮换标题；每天从首条副标开始�
 
 风华可配置 `sakura` / `breeze` / `frost` / `ember` / `ink` / `gold` 的资源标识（命名空间格式）及五阶每次请求上限。模块不自带资源包、不假设引擎支持任何测试粒子。当总开关关闭、TPS 低于 16、不可见、遮挡、光线过暗、关闭动效或玩家禁用时，返回 0。粒子调用方还应遵守跨玩家预算、调度周期和已有资格限制。
 
+### 玩家快捷菜单排序
+
+可在已有的 `presentation.json` 中增加 `"player_menu_priority": ["orders", "bank", "station"]`；修改后按上文重新加载。示例显示顺序为「今日签到 → 我的订单与包裹 → 钱庄 → 公共驿站」，其余按钮保持原有相对顺序。省略该字段或填 `[]` 即恢复原顺序。「今日签到」始终第一、关闭按钮始终最后。该配置只排序，不隐藏或新增入口，也不会启用模块或发放任何资产。
+
+可优先的 ID：`archive`（档案）、`bank`（钱庄）、`bounties`（悬赏）、`station`（驿站）、`market`（集市）、`shop`（商铺）、`orders`（订单）、`event-pass`（报名券）、`handbook`（告示）、`reputation`（名望）、`fenghua`（风华）、`compact`（轻量浮条）。重复、未知 ID、`checkin` 或命令都不是合法设置；修正配置后再启用。
+
 ## 消费契约
 
 通过 Host 查询 `EternalPresentation.Render` v1.0，使用公开 `EternalSDK/UI/presentation_abi.h`。所有请求和结果头使用对应结构大小、`EM_STRUCT_VERSION`，嵌入的 `EpFrame` 也有自己的头。消费方在合法服务器线程传入 UTC 毫秒；在收到 `EM_LIMIT_EXCEEDED` 后依据 `required` 分配缓冲并用同一请求重试。停用后不得使用旧服务引用；重新启用后重新查询。

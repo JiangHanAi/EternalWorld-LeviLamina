@@ -281,6 +281,78 @@ def restore(snap, dest):
     return {"状态": "已恢复至全新离线数据目录；没有启动服务器或改动旧实例。"}
 
 
+# Explicitly opted-in, low-risk *configuration overlay* for a fresh normal package.
+# No private policy or files from the server are needed for this operation.
+CLOCK_PROFILE = "survival-clock-v1"
+FIRST_MAIN_WITH_CLOCK = "58ff728c68fe85484296b03093dde28ecc6e7058"
+
+
+def survival_preset(package, dest=None):
+    root = checked(package)
+    forbidden = {"mods", "plugins", "worlds"}
+    def offline_path(path):
+        require(not any(p.name.casefold() in forbidden or (p / "server.properties").exists()
+                        or (p / "bedrock_server_mod.exe").exists() or (p / "bedrock_server.exe").exists()
+                        for p in (path, *path.parents)),
+                "请选择服务端、mods、plugins 和 worlds 目录之外的离线位置。")
+    offline_path(root)
+    # Reject both installed layouts and isolated test packages. Never open private files.
+    for name in ("data", "config/modules.json", "config/core/core.json",
+                 "config/presentation/presentation.json"):
+        require(not os.path.lexists(root / name), "需要刚解压的普通包，不接受已使用或含活动配置的目录。")
+    manifest = read_json(root / "manifest.json")
+    info = read_json(root / "resources/build-info.json")
+    require(manifest.get("name") == info.get("plugin_name") == "Eternal" and
+            manifest.get("entry") == info.get("plugin_entry") == "EternalHost.dll" and
+            manifest.get("type") == "native" and manifest.get("platform") == "server",
+            "需要新版普通包内的 Eternal 目录。")
+    commit = info.get("source_commit")
+    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+            and info.get("isolated_validation", False) is False and "validation_modules" not in info,
+            "不支持隔离验证包或构建信息不全的包。")
+    require(commit == FIRST_MAIN_WITH_CLOCK or info.get("survival_clock_profile") == CLOCK_PROFILE,
+            "此包未声明普通钟预设；请核对普通包构建版本。")
+    config = read_json(root / "config/modules.example.json")
+    entries = config.get("modules")
+    require(set(config) == {"modules"} and isinstance(entries, list) and len(entries) == len(MODULE_PATHS),
+            "模块清单结构不是受支持的普通包。")
+    seen = set()
+    for entry in entries:
+        require(isinstance(entry, dict) and set(entry) == {"id", "path", "enabled", "required"},
+                "模块条目格式异常。")
+        key = entry["id"]
+        require(isinstance(key, str) and key in MODULE_PATHS and key not in seen and
+                entry["path"] == MODULE_PATHS[key] and entry["enabled"] is (key == "core") and
+                entry["required"] is (key == "core"), "非标准模块路径、重复模块或默认策略不符。")
+        seen.add(key)
+        enabled = key in {"core", "presentation"}
+        entry.update(enabled=enabled, required=enabled)
+    for rel in ["EternalHost.dll", *MODULE_PATHS.values()]:
+        f = checked(root / rel)
+        require(f.is_file() and kind(f) == "file" and f.stat().st_size > 0, "缺少普通包内的 DLL。")
+    display = {"schema_version": 1, "revision": 1, "player_clock_menu": True}
+    report = {"状态": "预检通过，未写入文件", "来源提交": commit, "启用且必需": ["core", "presentation"],
+              "关闭": [m for m in MODULE_PATHS if m not in {"core", "presentation"}],
+              "范围": "只配置普通玩家钟表入口，不授权、不发钟、不发奖、不验证真实客户端或 DLL 完整性。"}
+    if dest is not None:
+        dest = checked(dest)
+        offline_path(dest)
+        outside(root, dest)
+        dest.mkdir(mode=0o700)
+        flag = dest / PENDING
+        flag.touch(exist_ok=False)
+        for rel, obj in [("config/modules.json", config), ("config/presentation/presentation.json", display)]:
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("x", encoding="utf-8") as stream:
+                json.dump(obj, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+            require(read_json(target) == obj, "输出未通过回读；请勿使用不完整的预设。")
+        flag.unlink()
+        report["状态"] = "预设已生成至新目录，未部署、未启动 BDS。"
+    return report
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest="cmd", required=True)
@@ -291,9 +363,14 @@ def main(argv=None):
             cmd.add_argument("--" + field, required=True, type=Path)
         if name == "snapshot":
             cmd.add_argument("--confirm-stopped", action="store_true")
+    preset = subs.add_parser("survival-preset", help="为标准包预检生存服钟表入口，可选生成离线配置")
+    preset.add_argument("--package", required=True, type=Path, help="刚解压的普通包 Eternal 目录")
+    preset.add_argument("--dest", type=Path, help="可选；服务器之外的全新输出目录（只含两份配置）")
     a = p.parse_args(argv)
     try:
-        if a.cmd == "health":
+        if a.cmd == "survival-preset":
+            output = survival_preset(a.package, a.dest)
+        elif a.cmd == "health":
             output = health(a.server)
         elif a.cmd == "snapshot":
             output = snapshot(a.server, a.dest, a.confirm_stopped)

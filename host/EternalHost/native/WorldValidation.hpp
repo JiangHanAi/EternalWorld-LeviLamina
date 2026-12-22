@@ -52,7 +52,7 @@ public:
     EcStatus inspectPrivateHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
     EcStatus publishHomeSlot(Player&,uint32_t slot,EcRequestId revision) noexcept;
     // Remote access only to the same free landmarks already open as player commands.
-    bool openPublicStation(Player&,std::function<bool(Player&)>) noexcept;
+    bool openPublicStation(Player&,std::function<bool(Player&)>,std::function<void(Player&)> arrived={},std::function<bool(Player&)> back={}) noexcept;
     bool publicHomesAvailable(Player&) noexcept;
     bool ordinaryHomeAvailable(Player&) noexcept;
     void visitOrdinaryHome(Player&,uint32_t,EcRequestId,const EcNativePlayerIdentity&,const EcNativeIngressApi&) noexcept;

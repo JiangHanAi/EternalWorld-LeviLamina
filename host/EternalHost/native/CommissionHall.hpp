@@ -4,6 +4,8 @@
 #include "EternalSDK/Content/commissions_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include <array>
+#include <atomic>
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -30,8 +32,9 @@ struct Task {
 struct Reply {
     std::vector<Task> rows;
     std::string text;
+    bool verifiedDefinition{};
 };
-using Invoke=std::function<std::optional<Reply>(Player&,const Request&)>;
+using Invoke=hub_navigation::Endpoint<std::optional<Reply>(Player&,const Request&)>;
 inline constexpr std::uint32_t pageSize=6;
 struct Period { std::uint32_t code; const char* label; };
 inline constexpr std::array periods{
@@ -157,12 +160,12 @@ inline std::optional<Reply> read(Host& host,const Request& request) {
         return Reply{{},"悬赏刚刚发生变化，请返回当前列表。"};
     return Reply{{},task->title+" · v"+std::to_string(task->version)+"\n目标："+eventName(task->event)+
         " "+std::to_string(task->goal)+"\n\n"+handbook::plain(std::move(text))+
-        "\n\n"+rewardSummary(host,*task)+"\n进度以本人已核验记录为准。此页不登记或发奖。"};
+        "\n\n"+rewardSummary(host,*task)+"\n进度以本人已核验记录为准。此页不登记或发奖。",true};
 }
 
 inline bool open(Player&,Invoke) noexcept;
 inline void unavailable(Player& player) noexcept {
-    try {player.sendMessage("悬赏堂或当前查询不可用。请在原 NPC 旁重新打开；没有登记或发放奖励。");}
+    try {player.sendMessage("悬赏堂或当前查询不可用。请从当前入口重新打开；没有登记或发放奖励。");}
     catch (...) {}
 }
 inline bool show(Player& player,Invoke invoke,std::string title,const Reply& reply) {
@@ -173,6 +176,36 @@ inline bool show(Player& player,Invoke invoke,std::string title,const Reply& rep
         if (!reason && choice==0 && !open(sender,invoke)) unavailable(sender);
     });
     return true;
+}
+// First by daily, weekly, event, then the catalogue's stable key order.
+// Never infer a mission or reward where the current published definition is absent.
+inline bool firstPublished(Player& player,Invoke invoke) noexcept {
+    try {
+        if(!invoke || !invoke.back || !invoke(player,{Query::Access}))return false;
+        for(const auto& period:periods) {
+            const auto rows=invoke(player,{Query::Catalog,period.code});
+            if(!rows || rows->rows.size()>pageSize+1)return false;
+            if(rows->rows.empty())continue;
+            const auto& first=rows->rows.front();
+            const auto detail=invoke(player,{Query::Definition,period.code,first.key,first.version});
+            if(!detail || !detail->verifiedDefinition || detail->text.empty())return false;
+            ll::form::SimpleForm form("第一条委托 · "+first.title,detail->text+
+                "\n\n按上方目标在当前存档行动。重开本页可查本人进度；看完说明不算完成。");
+            form.appendButton("查看本人已核验进度");
+            form.appendButton("返回新手路线");
+            const auto used=std::make_shared<std::atomic_bool>(false);
+            form.sendTo(player,[invoke=std::move(invoke),used](Player& who,int pick,ll::form::FormCancelReason reason){
+                try {
+                    if(reason || pick<0 || pick>1 || used->exchange(true))return;
+                    if(pick==1){invoke.back(who);return;}
+                    const auto progress=invoke(who,{Query::Progress});
+                    if(!progress || !show(who,invoke,"本人已核验进度",*progress))unavailable(who);
+                }catch(...){unavailable(who);}
+            });
+            return true;
+        }
+        return false;
+    }catch(...){return false;}
 }
 inline bool browse(Player& player,Invoke invoke,Period period,std::string after={}) noexcept {
     try {
@@ -211,11 +244,12 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("查看本人已核验进度");
         form.appendButton("查看本人悬赏奖励状态");
         form.appendButton("查看本人首领奖励状态");
-        form.appendButton("关闭");
+        form.appendButton(invoke.back?invoke.backLabel():"关闭");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
                 if (reason || choice<0) return;
                 const auto index=static_cast<std::size_t>(choice);
+                if(index==periods.size()+3 && invoke.back){invoke.back(sender);return;}
                 if (index<periods.size()) {
                     if (!browse(sender,invoke,periods[index])) unavailable(sender);
                 } else if (index>=periods.size() && index<periods.size()+3) {

@@ -1,8 +1,10 @@
 #include "World.hpp"
+#include "../../host/EternalHost/native/PrivateLandMap.hpp"
 #include "RemainsLedger.hpp"
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 namespace {
@@ -19,6 +21,26 @@ struct Scratch{
 }
 int main(){
     try{
+        // Player-facing map formatting; authority remains the scoped atlas below.
+        namespace mapview=eternal::adapter::private_land_map;
+        const mapview::Bounds plot{0,-16,-16,15,15};
+        const auto sw=mapview::describe(plot,{0,-15.2,15.9});
+        require(sw.find("●□□□□")!=sw.npos && sw.find("边界格 0 格")!=sw.npos &&
+                sw.find("西北 (-16, -16)")!=sw.npos,"negative floor and inclusive southwest marker");
+        const auto north=mapview::describe(plot,{0,0,-16.1});
+        require(north.find("南 1 格")!=north.npos && north.find("●")==north.npos,"negative outside north");
+        const auto outside=mapview::describe(plot,{0,17.5,18});
+        require(outside.find("西 2 格、北 3 格")!=outside.npos,"nearest in-bounds cell from southeast");
+        require(mapview::describe(plot,{2,0,0}).find("不在这块宅地所在维度")!=std::string::npos,
+                "never compare coordinates across dimensions");
+        require(!mapview::cell(std::numeric_limits<double>::quiet_NaN()) &&
+                !mapview::cell(30000000) && mapview::cell(-30000000)==-30000000,"world limits");
+        for(int size:{32,48,64,96}) {
+            const mapview::Bounds area{0,0,0,size-1,size-1};
+            require(mapview::describe(area,{0,static_cast<double>(size-1),static_cast<double>(size-1)})
+                    .find("□□□□●\n距最近的")!=std::string::npos,"last cell in last map sector");
+        }
+        require(mapview::describe({0,0,0,32,31},{0,0,0}).empty(),"invalid rectangle rejected");
         Scratch tmp;
         const EcId128 save{1,2}, otherSave{3,4};
         const EcPlayerId a{5,6},b{7,8};

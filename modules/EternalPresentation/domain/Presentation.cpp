@@ -1,4 +1,5 @@
 #include "Presentation.hpp"
+#include "EternalSDK/UI/player_menu_layout.hpp"
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -151,12 +152,17 @@ Model::Model() {
 Model Model::load(const std::filesystem::path& directory) {
     Model config;
     if (const Json root = readJson(directory / "presentation.json"); !root.is_null()) {
-        keys(root, {"schema_version", "revision", "theme", "icons", "motd", "particles", "player_clock_menu"});
+        keys(root, {"schema_version", "revision", "theme", "icons", "motd", "particles", "player_clock_menu", "player_menu_priority"});
         version(root);
         config.revision_ = number(root.at("revision"), 1, UINT32_MAX);
         if (root.contains("player_clock_menu")) {
             require(root.at("player_clock_menu").is_boolean(), "Invalid player clock menu setting");
             config.playerClockMenu_=root.at("player_clock_menu").get<bool>();
+        }
+        if(root.contains("player_menu_priority")){
+            auto keys=strings(root.at("player_menu_priority"),0,ui::player_menu::entries.size()-1,24);
+            require(ui::player_menu::prioritize(keys).has_value(),"Invalid player menu priority");
+            config.menuPriority_=std::move(keys);
         }
         if (root.contains("theme")) {
             const auto& theme = root.at("theme");
@@ -281,7 +287,7 @@ Json Model::theme() const {
         buttons.push_back({{"id", key}, {"text", label}, {"icon", icon == icons_.end() ? "" : icon->second}});
     }
     const auto back = icons_.find("back");
-    return {{"schema_version", 1}, {"revision", revision_}, {"tokens", tokens}, {"player_clock_menu", playerClockMenu_},
+    return {{"schema_version", 1}, {"revision", revision_}, {"tokens", tokens}, {"player_clock_menu", playerClockMenu_}, {"player_menu_priority", menuPriority_},
         {"handbook", {{"title", "永恒世界"}, {"subtitle", "山河万里，皆是江湖。"}, {"buttons", buttons}}},
         {"back", {{"text", "返回"}, {"icon", back == icons_.end() ? "" : back->second}}},
         {"hud_defaults", {{"enabled", true}, {"visible_fields", EP_ALL_FIELDS}}}};
