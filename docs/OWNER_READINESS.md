@@ -8,6 +8,8 @@
 
 工具不会启动或停止 BDS，不会发奖、审批、处罚或覆盖原服。**不要**把快照、原始日志或带身份的配置传到 GitHub。
 
+想要**普通包 + 玩家钟表入口**而不是八模块隔离服？使用[生存服起步预设](SERVER_QUICKSTART.md#survival-clock-starter)；默认只预检，指定新目录才会生成两份配置。
+
 ## 1. 查的是哪一套服？
 
 选那个同时包含 `bedrock_server_mod.exe`、`server.properties` 和 `mods/Eternal` 的根目录，而不是解压包目录、源码仓库或旧 Alpha 的 `JiangHuWorld` 目录。下面路径只是例子。安装先看[服主指南](SERVER_QUICKSTART.md)。

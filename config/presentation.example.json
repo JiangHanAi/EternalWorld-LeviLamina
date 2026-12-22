@@ -2,6 +2,7 @@
   "schema_version": 1,
   "revision": 1,
   "player_clock_menu": false,
+  "player_menu_priority": [],
   "theme": {
     "heading": {"colors": ["gold"], "step_ms": 0},
     "hud": {"colors": ["aqua"], "step_ms": 0},

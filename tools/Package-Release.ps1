@@ -29,6 +29,7 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $buildInfoPath) -Force | 
     source_commit=$Commit.ToLowerInvariant()
     plugin_name=$metadata.name
     plugin_entry=$metadata.entry
+    survival_clock_profile='survival-clock-v1'
     eternal_version=$metadata.version
     sdk_core_api=$coreApi
     sdk_phase2_api=$phase2Api

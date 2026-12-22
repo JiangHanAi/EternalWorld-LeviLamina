@@ -1,5 +1,13 @@
 # 测试报告
 
+## 2026-12-22 · P0–P2 合并后的主线构建
+
+[Windows #70](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50844488134) 由 `main` 合并提交 `58ff728c68fe85484296b03093dde28ecc6e7058` 触发。通过 Host 与八模块构建、实际 DLL 集成、生产隔离检查和 122 份迁移演练。
+
+要验收该提交的钟表入口与发奖路径，使用这一批的[八模块隔离包](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50844488134/artifacts/17457208200)，不要混用下文 #58 的基线包或历史公开 Alpha。内层 ZIP 以带包校验文件为准。#70 未运行真实 BDS 启停或认证客户端，不是 PC、手机和双人奖励的验收结果，也不能为之后的候选提交背书。按[隔离服证据表](docs/ISOLATED_RELEASE_EVIDENCE.md)留存同一候选的结果。
+
+离线复核已核对同批[普通包](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50844488134/artifacts/17456648716)和隔离包的带包校验文件、隔离清单对普通内层 ZIP 的绑定及隔离载荷 53 个文件。普通包可以通过新预设的只读预检；没有以此启动或改动服务端。
+
 ## 2026-12-21 · Alpha 验收基线
 
 [Windows 构建 58](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50659335150) 通过 30 套自动化测试，共 300 组。121 份迁移的演练单独统计。分支提交 `474993b`、实际构建提交 `f822de2` 与 PR 合并提交 `e97b33c` 的 Git 文件树相同，均为 `7f988cf3cdec9afdd1730143f9138b7e620df02b`。

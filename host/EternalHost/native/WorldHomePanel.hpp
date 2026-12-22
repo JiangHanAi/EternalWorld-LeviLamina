@@ -1,6 +1,8 @@
 #pragma once
 
 #include "EternalSDK/Core/phase2_abi.h"
+#include "PrivateLandMap.hpp"
+#include "mc/world/level/dimension/DimensionType.h"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -116,46 +119,73 @@ inline bool detail(Player&,Invoke,Slot) noexcept;
 inline bool confirm(Player&,Invoke,Mutation) noexcept;
 inline bool inspect(Player&,Invoke,Slot) noexcept;
 
-// Personal, text-only X/Z map. No player positions, particle broadcast, block edits
-// or cursor-controlled SQL. Each next/return is reauthenticated by the existing lease.
-inline bool atlas(Player& player,Invoke run,std::int64_t after=0) noexcept {
+// Re-query this viewer's current page for every selection, detail, refresh or back.
+// The captured parcel ID is only a selector; never retain coordinates or roles.
+inline bool atlas(Player& player,Invoke run,std::int64_t after=0,std::int64_t selected=0) noexcept {
     try {
         const auto reply=run(player,Mutation{Action::Atlas,{},after});
         if (!reply || reply->status!=EC_OK || reply->text.size()>2048) return false;
         const auto data=nlohmann::json::parse(reply->text,nullptr,false);
+        const auto fits=[](const nlohmann::json& n) {
+            return n.is_number_integer() && (!n.is_number_unsigned() ||
+                n.get<std::uint64_t>()<=static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()));
+        };
         if (!data.is_object() || data.size()!=3 || data.value("v",0)!=1 ||
             !data.contains("rows") || !data["rows"].is_array() || data["rows"].size()>4 ||
-            !data.contains("next") || !data["next"].is_number_integer()) return false;
-        std::string body="仅列出当前存档中你拥有或受托的宅地。边界坐标包含两端，俯视示意：北在上，东在右。宅地占用下列 X/Z 范围。";
+            !data.contains("next") || !fits(data["next"])) return false;
+        std::vector<std::int64_t> ids;
+        std::vector<std::string> labels;
+        std::string body="选择宅地查看私人俯视图、四角坐标和你所在的位置。这里只列出当前存档中你拥有或仍受托的宅地；访客看不到其他宅地。";
+        std::string detailBody,detailTitle;
         std::int64_t last=after;
         for (const auto& row:data["rows"]) {
-            if (!row.is_array() || row.size()!=7 ||
-                !std::all_of(row.begin(),row.end(),[](const auto& n){return n.is_number_integer();})) return false;
-            const auto id=row[0].get<std::int64_t>(), dim=row[1].get<std::int64_t>(),
+            if (!row.is_array() || row.size()!=7 || !std::all_of(row.begin(),row.end(),fits)) return false;
+            const auto id=row[0].get<std::int64_t>(),dim=row[1].get<std::int64_t>(),
                 x=row[2].get<std::int64_t>(),z=row[3].get<std::int64_t>(),
                 east=row[4].get<std::int64_t>(),south=row[5].get<std::int64_t>(),role=row[6].get<std::int64_t>();
-            if(id<=last || dim<0 || dim>2 || role<1 || role>3 ||
-                x < -30000000 || z < -30000000 || east>=30000000 || south>=30000000 ||
-                x>east || z>south || east-x!=south-z || (east-x!=31 && east-x!=47 && east-x!=63 && east-x!=95))
-                return false;
+            if(id<=last || dim<0 || dim>2 || role<1 || role>3 || x < -30000000 || z < -30000000 ||
+               east>=30000000 || south>=30000000 || x>east || z>south) return false;
+            const private_land_map::Bounds bounds{static_cast<int>(dim),static_cast<int>(x),static_cast<int>(z),
+                static_cast<int>(east),static_cast<int>(south)};
+            if(!private_land_map::valid(bounds)) return false;
             last=id;
-            const std::string width=std::to_string(east-x+1);
-            const auto label=role==3?"庄主：管理成员；扩建另需满足条件":role==2?"共同管理：建造、箱柜、邀请新建造者":"受托建造：可建造，不含箱柜与成员管理";
-            body+="\n\n宅地 "+std::to_string(id)+" · "+(dim==0?"主世界":dim==1?"下界":"末地")+" · "+label+
-                "\n西北 ("+std::to_string(x)+", "+std::to_string(z)+")   →   东南 ("+
-                std::to_string(east)+", "+std::to_string(south)+") · "+width+"×"+width;
+            const auto label="宅地 "+std::to_string(id)+" · "+(dim==0?"主世界":dim==1?"下界":"末地")+" · "+
+                (role==3?"庄主":role==2?"共同管理":"受托建造");
+            ids.push_back(id); labels.push_back(label);
+            if(id==selected) {
+                const auto& pos=player.getPosition();
+                detailTitle=label;
+                detailBody=private_land_map::describe(bounds,{static_cast<int>(player.getDimensionId()),pos.x,pos.z})+
+                    "\n\n"+private_land_map::permissions(static_cast<int>(role))+
+                    "\n仅显示打开或刷新时的位置；不传送、不改方块、不向他人发送坐标。";
+            }
         }
-        if (data["rows"].empty()) body+="\n目前没有可查看的宅地。";
         const auto next=data["next"].get<std::int64_t>();
-        if (next && (data["rows"].size()!=4 || next!=last)) return false;
-        ll::form::SimpleForm form("宅地边界与我的权限",body);
-        if (next) form.appendButton("下一页");
-        form.appendButton("返回我的居所");
+        if(next && (ids.size()!=4 || next!=last)) return false;
+        if(selected && detailTitle.empty()) return false; // removed, revoked or no longer on page
+        if(ids.empty()) body+="\n目前没有可查看的宅地。";
+        ll::form::SimpleForm form(selected?detailTitle:"宅地边界与我的权限",selected?detailBody:body);
+        if(selected) {
+            form.appendButton("刷新我的位置"); form.appendButton("返回宅地列表");
+        } else {
+            for(const auto& label:labels) form.appendButton(label);
+            if(next) form.appendButton("下一页");
+            form.appendButton("返回我的居所");
+        }
         auto used=std::make_shared<std::atomic_bool>(false);
-        form.sendTo(player,[run=std::move(run),next,used](Player& who,int choice,ll::form::FormCancelReason reason) {
-            if (reason || choice<0 || choice>(next?1:0) || used->exchange(true)) return;
-            const bool shown=next && !choice ? atlas(who,run,next) : open(who,run);
-            if (!shown) expired(who);
+        form.sendTo(player,[run=std::move(run),ids=std::move(ids),after,next,selected,used]
+            (Player& who,int choice,ll::form::FormCancelReason reason) {
+            if(reason || choice<0 || used->exchange(true)) return;
+            const auto i=static_cast<std::size_t>(choice);
+            bool shown=false;
+            if(selected) {
+                if(i>1) return;
+                shown=atlas(who,run,after,i?0:selected);
+            } else if(i<ids.size()) shown=atlas(who,run,after,ids[i]);
+            else if(next && i==ids.size()) shown=atlas(who,run,next);
+            else if(i==ids.size()+(next?1u:0u)) shown=open(who,run);
+            else return;
+            if(!shown) expired(who);
         });
         return true;
     } catch (...) {return false;}

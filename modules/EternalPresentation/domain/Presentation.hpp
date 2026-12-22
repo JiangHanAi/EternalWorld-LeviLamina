@@ -36,6 +36,7 @@ class Model {
     uint32_t revision_ = 1, poemRevision_ = 0, subtitleSeconds_ = 6;
     uint32_t maxParticles_ = 6;
     bool playerClockMenu_ = false;
+    std::vector<std::string> menuPriority_;
     bool particlesEnabled_ = true, firstLoginPoem_ = false;
     std::string lockedMotd_;
     std::vector<Motd> motd_;

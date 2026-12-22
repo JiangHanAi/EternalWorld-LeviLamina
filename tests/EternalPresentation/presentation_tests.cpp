@@ -3,6 +3,8 @@
 #include "../../modules/EternalPresentation/domain/LoginPoemLedger.hpp"
 #include "../../host/EternalHost/native/FenghuaCadence.hpp"
 #include "../../host/EternalHost/native/PlayerMenuInput.hpp"
+#include "../../host/EternalHost/native/NewcomerRoute.hpp"
+#include "../../host/EternalHost/native/HubNavigation.hpp"
 #include "../../host/EternalHost/native/CompactHudState.hpp"
 #include <algorithm>
 #include <iostream>
@@ -133,7 +135,7 @@ int main() try {
     wrong.join();
     REQUIRE(otherThread == EM_WRONG_THREAD);
     const auto theme = json(api.theme);
-    REQUIRE(theme.at("player_clock_menu")==false);
+    REQUIRE(theme.at("player_clock_menu")==false && theme.at("player_menu_priority").empty());
     REQUIRE(theme.at("handbook").at("buttons").size() == 11);
     REQUIRE(theme.at("handbook").at("title") == "永恒世界");
     REQUIRE(theme.at("handbook").at("buttons").at(0).at("id") == "daily");
@@ -188,8 +190,12 @@ int main() try {
     REQUIRE(EternalModule_Enable() == EM_INVALID_ARGUMENT && api.theme(&out) == EM_NOT_READY);
     scratch.write("presentation.json", R"({"schema_version":1,"revision":1,"player_clock_menu":"yes"})");
     REQUIRE(EternalModule_Enable()==EM_INVALID_ARGUMENT && api.theme(&out)==EM_NOT_READY);
+    for(const char* invalid: {R"(["bank","bank"])",R"(["checkin"])",R"(["/give"])",R"([42])"}){
+        scratch.write("presentation.json",std::string(R"({"schema_version":1,"revision":4,"player_menu_priority":)")+invalid+"}");
+        REQUIRE(EternalModule_Enable()==EM_INVALID_ARGUMENT && api.theme(&out)==EM_NOT_READY);
+    }
     scratch.write("presentation.json", R"({
-      "schema_version":1,"revision":4,"player_clock_menu":true,
+      "schema_version":1,"revision":4,"player_clock_menu":true,"player_menu_priority":["orders","bank"],
       "motd":{"lock_id":"special","variants":[{"id":"special","title":"永恒世界","subtitles":["甲","乙"]}]},
       "particles":{"per_player_max":6,"styles":{"breeze":{"effect":"minecraft:example","tier_counts":[1,1,2,2,3]}}}
     })");
@@ -200,7 +206,15 @@ int main() try {
     REQUIRE(EternalModule_Enable() == EM_OK && mock.publications == 2);
     REQUIRE(motd(midnightInJianghu).at("locked") == true);
     REQUIRE(motd(midnightInJianghu).at("subtitle") == motd(midnightInJianghu+day+6000).at("subtitle"));
-    REQUIRE(json(api.theme).at("player_clock_menu")==true);
+    const auto configured=json(api.theme);
+    REQUIRE(configured.at("player_clock_menu")==true);
+    const auto keys=configured.at("player_menu_priority").get<std::vector<std::string>>();
+    const auto order=eternal::ui::player_menu::prioritize(keys);
+    using namespace eternal::ui::player_menu;
+    REQUIRE(order && entries[order->at(0)].route==Route::Checkin &&
+            entries[order->at(1)].route==Route::Orders && entries[order->at(2)].route==Route::Bank &&
+            entries[order->at(3)].route==Route::Archive);
+    auto sorted=*order;std::sort(sorted.begin(),sorted.end());REQUIRE(sorted==defaultOrder());
     auto poem = [&](uint64_t ms) {
         const auto time = frame(ms);
         return json([&](auto* o) { return api.poem(&time, o); });
@@ -257,6 +271,24 @@ int main() try {
             [](const auto& entry){return entry.route==Route::Orders && entry.module=="commerce";}));
         for (std::size_t i=0;i<entries.size();++i)
             for(std::size_t j=0;j<i;++j) REQUIRE(entries[i].route!=entries[j].route);
+        // The same row mapping drives the rendered forms and their guarded callbacks.
+        namespace journey=eternal::adapter::newcomer;
+        const auto configured=eternal::ui::player_menu::prioritize(std::array{std::string_view{"orders"}});
+        REQUIRE(configured.has_value());
+        const auto normal=journey::layout(false,*configured);
+        REQUIRE(normal.count==entries.size()+2 && normal.at(1)->kind==journey::Slot::Guide);
+        REQUIRE(entries[normal.at(0)->index].route==Route::Checkin && entries[normal.at(2)->index].route==Route::Orders);
+        const auto route=journey::layout(true,*configured);
+        REQUIRE(route.count==6 && !route.at(-1) && !route.at(6));
+        journey::Notes notes;
+        for(std::size_t i=0;i<journey::steps.size();++i){
+            REQUIRE(route.at(i)->kind==journey::Slot::Business && notes.next()==i);
+            REQUIRE(entries[route.at(i)->index].route==journey::steps[i]);
+            REQUIRE(journey::stepIndex(journey::steps[i])==i);
+            notes.opened[i]=true;
+        }
+        REQUIRE(route.at(4)->kind==journey::Slot::Home && route.at(5)->kind==journey::Slot::Close);
+        REQUIRE(notes.next()==4 && !notes.atLandmark && journey::Notes{}.next()==0);
         REQUIRE(plainClock("minecraft:clock",1,0,false));
         REQUIRE(plainClock("minecraft:clock",64,0,false));
         REQUIRE(!plainClock("minecraft:clock",1,0,true)); // sealed, named or otherwise tagged
@@ -277,6 +309,18 @@ int main() try {
         REQUIRE(second && second!=first && !gate.accepts(first,t+2s));
         REQUIRE(!gate.close(first) && !gate.open(t+3s));
         REQUIRE(!gate.accepts(second,t+122s) && gate.open(t+122s)!=0);
+        Gate nav;
+        auto initial=nav.open(t);
+        REQUIRE(!nav.fromChild(initial,t)); // not a presented child
+        REQUIRE(nav.close(initial) && !nav.open(t));
+        auto returned=nav.fromChild(initial,t);
+        REQUIRE(returned && !nav.fromChild(initial,t) && !nav.accepts(initial,t));
+        REQUIRE(nav.close(returned) && !nav.fromChild(returned,t+121s));
+        using Handler=eternal::adapter::hub_navigation::Endpoint<int(int)>;
+        std::function<int(int)> standalone=[](int id){return id+1;};
+        Handler direct=standalone;REQUIRE(direct && !direct.back && direct(2)==3);
+        direct.back=[](Player&){return true;};
+        Handler forwarded=direct; REQUIRE(forwarded && forwarded.back && forwarded(3)==4);
     }
     {
         using namespace eternal::adapter::personal_hud;

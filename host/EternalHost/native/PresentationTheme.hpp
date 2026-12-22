@@ -2,6 +2,7 @@
 
 #include "../runtime/Host.hpp"
 #include "EternalSDK/UI/presentation_abi.h"
+#include "EternalSDK/UI/player_menu_layout.hpp"
 #include <algorithm>
 #include <array>
 #include <nlohmann/json.hpp>
@@ -102,6 +103,7 @@ struct FormTheme {
     std::string heading, body, button, back, notice;
     std::string backIcon, noticeIcon;
     bool playerClockMenu{};
+    ui::player_menu::Order playerMenuOrder=ui::player_menu::defaultOrder();
 };
 
 inline FormTheme formTheme(Host& host) noexcept {
@@ -129,6 +131,17 @@ inline FormTheme formTheme(Host& host) noexcept {
         }
         if (const auto flag=source.find("player_clock_menu");flag!=source.end() && flag->is_boolean())
             result.playerClockMenu=flag->get<bool>();
+        if(const auto priority=source.find("player_menu_priority");priority!=source.end()){
+            if(!priority->is_array() || priority->size()>=ui::player_menu::entries.size())return {};
+            std::vector<std::string_view> ids;
+            for(const auto& entry:*priority){
+                if(!entry.is_string())return {};
+                ids.emplace_back(entry.get_ref<const std::string&>());
+            }
+            auto order=ui::player_menu::prioritize(ids);
+            if(!order)return {};
+            result.playerMenuOrder=*order;
+        }
         return result;
     } catch (...) {
         // Presentation is optional: malformed/missing theme leaves Content usable.
