@@ -4,7 +4,7 @@
 
 ## [Alpha · 八模块隔离验收](https://github.com/JiangHanAi/EternalWorld-LeviLamina/milestone/1)
 
-使用[同一批隔离包](TEST_REPORT.md)，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)创建全新实例。恢复实测后依次执行以下任务。
+主线已合入新手四站与服主预设，Windows #71 已通过。使用[同一批隔离包](TEST_REPORT.md)，按[隔离服指南](docs/ISOLATED_QUICKSTART.md)创建全新实例。启停自检后，可先用一个真实账号测试普通钟和四站导航，再另测手机与双人奖励。以下任务仍开放，不以引导访问或 CI 代替真实证据。
 
 1. [#6 实例与身份](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues/6)　核验两轮启停、八模块和双人重连，复查授权及撤权。
 2. [#7 签到](https://github.com/JiangHanAi/EternalWorld-LeviLamina/issues/7)　逐项确认实际到账，再核对原服务日的连签。满包、迟到回执和重连都要覆盖。

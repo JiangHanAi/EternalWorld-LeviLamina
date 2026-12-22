@@ -23,6 +23,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 - **第一次试装：** [公开 Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的插件目录叫 `JiangHuWorld`；新版 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) 的常规包目录叫 `Eternal`。两种包不要混装。
 - **想试签到、钱庄等模块：** 普通包默认只开核心，另用[八模块隔离测试包](docs/ISOLATED_QUICKSTART.md)和独立测试世界。真实双人联机及奖励验收仍有待完成。
 
+- **新手路线与普通钟：** 普通包可选离线钟表预设；八模块隔离包的钟表总菜单含手册 → 签到 → 免费驿站 → 在期首条委托。详见[服主安装指南](docs/SERVER_QUICKSTART.md)及[最新构建证据](TEST_REPORT.md)。预设不自动启用六个业务模块，不发物品。
 - **新版服体检与备份：** [服主运维指南](docs/OWNER_READINESS.md)提供可选的只读体检、停服快照与独立目录恢复演练；工具从仓库单独下载，正常安装不用 Python。
 
 [项目状态](CURRENT_STATUS.md) · [构建与打包（开发者）](BUILD.md) · [版本与依赖](DEPENDENCY.md) · [变更记录](CHANGELOG.md)
