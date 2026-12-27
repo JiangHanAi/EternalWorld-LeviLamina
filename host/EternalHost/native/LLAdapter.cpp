@@ -2620,7 +2620,7 @@ struct LLAdapter::Impl {
                     for(std::size_t i=0;i<names.size();++i)text+="\n"+std::string(names[i])+"："+leg(result.items[i]);
                     text+=result.complete?"\n整套原行囊已核验完成，无需再次领取。":
                         "\n整套行囊尚未全部核验。待核验项请保留物品、等待独立存档审核。背包不足时请清出未交付物资所需的空格再继续原单；未知结果不会自动重发。";
-                    return life_panel::Reply{result.complete?EC_OK:EC_PENDING,std::move(text)};
+                    return life_panel::Reply{static_cast<EcStatus>(result.complete?EC_OK:EC_PENDING),std::move(text)};
                 }
                 if(page.action==LifeAction::AdvanceCheckin) {
                     if(page.parameter<=0||!life_panel::exactReceipt(page.receipt))return {};
@@ -2662,7 +2662,7 @@ struct LLAdapter::Impl {
                         if(after)text+="\n"+life_panel::settledStreak(after->streak);
                     }else text+="\n\n银两／声望："+leg(result.wallet)+"\n经验："+leg(result.xp)+"\n物资："+leg(result.material)+
                         "\n整笔未结算；不计连签。已到账分项不重发、独立存档证据齐备后可从今日签到继续核验原单。";
-                    return life_panel::Reply{result.complete?EC_OK:EC_PENDING,std::move(text)};
+                    return life_panel::Reply{static_cast<EcStatus>(result.complete?EC_OK:EC_PENDING),std::move(text)};
                 }
                 MenuRewardOutput output;
                 if(page.action==LifeAction::MakeupState||page.action==LifeAction::MakeupPrepare||
