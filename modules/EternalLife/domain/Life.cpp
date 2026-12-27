@@ -2780,7 +2780,7 @@ SELECT c.claimId
                 return !required?RewardProofState::NotRequired:proof?RewardProofState::Verified:RewardProofState::Pending;
             };
             result.rows.push_back({original.pin.key,original.pin.version,original.pin.startsAt,original.award,
-                                  leg(hasWallet,!plan.coreReceipt.empty()),leg(original.award.xp>0,xp.verified),finalized});
+                                  leg(hasWallet,!plan.coreReceipt.empty()),leg(original.award.xp>0,xp.verified),finalized,claim});
         }
         return result;
     } catch (const std::runtime_error&) {return {Status::StorageError,{}};}

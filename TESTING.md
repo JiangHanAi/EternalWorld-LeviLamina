@@ -10,10 +10,10 @@
 |---|---:|
 | `DOMAIN` | 8 |
 | `REAL_DLL` | 7 |
-| `SYNTHETIC_INTEGRATION` | 7 |
+| `SYNTHETIC_INTEGRATION` | 8 |
 | `UNIT` | 8 |
 
-共 30 套。数量来自[套件清单](tools/test-suites.json)，执行结果见对应提交的测试报告。
+共 31 套。数量来自[套件清单](tools/test-suites.json)，执行结果见对应提交的测试报告。
 
 <!-- /eternal:generated -->
 

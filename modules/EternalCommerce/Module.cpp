@@ -1121,6 +1121,50 @@ EcStatus EC_CALL pickupStarter(const ElStarterItemRequest* request,EcCommercePre
                                request->expected_attempt,prepare,&key);
     } catch (...) {return EC_INTERNAL_ERROR;}
 }
+EcStatus EC_CALL executeStarterBatch(const EcStarterBatchRequest* q,EcStarterBatchPrepare prepare,
+    EcStarterBatchApply apply,void* context,EcStarterBatchResult* out) noexcept {
+    try {
+        if(!enabled||!commerce)return EC_NOT_READY;
+        if(!q||q->struct_size!=sizeof(*q)||q->struct_version!=EC_STARTER_BATCH_VERSION||
+           !prepare||!apply||!context||!out||out->struct_size!=sizeof(*out)||out->struct_version!=EC_STARTER_BATCH_VERSION)
+            return EC_INVALID_ARGUMENT;
+        std::array<eternal::commerce::StarterItemKey,4> keys{};
+        for(std::size_t i=0;i<keys.size();++i){
+            const auto& line=q->lines[i];
+            if(!validStarterRequest(&line)||line.line!=i+1||line.delivery_id<=0||line.expected_attempt!=0)return EC_INVALID_ARGUMENT;
+            keys[i]=starterKey(line);
+        }
+        const auto state=commerce->starterBatchState(keys);
+        if(state.status!=eternal::commerce::Status::Ok)return domainStatus(state.status);
+        *out={sizeof(*out),EC_STARTER_BATCH_VERSION,state.saved,state.unknown,state.ready,state.reviewedMissing};
+        if(state.saved==EC_STARTER_BATCH_ALL)return EC_OK;
+        if(state.unknown||state.reviewedMissing)return EC_PENDING;
+        if(!state.ready)return EC_CONFLICT;
+        std::array<EcCommerceClaimPlan,4> nativePlans{};
+        for(auto& plan:nativePlans)plan.struct_size=sizeof(plan);
+        if(prepare(context,state.ready,nativePlans.data())!=EC_COMMERCE_INVENTORY_APPLIED)return EC_NOT_READY;
+        std::array<eternal::commerce::ParcelSlotPlan,4> plans{};
+        for(std::size_t i=0;i<plans.size();++i)if(state.ready&(1u<<i)){
+            const auto& p=nativePlans[i];
+            if(p.struct_size!=sizeof(p)||p.reserved||p.slot>=36||!p.expected_after.data||
+               p.expected_after.reserved||p.expected_after.length>EC_COMMERCE_INVENTORY_MAX_NBT)return EC_INVALID_ARGUMENT;
+            const std::string_view stack(p.expected_after.data,p.expected_after.length);
+            if(!stack.starts_with("bds-le1:")||stack.size()<=8||stack.size()%2||
+               stack.substr(8).find_first_not_of("0123456789abcdef")!=stack.npos)return EC_INVALID_ARGUMENT;
+            plans[i]={p.slot,eternal::commerce::detail::sha256(eternal::commerce::parcelEmptySlotCanonical),
+                      eternal::commerce::detail::sha256(stack)};
+        }
+        const auto staged=commerce->stageStarterBatch(keys,state.ready,plans,wall());
+        if(staged!=eternal::commerce::Status::Ok)return domainStatus(staged);
+        out->unknown_mask|=state.ready;out->ready_mask=0;
+        // The durable batch is reserved. Even a true live result is not a save.
+        (void)apply(context,state.ready);
+        return EC_PENDING;
+    }catch(...){return EC_INTERNAL_ERROR;}
+}
+const EcStarterBatchApi starterBatchApi{sizeof(starterBatchApi),EC_STARTER_BATCH_VERSION,
+    EC_STARTER_BATCH_MAJOR,EC_STARTER_BATCH_MINOR,executeStarterBatch};
+
 bool validCheckinMaterial(const ElCheckinMaterial* request) {
     const auto at=wall();
     return request&&request->struct_size==sizeof(*request)&&request->struct_version==EL_CHECKIN_MATERIAL_VERSION&&
@@ -2618,6 +2662,11 @@ extern "C" EM_EXPORT EmStatus EM_CALL EternalModule_Enable() noexcept {
             commerce.reset();
             client.reset();
             return EM_INTERNAL_ERROR;
+        }
+        const EmServiceOffer starterBatchOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_STARTER_BATCH_SERVICE),
+            EC_STARTER_BATCH_MAJOR,EC_STARTER_BATCH_MINOR,0,&starterBatchApi,sizeof(starterBatchApi),0};
+        if(host.publish_service(host.instance,&starterBatchOffer)!=EM_OK) {
+            removeRoutes(registered);commerce.reset();client.reset();return EM_INTERNAL_ERROR;
         }
         const EmServiceOffer makeupOffer{sizeof(EmServiceOffer),EM_STRUCT_VERSION,view(EC_MAKEUP_APPROVAL_SERVICE),
             EL_MAKEUP_RESERVATION_MAJOR,EL_MAKEUP_RESERVATION_MINOR,0,&makeupApprovalApi,sizeof(makeupApprovalApi),0};

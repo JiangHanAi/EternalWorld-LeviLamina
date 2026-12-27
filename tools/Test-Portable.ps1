@@ -34,6 +34,7 @@ try {
         @{name='WorldDomainTests';sources=@('tests/EternalWorld/world_tests.cpp','modules/EternalWorld/domain/World.cpp');extra=@('sqlite3.obj')},
         @{name='LifeCheckinClosureTests';sources=@('tests/EternalLife/checkin_closure_tests.cpp','modules/EternalLife/domain/Life.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj')},
         @{name='PresentationTests';sources=@('tests/EternalPresentation/presentation_tests.cpp','modules/EternalPresentation/Module.cpp','modules/EternalPresentation/domain/Presentation.cpp');extra=@('sqlite3.obj')},
+        @{name='CoreRewardFormTests';sources=@('tests/Fixtures/newcomer-forms/route_forms.cpp');extra=@()},
         @{name='Phase2RuntimeTests';sources=@('tests/EternalCore/phase2_runtime_tests.cpp','modules/EternalCore/runtime/Runtime.cpp','modules/EternalCore/api/ApiService.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj');libraries=@('bcrypt.lib')},
         @{name='SyntheticMultiUserTests';sources=@('tests/EternalCore/synthetic_multi_user_tests.cpp','modules/EternalCore/runtime/Runtime.cpp','modules/EternalCore/api/ApiService.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj');libraries=@('bcrypt.lib')},
         @{name='ProductionRuntimeIsolationTests';sources=@('tests/EternalCore/production_runtime_tests.cpp','modules/EternalCore/runtime/Runtime.cpp','modules/EternalCore/api/ApiService.cpp');extra=@('modules_EternalCore_domain_Core.cpp.obj','modules_EternalCore_domain_Sha256.cpp.obj','sqlite3.obj');libraries=@('bcrypt.lib')},
@@ -57,6 +58,7 @@ try {
         }
         $objects = @()
         $caseFlags = $flags
+        if ($case.name -eq 'CoreRewardFormTests') { $caseFlags = @("/I$projectRoot/tests/Fixtures/newcomer-forms/shims","/I$projectRoot/host/EternalHost") + $flags }
         if ($case.name -eq 'CommerceDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalCommerce/domain") }
         if ($case.name -eq 'ContentDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalContent/domain") }
         if ($case.name -eq 'EncountersDomainTests') { $caseFlags = $nativeCompilerArguments + @('/UNDEBUG',"/I$sqlite","/I$projectRoot/modules/EternalEncounters/domain") }

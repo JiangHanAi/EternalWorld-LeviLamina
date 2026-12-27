@@ -1,6 +1,9 @@
 #pragma once
 
 #include "ContentHandbook.hpp"
+#include "EternalSDK/Life/makeup_date.hpp"
+#include <charconv>
+#include <algorithm>
 #include "EternalSDK/Content/commissions_abi.h"
 #include "EternalSDK/Content/commission_rewards_abi.h"
 #include <array>
@@ -17,12 +20,13 @@
 
 namespace eternal::adapter::commission_hall {
 using Host=eternal::host::Host;
-enum class Query { Access, Catalog, Definition, Progress, CommissionRewards, BossRewards };
+enum class Query { Access, Catalog, Definition, Progress, CommissionRewards, BossRewards, RewardHistory, RewardClaim, RewardResume };
 struct Request {
     Query query;
     std::uint32_t period{};
     std::string key;
     std::uint64_t version{};
+    std::string receipt; // Server-captured original from bounded self history.
 };
 struct Task {
     std::string key, title;
@@ -57,6 +61,60 @@ inline const char* eventName(std::uint32_t event) {
 inline bool validKey(std::string_view key) {
     return key.size()>11 && key.size()<ETERNAL_CONTENT_KEY_CAP &&
         key.starts_with("commission-") && key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_")==key.npos;
+}
+struct Original {
+    std::string key,date,receipt;
+    std::uint64_t version{},coin{},reputation{},xp{};
+    bool settled{};
+};
+inline std::optional<std::vector<Original>> originals(std::string_view wire) {
+    if(wire.size()>2048||!wire.starts_with("v1"))return {};
+    wire.remove_prefix(2);
+    std::vector<Original> out;
+    const auto number=[](std::string_view s,std::uint64_t& n){
+        if(s.empty()||s.size()>19||s.find_first_not_of("0123456789")!=s.npos)return false;
+        const auto r=std::from_chars(s.data(),s.data()+s.size(),n);
+        return r.ec==std::errc{}&&r.ptr==s.data()+s.size();
+    };
+    while(!wire.empty()){
+        if(wire.front()!='|'||out.size()>=8)return {};
+        wire.remove_prefix(1);
+        const auto next=wire.find('|');
+        auto row=wire.substr(0,next);
+        std::array<std::string_view,8> f{};
+        for(std::size_t i=0;i<f.size();++i){
+            const auto cut=row.find(',');
+            if((cut==row.npos)!=(i==f.size()-1))return {};
+            f[i]=row.substr(0,cut);
+            if(cut!=row.npos)row.remove_prefix(cut+1);
+        }
+        Original o{std::string(f[0]),std::string(f[2]),std::string(f[3])};
+        if(!validKey(f[0])||!number(f[1],o.version)||!o.version||!eternal::sdk::makeupDate(f[2])||
+           o.receipt.size()!=32||o.receipt.find_first_not_of("0123456789abcdef")!=o.receipt.npos||
+           o.receipt.find_first_not_of('0')==o.receipt.npos||(f[4]!="0"&&f[4]!="1")||
+           !number(f[5],o.coin)||o.coin>ETERNAL_COMMISSION_REWARD_MAX_COIN_MINOR||
+           !number(f[6],o.reputation)||o.reputation>ETERNAL_COMMISSION_REWARD_MAX_REPUTATION||
+           !number(f[7],o.xp)||o.xp>ETERNAL_COMMISSION_REWARD_MAX_XP||(!o.coin&&!o.reputation&&!o.xp)||
+           std::any_of(out.begin(),out.end(),[&](const Original& e){return e.receipt==o.receipt;}))return {};
+        o.settled=f[4]=="1";out.push_back(std::move(o));
+        if(next==wire.npos)break;
+        wire.remove_prefix(next);
+    }
+    return out;
+}
+inline const Original* findOriginal(const std::vector<Original>& rows,std::string_view receipt) {
+    const auto it=std::find_if(rows.begin(),rows.end(),[&](const Original& r){return r.receipt==receipt;});
+    return it==rows.end()?nullptr:&*it;
+}
+inline std::string originalLabel(const Original& r) {
+    return r.key+" v"+std::to_string(r.version)+" · "+r.date+(r.settled?" · 已结算":" · 待核验");
+}
+inline std::string frozenTerms(const Original& r) {
+    auto coin=std::to_string(r.coin/100);
+    if(r.coin%100){
+        coin+='.';if(r.coin%100<10)coin+='0';coin+=std::to_string(r.coin%100);
+    }
+    return "原奖励："+coin+" 两、"+std::to_string(r.reputation)+" 声望、"+std::to_string(r.xp)+" 原版经验。";
 }
 inline std::optional<Task> parse(const EwCommissionDefinition& row,std::uint32_t period) {
     const auto key=handbook::bounded(row.content.key), title=handbook::bounded(row.content.title);
@@ -177,6 +235,82 @@ inline bool show(Player& player,Invoke invoke,std::string title,const Reply& rep
     });
     return true;
 }
+inline bool claimOffer(Player& player,Invoke invoke,Period period,const Task& picked,bool guide=false) noexcept {
+    try{
+        if(!invoke.back)return false; // Keep stand-alone NPC query-only; hub has an authenticated child lease.
+        const auto detail=invoke(player,{Query::Definition,period.code,picked.key,picked.version});
+        if(!detail||!detail->verifiedDefinition||detail->text.empty())return false;
+        ll::form::SimpleForm form("领取悬赏原奖励",detail->text+
+            "\n确认后只办理这份版本对应的本人已完成原单。未达任务目标、未经批准、结果不明时不新发或重发。");
+        form.appendButton("确认办理本人奖励");
+        form.appendButton(guide?"返回新手路线":"返回悬赏堂");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),period,picked,guide,used](Player& sender,int choice,ll::form::FormCancelReason reason){
+            try{
+                if(reason||choice<0||choice>1||used->exchange(true))return;
+                if(choice==1){if(guide){invoke.back(sender);}else if(!open(sender,invoke))unavailable(sender);return;}
+                const auto result=invoke(sender,{Query::RewardClaim,period.code,picked.key,picked.version});
+                if(!result||!show(sender,invoke,"悬赏 · 奖励结果",*result))unavailable(sender);
+            }catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
+}
+inline bool taskDetail(Player& player,Invoke invoke,Period period,const Task& picked) noexcept {
+    try {
+        const auto detail=invoke(player,{Query::Definition,period.code,picked.key,picked.version});
+        if(!detail)return false;
+        if(!detail->verifiedDefinition||!invoke.back)return show(player,invoke,period.label,*detail);
+        ll::form::SimpleForm form(picked.title,detail->text);
+        form.appendButton("办理本人悬赏奖励");
+        form.appendButton("返回悬赏堂");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),picked,period,used](Player& sender,int choice,ll::form::FormCancelReason reason){
+            if(reason||choice<0||choice>1||used->exchange(true))return;
+            if(choice==1){if(!open(sender,invoke))unavailable(sender);return;}
+            if(!claimOffer(sender,invoke,period,picked))unavailable(sender);
+        });return true;
+    }catch(...){return false;}
+}
+inline bool rewardHistory(Player& player,Invoke invoke) noexcept {
+    try {
+        if(!invoke.back)return false;
+        const auto data=invoke(player,{Query::RewardHistory});
+        const auto rows=data?originals(data->text):std::nullopt;
+        if(!rows)return false;
+        ll::form::SimpleForm form("本人悬赏原单",rows->empty()?"尚无原单；请从悬赏详情办理已完成任务。":
+            "选择已记录原单。历史恢复只查原账并核验同一原奖励，不重新开户或补发。");
+        for(const auto& row:*rows)form.appendButton(originalLabel(row));
+        form.appendButton("返回悬赏堂");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),rows=*rows,used](Player& sender,int choice,ll::form::FormCancelReason reason){
+            try{
+                if(reason||choice<0||static_cast<std::size_t>(choice)>rows.size()||used->exchange(true))return;
+                if(static_cast<std::size_t>(choice)==rows.size()){if(!open(sender,invoke))unavailable(sender);return;}
+                const auto& picked=rows[static_cast<std::size_t>(choice)];
+                const auto data=invoke(sender,{Query::RewardHistory});
+                const auto fresh=data?originals(data->text):std::nullopt;
+                const auto* row=fresh?findOriginal(*fresh,picked.receipt):nullptr;
+                if(!row||row->key!=picked.key||row->version!=picked.version||row->date!=picked.date||
+                   row->coin!=picked.coin||row->reputation!=picked.reputation||row->xp!=picked.xp){unavailable(sender);return;}
+                if(row->settled){
+                    if(!show(sender,invoke,"本人悬赏原单",{{},frozenTerms(*row)+" 本人原单已结算，不需要重复领取。"}))unavailable(sender);
+                    return;
+                }
+                ll::form::SimpleForm confirm("核对并继续本人原单",frozenTerms(*row)+
+                    "\n只按这张原单恢复；已经到账不再发，历史经验没有合法许可时只核验，不补发。");
+                confirm.appendButton("确认继续原单");confirm.appendButton("返回悬赏堂");
+                const auto once=std::make_shared<std::atomic_bool>(false);
+                confirm.sendTo(sender,[invoke,pin=*row,once](Player& who,int pick,ll::form::FormCancelReason why){
+                    if(why||pick<0||pick>1||once->exchange(true))return;
+                    if(pick==1){if(!open(who,invoke))unavailable(who);return;}
+                    const auto result=invoke(who,{Query::RewardResume,0,pin.key,pin.version,pin.receipt});
+                    if(!result||!show(who,invoke,"悬赏 · 原单结果",*result))unavailable(who);
+                });
+            }catch(...){unavailable(sender);}
+        });return true;
+    }catch(...){return false;}
+}
 // First by daily, weekly, event, then the catalogue's stable key order.
 // Never infer a mission or reward where the current published definition is absent.
 inline bool firstPublished(Player& player,Invoke invoke) noexcept {
@@ -192,12 +326,14 @@ inline bool firstPublished(Player& player,Invoke invoke) noexcept {
             ll::form::SimpleForm form("第一条委托 · "+first.title,detail->text+
                 "\n\n按上方目标在当前存档行动。重开本页可查本人进度；看完说明不算完成。");
             form.appendButton("查看本人已核验进度");
+            form.appendButton("办理本人悬赏奖励");
             form.appendButton("返回新手路线");
             const auto used=std::make_shared<std::atomic_bool>(false);
-            form.sendTo(player,[invoke=std::move(invoke),used](Player& who,int pick,ll::form::FormCancelReason reason){
+            form.sendTo(player,[invoke=std::move(invoke),used,first,period](Player& who,int pick,ll::form::FormCancelReason reason){
                 try {
-                    if(reason || pick<0 || pick>1 || used->exchange(true))return;
-                    if(pick==1){invoke.back(who);return;}
+                    if(reason || pick<0 || pick>2 || used->exchange(true))return;
+                    if(pick==2){invoke.back(who);return;}
+                    if(pick==1){if(!claimOffer(who,invoke,period,first,true))unavailable(who);return;}
                     const auto progress=invoke(who,{Query::Progress});
                     if(!progress || !show(who,invoke,"本人已核验进度",*progress))unavailable(who);
                 }catch(...){unavailable(who);}
@@ -225,8 +361,7 @@ inline bool browse(Player& player,Invoke invoke,Period period,std::string after=
                 const auto index=static_cast<std::size_t>(choice);
                 if (index<choices.size()) {
                     const auto& picked=choices[index];
-                    const auto reply=invoke(sender,{Query::Definition,period.code,picked.key,picked.version});
-                    if (!reply || !show(sender,invoke,period.label,*reply)) unavailable(sender);
+                    if (!taskDetail(sender,invoke,period,picked)) unavailable(sender);
                 } else if (more && index==choices.size()) {
                     if (!browse(sender,invoke,period,choices.back().key)) unavailable(sender);
                 } else if (index==choices.size()+(more?1u:0u) && !open(sender,invoke)) unavailable(sender);
@@ -239,17 +374,19 @@ inline bool open(Player& player,Invoke invoke) noexcept {
     try {
         if (!invoke || !invoke(player,{Query::Access})) return false;
         ll::form::SimpleForm form("江湖悬赏堂",
-            "查看当前公开任务和本人已核验进度。仅展示现有记录，不代接任务或发放奖励。");
+            invoke.back?"查看当前公开任务、本人进度并办理已完成任务的原奖励。":"查看当前公开任务和本人已核验进度；NPC 本入口仅查询。");
         for (const auto& period:periods) form.appendButton(period.label);
         form.appendButton("查看本人已核验进度");
         form.appendButton("查看本人悬赏奖励状态");
         form.appendButton("查看本人首领奖励状态");
+        if(invoke.back)form.appendButton("办理／恢复本人悬赏原单");
         form.appendButton(invoke.back?invoke.backLabel():"关闭");
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             try {
                 if (reason || choice<0) return;
                 const auto index=static_cast<std::size_t>(choice);
-                if(index==periods.size()+3 && invoke.back){invoke.back(sender);return;}
+                if(invoke.back&&index==periods.size()+4){invoke.back(sender);return;}
+                if(invoke.back&&index==periods.size()+3){if(!rewardHistory(sender,invoke))unavailable(sender);return;}
                 if (index<periods.size()) {
                     if (!browse(sender,invoke,periods[index])) unavailable(sender);
                 } else if (index>=periods.size() && index<periods.size()+3) {

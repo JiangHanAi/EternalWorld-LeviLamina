@@ -1,4 +1,5 @@
 #pragma once
+#include "EternalSDK/Life/native_starter_items_abi.h"
 #include "EternalSDK/Life/native_streak_material_policy_abi.h"
 #include "EternalSDK/Life/native_streak_package_abi.h"
 #include "EternalSDK/Life/native_streak_package_close_abi.h"
@@ -37,6 +38,8 @@ std::optional<native_handbook::Original> verifiedHandbookOriginal(eternal::host:
 EcStatus pickupStarterItem(eternal::host::Host&,const std::filesystem::path&,Level&,EcPlayerId,
                            std::string_view claim,std::uint32_t line,std::int64_t attempt,
                            EcCommercePrepareClaim,EcCommerceApplyStack,void*) noexcept;
+EcStatus pickupStarterBatch(eternal::host::Host&,const std::filesystem::path&,Level&,EcPlayerId,std::string_view,
+    EcStarterBatchPrepare,EcStarterBatchApply,void*,EcStarterBatchResult&) noexcept;
 EcStatus claimCommissionXp(eternal::host::Host&,const std::filesystem::path&,Level&,const EcNativeIngressApi&,
                         const EcNativePlayerIdentity&,EcPlayerId,std::uint64_t,EcId128 observerWorld,std::string_view,
                         std::int64_t,ElCommissionXpLiveApply,void*,EcId128& attempt) noexcept;

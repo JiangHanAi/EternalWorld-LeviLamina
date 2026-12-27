@@ -541,6 +541,63 @@ EcStatus pickupStarterItem(eternal::host::Host& host,const fs::path& mod,Level& 
         return commerce->pickup(&request,prepare,applyStack,context);
     } catch (...) {return EC_DENIED;}
 }
+EcStatus pickupStarterBatch(eternal::host::Host& host,const fs::path& mod,Level& level,EcPlayerId player,
+    std::string_view receipt,EcStarterBatchPrepare prepare,EcStarterBatchApply apply,void* context,EcStarterBatchResult& out) noexcept {
+    try{
+        const auto claim=key(receipt);
+        if(!host.onBoundThread()||!host.isDispatching()||!present(player)||!claim||!prepare||!apply||!context||
+           out.struct_size!=sizeof(out)||out.struct_version!=EC_STARTER_BATCH_VERSION)return EC_INVALID_ARGUMENT;
+        const auto* life=service<ElStarterItemsApi>(host,EL_STARTER_ITEMS_SERVICE,
+            EL_STARTER_ITEMS_VERSION,EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR);
+        const auto* commerce=service<EcStarterItemsApi>(host,EC_STARTER_ITEMS_SERVICE,
+            EL_STARTER_ITEMS_VERSION,EL_STARTER_ITEMS_MAJOR,EL_STARTER_ITEMS_MINOR);
+        const auto* batch=service<EcStarterBatchApi>(host,EC_STARTER_BATCH_SERVICE,
+            EC_STARTER_BATCH_VERSION,EC_STARTER_BATCH_MAJOR,EC_STARTER_BATCH_MINOR);
+        const auto world=isolatedWorld(mod,level,LedgerScope::StarterItems);
+        if(!life||!life->bind||!commerce||!commerce->reserve||!batch||!batch->execute||!world)return EC_DENIED;
+        EcStarterBatchRequest q{sizeof(q),EC_STARTER_BATCH_VERSION};
+        for(std::uint32_t i=0;i<4;++i){
+            const auto current=isolatedWorld(mod,level,LedgerScope::StarterItems);
+            if(!current||!same(*current,*world))return EC_DENIED;
+            ElStarterItemRequest line{sizeof(line),EL_STARTER_ITEMS_VERSION,*world,player,*claim,i+1,1,0,0};
+            std::int64_t linked{},reserved{};
+            const auto found=life->bind(&line,&linked);
+            if(found!=EC_OK)return found;
+            if(linked<0)return EC_CONFLICT;
+            line.delivery_id=linked;
+            const auto result=commerce->reserve(&line,&reserved);
+            if(result!=EC_OK)return result;
+            if(reserved<=0||(linked&&linked!=reserved))return EC_CONFLICT;
+            line.delivery_id=reserved;
+            if(life->bind(&line,&linked)!=EC_OK||linked!=reserved)return EC_CONFLICT;
+            q.lines[i]=line;
+        }
+        struct Scope {eternal::host::Host& host;const fs::path& mod;Level& level;EcId128 world;
+            EcStarterBatchPrepare prepare;EcStarterBatchApply apply;void* inner;};
+        Scope work{host,mod,level,*world,prepare,apply,context};
+        const auto prepareBound=+[](void* c,std::uint32_t mask,EcCommerceClaimPlan* plans) noexcept -> std::uint32_t {
+            try{
+                auto& w=*static_cast<Scope*>(c);
+                const auto current=isolatedWorld(w.mod,w.level,LedgerScope::StarterItems);
+                if(!w.host.onBoundThread()||!w.host.isDispatching()||!current||!same(*current,w.world))
+                    return EC_COMMERCE_INVENTORY_UNCHANGED;
+                return w.prepare(w.inner,mask,plans);
+            }catch(...){return EC_COMMERCE_INVENTORY_UNCHANGED;}
+        };
+        const auto applyBound=+[](void* c,std::uint32_t mask) noexcept -> std::uint32_t {
+            try{
+                auto& w=*static_cast<Scope*>(c);
+                const auto current=isolatedWorld(w.mod,w.level,LedgerScope::StarterItems);
+                if(!w.host.onBoundThread()||!w.host.isDispatching()||!current||!same(*current,w.world))
+                    return EC_COMMERCE_INVENTORY_UNCHANGED;
+                return w.apply(w.inner,mask);
+            }catch(...){return EC_COMMERCE_INVENTORY_UNKNOWN;}
+        };
+        const auto current=isolatedWorld(mod,level,LedgerScope::StarterItems);
+        if(!current||!same(*current,*world))return EC_DENIED;
+        return batch->execute(&q,prepareBound,applyBound,&work,&out);
+    }catch(...){return EC_DENIED;}
+}
 EcStatus claimCommissionXp(eternal::host::Host& host,const fs::path& mod,Level& level,const EcNativeIngressApi& ingress,
                         const EcNativePlayerIdentity& identity,EcPlayerId player,std::uint64_t generation,
                         EcId128 observerWorld,std::string_view receipt,std::int64_t before,ElCommissionXpLiveApply applyXp,void* context,
