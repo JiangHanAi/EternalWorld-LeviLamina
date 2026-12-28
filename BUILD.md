@@ -14,7 +14,7 @@
 
 新包的插件目录是 `Eternal`，入口为 `EternalHost.dll`，Core 的配置路径为 `modules/EternalCore.dll`。正式安装只需一个标准 ZIP，其中含 Host 与全部八个业务模块；开发验证 DLL 仅在临时内部夹具中使用，禁止混装。业务模块 ID、SDK 导出和数据库格式不变。
 
-历史公开 [Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 是 `73223c5` 的标准包，最新核心可玩版 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 对应主线合并 `14fec10` 的相同源文件树；两者不能混用。新源码构建使用永恒世界命名。历史 [Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的文件名、配置和校验值保留，按当时的发布说明操作。同名的历史 Windows 构建 58 也不是本次构建；按具体提交和摘要区分。
+最新公开预发布 [v0.1.0-alpha.2](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.2)：精确源提交 `8836ad9b857b7b93c2e71a87a542350363285f94`，来自 [Windows #83](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52354550442)。下载 [标准 ZIP](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/download/v0.1.0-alpha.2/EternalWorld-8836ad9b857b7b93c2e71a87a542350363285f94-windows-x64.zip) 和[同名校验文件](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/download/v0.1.0-alpha.2/EternalWorld-8836ad9b857b7b93c2e71a87a542350363285f94-windows-x64.zip.sha256)，ZIP SHA-256 为 `bef472c4fbf4135bf966c8c655fc71709646250a40f4e113851372abdad35a2f`。历史 [Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74)（`73223c5`）及[历史 Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1)保留，后者文件名和布局不同；旧版本与构建证据不得混用。
 
 从 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)选择目标提交，确认整个工作流成功后再下载。每个包里的 `resources/build-info.json` 都记录实际构建提交、引擎和工具版本。PR 构建可能使用 GitHub 生成的合并提交，可核对它和分支提交的文件树。
 

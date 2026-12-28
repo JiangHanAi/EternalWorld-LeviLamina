@@ -1,16 +1,17 @@
 # 变更记录
 
-## 未发布 · 2026-12-29 · v0.1.0-alpha.2 单一完整标准包
+## 2026-12-29 · [v0.1.0-alpha.2](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.2) 单一完整标准包
 
 - 将 Windows 构建规范为一个完整标准安装包：Host 和八个业务模块、同批 SHA-256 与测试证据。隔离测试和早期验证夹具仍在 CI 内执行，不再上传或混入标准 ZIP。
-- 同步中英文入口、服主安装及开发验证指南；标明历史 Alpha 与新主线的区别。保留 Core-only 默认和生产权限安全边界；未完成真人、双人和安卓玩法验收。
+- 同步中英文入口、服主安装及开发验证指南；标明历史 Alpha 与新主线的区别。保留 Core-only 默认和生产权限安全边界；未完成本版本真人、双人和安卓玩法验收。
+- [Windows #83](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52354550442) 和[发布核验](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52359536746) 通过，发布源 `8836ad9`；公开资产含唯一 Windows x64 ZIP 与校验文件。
 
-## 未发布 · 2026-12-28 · 核心可玩版（PR #29）
+## 2026-12-28 · 核心可玩版（PR #29，纳入 Alpha.2）
 
 - 普通钟／`/eternalmenu` 接通账号绑定电子手册、300 两原单及四件物资的整包入口。全部必需槽位在实际写入前预留，未确认结果不重新投递。
 - 新增玩家普通签到原单继续／结案页面、历史原日补签确认与恢复、3/7/15 日连签预检／确认／结案及悬赏堂按发布版本和本人原单的领取／恢复。
 - 保持生产默认关闭，不新增 30 日《江湖月帖》交付或自动存盘证明。合成验证、[Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684)、BDS 双轮与单一 PC 普通签到保存重载记录见[测试报告](TEST_REPORT.md)；其余客户端和正式结案未完成。
-- [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 合入 main；原服及公开 Alpha #74 不变。
+- [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 合入 main；原服及当时公开 Alpha #74 不变。
 
 ## 2026-12-23 · 公开 Alpha #74
 
