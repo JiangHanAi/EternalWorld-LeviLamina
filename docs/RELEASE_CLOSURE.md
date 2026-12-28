@@ -1,5 +1,7 @@
 # 全仓收尾与一次合并验收
 
+2026-12-28：核心可玩版 [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 源码合入 main，[Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 对相同文件树通过，实际 BDS 双轮和单人 PC 普通签到两次停服存盘观察通过。Owner 证据审核尚未提交，整包行囊、补签/连签、悬赏、异常场景、双人/安卓、恢复与负载等仍是验收门槛。合并不等于正式发布，默认生产权限保持关闭。
+
 此页是开发分支的收尾清单，不是通过报告。按仓库 [需求](REQUIREMENTS.md) 和 [当前整合](FUNCTIONAL_INTEGRATION.md) 确认范围；现有隔离入口、源码计划、独立审批及历史 CI 不能替代可操作的正式候选功能。可选项目与生产世界部署不由此页自动启用。
 
 | 范围 | 仍需补齐或核实的玩家／运营闭环 |

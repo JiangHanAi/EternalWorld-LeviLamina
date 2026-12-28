@@ -20,8 +20,9 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **
 
 <!-- /eternal:generated -->
 
-- **First install:** the [public Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) uses the historical folder `JiangHuWorld`; newer [Windows builds](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) use `Eternal`. Do not mix files from the two layouts.
-- **Gameplay testing:** standard packages enable Core only. For the other modules, use an [isolated test package](docs/ISOLATED_QUICKSTART.md) and a separate test world. Live multiplayer and reward delivery still need separate acceptance checks.
+- **First install:** the [current public Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) is the `73223c5` snapshot, with the `Eternal` folder and matching SHA-256. The [historical Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) uses `JiangHuWorld`; do not mix the two layouts.
+- **Latest development:** [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) is on main, with the same Git file tree as passing [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684). See the [test report](TEST_REPORT.md) for standard and isolated artifacts. This is not a new public release.
+- **Gameplay testing:** standard packages enable Core only. For the other modules, use an [isolated test package](docs/ISOLATED_QUICKSTART.md) and a separate test world. Two real BDS lifecycle runs and one authenticated PC player's sign-in save/reload observations passed; final settlement, the remaining reward paths, Android and multiplayer still require acceptance.
 
 - **Player clock and newcomer journey:** the standard package has an opt-in offline clock preset; the isolated eight-module package links the handbook, check-in, open free travel station and first active commission. See the [server-owner guide](docs/SERVER_QUICKSTART.md) and [latest build evidence](TEST_REPORT.md). The preset does not grant rewards or activate the other six modules.
 - **Optional server-owner tools for new builds:** the [health, backup and recovery guide (Chinese)](docs/OWNER_READINESS.md) links to the optional tool for read-only configuration checks, offline snapshots and recovery drills in a new directory. Standard installation does not require Python.
@@ -30,13 +31,15 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · Bedrock client **
 
 ## What to test
 
+**Core playability (main, December 28, 2026):** the player clock or `/eternalmenu` now links the original newcomer package (300 liang, account-bound electronic handbook and four ordinary items), daily and make-up check-ins, 3/7/15-day streaks, and published commission reward requests and recovery. Each action follows the original receipt; uncertain outcomes never trigger an automatic second payout. The 30-day signed book is policy-only. Saved-world evidence still requires independent owner review. Asset delivery remains restricted to explicitly authorized isolated worlds.
+
 | Module | Implemented paths | Acceptance focus |
 |---|---|---|
 | Core | Authenticated sessions, roles, ledgers, receipts and event delivery | Identity changes, replay and balance reconciliation |
 | Commerce | Banking, gifts, acquisition and consignment. Transfer confirmation rechecks recipient and fees | Prices and recipes, full inventories, disconnects and restart recovery |
-| Life | Onboarding, daily and make-up check-ins, friendships, streaks and commission progress | Saved XP and inventory, duplicate claims and service-day boundaries |
+| Life | Newcomer package, daily and make-up check-ins, friendships, 3/7/15-day streaks and commission progress | Saved XP and inventory, duplicate claims and service-day boundaries |
 | World | Land, travel, duels and selected piston and hopper protections. Isolated recovery checks the original item and entity before restoring the remaining protection time | Chunk reload, despawn, changed stacks, automatic transfers and settlement |
-| Content | Versioned notices, guides, NPCs and commissions. Rewards follow the published version | Progress sources, period changes and actual delivery |
+| Content | Versioned notices, guides, NPCs and commissions. Reward requests and recovery follow the original published version | Progress sources, period changes and actual delivery |
 | Management | Warnings, appeals, approvals and audit. Maintenance admission checks both the allowlist and current Core roles | Revocation before login, enforcement and receipts |
 | Presentation | Mobile menus, HUD, titles and poems. Fenghua reduces particle traffic below 18 TPS and stops below 16 TPS | Mobile display, resource packs, server title and restoration |
 | Encounters | Boss spawning, damage attribution, reward review and an optional low-health counterattack phase | Two-player kills, warning timing, restart and duplicate payout prevention |

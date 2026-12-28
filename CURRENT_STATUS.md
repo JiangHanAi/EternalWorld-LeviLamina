@@ -1,14 +1,23 @@
 # 当前状态与历史验收
 
+## 2026-12-28 · 当前主线与发行状态
+
+[PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 已合并到 main（`14fec10`）；其 Git 文件树与 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 的合成构建 `80d3bfd` 完全相同。新增玩家新手整包、普通签到恢复、历史补签、3/7/15 日连签、悬赏原单领取与恢复；仍保留明确隔离授权、每条原单、证据和防重发边界。
+
+- **开发验证**：Windows 原生九 DLL、分类、迁移和隔离打包全部通过。真实隔离 BDS 两轮启停、八模块启用、卸载/重载和清理成功。
+- **单一真实 PC**：普通签到冻结并实际观察 95 两、10 声望、117 XP、纸×7；独立两次停服存档复制匹配计划物资指纹和 117 XP，未增加发放尝试。原包裹仍待核验，未提交 Owner 最终复核，不能标为整笔结算。
+- **待验**：新手整包、补签/连签、悬赏、异常掉线/满包、安卓与双人、负载及生产验收；30 日月帖仍未开放，独立存盘证明未自动化。
+- **当前公开发布**：[Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 仍对应 `73223c5`，不是新主线候选；原服未更新，相关 Issue 不关闭。见[测试报告](TEST_REPORT.md)与[最新安装指南](docs/SERVER_QUICKSTART.md)。
+
 ## 当前命名与测试批次
 
 当前源码恢复「永恒世界」命名：插件标识 `Eternal`，入口 `EternalHost.dll`，核心 `modules/EternalCore.dll`。历史 [Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 保留当时的 `JiangHuWorld` 命名；不同批次的 DLL、配置、证据不得混用。
 
-## 2026-12-22 · 主线现状（PR #27）
+## 2026-12-22 · 历史主线（PR #27）
 
 服主离线预设、普通钟表总菜单、入口顺序和返回、私有宅地预览及新手四站路线已通过 [PR #27](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/27) 合入 main（10b8fe0）。[Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 完整通过：Host 与八模块、实际 DLL 集成、生产隔离、122 份迁移和打包。合并提交与被验证的 PR 候选文件树相同。
 
-玩家从普通钟或 /eternalmenu 进入「新手路线 · 初入永恒」，依次查看手册、签到、已开放的免费驿站与在期委托。引导不自动发奖，访问书签仅限本次登录；普通包仍默认仅开 Core。最新安装、验证及产物入口见[服主指南](docs/SERVER_QUICKSTART.md)和[测试报告](TEST_REPORT.md)。真实 BDS、PC/手机与双人发奖仍待同批实机验收；历史公开 Alpha 未更新。
+玩家从普通钟或 /eternalmenu 进入「新手路线 · 初入永恒」，依次查看手册、签到、已开放的免费驿站与在期委托。引导不自动发奖，访问书签仅限本次登录；普通包仍默认仅开 Core。最新安装、验证及产物入口见[服主指南](docs/SERVER_QUICKSTART.md)和[测试报告](TEST_REPORT.md)。该批真实 BDS、PC/手机与双人发奖当时仍待验；2026-12-23 已公开 Alpha #74，当前证据以上方新版记录为准。
 
 ## 2026-12-21 · Alpha 主线与历史验收基线
 

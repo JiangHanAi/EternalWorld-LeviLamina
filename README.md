@@ -20,8 +20,9 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 <!-- /eternal:generated -->
 
-- **第一次试装：** [公开 Alpha](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的插件目录叫 `JiangHuWorld`；新版 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) 的常规包目录叫 `Eternal`。两种包不要混装。
-- **想试签到、钱庄等模块：** 普通包默认只开核心，另用[八模块隔离测试包](docs/ISOLATED_QUICKSTART.md)和独立测试世界。真实双人联机及奖励验收仍有待完成。
+- **第一次试装：** [当前公开 Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74)（主线快照 `73223c5`）使用 `Eternal` 目录和配套 SHA-256；[历史 Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 使用 `JiangHuWorld`，不要混装。
+- **想试主线最新功能：** [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 已合入 main，源文件树与通过的 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 相同。常规和隔离测试产物见[测试报告](TEST_REPORT.md)，不是新版公开 Release；正式生产权限仍关闭。
+- **想试签到、钱庄等模块：** 普通包默认只开核心，另用[八模块隔离测试包](docs/ISOLATED_QUICKSTART.md)和独立测试世界。真实 BDS 双轮启停与单人 PC 签到保存重载已验证；整单结案、其余奖励、双人及安卓验收仍待完成。
 
 - **新手路线与普通钟：** 普通包可选离线钟表预设；八模块隔离包的钟表总菜单含手册 → 签到 → 免费驿站 → 在期首条委托。详见[服主安装指南](docs/SERVER_QUICKSTART.md)及[最新构建证据](TEST_REPORT.md)。预设不自动启用六个业务模块，不发物品。
 - **新版服体检与备份：** [服主运维指南](docs/OWNER_READINESS.md)提供可选的只读体检、停服快照与独立目录恢复演练；工具从仓库单独下载，正常安装不用 Python。
@@ -30,13 +31,15 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 ## 现在能测试什么
 
+**主线核心可玩版（2026-12-28）：** 玩家通过普通钟或 `/eternalmenu` 可继续本人新手行囊（300 两、账号绑定电子手册、四种普通物品）、签到、历史补签、3/7/15 日连签与已发布悬赏原单。按同一原回执确认、查询与恢复，结果未知不自动重新发放。30 日《江湖月帖》仍为政策审核；独立保存证明由服主核验，不把活跃内存当作到账。仅有明确隔离授权时才能实际交付，常规包不开放这些资产路径。
+
 | 模块 | 已接入的玩法或服务 | 重点验收 |
 |---|---|---|
 | Core | 认证会话、职司、资产账本、回执和事件投递 | 身份变更、原单重放和旧账对账 |
 | Commerce | 钱庄、伴礼、收购和寄售。确认转账时复查收款人及费用 | 物价和配方依据、满包、掉线和重启后交付 |
-| Life | 入服、签到、补签、知己、连签与委托进度 | 经验和物品真实存盘、重复领取、跨日边界 |
+| Life | 新手整包、签到、补签、3/7/15 日连签、知己与委托进度 | 经验和物品真实存盘、重复领取、跨日边界 |
 | World | 宅地、旅行、切磋、活塞与漏斗的部分保护。隔离遗物可按原实体及物品恢复剩余保护时间 | 真实区块重载、原物消失、改写、自动转移与传送结算 |
-| Content | 版本化公告、指南、NPC 与悬赏定义。按已发布版本核对奖励 | 任务来源、周期切换、原奖励与实际到账 |
+| Content | 版本化公告、指南、NPC 与悬赏定义。按已发布版本核对奖励，悬赏堂本人原单领取与恢复 | 任务来源、周期切换、原奖励与实际到账 |
 | Management | 警示、申诉、审批和审计。维护准入同时检查名单与当前 Core 角色 | 登录前撤权、处罚执行及独立回执 |
 | Presentation | 移动端菜单、HUD、称号和诗笺。风华低于 18 TPS 降频，低于 16 TPS 暂停 | 手机显示、资源包、服务器列表标题与恢复 |
 | Encounters | 首领召唤、伤害归因、奖励复核与低血量反击阶段 | 双人击杀、预警时序、重启和发奖防重 |

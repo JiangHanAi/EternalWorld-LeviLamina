@@ -1,6 +1,17 @@
 # 变更记录
 
-## 未发布 · 2026-12-22 · 服主与玩家体验改进
+## 未发布 · 2026-12-28 · 核心可玩版（PR #29）
+
+- 普通钟／`/eternalmenu` 接通账号绑定电子手册、300 两原单及四件物资的整包入口。全部必需槽位在实际写入前预留，未确认结果不重新投递。
+- 新增玩家普通签到原单继续／结案页面、历史原日补签确认与恢复、3/7/15 日连签预检／确认／结案及悬赏堂按发布版本和本人原单的领取／恢复。
+- 保持生产默认关闭，不新增 30 日《江湖月帖》交付或自动存盘证明。合成验证、[Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684)、BDS 双轮与单一 PC 普通签到保存重载记录见[测试报告](TEST_REPORT.md)；其余客户端和正式结案未完成。
+- [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 合入 main；原服及公开 Alpha #74 不变。
+
+## 2026-12-23 · 公开 Alpha #74
+
+- 发布 [v0.1.0-alpha.1-build.74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74)，对应 `73223c5`、Windows #74；普通包目录为 `Eternal`，包含同名 SHA-256 校验文件。历史 Alpha 1 保留。
+
+## 2026-12-22 · 服主与玩家体验改进（纳入 Alpha #74）
 
 - 新增普通钟表进入总菜单、签到原回执查询、商贸订单查询、活动报名券和服主离线体检／备份演练。
 - 添加新解压普通包的离线钟表预设，默认只启用 Core 的策略保持不变；菜单支持白名单入口排序和部分页面返回，宅地拥有者及成员可查看私人边界预览。
