@@ -1,4 +1,4 @@
-# 永恒世界 · 八模块隔离测试版
+# 永恒世界 · 内部八模块隔离验证（开发人员）
 
 **试玩家时钟：** 使用包含本功能的新包生成新目录后，主手选中普通原版时钟，潜行并对准石头或圆石按使用，即可请求个人总菜单。不会授予管理员权限；手机对空使用不保证上报。详见[玩家操作说明](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/SERVER_QUICKSTART.md#玩家怎么用钟打开总菜单)。
 
@@ -9,7 +9,7 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 <!-- /eternal:generated -->
 
-**如果你只是第一次装插件、想确认能开服，先看[服主安装指南](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/SERVER_QUICKSTART.md)。** 这份说明只用于带验证 DLL 的八模块隔离测试包。
+**如果你只是第一次装插件、想确认能开服，先看[服主安装指南](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/docs/SERVER_QUICKSTART.md)。** 从 v0.1.0-alpha.2 起，公开构建只提供完整标准包。本文仅供开发人员在本机生成和使用带验证 DLL 的临时八模块夹具；不应将它当作公开安装包。
 
 使用独立且可丢弃的测试服，自备匹配的服务端与加载器。旧版 26.51 的 DLL、存档和数据库请留在原实例。更换版本前先停服，完整备份并验证能恢复。
 
@@ -19,11 +19,11 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 
 本指南适用于清单中 `name` 为 `Eternal`、`entry` 为 `EternalHost.dll` 的新包。`config/modules.json` 中的 `core` 必须指向 `modules/EternalCore.dll`。
 
-历史 Alpha 1 使用 JiangHuWorld 目录，Windows 构建 58 及之后的新命名构建使用 Eternal。新手路线候选从 [Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 开始；选择同一提交、实际通过且未过期的隔离包，见[测试报告](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/TEST_REPORT.md)。核心可玩版从 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 开始，新增整包行囊、签到／补签／连签及悬赏原单菜单。公开 Alpha #74 是标准包、不是隔离包。各批次都应继续使用各自包内的脚本和校验文件，不要手动改名或混装；换用本指南的新包时另建实例，旧目录、配置与数据保持原样。
+历史 Alpha 1 使用 JiangHuWorld 目录，Windows 构建 58 及之后的新命名构建使用 Eternal。新手路线候选从 [Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 开始；这些早期批次曾独立上传隔离产物，保留为历史证据；新批次从对应的同一提交构建内部夹具，见[测试报告](https://github.com/JiangHanAi/EternalWorld-LeviLamina/blob/main/TEST_REPORT.md)。核心可玩版从 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 开始，新增整包行囊、签到／补签／连签及悬赏原单菜单。公开 Alpha #74 是标准包、不是隔离包。各批次须使用各自构建的脚本与校验文件，不要手动改名或混装；换用新夹具时另建实例，旧目录、配置与数据保持原样。
 
 ## 准备插件
 
-1. 从同一次成功的 Windows 构建下载 `EternalWorld-isolated-windows-x64`。解压外层文件，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对内层 ZIP 与同名校验文件，再解压内层 ZIP。主包与历史 Phase 2 验证夹具都不用再装。
+1. 在干净 Windows 工作目录检出目标构建的确切提交，按[从源码构建](../BUILD.md#从源码构建)完成九个生产 DLL、验证 DLL 和测试，执行 `python -B tools/package_isolated.py` 在本地 `dist/isolated/` 生成夹具；核对同名 SHA-256 并解压。新 Actions 不再上传该夹具。如果使用早期已保存的历史夹具，也必须核对其独立摘要；不要把标准包或 Phase 2 的单独验证 DLL 混装。
 2. 在含本说明的目录打开 PowerShell，使用 Python 3.10 或更新版本执行下方命令。输出目录必须是全新的，放在服务器目录外。按提示在本机输入隔离服服主的真实 XUID。不要把它写进命令行或发送到聊天。
 3. 生成器验证全部文件并生成 `staging/Eternal`。其中包含私有身份配置，请勿上传。它不会启动服务器、写入存档或自动替换任何插件。
 4. 在全新、停服且只装有 LeviLamina 的隔离服务器，把生成的整个 `Eternal` 目录复制到 LeviLamina 加载的 `mods` 下。若你的环境已有 `plugins` 指向同一个 `mods`，只装一份。仅由 LeviLamina 加载 `EternalHost.dll`。不要单独注册内部模块。若已有同名目录，请换用空白测试环境。
@@ -63,7 +63,7 @@ python -B ./real_bds_smoke.py --server "$server" --isolated-manifest ./isolated.
 
 ## 包含范围
 
-隔离包只替换 Core、Commerce、Management 三个模块，并更新构建元数据。配置生成器启用开发验证，保留 `validatedAssets=false`。它不提供正式价格、奖励、世界标记或处罚策略。依赖存档标记、运营授权和真实玩家的功能需要分别准备。
+内部隔离夹具只替换 Core、Commerce、Management 三个模块，并更新构建元数据。标准安装包从不包含这些验证变体。配置生成器启用开发验证，保留 `validatedAssets=false`。它不提供正式价格、奖励、世界标记或处罚策略。依赖存档标记、运营授权和真实玩家的功能需要分别准备。
 
 `isolated.json` 和 `payload/resources/build-info.json` 记录了对应的构建提交。如果校验失败，请重新取得同一次构建的完整文件。出现模块加载失败时检查版本、`config/modules.json` 和私有 `config/core/core.json`，不要通过关闭模块跳过故障。
 

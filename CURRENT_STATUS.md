@@ -1,6 +1,10 @@
 # 当前状态与历史验收
 
-## 2026-12-28 · 当前主线与发行状态
+## 2026-12-29 · 单一标准包
+
+v0.1.0-alpha.2 主线打包目标：唯一 Actions 下载 `EternalWorld-windows-x64` 含完整九 DLL / 53 个生产文件及旁置 SHA-256、分类证据。隔离夹具仍用于内部测试，不单独上传、不混入标准包；默认权限、数据格式与业务逻辑不变。以对应 Windows 构建的真实结果与正式 Release 为准。
+
+## 2026-12-28 · 核心可玩版历史验收
 
 [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 已合并到 main（`14fec10`）；其 Git 文件树与 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 的合成构建 `80d3bfd` 完全相同。新增玩家新手整包、普通签到恢复、历史补签、3/7/15 日连签、悬赏原单领取与恢复；仍保留明确隔离授权、每条原单、证据和防重发边界。
 
@@ -27,7 +31,7 @@
 
 | 问题 | 结论与入口 |
 |---|---|
-| 现在能做什么 | 使用 [八模块隔离包](docs/ISOLATED_QUICKSTART.md)测试联动。普通包只默认启用 Core，生产资产能力保持关闭 |
+| 当时能做什么 | 使用当批历史八模块隔离夹具测试联动。新构建见上方统一标准包与[内部验证指南](docs/ISOLATED_QUICKSTART.md) |
 | 代码实现到哪里 | [P3–P9 实现范围](docs/FUNCTIONAL_INTEGRATION.md)及[剩余工作](docs/RELEASE_CLOSURE.md) |
 | 有哪些可验证结果 | [构建和测试记录](TEST_REPORT.md)。历史 26.51 结论只适用于当时的产物 |
 | 距离开服还有什么 | [同一构建的实服验收](docs/ISOLATED_RELEASE_EVIDENCE.md)、[客户端和发布检查](PRE_RELEASE_CHECKLIST.md)、迁移对账、恢复与负载测试 |

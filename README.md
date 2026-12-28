@@ -21,10 +21,11 @@ Windows x64 · BDS **1.26.60.6** · LeviLamina **26.60.14** · 基岩版客户�
 <!-- /eternal:generated -->
 
 - **第一次试装：** [当前公开 Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74)（主线快照 `73223c5`）使用 `Eternal` 目录和配套 SHA-256；[历史 Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 使用 `JiangHuWorld`，不要混装。
-- **想试主线最新功能：** [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 已合入 main，源文件树与通过的 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 相同。常规和隔离测试产物见[测试报告](TEST_REPORT.md)，不是新版公开 Release；正式生产权限仍关闭。
-- **想试签到、钱庄等模块：** 普通包默认只开核心，另用[八模块隔离测试包](docs/ISOLATED_QUICKSTART.md)和独立测试世界。真实 BDS 双轮启停与单人 PC 签到保存重载已验证；整单结案、其余奖励、双人及安卓验收仍待完成。
+- **主线新包（v0.1.0-alpha.2）：** [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) 每次成功构建只提供一个 `EternalWorld-windows-x64` 下载，内含同批标准 ZIP、SHA-256 与测试证据。Host 和八个内部模块完整包含；不再公开分发验证 DLL 或另一个隔离包。
+- **核心可玩版来源：** [PR #29](https://github.com/JiangHanAi/EternalWorld-LeviLamina/pull/29) 已合入 main，源文件树与通过的 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 相同。历史构建证据见[测试报告](TEST_REPORT.md)；新包的正式生产权限仍关闭。
+- **想试签到、钱庄等模块：** 统一标准包默认只开核心；在独立测试世界配置所需模块，需开发验证 DLL 的奖励测试按[内部隔离验证指南](docs/ISOLATED_QUICKSTART.md)自行生成夹具，不安装到正式服。真实 BDS 双轮启停与单人 PC 签到保存重载已验证；整单结案、其余奖励、双人及安卓验收仍待完成。
 
-- **新手路线与普通钟：** 普通包可选离线钟表预设；八模块隔离包的钟表总菜单含手册 → 签到 → 免费驿站 → 在期首条委托。详见[服主安装指南](docs/SERVER_QUICKSTART.md)及[最新构建证据](TEST_REPORT.md)。预设不自动启用六个业务模块，不发物品。
+- **新手路线与普通钟：** 统一标准包可选离线钟表预设；按授权配置相应模块后，钟表总菜单含手册 → 签到 → 免费驿站 → 在期首条委托。详见[服主安装指南](docs/SERVER_QUICKSTART.md)及[最新构建证据](TEST_REPORT.md)。预设不自动启用六个业务模块，不发物品。
 - **新版服体检与备份：** [服主运维指南](docs/OWNER_READINESS.md)提供可选的只读体检、停服快照与独立目录恢复演练；工具从仓库单独下载，正常安装不用 Python。
 
 [项目状态](CURRENT_STATUS.md) · [构建与打包（开发者）](BUILD.md) · [版本与依赖](DEPENDENCY.md) · [变更记录](CHANGELOG.md)

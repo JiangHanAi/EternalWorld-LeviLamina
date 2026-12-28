@@ -12,18 +12,17 @@
 
 ## 选择安装包
 
-新包的插件目录是 `Eternal`，入口为 `EternalHost.dll`，Core 的配置路径为 `modules/EternalCore.dll`。隔离包把同一批 `EternalCoreValidation.dll` 放到该核心路径。业务模块 ID、SDK 导出和数据库格式不变。
+新包的插件目录是 `Eternal`，入口为 `EternalHost.dll`，Core 的配置路径为 `modules/EternalCore.dll`。正式安装只需一个标准 ZIP，其中含 Host 与全部八个业务模块；开发验证 DLL 仅在临时内部夹具中使用，禁止混装。业务模块 ID、SDK 导出和数据库格式不变。
 
-当前公开 [Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 是 `73223c5` 的标准包，最新核心可玩版 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 对应主线合并 `14fec10` 的相同源文件树；两者不能混用。新源码构建使用永恒世界命名。历史 [Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的文件名、配置和校验值保留，按当时的发布说明操作。同名的历史 Windows 构建 58 也不是本次构建；按具体提交和摘要区分。
+历史公开 [Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 是 `73223c5` 的标准包，最新核心可玩版 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 对应主线合并 `14fec10` 的相同源文件树；两者不能混用。新源码构建使用永恒世界命名。历史 [Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的文件名、配置和校验值保留，按当时的发布说明操作。同名的历史 Windows 构建 58 也不是本次构建；按具体提交和摘要区分。
 
 从 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)选择目标提交，确认整个工作流成功后再下载。每个包里的 `resources/build-info.json` 都记录实际构建提交、引擎和工具版本。PR 构建可能使用 GitHub 生成的合并提交，可核对它和分支提交的文件树。
 
 | Actions 产物 | 用途 | 注意事项 |
 |---|---|---|
-| `EternalWorld-isolated-windows-x64` | 八模块隔离联调 | 包内有说明、离线配置生成器和校验清单。Core、Commerce、Management 为验证版 |
-| `EternalWorld-windows-x64` | 常规插件包 | 一个 Host 和八个模块 DLL。默认仅启用 Core，生产资产能力保持关闭 |
-| `EternalWorld-classified-test-evidence` | 对照测试结果 | 按 `source_commit` 和 `workflow_run_id` 找回同一构建 |
-| `EternalPhase2Validation-windows-x64` | 早期 Core 消费者专项回归 | 不具备八模块测试环境 |
+| `EternalWorld-windows-x64` | 唯一完整安装产物 | 内层 ZIP（9 DLL / 53 个文件）、同名 SHA-256、`test-manifest.json`（测试证据置于内层 ZIP 外）。默认仅启用 Core，生产资产能力关闭 |
+
+自 v0.1.0-alpha.2 起，Windows 作业只在所有内部测试及校验通过后上传这一个产物。Phase 2 和八模块隔离夹具仍在构建机内部生成、回读并测试，不再上传，也不放入正式安装包。旧批次的独立产物是历史证据，不应混用。
 
 先解压 Actions 外层文件。在包含内层 ZIP 和同名 `.sha256` 文件的空目录中运行下列 PowerShell。命令只检查文件，不安装插件。
 
@@ -67,8 +66,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Isolated package failed' }
 | `bin/Eternal` | Host 和内部模块 DLL |
 | `bin/validation` | 独立编译的验证 DLL |
 | `dist` | 常规 ZIP 与 SHA-256 |
-| `dist/isolated` | 已解压回读和运行八模块测试的隔离包 |
-| `dist/validation` | Phase 2 专项测试文件 |
+| `dist/isolated` | 已解压回读和运行八模块测试的内部临时夹具（不分发） |
+| `dist/validation` | 内部 Phase 2 专项测试文件（不分发） |
+| `dist/delivery` | CI 最终唯一上传目录：标准 ZIP、校验与同批分类证据 |
 
 ## 部署前
 

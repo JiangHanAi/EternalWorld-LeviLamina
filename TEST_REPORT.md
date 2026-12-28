@@ -1,5 +1,7 @@
 # 测试报告
 
+**新构建产物规则（v0.1.0-alpha.2）：** 标准安装 ZIP、SHA-256 与分类测试证据收在同一个 `EternalWorld-windows-x64` artifact，隔离夹具仍生成并在 CI 内执行，但不再独立上传。下文历史隔离包及证据链接只对应原批次；新构建仍需实际 BDS 和认证客户端验收。
+
 ## 2026-12-28 · 核心可玩版（PR #29）
 
 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 完整通过。PR head `e0685dd98f0a8ced51584c93eb1a5cdeb5f6f06e`，CI 实际合成构建 `80d3bfde54c33325363588e9a0702050591fe7ca`，主线合并 `14fec10f3c84dcd039983137d403d1cc2de399e9`；后两者 Git tree 均为 `cffc216102b62c3d6251f260c3cdf63276d8d86d`。候选 #75 的两处窄化修复后重新通过。对应 9 DLL、分类测试、生产隔离、122 项迁移回滚/恢复/重放及打包均通过；合成表单、Life Domain 7 组、Commerce Domain 44 组通过。

@@ -11,10 +11,10 @@
 | 先试当前公开 Alpha | [Releases：v0.1.0-alpha.1-build.74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) → Assets → EternalWorld Windows x64 ZIP 与同名 .sha256（不是 Source code） | `Eternal`；源自 #74、`73223c5`。 |
 | 复查历史 Alpha 1 | [历史 Release](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1)，仅用于历史回归 | `JiangHuWorld`；不与新包混装。 |
 | 验证最新核心可玩版 | [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) → Artifacts；已合入 main 的相同文件树，具体构建 SHA 与证据见[报告](../TEST_REPORT.md) | `Eternal`；仅开发候选，不是公开 Release。 |
-| 试新版命名，只验证能装、能启动 | [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) → 选 **main** 上 `windows` 实际通过的运行 → Artifacts → `EternalWorld-windows-x64` | 解压外层 ZIP，再解压里面的 Windows x64 ZIP，得到 `Eternal`。 |
-| 联调签到、钱庄等八模块路径 | 同一构建的 `EternalWorld-isolated-windows-x64` → [八模块隔离测试指南](ISOLATED_QUICKSTART.md) | 用包内脚本生成 `staging/Eternal`，不要直接复制 `payload`，也不要装到正式服。 |
+| 下载最新完整主线安装包 | [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) → 选 **main** 上 `windows` 实际通过的运行 → Artifacts → `EternalWorld-windows-x64` | 解压外层 ZIP，再解压里面的 Windows x64 ZIP，得到 `Eternal`。 |
+| 联调签到、钱庄等八模块路径 | 仍使用上述统一完整标准包，在独立测试服设置所需模块与权限；依赖验证 DLL 的开发测试走[内部验证指南](ISOLATED_QUICKSTART.md) | 验证夹具由同一源码在本地生成，不再提供独立下载，也不得装正式服。 |
 
-**普通包默认只启用核心。** 就算安装成功，也不会马上出现签到、钱庄、悬赏或首领菜单。隔离包是给测试用的，也不是把所有奖励自动打开。下载找不到时，先确认你打开的是有 **Artifacts** 的成功构建；仅文档检查的构建可能没有包，过期产物也不会出现在下载列表。对照包旁边的 `.sha256` 校验文件；见[校验步骤](../BUILD.md#选择安装包)。
+**唯一标准包含 Host 与八个业务模块 DLL，但默认只启用核心。** 就算安装成功，也不会马上出现签到、钱庄、悬赏或首领菜单。开启模块不等于授权奖励。下载找不到时，先确认你打开的是有 **Artifacts** 的成功构建；仅文档检查的构建可能没有包，过期产物也不会出现在下载列表。对照包旁边的 `.sha256` 校验文件；见[校验步骤](../BUILD.md#选择安装包)。
 
 ## 第二步：确认服务端版本
 
@@ -28,7 +28,7 @@
 
 **如果你用 lip 装服：** `lip.exe` 是管理工具，隐藏的 `.lip` 是该服务端的安装记录。安装永恒世界时不需要删它们，也不要运行 `lip uninstall LeviLamina`。[官方目录说明](https://levimc.org/lip/reference/files.html#the-lip-directory)
 
-## 第三步：安装普通包（隔离包不走这步）
+## 第三步：安装统一标准包（开发验证夹具不走这步）
 
 1. 在**目标服**的控制台输入 `stop`，等它退出。若该服已有数据，先备份整个实例。找到同时有 `bedrock_server_mod.exe`、`server.properties` 和 `mods` 的目录，这才是服务器根目录。
 2. 将解压出的**整个插件目录**放进 `mods`（不要把 DLL 单独散放）。当前公开 Alpha #74 和新构建均叫 `Eternal`，只有历史 Alpha 1 叫 `JiangHuWorld`。下面用新版举例：
@@ -63,7 +63,7 @@
 
 默认安装仍只开 Core。假如你的第一步是让玩家拿钟进菜单，不是联调奖励，可用 **普通包 + 起步预设**：只启用 Core 与 Presentation，两个都要求加载成功；其他六个业务模块保持关闭。签到发奖、商城、悬赏、管理功能不因此开放。插件不会送钟。不适合拿旧服直接升级。
 
-1. 下载同一次可信构建的普通包与校验文件，核对内层 ZIP 的 SHA-256，再解压到服务器之外；不要用八模块隔离包。支持主线构建 #70 或明确声明 `survival-clock-v1` 的新版。脚本只核对布局、映射和包内自述，不能代替下载校验。
+1. 下载同一次可信构建的普通包与校验文件，核对内层 ZIP 的 SHA-256，再解压到服务器之外；不要使用内部验证 DLL。支持主线构建 #70 或明确声明 `survival-clock-v1` 的新版。脚本只核对布局、映射和包内自述，不能代替下载校验。
 2. 准备[服主工具的两份脚本](OWNER_READINESS.md)，在其工作目录运行。第一条只预检；第二条只往全新离线目录生成两份 JSON，不碰 DLL、Core 私有配置、服务器或世界。
 
 ```powershell
@@ -71,7 +71,7 @@ python -B tools/owner_readiness.py survival-preset --package 'D:\EW-download\Ete
 python -B tools/owner_readiness.py survival-preset --package 'D:\EW-download\Eternal' --dest 'D:\EW-review\clock-starter'
 ```
 
-3. 离线输出里的 `config/modules.json` 和 `config/presentation/presentation.json` 只供**全新、停服的测试实例**使用；保留包内 example，只在两项目标文件均不存在时按相同相对路径放置。如果存在活动配置、有 `.ew-incomplete` 标记或已在使用旧服，停止，不要覆盖。不要复制任何人的 `core.json`。用下一步的 `eternal status` 查 Core 与 Presentation 均已启用，然后由真实客户端验证普通钟。若要测试实际奖励，改走[八模块隔离测试](ISOLATED_QUICKSTART.md)。
+3. 离线输出里的 `config/modules.json` 和 `config/presentation/presentation.json` 只供**全新、停服的测试实例**使用；保留包内 example，只在两项目标文件均不存在时按相同相对路径放置。如果存在活动配置、有 `.ew-incomplete` 标记或已在使用旧服，停止，不要覆盖。不要复制任何人的 `core.json`。用下一步的 `eternal status` 查 Core 与 Presentation 均已启用，然后由真实客户端验证普通钟。若要测试仍需开发验证资格的实际奖励，按[内部隔离验证](ISOLATED_QUICKSTART.md)同源码生成专用测试夹具。
 
 ## 第四步：启动并确认
 
@@ -89,7 +89,7 @@ python -B tools/owner_readiness.py survival-preset --package 'D:\EW-download\Ete
 
 ## 玩家怎么用钟打开总菜单？
 
-公开 Alpha #74 已含普通钟入口，历史 Alpha 1 不含；核心可玩版新增的行囊与奖励操作需要 #76 文件树或后续对应构建。用**新构建的八模块隔离包**生成新测试目录后，钟表菜单已打开。用普通包或旧配置时，不能只启用 Core：服主需启用 Presentation，在其 `config/presentation/presentation.json` 增加布尔字段 `"player_clock_menu": true`，保留已有字段并重启。文件不存在时，最小内容是 `{"schema_version":1,"revision":1,"player_clock_menu":true}`。各玩法仍需对应业务模块和本服配置，菜单不会替服主授权。
+公开 Alpha #74 已含普通钟入口，历史 Alpha 1 不含；核心可玩版新增的行囊与奖励操作需要 #76 文件树或后续对应构建。内部隔离验证可按同源码生成新测试目录并打开钟表菜单，不再提供独立发布包。用普通包或旧配置时，不能只启用 Core：服主需启用 Presentation，在其 `config/presentation/presentation.json` 增加布尔字段 `"player_clock_menu": true`，保留已有字段并重启。文件不存在时，最小内容是 `{"schema_version":1,"revision":1,"player_clock_menu":true}`。各玩法仍需对应业务模块和本服配置，菜单不会替服主授权。
 
 1. 用正常生存玩法获得一个原版**时钟**（不要在铁砧改名），放快捷栏并选为主手。无需领取专用物品；插件不会送钟、收钟或动背包。
 2. 生存或冒险模式下，**先潜行，再对准石头或圆石按“使用/交互”**，不是挖掘。预期出现「江湖快捷菜单」，第一项是「今日签到 · 奖励与连签」。对空使用能否触发取决于客户端；没反应就用石面，或输入 `/eternalmenu`。手机按键和手势需实机验收。
@@ -118,7 +118,7 @@ python -B tools/owner_readiness.py survival-preset --package 'D:\EW-download\Ete
 |---|---|
 | 启动了服务器，但 `ll list` 没看到插件 | 启动的是不是刚安装的那个目录；`mods/Eternal/manifest.json` 是否多套了一层目录；有没有错用旧包或漏复制 `modules.json`。 |
 | `ecore selfcheck` 不通过或核心加载失败 | 核对服务端、LeviLamina 版本，以及同一包的宿主与核心 DLL。看日志第一条插件错误，不要从另一批包补 DLL。 |
-| 插件正常，进游戏却没有签到或钱庄 | 普通包默认只开 Core，不是装坏。要测玩法另用隔离包，并按所测功能准备授权和世界配置。 |
+| 插件正常，进游戏却没有签到或钱庄 | 普通包默认只开 Core，不是装坏。在独立测试服用统一标准包配置所需模块、授权和世界；需要验证 DLL 的路径另按内部验证指南准备。 |
 | 客户端连不上 | 先确认看到 `Server started`，再查端口、客户端版本、在线认证和白名单。若是在另一台设备上，别填 `127.0.0.1`。 |
 | 想从旧 Alpha 更新 | 停服并备份，先在副本里用一整套新包验证；不要改旧 DLL 名强行升级，也不要覆盖旧存档。见[迁移与回滚](../MIGRATION.md)。 |
 
