@@ -1,5 +1,5 @@
 set_project("EternalWorld")
-set_version("0.1.0-alpha.1")
+set_version("0.1.0-alpha.2")
 set_xmakever("3.0.0")
 set_allowedplats("windows")
 set_allowedarchs("x64")

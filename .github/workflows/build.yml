@@ -32,6 +32,8 @@ jobs:
           persist-credentials: false
       - name: Check documentation and dependency pins
         run: python3 -B tools/sync_docs.py
+      - name: Test single standard delivery boundary
+        run: python3 -B tools/test_delivery.py
       - name: Audit tracked content
         shell: pwsh
         run: ./tools/Test-PublicTree.ps1 -Staged
@@ -167,40 +169,10 @@ jobs:
         env:
           BUILD_COMMIT: ${{ steps.identity.outputs.commit }}
         run: ./tools/Package-Release.ps1 -Commit $env:BUILD_COMMIT
-      - name: Upload release candidate and SHA256
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: EternalWorld-windows-x64
-          path: |
-            dist/EternalWorld-*-windows-x64.zip
-            dist/EternalWorld-*-windows-x64.zip.sha256
-          if-no-files-found: error
-          retention-days: 14
-      - name: Package isolated Phase2 validation fixture
+      - name: Build internal Phase2 validation fixture (not uploaded)
         run: ./tools/Package-Validation.ps1
-      - name: Upload isolated Phase2 validation fixture
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: EternalPhase2Validation-windows-x64
-          path: |
-            dist/validation/CoreValidationModule.dll
-            dist/validation/EternalCoreValidation.dll
-            dist/validation/EternalTestConsumer.dll
-            dist/validation/README.txt
-            dist/validation/validation-manifest.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Verify the separate eight-module isolated package
+      - name: Verify internal eight-module isolation fixture (not uploaded)
         run: python -B tools/package_isolated.py
-      - name: Upload isolated eight-module package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: EternalWorld-isolated-windows-x64
-          path: |
-            dist/isolated/EternalWorld-*-isolated.zip
-            dist/isolated/EternalWorld-*-isolated.zip.sha256
-          if-no-files-found: error
-          retention-days: 14
       - name: Verify and bind classified test evidence
         env:
           BUILD_COMMIT: ${{ steps.identity.outputs.commit }}
@@ -229,10 +201,14 @@ jobs:
           $report | Add-Member -NotePropertyName workflow_run_attempt -NotePropertyValue $env:GITHUB_RUN_ATTEMPT
           $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $path -Encoding utf8
           $report.suites | Select-Object suite,classification,result,groups | Format-Table -AutoSize
-      - name: Upload classified evidence for this candidate
+      - name: Verify and stage the single standard download
+        env:
+          BUILD_COMMIT: ${{ steps.identity.outputs.commit }}
+        run: python -B tools/prepare_delivery.py --commit $env:BUILD_COMMIT --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+      - name: Upload one complete EternalWorld package and its evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: EternalWorld-classified-test-evidence
-          path: artifacts/ci/test-manifest.json
+          name: EternalWorld-windows-x64
+          path: dist/delivery/
           if-no-files-found: error
           retention-days: 14
