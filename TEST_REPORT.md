@@ -1,5 +1,21 @@
 # 测试报告
 
+## 2026-12-28 · 核心可玩版（PR #29）
+
+[Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 完整通过。PR head `e0685dd98f0a8ced51584c93eb1a5cdeb5f6f06e`，CI 实际合成构建 `80d3bfde54c33325363588e9a0702050591fe7ca`，主线合并 `14fec10f3c84dcd039983137d403d1cc2de399e9`；后两者 Git tree 均为 `cffc216102b62c3d6251f260c3cdf63276d8d86d`。候选 #75 的两处窄化修复后重新通过。对应 9 DLL、分类测试、生产隔离、122 项迁移回滚/恢复/重放及打包均通过；合成表单、Life Domain 7 组、Commerce Domain 44 组通过。
+
+- [标准 Windows x64 包](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684/artifacts/17955018038)、[隔离八模块包](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684/artifacts/17955212540)、[分类证据](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684/artifacts/17955426958)。隔离内层 ZIP SHA-256：`31a564d442bee2afe9641abcf60f4970ff0b7e2789e336b53eaa0067f6bf0df4`，53 个载荷文件核对成功；产物失效后须重建和独立验收，不把新包声明为原实测包。
+
+| 范围 | 结论 |
+|---|---|
+| CLOUD_CI / REAL_DLL | PASS，#76；同上文件树 |
+| REAL_BDS | PASS，实际独立 BDS 1.26.60.6 / LL 26.60.14 两轮启停、ABI、八模块、自检及卸载/重载、正常清理 |
+| REAL_CLIENT（单一 PC） | 普通签到实际观察 95 两、10 声望、117 XP、纸×7；两次独立停服 LevelDB 副本中原物资槽位及指纹、总 XP 匹配，重连复查未新增钱包/XP/物资尝试 |
+| 原单最终结算 | PENDING：原包裹仍 reconciling；Owner 独立证据复核未提交，不能宣称自动存盘结算或整笔完成 |
+| 其余 REAL_CLIENT | DEFERRED_REAL_CLIENT：新手整包、满包及异常恢复、补签/连签、悬赏、安卓及真实双人等仍待验收 |
+
+正式资产默认关闭，原服未动；本次合并不是生产验收、Release 或双人通过。私有日志、身份、回执和世界存档不上传。历史 [公开 Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 仍为 `73223c5`。
+
 ## 2026-12-22 · 服主与玩家体验候选（PR #27）
 
 [Windows #71](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/50988940848) 的 PR head 为 8f0628063a632045788476ba1b654c047080e3db，合入 main 的提交为 10b8fe060ec19174e357f65b8bf5586d4b625e87；已比较两提交，文件差异为零。仓库检查、Host 与八个内部模块编译、分类 SDK／领域／合成集成／真实 DLL／生产隔离测试、迁移演练（122 份）和两个发行候选包的校验均通过。

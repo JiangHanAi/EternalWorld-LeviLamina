@@ -14,7 +14,7 @@
 
 新包的插件目录是 `Eternal`，入口为 `EternalHost.dll`，Core 的配置路径为 `modules/EternalCore.dll`。隔离包把同一批 `EternalCoreValidation.dll` 放到该核心路径。业务模块 ID、SDK 导出和数据库格式不变。
 
-新源码构建使用永恒世界命名。历史 [Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的文件名、配置和校验值保留，按当时的发布说明操作。同名的历史 Windows 构建 58 也不是本次构建；按具体提交和摘要区分。
+当前公开 [Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 是 `73223c5` 的标准包，最新核心可玩版 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 对应主线合并 `14fec10` 的相同源文件树；两者不能混用。新源码构建使用永恒世界命名。历史 [Alpha 1](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1) 的文件名、配置和校验值保留，按当时的发布说明操作。同名的历史 Windows 构建 58 也不是本次构建；按具体提交和摘要区分。
 
 从 [Windows 构建](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml)选择目标提交，确认整个工作流成功后再下载。每个包里的 `resources/build-info.json` 都记录实际构建提交、引擎和工具版本。PR 构建可能使用 GitHub 生成的合并提交，可核对它和分支提交的文件树。
 
