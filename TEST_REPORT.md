@@ -2,6 +2,13 @@
 
 **新构建产物规则（v0.1.0-alpha.2）：** 标准安装 ZIP、SHA-256 与分类测试证据收在同一个 `EternalWorld-windows-x64` artifact，隔离夹具仍生成并在 CI 内执行，但不再独立上传。下文历史隔离包及证据链接只对应原批次；新构建仍需实际 BDS 和认证客户端验收。
 
+## 2026-12-29 · Alpha.2 公开预发布
+
+- [v0.1.0-alpha.2](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.2) 的精确源提交为 `8836ad9b857b7b93c2e71a87a542350363285f94`，主线 [Windows #83](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52354550442) 两项作业成功（repository/windows），正式发布[验证作业](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52359536746)成功。
+- [唯一 CI 产物](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52354550442/artifacts/18074364761)（外层 SHA-256 `87cb8604a5a6640aea1b4f86198cacf8b400a66390992070d467b4e13b432a22`）包含标准 ZIP、校验文件和同次分类证据 JSON。正式发布仅包含 [标准 ZIP](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/download/v0.1.0-alpha.2/EternalWorld-8836ad9b857b7b93c2e71a87a542350363285f94-windows-x64.zip) 与[同名 SHA-256](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/download/v0.1.0-alpha.2/EternalWorld-8836ad9b857b7b93c2e71a87a542350363285f94-windows-x64.zip.sha256)；ZIP 共 8,878,657 字节，SHA-256 `bef472c4fbf4135bf966c8c655fc71709646250a40f4e113851372abdad35a2f`。
+- 发布门禁已复核原始 artifact 摘要及内部 53 个允许路径、9 个 DLL、分类测试 PASS、生产配置安全默认、公开资产摘要和 tag 提交。迁移/回滚与内部隔离仍在 CI 完成；独立开发夹具未分发。
+- **验收范围：** 通过云端 Windows CI 与真实 DLL、迁移和包边界检查；本批次未新增真服 BDS、真实客户端、双人或安卓测试，不等同于生产资产验收。原服、历史发布与历史证据不变。
+
 ## 2026-12-28 · 核心可玩版（PR #29）
 
 [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) 完整通过。PR head `e0685dd98f0a8ced51584c93eb1a5cdeb5f6f06e`，CI 实际合成构建 `80d3bfde54c33325363588e9a0702050591fe7ca`，主线合并 `14fec10f3c84dcd039983137d403d1cc2de399e9`；后两者 Git tree 均为 `cffc216102b62c3d6251f260c3cdf63276d8d86d`。候选 #75 的两处窄化修复后重新通过。对应 9 DLL、分类测试、生产隔离、122 项迁移回滚/恢复/重放及打包均通过；合成表单、Life Domain 7 组、Commerce Domain 44 组通过。

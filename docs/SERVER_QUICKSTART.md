@@ -8,9 +8,9 @@
 
 | 你要做什么 | 到哪下载 | 解压后认哪个文件夹 |
 |---|---|---|
-| 先试当前公开 Alpha | [Releases：v0.1.0-alpha.1-build.74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) → Assets → EternalWorld Windows x64 ZIP 与同名 .sha256（不是 Source code） | `Eternal`；源自 #74、`73223c5`。 |
+| 首次安装最新公开 Alpha | [Releases：v0.1.0-alpha.2](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.2) → [统一 Windows x64 ZIP](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/download/v0.1.0-alpha.2/EternalWorld-8836ad9b857b7b93c2e71a87a542350363285f94-windows-x64.zip) 与[同名 .sha256](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/download/v0.1.0-alpha.2/EternalWorld-8836ad9b857b7b93c2e71a87a542350363285f94-windows-x64.zip.sha256)（不是 Source code） | `Eternal`；来自 #83、`8836ad9`。 |
 | 复查历史 Alpha 1 | [历史 Release](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1)，仅用于历史回归 | `JiangHuWorld`；不与新包混装。 |
-| 验证最新核心可玩版 | [Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684) → Artifacts；已合入 main 的相同文件树，具体构建 SHA 与证据见[报告](../TEST_REPORT.md) | `Eternal`；仅开发候选，不是公开 Release。 |
+| 复查历史 Alpha #74 和核心可玩版 #76 | [Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74)、[Windows #76](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52057122684)；具体证据见[报告](../TEST_REPORT.md) | `Eternal`；历史批次，不与最新公开包混用。 |
 | 下载最新完整主线安装包 | [Windows 构建记录](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/workflows/build.yml) → 选 **main** 上 `windows` 实际通过的运行 → Artifacts → `EternalWorld-windows-x64` | 解压外层 ZIP，再解压里面的 Windows x64 ZIP，得到 `Eternal`。 |
 | 联调签到、钱庄等八模块路径 | 仍使用上述统一完整标准包，在独立测试服设置所需模块与权限；依赖验证 DLL 的开发测试走[内部验证指南](ISOLATED_QUICKSTART.md) | 验证夹具由同一源码在本地生成，不再提供独立下载，也不得装正式服。 |
 
@@ -31,7 +31,7 @@
 ## 第三步：安装统一标准包（开发验证夹具不走这步）
 
 1. 在**目标服**的控制台输入 `stop`，等它退出。若该服已有数据，先备份整个实例。找到同时有 `bedrock_server_mod.exe`、`server.properties` 和 `mods` 的目录，这才是服务器根目录。
-2. 将解压出的**整个插件目录**放进 `mods`（不要把 DLL 单独散放）。当前公开 Alpha #74 和新构建均叫 `Eternal`，只有历史 Alpha 1 叫 `JiangHuWorld`。下面用新版举例：
+2. 将解压出的**整个插件目录**放进 `mods`（不要把 DLL 单独散放）。当前 Alpha.2 与历史 Alpha #74 均叫 `Eternal`，只有历史 Alpha 1 叫 `JiangHuWorld`。下面用新版举例：
 
 ```text
 服务器根目录/
@@ -89,7 +89,7 @@ python -B tools/owner_readiness.py survival-preset --package 'D:\EW-download\Ete
 
 ## 玩家怎么用钟打开总菜单？
 
-公开 Alpha #74 已含普通钟入口，历史 Alpha 1 不含；核心可玩版新增的行囊与奖励操作需要 #76 文件树或后续对应构建。内部隔离验证可按同源码生成新测试目录并打开钟表菜单，不再提供独立发布包。用普通包或旧配置时，不能只启用 Core：服主需启用 Presentation，在其 `config/presentation/presentation.json` 增加布尔字段 `"player_clock_menu": true`，保留已有字段并重启。文件不存在时，最小内容是 `{"schema_version":1,"revision":1,"player_clock_menu":true}`。各玩法仍需对应业务模块和本服配置，菜单不会替服主授权。
+当前 Alpha.2 已包含核心可玩版新增的行囊与奖励操作；历史公开 Alpha #74 已含普通钟入口，历史 Alpha 1 不含。内部隔离验证可按同源码生成新测试目录并打开钟表菜单，不再提供独立发布包。用普通包或旧配置时，不能只启用 Core：服主需启用 Presentation，在其 `config/presentation/presentation.json` 增加布尔字段 `"player_clock_menu": true`，保留已有字段并重启。文件不存在时，最小内容是 `{"schema_version":1,"revision":1,"player_clock_menu":true}`。各玩法仍需对应业务模块和本服配置，菜单不会替服主授权。
 
 1. 用正常生存玩法获得一个原版**时钟**（不要在铁砧改名），放快捷栏并选为主手。无需领取专用物品；插件不会送钟、收钟或动背包。
 2. 生存或冒险模式下，**先潜行，再对准石头或圆石按“使用/交互”**，不是挖掘。预期出现「江湖快捷菜单」，第一项是「今日签到 · 奖励与连签」。对空使用能否触发取决于客户端；没反应就用石面，或输入 `/eternalmenu`。手机按键和手势需实机验收。

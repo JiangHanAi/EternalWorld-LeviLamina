@@ -1,8 +1,8 @@
 # 当前状态与历史验收
 
-## 2026-12-29 · 单一标准包
+## 2026-12-29 · Alpha.2 已公开预发布
 
-v0.1.0-alpha.2 主线打包目标：唯一 Actions 下载 `EternalWorld-windows-x64` 含完整九 DLL / 53 个生产文件及旁置 SHA-256、分类证据。隔离夹具仍用于内部测试，不单独上传、不混入标准包；默认权限、数据格式与业务逻辑不变。以对应 Windows 构建的真实结果与正式 Release 为准。
+[v0.1.0-alpha.2](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.2) 已公开预发布，[Windows #83](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52354550442) 两项作业通过、[发布验证](https://github.com/JiangHanAi/EternalWorld-LeviLamina/actions/runs/52359536746) 成功。确切发布源 `8836ad9b857b7b93c2e71a87a542350363285f94`，唯一标准 ZIP 含 9 DLL / 53 个生产文件，配套 SHA-256。隔离夹具仍在 CI 内测试，不单独分发。原服未更新；正式资产仍默认关闭，本版本的真实 BDS、安卓与双人验收仍未完成。
 
 ## 2026-12-28 · 核心可玩版历史验收
 
@@ -11,7 +11,7 @@ v0.1.0-alpha.2 主线打包目标：唯一 Actions 下载 `EternalWorld-windows-
 - **开发验证**：Windows 原生九 DLL、分类、迁移和隔离打包全部通过。真实隔离 BDS 两轮启停、八模块启用、卸载/重载和清理成功。
 - **单一真实 PC**：普通签到冻结并实际观察 95 两、10 声望、117 XP、纸×7；独立两次停服存档复制匹配计划物资指纹和 117 XP，未增加发放尝试。原包裹仍待核验，未提交 Owner 最终复核，不能标为整笔结算。
 - **待验**：新手整包、补签/连签、悬赏、异常掉线/满包、安卓与双人、负载及生产验收；30 日月帖仍未开放，独立存盘证明未自动化。
-- **当前公开发布**：[Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 仍对应 `73223c5`，不是新主线候选；原服未更新，相关 Issue 不关闭。见[测试报告](TEST_REPORT.md)与[最新安装指南](docs/SERVER_QUICKSTART.md)。
+- **当时公开发布**：[Alpha #74](https://github.com/JiangHanAi/EternalWorld-LeviLamina/releases/tag/v0.1.0-alpha.1-build.74) 仍对应 `73223c5`，不是新主线候选；原服未更新，相关 Issue 不关闭。见[测试报告](TEST_REPORT.md)与[最新安装指南](docs/SERVER_QUICKSTART.md)。
 
 ## 当前命名与测试批次
 
