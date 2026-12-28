@@ -5,12 +5,12 @@
 
 namespace eternal::adapter::newcomer {
 using player_menu::Route;
-inline constexpr std::array steps{Route::Handbook,Route::Checkin,Route::Station,Route::Bounties};
-inline constexpr std::array titles{"① 读江湖手册","② 核对今日签到","③ 探访免费驿站","④ 查看第一条委托"};
+inline constexpr std::array steps{Route::Handbook,Route::Archive,Route::Checkin,Route::Station,Route::Bounties};
+inline constexpr std::array titles{"① 读江湖手册","② 办理新手行囊","③ 核对今日签到","④ 探访免费驿站","⑤ 第一条委托"};
 // Navigation notes only. They belong to LLAdapter::Session and disappear on disconnect.
 // No field in this object represents eligibility, a completed task, or a reward.
 struct Notes {
-    std::array<bool,4> opened{};
+    std::array<bool,steps.size()> opened{};
     bool atLandmark{};
     std::size_t next() const noexcept {
         for(std::size_t i=0;i<opened.size();++i) if(!opened[i]) return i;

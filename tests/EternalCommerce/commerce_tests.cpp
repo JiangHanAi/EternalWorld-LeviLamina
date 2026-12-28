@@ -958,6 +958,63 @@ int main() {
         require(reopened.personalInbox("bob",InboxKind::Parcels,0,190,digest).rows.empty(),"Other buyer parcel visible");
     });
 
+    test("starter batch stages exact disjoint originals atomically and remains pending after restart", [&] {
+        const auto file=(root/"starter-batch.sqlite").string();
+        std::array<StarterItemKey,4> keys{};
+        std::array<ParcelSlotPlan,4> plans{};
+        const auto before=detail::sha256(parcelEmptySlotCanonical);
+        {
+            Commerce c(file);
+            for(std::size_t i=0;i<keys.size();++i) {
+                keys[i]={std::string(32,'a'),std::string(32,'b'),std::string(32,'c'),
+                         static_cast<std::int64_t>(i+1),0};
+                const auto row=c.reserveStarterItem(keys[i],100);
+                require(row.delivery.has_value(),"Starter original missing");
+                keys[i].originalId=row.delivery->id;
+                plans[i]={static_cast<std::int64_t>(i),before,detail::sha256("expected-"+std::to_string(i))};
+            }
+            const auto untouched=c.starterBatchState(keys);
+            equal(untouched.status,Status::Ok);
+            require(untouched.ready==15&&untouched.saved==0&&untouched.unknown==0,"Ready state mismatch");
+            auto stale=keys;stale[1].claim=std::string(32,'d');
+            equal(c.starterBatchState(stale).status,Status::Invalid);
+            auto duplicate=plans;duplicate[1].slot=duplicate[0].slot;
+            equal(c.stageStarterBatch(keys,15,duplicate,110),Status::Invalid);
+            equal(c.stageStarterBatch(keys,7,plans,110),Status::Conflict);
+            require(c.starterBatchState(keys).ready==15,"Invalid preflight changed originals");
+            equal(c.stageStarterBatch(keys,15,plans,120),Status::Ok);
+            const auto staged=c.starterBatchState(keys);
+            equal(staged.status,Status::Ok);
+            require(staged.unknown==15&&staged.ready==0&&staged.saved==0,"Live reservation counted as saved");
+            equal(c.stageStarterBatch(keys,15,plans,130),Status::Conflict);
+            for(const auto& k:keys) {
+                const auto row=c.delivery(k.originalId);
+                require(row.delivery&&row.delivery->attemptCount==1&&row.delivery->status=="reconciling","Original not staged exactly once");
+            }
+            equal(c.prepareNativeCustody("native:"+std::string(32,'d'),keys[0].player,"minecraft:bread","bds-le1:ab","bread",0,1,135),Status::Busy);
+            equal(c.prepareNativeCustody("native:"+std::string(32,'e'),std::string(32,'e'),"minecraft:bread","bds-le1:ab","bread",0,1,135),Status::Ok);
+        }
+        Commerce reopened(file);
+        equal(reopened.recoverInterruptedDeliveries(140),Status::Ok);
+        const auto durable=reopened.starterBatchState(keys);
+        equal(durable.status,Status::Ok);
+        require(durable.unknown==15&&durable.saved==0&&durable.ready==0,"Restart inferred durable delivery");
+        equal(reopened.stageStarterBatch(keys,15,plans,150),Status::Conflict);
+        for(std::size_t i=0;i<keys.size();++i) {
+            const auto audit=reopened.parcelAuditDetail(keys[i].originalId,1);
+            equal(audit.status,Status::Ok);
+            require(audit.slot==plans[i].slot&&audit.beforeHash==before&&audit.afterHash==plans[i].afterHash,"Review plan lost");
+            const auto decision=i==3?DeliveryReview::NotDelivered:DeliveryReview::Delivered;
+            equal(reopened.reviewDelivery(keys[i].originalId,1,decision,"owner","review-"+std::to_string(i),
+                160+static_cast<std::int64_t>(i),"synthetic-save-"+std::to_string(i),audit.attemptHash),Status::Ok);
+        }
+        const auto reviewed=reopened.starterBatchState(keys);
+        equal(reviewed.status,Status::Ok);
+        require(reviewed.saved==7&&reviewed.reviewedMissing==8&&reviewed.unknown==0&&reviewed.ready==0,
+                "Reviewed missing item or saved evidence misclassified");
+        equal(reopened.stageStarterBatch(keys,8,plans,180),Status::Conflict);
+    });
+
     test("system market reads an audited snapshot and quotes only configured supplies", [] {
         SystemMarket market;
         require(!market.quote("minecraft:bread", 1), "An empty market must not set default prices");

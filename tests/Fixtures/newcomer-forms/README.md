@@ -9,3 +9,5 @@ g++ -std=c++20 -I"$t/shims" -Ihost/EternalHost/native -Ihost/EternalHost -Isdk/E
 ```
 
 覆盖原单签到确认/取消/重放、委托的公开版本与周常回退、撤回/不可用/空目录不生成委托。路线布局、默认/自定义菜单次序和会话票据另由项目既有 PresentationTests 回归。到站状态、真实服务端、界面和客户端输入仍需同一候选的实机验收。
+
+核心可玩版扩展：整包状态、原日签到/补签、连签确认、悬赏原单确认与恢复，以及取消、重复点击与失效回执。CoreRewardFormTests 为合成表单夹具，非真实客户端。

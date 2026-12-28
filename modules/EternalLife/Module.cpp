@@ -1961,7 +1961,7 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             return EC_INVALID_ARGUMENT;
         if constexpr(action!=Action::Makeup && action!=Action::Friends && action!=Action::Checkin &&
                      action!=Action::StarterView && action!=Action::ClaimStarter && action!=Action::CheckinPlan && action!=Action::CheckinReceipts &&
-                     action!=Action::StarterHandbook && action!=Action::Titles && action!=Action::Progress)
+                     action!=Action::StarterHandbook && action!=Action::Titles && action!=Action::Progress && action!=Action::CommissionRewardStatus)
             if (input->arguments.length) return EC_INVALID_ARGUMENT;
         EcPhase2InvocationGrant self{};
         auto status=authorizeSelf(*input,EC_P2_OP_IDENTITY_READ,self);
@@ -2160,10 +2160,21 @@ EcStatus EM_CALL run(void*,const EcPhase2Invocation* input,EcUtf8Buffer* output)
             if (text.empty()) return replyText(output,"当前周期尚无经核验的悬赏进度。");
             return replyText(output,"江湖悬赏 · "+text+" ｜ 不发放奖励。");
         } else if constexpr(action==Action::CommissionRewardStatus) {
+            const auto args=input->arguments.length?std::string_view(input->arguments.data,input->arguments.length):std::string_view{};
+            if(!args.empty()&&args!="panel")return EC_INVALID_ARGUMENT;
             if (!commissionWorld.low&&!commissionWorld.high)
                 return replyText(output,"当前尚未核验悬赏存档，不能查看奖励原单。",EC_NOT_READY);
             const auto history=life->recentCommissionRewards(playerKey(commissionWorld),player,now);
             if(history.status!=Status::Ok)return replyText(output,"本人原单暂不可核验。",ec(history.status));
+            if(args=="panel"){
+                std::string result="v1";
+                for(const auto& row:history.rows){
+                    result+="|"+row.key+","+std::to_string(row.version)+","+checkinDate(shanghaiCycle(row.startsAt).day)+
+                        ","+row.claimId+","+(row.finalized?"1":"0")+","+std::to_string(row.award.coinMinor)+
+                        ","+std::to_string(row.award.reputation)+","+std::to_string(row.award.xp);
+                }
+                return replyText(output,result);
+            }
             if(history.rows.empty())return replyText(output,"尚无本人已准备的悬赏奖励原单；这不代表没有可完成的悬赏。");
             std::string result="本存档最近 8 笔本人原单。这里只读，不补发奖励。";
             const auto leg=[](RewardProofState p) {

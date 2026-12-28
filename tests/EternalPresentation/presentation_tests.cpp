@@ -279,7 +279,7 @@ int main() try {
         REQUIRE(normal.count==entries.size()+2 && normal.at(1)->kind==journey::Slot::Guide);
         REQUIRE(entries[normal.at(0)->index].route==Route::Checkin && entries[normal.at(2)->index].route==Route::Orders);
         const auto route=journey::layout(true,*configured);
-        REQUIRE(route.count==6 && !route.at(-1) && !route.at(6));
+        REQUIRE(route.count==7 && !route.at(-1) && !route.at(7));
         journey::Notes notes;
         for(std::size_t i=0;i<journey::steps.size();++i){
             REQUIRE(route.at(i)->kind==journey::Slot::Business && notes.next()==i);
@@ -287,8 +287,8 @@ int main() try {
             REQUIRE(journey::stepIndex(journey::steps[i])==i);
             notes.opened[i]=true;
         }
-        REQUIRE(route.at(4)->kind==journey::Slot::Home && route.at(5)->kind==journey::Slot::Close);
-        REQUIRE(notes.next()==4 && !notes.atLandmark && journey::Notes{}.next()==0);
+        REQUIRE(route.at(5)->kind==journey::Slot::Home && route.at(6)->kind==journey::Slot::Close);
+        REQUIRE(notes.next()==5 && !notes.atLandmark && journey::Notes{}.next()==0);
         REQUIRE(plainClock("minecraft:clock",1,0,false));
         REQUIRE(plainClock("minecraft:clock",64,0,false));
         REQUIRE(!plainClock("minecraft:clock",1,0,true)); // sealed, named or otherwise tagged

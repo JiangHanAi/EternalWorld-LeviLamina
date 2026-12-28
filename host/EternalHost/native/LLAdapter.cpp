@@ -14,6 +14,7 @@
 #include "MobileMenuCommands.hpp"
 #include "PlayerMenuInput.hpp"
 #include "NewcomerRoute.hpp"
+#include "CoreRewardFlow.hpp"
 #include "ll/api/event/player/PlayerInteractBlockEvent.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/BlockSource.h"
@@ -172,6 +173,7 @@ struct InventoryWork {
     Level* checkinLevel{};
     std::int64_t checkinDay{-1};
     Level* makeupLevel{};
+    std::uint64_t excludedSlots{}; // Batch preflight allocates disjoint empty slots.
 };
 uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUtf8View nbt) noexcept {
     bool touched = false;
@@ -270,7 +272,7 @@ uint32_t EC_CALL applyStack(void* context, uint32_t apply, EcUtf8View item, EcUt
             const int size = inventory.getContainerSize();
             if(!apply){
                 for(int i=0;i<size&&i<36;++i){
-                    if(!inventory.getItem(i).isNull())continue;
+                    if((work.excludedSlots&(UINT64_C(1)<<i))||!inventory.getItem(i).isNull())continue;
                     work.slot=i;
                     work.expectedAfter=std::move(expected);
                     return EC_COMMERCE_INVENTORY_APPLIED;
@@ -303,6 +305,51 @@ uint32_t EC_CALL prepareClaimStack(void* context,EcUtf8View item,EcUtf8View nbt,
     output->slot=static_cast<uint32_t>(work.slot);
     output->expected_after=view(work.expectedAfter);
     return result;
+}
+struct StarterBatchWork {
+    Player* player{};
+    std::function<bool()> alive;
+    std::array<InventoryWork,4> lines{};
+};
+inline constexpr std::array<std::string_view,4> starterItemIds{"minecraft:bread","minecraft:torch","minecraft:wooden_sword","minecraft:leather_boots"};
+inline constexpr std::array<std::string_view,4> starterItemInstructions{"starter-v1:8","starter-v1:16","starter-v1:1","starter-v1:1"};
+std::uint32_t EC_CALL prepareStarterBatch(void* context,std::uint32_t mask,EcCommerceClaimPlan* plans) noexcept {
+    try {
+        if(!context||!plans||!mask||mask>15)return EC_COMMERCE_INVENTORY_UNCHANGED;
+        auto& work=*static_cast<StarterBatchWork*>(context);
+        if(!work.player||!work.alive||!work.alive())return EC_COMMERCE_INVENTORY_UNCHANGED;
+        std::uint64_t occupied{};
+        for(std::size_t i=0;i<work.lines.size();++i)if(mask&(1u<<i)){
+            auto& line=work.lines[i];
+            line=InventoryWork{work.player,-1,false,{},static_cast<std::uint32_t>(i+1)};
+            line.excludedSlots=occupied;
+            const auto actual=prepareClaimStack(&line,view(starterItemIds[i]),view(starterItemInstructions[i]),&plans[i]);
+            if(actual!=EC_COMMERCE_INVENTORY_APPLIED||line.slot<0||line.slot>=36||
+               (occupied&(UINT64_C(1)<<line.slot)))return EC_COMMERCE_INVENTORY_UNCHANGED;
+            occupied|=UINT64_C(1)<<line.slot;
+        }
+        return work.alive()?EC_COMMERCE_INVENTORY_APPLIED:EC_COMMERCE_INVENTORY_UNCHANGED;
+    }catch(...){return EC_COMMERCE_INVENTORY_UNCHANGED;}
+}
+std::uint32_t EC_CALL applyStarterBatch(void* context,std::uint32_t mask) noexcept {
+    try{
+        if(!context||!mask||mask>15)return EC_COMMERCE_INVENTORY_UNCHANGED;
+        auto& work=*static_cast<StarterBatchWork*>(context);
+        if(!work.player||!work.alive||!work.alive())return EC_COMMERCE_INVENTORY_UNCHANGED;
+        auto& inventory=work.player->getInventory();
+        // Check every planned slot before applying the first, never pick another slot.
+        for(std::size_t i=0;i<work.lines.size();++i)if(mask&(1u<<i)){
+            const auto& line=work.lines[i];
+            if(line.player!=work.player||line.starterLine!=i+1||line.slot<0||line.slot>=36||
+               line.slot>=inventory.getContainerSize()||line.expectedAfter.empty()||!inventory.getItem(line.slot).isNull())
+                return EC_COMMERCE_INVENTORY_UNCHANGED;
+        }
+        for(std::size_t i=0;i<work.lines.size();++i)if(mask&(1u<<i)){
+            if(!work.alive()||applyStack(&work.lines[i],1,view(starterItemIds[i]),view(starterItemInstructions[i]))!=EC_COMMERCE_INVENTORY_APPLIED)
+                return EC_COMMERCE_INVENTORY_UNKNOWN;
+        }
+        return EC_COMMERCE_INVENTORY_APPLIED;
+    }catch(...){return EC_COMMERCE_INVENTORY_UNKNOWN;}
 }
 struct XpWork {Player* player;Level* level;};
 int64_t EC_CALL applyCheckinXp(void* context,int64_t day,int64_t before,int64_t amount) noexcept {
@@ -1750,10 +1797,42 @@ struct LLAdapter::Impl {
             else output.error("悬赏经验原单未确认；请核对本人回执与存档。"+ref);
         }catch(...){output.error("悬赏经验结果未确认，请核对原单。");}
     }
-    void streak15Command(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+    // Shared player-side business handlers. Commands verify the direct client
+    // origin; form calls acquire their own authenticated generation, epoch,
+    // expiration and hub lease before reaching these same handlers.
+    struct MenuRewardOutput {
+        life_panel::Reply reply{EC_PENDING,"原单结果未确认。"};
+        static std::string clean(std::string text) {
+            // This is display-only; offers and status are transmitted as typed fields.
+            const auto command=text.find(" /ecore");
+            if(command!=text.npos)text.resize(command);
+            return text;
+        }
+        void success(std::string text){reply.result=EC_OK;reply.text=clean(std::move(text));}
+        void error(std::string text){reply.result=EC_PENDING;reply.text=clean(std::move(text));}
+    };
+    static void rewardOffer(CommandOutput&,std::string={}) {}
+    static void rewardOffer(MenuRewardOutput& out,std::string ticket={}) {
+        out.reply.ready=true;out.reply.ticket=std::move(ticket);
+    }
+    template<class Action>
+    void verifiedRewardCommand(CommandOrigin const& origin,CommandOutput& output,Action action) {
+        try{
+            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player||
+               !origin.getEntity()||!origin.getEntity()->isPlayer()){
+                output.error("仅本人真实认证游戏会话可办理。");return;
+            }
+            auto& player=*static_cast<Player*>(origin.getEntity());
+            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
+                output.error("请从本人的客户端操作。");return;
+            }
+            action(player);
+        }catch(...){output.error("原单结果未确认，请核对本人原单。");}
+    }
+    template<class Output>
+    void streak15Player(Player& player,Output& output,std::string_view text) {
         try {
             using Action=life_ledger::Streak15Action;
-            const std::string_view text=params.request.mText;
             const bool status=text.starts_with("status ")&&text.size()==14;
             const bool preflight=text.starts_with("preflight ")&&text.size()==17;
             const bool start=text.starts_with("start ")&&text.size()==57&&text[13]==' '&&text.substr(46)==" confirm-15";
@@ -1775,14 +1854,7 @@ struct LLAdapter::Impl {
                 output.error("北京时间自然月无效。");return;
             }
             const auto month=year*100+part;
-            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player||
-               !origin.getEntity()||!origin.getEntity()->isPlayer()){
-                output.error("只接受本人实际游戏会话。");return;
-            }
-            auto& player=*static_cast<Player*>(origin.getEntity());
-            if(!(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
-                output.error("请在本人的客户端操作。");return;
-            }
+            if(!active||!host.onBoundThread()){output.error("仅本人真实认证游戏会话可办理。");return;}
             auto dispatch=host.guardTrustedDispatch();
             const auto* core=dispatch?ingress():nullptr;
             const auto session=liveSession(player);
@@ -1849,6 +1921,7 @@ struct LLAdapter::Impl {
                 activeSession->second.streak15Ticket=Session::Streak15Ticket{
                     result.scope,opaque,scope.epoch,std::chrono::steady_clock::now()+std::chrono::seconds(60)};
                 const auto makeup=result.scope.original.origin_kind==EL_STREAK15_MAKEUP;
+                rewardOffer(output,encoded);
                 output.success(span+(makeup?"补签触发，0 两":"普通签到触发，600 两")+
                     "、50 声望、500 原版经验。预检通过，还没有发放。经验须独立存档确认。60 秒内只确认一次："
                     " /ecore streak15 start "+std::string(label)+" "+encoded+" confirm-15");
@@ -1881,6 +1954,9 @@ struct LLAdapter::Impl {
                                             :"当前未查到可核验的本人原资格或隔离入口未启用。")+
                 "此次没有发放。");
         }catch(...){output.error("结果未核验，请只用 status 查看原记录，不要再次确认。");}
+    }
+    void streak15Command(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        verifiedRewardCommand(origin,output,[&](Player& player){streak15Player(player,output,params.request.mText);});
     }
     struct StreakPackageWork {
         Impl* owner;
@@ -1964,10 +2040,10 @@ struct LLAdapter::Impl {
             return true;
         }catch(...){return false;}
     }
-    void streakPackageCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+    template<class Output>
+    void streakPackagePlayer(Player& player,Output& output,std::string_view command) {
         try {
             using Action=life_ledger::StreakBundleAction;
-            const std::string_view command(params.request.mText);
             const auto split=command.find(' ');
             const auto verb=command.substr(0,split);
             const auto text=split==command.npos?std::string_view{}:command.substr(split+1);
@@ -1980,17 +2056,12 @@ struct LLAdapter::Impl {
                 output.error("用法：/ecore streak-pack status 或 preflight 3|7；终结须用 close 3|7 confirm。");return;
             }
             auto guard=host.guardTrustedDispatch();
-            auto* entity=origin.getEntity();
-            if(!guard||!active||origin.getOriginType()!=CommandOriginType::Player||!entity||!entity->isPlayer()){
-                output.error("请从本人已认证客户端操作。");return;
-            }
-            auto& player=*static_cast<Player*>(entity);
+            if(!guard||!active){output.error("仅本人真实认证游戏会话可办理。");return;}
             const auto live=liveSession(player);
             const auto* core=ingress();
             auto identity=authenticated(player);
             const auto stored=sessions.find(&player);
-            if(!live||!core||!core->instance_epoch||!identity||stored==sessions.end()||
-               !(origin.getSourceId()==player.getNetworkIdentifier())||origin.getSourceSubId()!=player.getClientSubId()){
+            if(!live||!core||!core->instance_epoch||!identity||stored==sessions.end()){
                 output.error("未验证本人会话。");return;
             }
             identity->bindName();
@@ -2047,6 +2118,7 @@ struct LLAdapter::Impl {
                 activeSession->second.streakBundleTicket=Session::StreakBundleTicket{
                     result.offer,id,scope.epoch,std::chrono::steady_clock::now()+std::chrono::seconds(60)};
                 const auto& o=result.offer.original;
+                rewardOffer(output,code);
                 output.success(label+std::to_string(ec_streak_package_coin(tier,o.origin_kind)/100)+" 两、"+
                     std::to_string(ec_streak_package_reputation(tier))+" 声望、"+
                     std::to_string(ec_streak_package_xp(tier))+" 原版经验、"+
@@ -2063,9 +2135,12 @@ struct LLAdapter::Impl {
             output.error(label+"没有可完成的隔离预检或已发原单。没有开始新奖励。");
         }catch(...){output.error("原补给包结果未确认，请只用 status 核对，不要重复确认。");}
     }
-    void historicalMakeupCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+    void streakPackageCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        verifiedRewardCommand(origin,output,[&](Player& player){streakPackagePlayer(player,output,params.request.mText);});
+    }
+    template<class Output>
+    void historicalMakeupPlayer(Player& player,Output& output,std::string_view action) {
         try{
-            const std::string_view action=params.request.mText;
             const bool reserve=action.starts_with("reserve ")&&action.size()==18;
             const bool statusOnly=action.starts_with("status ")&&action.size()==17;
             const bool close=action.starts_with("close ")&&action.size()==16;
@@ -2079,16 +2154,7 @@ struct LLAdapter::Impl {
             const auto label=action.substr(reserve?8:statusOnly?7:preflight?10:resume?9:6,10);
             const auto missed=eternal::sdk::makeupDate(label);
             if(!missed){output.error("日期无效；请输入真实原日，格式 YYYY-MM-DD。");return;}
-            if(!active||!host.onBoundThread()||origin.getOriginType()!=CommandOriginType::Player) {
-                output.error("补签原单仅限本人已认证的会话。");return;
-            }
-            auto* entity=origin.getEntity();
-            if(!entity||!entity->isPlayer()){output.error("需要真人玩家会话。");return;}
-            auto& player=*static_cast<Player*>(entity);
-            if(!(origin.getSourceId()==player.getNetworkIdentifier())||
-               origin.getSourceSubId()!=player.getClientSubId()) {
-                output.error("请从本人客户端核验补签原单。");return;
-            }
+            if(!active||!host.onBoundThread()){output.error("仅本人真实认证游戏会话可办理。");return;}
             auto dispatch=host.guardTrustedDispatch();
             const auto* api=dispatch?ingress():nullptr;
             const auto session=liveSession(player);
@@ -2167,6 +2233,7 @@ struct LLAdapter::Impl {
                         "请用 status "+std::string(label)+" 查看本人原单，不要重复付款。");return;
                 }
                 if(preflight&&status==EC_OK&&progress.ready){
+                    rewardOffer(output);
                     output.success(day+"当前通过隔离、资金、经验和全部物资检查，尚未扣费。"
                         "可补此前 1–7 个北京时间 04:00 服务日。确认一次扣 150 两请用 /ecore life-makeup start "+
                         std::string(label)+" confirm-150。");return;
@@ -2214,6 +2281,9 @@ struct LLAdapter::Impl {
             if(close)output.error(message+"未确认登记。");
             else output.success(message);
         }catch(...){output.error("补签原单未核验；此次没有扣费或发奖。");}
+    }
+    void historicalMakeupCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
+        verifiedRewardCommand(origin,output,[&](Player& player){historicalMakeupPlayer(player,output,params.request.mText);});
     }
     void finalizeCheckinCommand(CommandOrigin const& origin,CommandOutput& output,const NativeParams& params) {
         try {
@@ -2474,6 +2544,161 @@ struct LLAdapter::Impl {
                 return life_panel::Reply{result,result==EC_OK?std::to_string(originalDay):std::string{}};
             }
             using LifeAction=life_panel::Action;
+            if(page.action==LifeAction::AdvanceStarter||page.action==LifeAction::AdvanceCheckin||
+               page.action==LifeAction::MakeupState||page.action==LifeAction::MakeupPrepare||
+               page.action==LifeAction::MakeupStart||page.action==LifeAction::MakeupContinue||
+               page.action==LifeAction::MakeupClose||page.action==LifeAction::StreakState||
+               page.action==LifeAction::StreakPrepare||page.action==LifeAction::StreakStart||
+               page.action==LifeAction::StreakClose) {
+                if(inn||sender.isSimulated()||!sender.isPlayerInitialized()||sender.isLoading()||
+                   !sender.isAlive()||!sender.isInWorld()||!inventoryMode(sender))return {};
+                const auto who=self->liveSession(sender);
+                if(!who||who->generation!=session.generation||who->id.low!=session.player.low||who->id.high!=session.player.high)return {};
+                auto* level=&sender.getLevel();
+                const auto deadline=std::min(expires,std::chrono::steady_clock::now()+std::chrono::seconds(4));
+                const auto alive=[&]{
+                    const auto fresh=self->liveSession(sender);
+                    return std::chrono::steady_clock::now()<deadline&&fresh&&fresh->generation==who->generation&&
+                        fresh->id.low==who->id.low&&fresh->id.high==who->id.high&&self->ingress()==api&&
+                        api->instance_epoch==epoch&&sender.isPlayerInitialized()&&!sender.isLoading()&&
+                        sender.isAlive()&&sender.isInWorld()&&inventoryMode(sender)&& &sender.getLevel()==level&&
+                        (!parentMenu||parentMenu(sender));
+                };
+                const auto read=[&](life_panel::Request r)->std::optional<life_panel::Reply>{
+                    if(!alive())return {};
+                    const auto command=life_panel::command(r);
+                    if(command.empty())return {};
+                    const auto result=self->dispatchCommerceCommand(sender,session,epoch,deadline,command);
+                    return result?std::optional<life_panel::Reply>{{result->status,result->body}}:std::nullopt;
+                };
+                identity->bindName();
+                const auto asStatus=[](life_ledger::Outcome o)->EcStatus {
+                    using O=life_ledger::Outcome;
+                    switch(o){case O::Linked:return EC_OK;case O::OriginalNeedsLink:return EC_PENDING;
+                    case O::Disabled:return EC_DENIED;case O::NoMatch:return EC_NOT_FOUND;default:return EC_CONFLICT;}
+                };
+                const auto leg=[](core_reward::Leg state){return std::string(core_reward::label(state));};
+                if(page.action==LifeAction::AdvanceStarter) {
+                    if(page.parameter||!life_panel::exactReceipt(page.receipt)||!self->inventoryService(true))
+                        return life_panel::Reply{EC_DENIED,"本存档的隔离行囊物资服务未启用，未办理。"};
+                    const auto original=life_panel::starterStatus(sender,[&](Player&,life_panel::Request r){
+                        return r.action==LifeAction::StarterView?read(r):std::optional<life_panel::Reply>{};
+                    });
+                    if(!original||original->state!=life_panel::StarterState::AwaitingSettlement||original->receipt!=page.receipt)return {};
+                    const auto result=core_reward::starter(alive,[&]()->EcStatus{
+                        auto book=read({LifeAction::HandbookState});
+                        if(!book||book->result!=EC_OK)return EC_CONFLICT;
+                        if(book->text=="attach:v1"){
+                            if(!read({LifeAction::AttachHandbook}))return EC_CONFLICT;
+                            book=read({LifeAction::HandbookState});
+                        }
+                        return book&&book->result==EC_OK&&book->text=="owned:v1"?EC_OK:EC_CONFLICT;
+                    },[&]()->EcStatus{
+                        return asStatus(life_ledger::applyStarterSilver(self->host,self->modDirectory,*level,*api,
+                            identity->value,who->id,who->generation,original->receipt,true));
+                    },[&]{
+                        StarterBatchWork work{&sender,alive};
+                        EcStarterBatchResult state{sizeof(state),EC_STARTER_BATCH_VERSION};
+                        const auto code=life_ledger::pickupStarterBatch(self->host,self->modDirectory,*level,who->id,
+                            original->receipt,prepareStarterBatch,applyStarterBatch,&work,state);
+                        using L=core_reward::Leg;
+                        std::array<L,4> legs{L::Unknown,L::Unknown,L::Unknown,L::Unknown};
+                        const auto saved=state.saved_mask,unknown=state.unknown_mask,ready=state.ready_mask,missing=state.reviewed_missing_mask;
+                        if(state.struct_size!=sizeof(state)||state.struct_version!=EC_STARTER_BATCH_VERSION||
+                           (saved|unknown|ready|missing)!=EC_STARTER_BATCH_ALL||(saved&unknown)||(saved&ready)||(saved&missing)||
+                           (unknown&ready)||(unknown&missing)||(ready&missing)||
+                           (code!=EC_OK&&code!=EC_PENDING&&code!=EC_NOT_READY)||
+                           (code==EC_OK&&saved!=EC_STARTER_BATCH_ALL))return legs;
+                        for(std::size_t i=0;i<legs.size();++i){
+                            const auto bit=1u<<i;
+                            legs[i]=(saved&bit)?L::Proven:(unknown&bit)?L::Pending:(missing&bit)?L::ReviewedMissing:L::Blocked;
+                        }
+                        return legs;
+                    });
+                    std::string text="电子手册："+leg(result.handbook)+"\n300 两："+leg(result.wallet);
+                    constexpr std::array<std::string_view,4> names{"面包×8","火把×16","木剑×1","皮靴×1"};
+                    for(std::size_t i=0;i<names.size();++i)text+="\n"+std::string(names[i])+"："+leg(result.items[i]);
+                    text+=result.complete?"\n整套原行囊已核验完成，无需再次领取。":
+                        "\n整套行囊尚未全部核验。待核验项请保留物品、等待独立存档审核。背包不足时请清出未交付物资所需的空格再继续原单；未知结果不会自动重发。";
+                    return life_panel::Reply{static_cast<EcStatus>(result.complete?EC_OK:EC_PENDING),std::move(text)};
+                }
+                if(page.action==LifeAction::AdvanceCheckin) {
+                    if(page.parameter<=0||!life_panel::exactReceipt(page.receipt))return {};
+                    const auto original=life_panel::checkinView(sender,[&](Player&,life_panel::Request r){
+                        return r.action==LifeAction::CheckinPanel?read(r):std::optional<life_panel::Reply>{};
+                    });
+                    if(!original||original->day!=page.parameter||original->state!=life_panel::CheckinDisplay::Pending||
+                       original->receipt!=page.receipt)return {};
+                    const auto plan=read({LifeAction::CheckinPlan,0,{},original->receipt});
+                    if(!plan||plan->result!=EC_OK||!life_panel::displayable(plan->text))return {};
+                    const auto result=core_reward::checkin(true,alive,[&]()->EcStatus{
+                        std::int64_t day{};
+                        const auto code=life_ledger::finalizeCheckin(self->host,self->modDirectory,*level,*api,
+                            identity->value,who->id,who->generation,original->receipt,day,original->day);
+                        return code==EC_OK&&day!=original->day?EC_CONFLICT:code;
+                    },[&]()->EcStatus{
+                        return asStatus(life_ledger::apply(self->host,self->modDirectory,*level,*api,identity->value,
+                            who->id,who->generation,"confirm "+original->receipt));
+                    },[&]()->EcStatus{
+                        const auto before=native_player_xp::total(sender);
+                        if(!before)return EC_NOT_READY;
+                        XpWork work{&sender,level};
+                        return life_ledger::claimCheckinXp(self->host,self->modDirectory,*level,*api,identity->value,
+                            who->id,who->generation,original->receipt,*before,applyCheckinXp,&work);
+                    },[&]()->EcStatus{
+                        if(!self->inventoryService(true))return EC_DENIED;
+                        InventoryWork work{&sender,-1,false};
+                        work.checkinLevel=level;
+                        std::int64_t delivery{};
+                        return life_ledger::claimCheckinMaterial(self->host,self->modDirectory,*level,*api,identity->value,
+                            who->id,who->generation,original->receipt,0,prepareClaimStack,applyStack,&work,work.checkinDay,delivery);
+                    });
+                    std::string text=life_panel::formatted(plan->text);
+                    if(result.complete){
+                        text+="\n\n已核验上述完整原奖励并按原服务日结算，不重复发放。";
+                        const auto after=life_panel::checkinView(sender,[&](Player&,life_panel::Request r){
+                            return r.action==LifeAction::CheckinPanel?read(r):std::optional<life_panel::Reply>{};
+                        });
+                        if(after)text+="\n"+life_panel::settledStreak(after->streak);
+                    }else text+="\n\n银两／声望："+leg(result.wallet)+"\n经验："+leg(result.xp)+"\n物资："+leg(result.material)+
+                        "\n整笔未结算；不计连签。已到账分项不重发、独立存档证据齐备后可从今日签到继续核验原单。";
+                    return life_panel::Reply{static_cast<EcStatus>(result.complete?EC_OK:EC_PENDING),std::move(text)};
+                }
+                MenuRewardOutput output;
+                if(page.action==LifeAction::MakeupState||page.action==LifeAction::MakeupPrepare||
+                   page.action==LifeAction::MakeupStart||page.action==LifeAction::MakeupContinue||page.action==LifeAction::MakeupClose) {
+                    if(!page.receipt.empty()||page.parameter<=0)return {};
+                    const auto date=life_panel::serviceDate(page.parameter);
+                    if(date.empty())return {};
+                    if(page.action==LifeAction::MakeupPrepare){
+                        self->historicalMakeupPlayer(sender,output,"reserve "+date);
+                        if(output.reply.result==EC_OK&&alive()){
+                            output=MenuRewardOutput{};
+                            self->historicalMakeupPlayer(sender,output,"preflight "+date);
+                        }
+                    }else {
+                        const std::string verb=page.action==LifeAction::MakeupState?"status ":
+                            page.action==LifeAction::MakeupStart?"start ":page.action==LifeAction::MakeupContinue?"continue ":"close ";
+                        self->historicalMakeupPlayer(sender,output,verb+date+(page.action==LifeAction::MakeupStart?" confirm-150":""));
+                    }
+                    return output.reply;
+                }
+                const auto tier=page.parameter%100,month=page.parameter/100;
+                if(month!=life_panel::currentMonth()||(tier!=3&&tier!=7&&tier!=15))return {};
+                const bool start=page.action==LifeAction::StreakStart;
+                if(start?!life_panel::exactReceipt(page.receipt):!page.receipt.empty())return {};
+                const std::string verb=page.action==LifeAction::StreakState?"status ":
+                    page.action==LifeAction::StreakPrepare?"preflight ":start?"start ":"close ";
+                if(tier==15){
+                    const auto m=std::to_string(month);
+                    if(m.size()!=6)return {};
+                    const auto label=m.substr(0,4)+"-"+m.substr(4,2);
+                    self->streak15Player(sender,output,verb+label+(start?" "+page.receipt+" confirm-15":
+                        page.action==LifeAction::StreakClose?" confirm":""));
+                }else self->streakPackagePlayer(sender,output,verb+std::to_string(tier)+
+                    (start?" "+page.receipt+" confirm":page.action==LifeAction::StreakClose?" confirm":""));
+                return output.reply;
+            }
             if(page.action==LifeAction::PaidShop || page.action==LifeAction::PaidView ||
                page.action==LifeAction::PaidBuy || page.action==LifeAction::PaidEquip) {
                 if(inn||!page.receipt.empty()||!sender.isPlayerInitialized()||sender.isLoading()||
@@ -2637,7 +2862,7 @@ struct LLAdapter::Impl {
         const auto epoch=core->instance_epoch;
         const auto expires=std::chrono::steady_clock::now()+std::chrono::minutes(2);
         auto invoke=[weak=std::weak_ptr<PanelAccess>{panelAccess},npc=std::move(npc),opened=*session,
-                     epoch,expires,progress=makeLifeInvoke(player)](
+                     epoch,expires,permitRewards=static_cast<bool>(back),progress=makeLifeInvoke(player)](
                      Player& sender,const commission_hall::Request& request)->std::optional<commission_hall::Reply> {
             auto handle=weak.lock();
             if (!handle) return {};
@@ -2652,6 +2877,94 @@ struct LLAdapter::Impl {
                 current->id.high!=opened.id.high || !currentCore || currentCore->instance_epoch!=epoch ||
                 !npc(sender)) return {};
             using CommissionQuery=commission_hall::Query;
+            const auto rewardQuery=request.query==CommissionQuery::RewardHistory||request.query==CommissionQuery::RewardClaim||
+                request.query==CommissionQuery::RewardResume;
+            if(rewardQuery) {
+                // NPC scope remains read-only; the clock hub supplies a live child lease.
+                if(!permitRewards||sender.isSimulated()||!sender.isPlayerInitialized()||sender.isLoading()||
+                   !sender.isAlive()||!sender.isInWorld()||!inventoryMode(sender))return {};
+                const auto opened=self->sessions.find(&sender);
+                const auto world=self->commissionHooks.rewardWorld(sender.getLevel());
+                if(opened==self->sessions.end()||!world)return commission_hall::Reply{{},"当前存档未通过悬赏发奖隔离验证。没有办理。"};
+                const auto owner=opened->second;
+                const auto deadline=std::min(expires,std::chrono::steady_clock::now()+std::chrono::seconds(4));
+                auto identity=authenticated(sender);
+                if(!identity)return {};
+                identity->bindName();
+                auto* level=&sender.getLevel();
+                const auto alive=[&]{
+                    const auto online=self->liveSession(sender);
+                    const auto save=self->commissionHooks.rewardWorld(sender.getLevel());
+                    return std::chrono::steady_clock::now()<deadline&&online&&online->generation==current->generation&&
+                       online->id.low==current->id.low&&online->id.high==current->id.high&&save&&
+                       save->low==world->low&&save->high==world->high&&self->ingress()==currentCore&&
+                       currentCore->instance_epoch==epoch&&sender.isPlayerInitialized()&&!sender.isLoading()&&
+                       sender.isAlive()&&sender.isInWorld()&&inventoryMode(sender)&& &sender.getLevel()==level&&npc(sender);
+                };
+                const auto history=[&]()->std::optional<std::string>{
+                    if(!alive())return {};
+                    const auto reply=self->dispatchCommerceCommand(sender,owner,epoch,deadline,"invoke life commission-reward-status panel");
+                    if(!reply||reply->status!=EC_OK||!commission_hall::originals(reply->body))return {};
+                    return reply->body;
+                };
+                if(request.query==CommissionQuery::RewardHistory){
+                    if(request.period||request.version||!request.key.empty()||!request.receipt.empty())return {};
+                    const auto data=history();
+                    return data?std::optional<commission_hall::Reply>{{{},*data}}:std::nullopt;
+                }
+                const bool begin=request.query==CommissionQuery::RewardClaim;
+                if(!commission_hall::validKey(request.key)||!request.version||!alive())return {};
+                std::string command,terms;
+                if(begin){
+                    if(!request.receipt.empty())return {};
+                    const auto detail=commission_hall::read(self->host,{CommissionQuery::Definition,request.period,request.key,request.version});
+                    if(!detail||!detail->verifiedDefinition||!alive())return commission_hall::Reply{{},"该公开任务版本已经变化或不在开放期。未办理。"};
+                    command="confirm "+request.key+" "+std::to_string(request.version);
+                }else{
+                    if(request.period||!life_panel::exactReceipt(request.receipt))return {};
+                    const auto data=history();
+                    const auto rows=data?commission_hall::originals(*data):std::nullopt;
+                    const auto* row=rows?commission_hall::findOriginal(*rows,request.receipt):nullptr;
+                    if(!row||row->key!=request.key||row->version!=request.version)return {};
+                    terms=commission_hall::frozenTerms(*row)+"\n";
+                    if(row->settled)return commission_hall::Reply{{},terms+"这份本人原单已结算。没有再次发放。"};
+                    command="recover "+request.receipt;
+                }
+                std::string receipt;
+                using O=life_ledger::CommissionOutcome;
+                const auto posted=life_ledger::commissionLedger(self->host,self->modDirectory,*level,*currentCore,
+                    identity->value,current->id,current->generation,*world,command,&receipt);
+                if(posted!=O::Linked&&posted!=O::XpOnly) {
+                    return commission_hall::Reply{{},terms+(posted==O::NoMatch?
+                        "没有可核验的本人已完成任务或原账，未确认新入账。":
+                        posted==O::Disabled?"隔离悬赏发奖策略未启用，或已失去批准。未确认入账。":
+                        "存在待核验原单或账本结果不明。请在本人原单列表核对，不要重复申请。")};
+                }
+                if(!life_panel::exactReceipt(receipt)||(!begin&&receipt!=request.receipt)||!alive())return {};
+                const auto result=core_reward::commission(EC_OK,alive,[&]()->EcStatus{
+                    EcId128 completion{};
+                    return life_ledger::finalizeCommission(self->host,self->modDirectory,*level,*currentCore,
+                        identity->value,current->id,current->generation,*world,receipt,completion);
+                },[&]()->EcStatus{
+                    const auto before=native_player_xp::total(sender);
+                    if(!before)return EC_NOT_READY;
+                    XpWork work{&sender,level};EcId128 attempt{};
+                    return life_ledger::claimCommissionXp(self->host,self->modDirectory,*level,*currentCore,identity->value,
+                        current->id,current->generation,*world,receipt,*before,applyCommissionXp,&work,attempt);
+                });
+                // Read the exact newly prepared order again for the real frozen values.
+                if(begin){
+                    const auto data=history();
+                    const auto rows=data?commission_hall::originals(*data):std::nullopt;
+                    const auto* row=rows?commission_hall::findOriginal(*rows,receipt):nullptr;
+                    if(row)terms=commission_hall::frozenTerms(*row)+"\n";
+                }
+                std::string text=terms+(posted==O::XpOnly?"原单不含钱包奖励。":"银两／声望原账已核验。");
+                text+=result.complete?"\n完整原奖励已核验结算，不再发放。":
+                    "\n经验："+std::string(core_reward::label(result.xp))+"\n整单尚未结算。已核验的原账不会重发；需要独立保存证据时请等待复核，从本人悬赏原单继续。";
+                return commission_hall::Reply{{},std::move(text)};
+            }
+            if(!request.receipt.empty())return {};
             if(request.query==CommissionQuery::CommissionRewards || request.query==CommissionQuery::BossRewards) {
                 if(request.period||request.version||!request.key.empty())return {};
                 if(request.query==CommissionQuery::CommissionRewards && !self->commissionHooks.rewardWorld(sender.getLevel()))
@@ -2748,13 +3061,13 @@ struct LLAdapter::Impl {
                 const auto notes=sessions.at(&player).newcomerRoute;
                 std::string body="选择入口不会签到、付款或传送。可用普通钟或 /eternalmenu 返回。";
                 if(guide) {
-                    body="读规矩 → 登记签到 → 选免费地标 → 读一条在期委托。可跳步或重看；查看不算完成，也不发额外奖励。";
+                    body="读规矩 → 办理新手行囊 → 签到 → 选免费地标 → 完成一条在期委托。可跳步或重看；打开不算完成，发奖须另行确认并核验原单。";
                     const auto next=notes.next();
                     body+=next<newcomer::steps.size()?std::string("\n下一站建议：")+newcomer::titles[next]:
-                        "\n四个入口均已请求过；请到本人档案或悬赏堂核对真实进度。";
+                        "\n五个入口均已请求过；请到本人档案或悬赏堂核对真实进度。";
                     body+="\n访问标记仅本次登录有效；驿站前先松开潜行。退出后可从钟表重新进入。";
                 }
-                ll::form::SimpleForm form(presentation::styled(guide?"初入永恒 · 四站路线":"江湖快捷菜单",theme.heading),
+                ll::form::SimpleForm form(presentation::styled(guide?"初入永恒 · 五站路线":"江湖快捷菜单",theme.heading),
                     presentation::styled(body,theme.body));
                 const auto hud=personalHud.setting({opened->id,opened->generation},epoch);
                 std::array<bool,player_menu::entries.size()> listed{};
@@ -2830,7 +3143,8 @@ struct LLAdapter::Impl {
                             auto invoke=self->makeLifeInvoke(sender,{},mine);
                             invoke.back=back;invoke.backToGuide=guide;
                             shown=invoke && (route==R::Checkin ? life_panel::checkin(sender,std::move(invoke))
-                                                             : life_panel::open(sender,std::move(invoke)));
+                                           : guide ? life_panel::starter(sender,std::move(invoke))
+                                                   : life_panel::open(sender,std::move(invoke)));
                             break;
                         }
                         case R::Handbook: {

@@ -2,12 +2,16 @@
 #include "ContactsPanel.hpp"
 #include "HubNavigation.hpp"
 #include "CheckinReceiptHistory.hpp"
+#include "EternalSDK/Life/streak_material_policy.hpp"
+#include <chrono>
+#include <cstdio>
 #include "EternalSDK/Core/phase2_abi.h"
 #include "EternalSDK/Life/honorary_titles.hpp"
 #include "EternalSDK/Life/paid_titles.hpp"
 #include "ll/api/form/SimpleForm.h"
 #include "mc/world/actor/player/Player.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -21,14 +25,14 @@
 #include <vector>
 
 namespace eternal::adapter::life_panel {
-enum class Action { Status, Profile, ActiveTitle, TitleWardrobe, TitleEquip, PaidShop, PaidView, PaidBuy, PaidEquip, Lease, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinPanel, FinalizeCheckin, CheckinReceipts, Makeup, Progress, Contacts };
+enum class Action { Status, Profile, ActiveTitle, TitleWardrobe, TitleEquip, PaidShop, PaidView, PaidBuy, PaidEquip, Lease, ConfirmWelcome, StarterView, ClaimStarter, HandbookState, HandbookChapter, AttachHandbook, RegisterCheckin, CheckinPanel, FinalizeCheckin, AdvanceCheckin, CheckinPlan, CheckinReceipts, AdvanceStarter, Makeup, MakeupState, MakeupPrepare, MakeupStart, MakeupContinue, MakeupClose, StreakState, StreakPrepare, StreakStart, StreakClose, Progress, Contacts };
 struct Request {
     Action action;
     std::int64_t parameter{};
     contacts_panel::Request contacts{};
-    std::string receipt; // Only a server-captured exact claim for FinalizeCheckin.
+    std::string receipt; // Exact server-captured original receipt or single-session preflight ticket.
 };
-using Reply=contacts_panel::Reply;
+struct Reply {EcStatus result;std::string text;std::string ticket{};bool ready{};};
 using Invoke=hub_navigation::Endpoint<std::optional<Reply>(Player&,Request)>;
 
 inline bool leaseOnly(const Request& request) {
@@ -42,6 +46,8 @@ inline bool exactReceipt(std::string_view receipt) {
         receipt!="00000000000000000000000000000000";
 }
 inline std::string command(const Request& request) {
+    if (request.action==Action::CheckinPlan)
+        return !request.parameter&&exactReceipt(request.receipt)?"invoke life check-in-plan "+request.receipt:std::string{};
     if (!request.receipt.empty()) return {};
     if (request.action==Action::Contacts)
         return !request.parameter?contacts_panel::command(request.contacts):std::string{};
@@ -178,8 +184,21 @@ inline std::string formatted(std::string text) {
 inline bool open(Player&,Invoke) noexcept;
 inline bool onboarding(Player&,Invoke) noexcept;
 inline bool starter(Player&,Invoke) noexcept;
+inline bool starterHandbook(Player&,Invoke) noexcept;
 inline bool checkin(Player&,Invoke,bool inn=false) noexcept;
 inline bool makeup(Player&,Invoke) noexcept;
+inline bool streak(Player&,Invoke) noexcept;
+inline bool show(Player&,Invoke,std::string,std::string,bool) noexcept;
+inline bool rewardText(std::string_view text) {
+    return !text.empty()&&text.size()<=8192&&text.find("§")==text.npos&&
+        std::none_of(text.begin(),text.end(),[](unsigned char c){return (c<0x20&&c!='\n')||c==0x7f;});
+}
+inline bool showReward(Player& player,Invoke invoke,Request request,std::string title) noexcept {
+    try {
+        const auto reply=invoke(player,request);
+        return reply&&rewardText(reply->text)&&show(player,std::move(invoke),std::move(title),formatted(reply->text),false);
+    }catch(...){return false;}
+}
 
 inline bool routeOrArchive(Player& player,const Invoke& invoke) {
     return invoke.backToGuide && invoke.back?invoke.back(player):open(player,invoke);
@@ -228,6 +247,20 @@ inline bool confirm(Player& player,Invoke invoke,Request request,std::string tit
                     return;
                 }
                 const auto reply=invoke(sender,request);
+                if(reply&&reply->result==EC_OK&&!inn&&request.action==Action::RegisterCheckin) {
+                    const auto fresh=checkinView(sender,invoke);
+                    if(fresh&&fresh->day==request.parameter&&fresh->state==CheckinDisplay::Pending&&exactReceipt(fresh->receipt)) {
+                        if(!showReward(sender,invoke,{Action::AdvanceCheckin,fresh->day,{},fresh->receipt},"今日签到 · 奖励结果"))unavailable(sender);
+                        return;
+                    }
+                }
+                if(reply&&reply->result==EC_OK&&request.action==Action::ClaimStarter) {
+                    const auto fresh=starterStatus(sender,invoke);
+                    if(fresh&&fresh->state==StarterState::AwaitingSettlement&&exactReceipt(fresh->receipt)) {
+                        if(!showReward(sender,invoke,{Action::AdvanceStarter,0,{},fresh->receipt},"新手行囊 · 领取结果"))unavailable(sender);
+                        return;
+                    }
+                }
                 const bool paid=request.action==Action::PaidBuy || request.action==Action::PaidEquip;
                 if (!reply || !displayable(reply->text) ||
                     (!paid && reply->result!=EC_OK && !(reply->result==EC_CONFLICT &&
@@ -263,14 +296,30 @@ inline bool starter(Player& player,Invoke invoke) noexcept {
         case StarterState::Unverified:
             return show(player,std::move(invoke),"新手行囊","当前没有已核验的新手行囊资格。");
         case StarterState::GuideRequired:
-            return show(player,std::move(invoke),"新手行囊","已核验资格。请先在江湖档案中阅读并确认入门引导。");
+            return onboarding(player,std::move(invoke));
         case StarterState::Ready:
             return confirm(player,std::move(invoke),{Action::ClaimStarter},"新手行囊",
-                           "登记本人的行囊申请并开通账号绑定电子手册。这一步不发放银两或背包物品。",
-                           "确认登记申请");
+                           "登记本人行囊，绑定电子手册，并按原单尝试领取 300 两、面包×8、火把×16、木剑×1、皮靴×1。仅隔离服已批准的分项可办理；结果不明保留原单。",
+                           "确认登记并尝试领取");
         case StarterState::AwaitingSettlement:
-            return show(player,std::move(invoke),"新手行囊",
-                        "已登记，整包尚未结算。普通物品逐件核验；银两以隔离账本原单为准。可在我的入门手册查看电子版；未发行背包手册。\n私密回执："+self->receipt);
+            {
+                ll::form::SimpleForm form("新手行囊","本人原单：300 两、面包×8、火把×16、木剑×1、皮靴×1、账号绑定电子手册。\n已确认送达不重发，其余首次物资按原行囊成批预检、同次交接；需有足够空背包格。存档未知则暂停。未发行实体手册。");
+                form.appendButton("核对并继续领取原行囊");
+                form.appendButton("查看我的电子手册");
+                form.appendButton(invoke.backToGuide?invoke.backLabel():"返回江湖档案");
+                const auto used=std::make_shared<std::atomic_bool>(false);
+                form.sendTo(player,[invoke=std::move(invoke),receipt=self->receipt,used](Player& sender,int choice,ll::form::FormCancelReason reason){
+                    try{
+                        if(reason||choice<0||choice>2||used->exchange(true))return;
+                        if(choice==2){if(!routeOrArchive(sender,invoke))unavailable(sender);return;}
+                        if(choice==1){if(!starterHandbook(sender,invoke))unavailable(sender);return;}
+                        const auto fresh=starterStatus(sender,invoke);
+                        if(!fresh||fresh->state!=StarterState::AwaitingSettlement||fresh->receipt!=receipt||
+                           !showReward(sender,invoke,{Action::AdvanceStarter,0,{},receipt},"新手行囊 · 领取结果"))unavailable(sender);
+                    }catch(...){unavailable(sender);}
+                });
+                return true;
+            }
         }
         return false;
     } catch (...) {return false;}
@@ -314,8 +363,8 @@ inline bool finalizeMyCheckin(Player& player,Invoke invoke,const CheckinView& cu
         const auto context=historical?"原服务日："+originalDate:settledStreak(current.streak);
         ll::form::SimpleForm form(historical?"核验原日签到":"核验今日签到",
             "本回执已登记，但只有银两与声望、独立经验存档，以及冻单需领取的物资都被证实后，才结算并计入连签。\n"+
-            context+"\n\n请先按原回执完成各项核验。本操作不会发放或补发任何奖励。\n私密回执："+current.receipt);
-        form.appendButton("核验并结算这张回执");
+            context+(historical?"\n历史原单只核对，不补发。":"\n今日原单可尝试继续办理未发分项；结果不明不重发。"));
+        form.appendButton(historical?"核验并结算这张回执":"核对并继续领取今日奖励");
         form.appendButton(invoke.backToGuide?invoke.backLabel():"返回江湖档案");
         const auto used=std::make_shared<std::atomic_bool>(false);
         form.sendTo(player,[invoke=std::move(invoke),current,used,originalDate=std::move(originalDate)](
@@ -331,6 +380,14 @@ inline bool finalizeMyCheckin(Player& player,Invoke invoke,const CheckinView& cu
                         if(!show(sender,invoke,"原日签到",originalDate+" 已结算，没有重复操作。"))unavailable(sender);
                         return;
                     }
+                }
+                if(originalDate.empty()) {
+                    const auto fresh=checkinView(sender,invoke);
+                    if(!fresh||fresh->day!=current.day||fresh->state!=CheckinDisplay::Pending||fresh->receipt!=current.receipt) {
+                        unavailable(sender);return;
+                    }
+                    if(!showReward(sender,invoke,{Action::AdvanceCheckin,current.day,{},current.receipt},"今日签到 · 奖励结果"))unavailable(sender);
+                    return;
                 }
                 const auto reply=invoke(sender,{Action::FinalizeCheckin,current.day,{},current.receipt});
                 if (!reply) {unavailable(sender);return;}
@@ -395,8 +452,8 @@ inline bool checkin(Player& player,Invoke invoke,bool inn) noexcept {
                 return finalizeMyCheckin(player,std::move(invoke),*self);
             }
             return confirm(player,std::move(invoke),{Action::RegisterCheckin,self->day},"今日签到",
-                "为当前北京时间 04:00 周期登记私密回执。登记不发奖励，也不计入连签。\n"+settledStreak(self->streak),
-                "确认登记今日签到");
+                "为当前北京时间 04:00 周期登记私密回执，并按同一原单尝试领取。各项到账经核验后才计入连签。\n"+settledStreak(self->streak),
+                "确认签到并尝试领取");
         }
         const auto self=status(player,invoke);
         if (!self) return false;
@@ -412,19 +469,132 @@ inline bool checkin(Player& player,Invoke invoke,bool inn) noexcept {
                        "确认登记今日签到",inn);
     } catch (...) {return false;}
 }
-inline bool makeup(Player& player,Invoke invoke) noexcept {
+inline std::string serviceDate(std::int64_t day) {
+    if(day<0||day>2932896)return {};
+    using namespace std::chrono;
+    const year_month_day date{sys_days{days{day}}};
+    if(!date.ok())return {};
+    char text[11]{};
+    if(std::snprintf(text,sizeof(text),"%04d-%02u-%02u",int(date.year()),unsigned(date.month()),unsigned(date.day()))!=10)return {};
+    return text;
+}
+inline bool commitOffer(Player& player,Invoke invoke,Request request,std::string title,std::string content,
+                        std::string button) noexcept {
     try {
-        if (!status(player,invoke)) return false;
-        ll::form::SimpleForm form("补签资格查询","选择相对服务器当前签到周期的日期。仅查询，不扣银两或补登。");
-        for (int day=1;day<=7;++day) form.appendButton(std::to_string(day)+" 天前");
-        form.appendButton("返回江湖档案");
-        form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
-            if (reason || choice<0 || choice>7) return;
-            if (choice==7 ? !open(sender,invoke) :
-                !readPage(sender,invoke,{Action::Makeup,choice+1},"补签资格查询")) unavailable(sender);
+        ll::form::SimpleForm form(title,std::move(content));
+        form.appendButton(std::move(button));form.appendButton("取消，不办理");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),request=std::move(request),title,used](Player& sender,int choice,ll::form::FormCancelReason reason){
+            try{
+                if(reason||choice<0||choice>1||used->exchange(true))return;
+                if(choice==1){if(!routeOrArchive(sender,invoke))unavailable(sender);return;}
+                if(!showReward(sender,invoke,request,title))unavailable(sender);
+            }catch(...){unavailable(sender);}
         });
         return true;
-    } catch (...) {return false;}
+    }catch(...){return false;}
+}
+inline bool makeupDay(Player& player,Invoke invoke,std::int64_t day) noexcept {
+    try {
+        const auto date=serviceDate(day);
+        const auto current=invoke(player,{Action::MakeupState,day});
+        if(date.empty()||!current||!rewardText(current->text))return false;
+        ll::form::SimpleForm form("补签 · "+date,current->text+"\n在同一原日恢复，不会重复扣费或重新抽取奖励。");
+        form.appendButton("申请并预检新补签（未扣费）");
+        form.appendButton("继续已收费原单");
+        form.appendButton("核验并登记原日");
+        form.appendButton("返回江湖档案");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),day,date,used](Player& sender,int choice,ll::form::FormCancelReason reason){
+            try{
+                if(reason||choice<0||choice>3||used->exchange(true))return;
+                if(choice==3){if(!routeOrArchive(sender,invoke))unavailable(sender);return;}
+                if(choice==0){
+                    const auto offer=invoke(sender,{Action::MakeupPrepare,day});
+                    if(!offer||!rewardText(offer->text)){unavailable(sender);return;}
+                    if(!offer->ready){
+                        if(!show(sender,invoke,"补签预检",offer->text))unavailable(sender);
+                        return;
+                    }
+                    if(!commitOffer(sender,invoke,{Action::MakeupStart,day},"补签 · "+date,
+                        offer->text+"\n确认一次扣除 150 两并办理同一原日；结果不明保留原单。","确认支付 150 两"))unavailable(sender);
+                    return;
+                }
+                if(!showReward(sender,invoke,{choice==1?Action::MakeupContinue:Action::MakeupClose,day},"补签 · "+date))unavailable(sender);
+            }catch(...){unavailable(sender);}
+        });return true;
+    }catch(...){return false;}
+}
+inline bool makeup(Player& player,Invoke invoke) noexcept {
+    try {
+        const auto me=status(player,invoke);
+        if(!me)return false;
+        ll::form::SimpleForm form("补签 · 原日办理","选择此前 1—7 个北京时间服务日（04:00 更新）。只打开原日查询，不扣银两。");
+        for(int i=1;i<=7;++i){
+            const auto date=serviceDate(me->day-i);
+            if(date.empty())return false;
+            form.appendButton(date+" · "+std::to_string(i)+" 天前");
+        }
+        form.appendButton("返回江湖档案");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),today=me->day,used](Player& sender,int choice,ll::form::FormCancelReason reason) {
+            if(reason||choice<0||choice>7||used->exchange(true))return;
+            if(choice==7){if(!routeOrArchive(sender,invoke))unavailable(sender);return;}
+            if(!makeupDay(sender,invoke,today-choice-1))unavailable(sender);
+        });
+        return true;
+    }catch(...){return false;}
+}
+inline std::int64_t currentMonth() noexcept {
+    const auto t=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    return eternal::sdk::streakMaterialMonth(t);
+}
+inline bool streakTier(Player& player,Invoke invoke,std::int64_t selection) noexcept {
+    try {
+        const auto tier=selection%100;
+        const auto title="连签 "+std::to_string(tier)+" 日";
+        if(tier==30)return show(player,std::move(invoke),title,
+            "30 日《江湖月帖》暂未开放领奖。缺少经审核的原版署名书生成、存档复核及配套钱包许可；不会用普通书或银两代替。");
+        const auto current=invoke(player,{Action::StreakState,selection});
+        if(!current||!rewardText(current->text))return false;
+        ll::form::SimpleForm form(title,current->text);
+        form.appendButton("预检原奖励（不发放）");
+        form.appendButton("全部凭证齐全后核验结案");
+        form.appendButton("返回江湖档案");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),selection,title,used](Player& sender,int choice,ll::form::FormCancelReason reason){
+            try{
+                if(reason||choice<0||choice>2||used->exchange(true))return;
+                if(choice==2){if(!routeOrArchive(sender,invoke))unavailable(sender);return;}
+                if(choice==1){if(!showReward(sender,invoke,{Action::StreakClose,selection},title))unavailable(sender);return;}
+                const auto offer=invoke(sender,{Action::StreakPrepare,selection});
+                if(!offer||!rewardText(offer->text)){unavailable(sender);return;}
+                if(!offer->ready||!exactReceipt(offer->ticket)){
+                    if(!show(sender,invoke,title,offer->text))unavailable(sender);
+                    return;
+                }
+                if(!commitOffer(sender,invoke,{Action::StreakStart,selection,{},offer->ticket},title,offer->text,"确认这份原奖励"))unavailable(sender);
+            }catch(...){unavailable(sender);}
+        });
+        return true;
+    }catch(...){return false;}
+}
+inline bool streak(Player& player,Invoke invoke) noexcept {
+    try {
+        if(!status(player,invoke))return false;
+        const auto month=currentMonth();
+        if(!month)return false;
+        constexpr std::array<int,4> tiers{3,7,15,30};
+        ll::form::SimpleForm form("连签奖励","北京时间自然月 "+std::to_string(month)+"。各档由真实已结算原日形成，一次领取；30 日档未开放。");
+        for(auto t:tiers)form.appendButton("连签 "+std::to_string(t)+" 日"+(t==30?" · 待开放":""));
+        form.appendButton("返回江湖档案");
+        const auto used=std::make_shared<std::atomic_bool>(false);
+        form.sendTo(player,[invoke=std::move(invoke),month,used,tiers](Player& sender,int choice,ll::form::FormCancelReason reason){
+            if(reason||choice<0||choice>4||used->exchange(true))return;
+            if(choice==4){if(!routeOrArchive(sender,invoke))unavailable(sender);return;}
+            if(!streakTier(sender,invoke,month*100+tiers[choice]))unavailable(sender);
+        });return true;
+    }catch(...){return false;}
 }
 inline bool paidShop(Player& player,Invoke invoke) noexcept {
     try {
@@ -537,7 +707,8 @@ inline bool openContacts(Player& player,const Invoke& invoke) noexcept {
     try {
         return contacts_panel::open(player,{
             [invoke](Player& sender,contacts_panel::Request request) {
-                return invoke(sender,{Action::Contacts,0,std::move(request)});
+                const auto reply=invoke(sender,{Action::Contacts,0,std::move(request)});
+                return reply?std::optional<contacts_panel::Reply>{{reply->result,reply->text}}:std::nullopt;
             },
             [invoke](Player& sender) {return open(sender,invoke);}
         });
@@ -555,13 +726,14 @@ inline bool open(Player& player,Invoke invoke) noexcept {
         form.appendButton("本人档案");
         form.appendButton("入门引导");
         form.appendButton("今日签到");
-        form.appendButton("补签资格查询");
+        form.appendButton("补签 · 原日办理");
         form.appendButton("已核验悬赏进度");
         form.appendButton("知己名录");
         form.appendButton("新手行囊");
         form.appendButton("签到登记回执");
         form.appendButton("我的入门手册");
         form.appendButton("称号阁");
+        form.appendButton("连签奖励");
         if(invoke.back)form.appendButton(invoke.backLabel());
         form.sendTo(player,[invoke=std::move(invoke)](Player& sender,int choice,ll::form::FormCancelReason reason) {
             if (reason) return;
@@ -577,7 +749,8 @@ inline bool open(Player& player,Invoke invoke) noexcept {
             case 7:opened=openReceipts(sender,invoke);break;
             case 8:opened=starterHandbook(sender,invoke);break;
             case 9:opened=titleWardrobe(sender,invoke);break;
-            case 10:if(invoke.back)invoke.back(sender);return;
+            case 10:opened=streak(sender,invoke);break;
+            case 11:if(invoke.back)invoke.back(sender);return;
             default:return;
             }
             if (!opened) unavailable(sender);

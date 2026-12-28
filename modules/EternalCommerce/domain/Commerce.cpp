@@ -1524,6 +1524,89 @@ DeliveryResult Commerce::reserveStarterItem(const StarterItemKey& k,std::int64_t
     }catch(const SqlError& e){return {sqlStatus(e),{},"Starter reservation unavailable"};}
 }
 
+StarterBatchState Commerce::starterBatchState(const std::array<StarterItemKey,4>& keys) const {
+    std::lock_guard lock(impl_->mutex);
+    try {
+        auto* db=impl_->db;
+        StarterBatchState out{Status::Ok};
+        for(std::size_t i=0;i<keys.size();++i) {
+            const auto& k=keys[i];
+            if(!starterKeyValid(k)||k.line!=static_cast<std::int64_t>(i+1)||k.originalId<=0||
+               k.player!=keys[0].player||k.claim!=keys[0].claim||k.world!=keys[0].world)return {Status::Invalid};
+            const auto row=delivery(k.originalId);
+            if(!row.delivery||!starterProof(db,*row.delivery,k))return {Status::Conflict};
+            const auto& d=*row.delivery;
+            const auto bit=std::uint32_t(1u<<i);
+            if(d.status=="delivered"){
+                // Re-read the independently reviewed, planned original. A bare delivered label
+                // (restored or inconsistent database) is not a saved proof for this aggregate.
+                Statement proof(db,R"SQL(
+SELECT p.slot,p.beforeHash,p.afterHash,b.attemptHash,v.reviewedAtMs,v.evidenceRef
+ FROM native_parcel_slot_plans p
+ JOIN native_save_proof_bindings b ON b.deliveryId=p.deliveryId AND b.attempt=p.attempt
+ JOIN native_parcel_save_reviews v ON v.deliveryId=p.deliveryId AND v.attempt=p.attempt
+ WHERE p.deliveryId=? AND p.attempt=? AND b.intakeReference IS NULL
+   AND v.decision='delivered' AND v.evidenceRef=b.evidenceRef COLLATE BINARY
+)SQL");
+                proof.number(1,d.id);proof.number(2,d.attemptCount);
+                if(d.attemptCount<=0||!proof.row()||proof.integer(0)<0||proof.integer(0)>=36||
+                   proof.string(1)!=detail::sha256(parcelEmptySlotCanonical)||!attemptHashValid(proof.string(2))||
+                   proof.string(2)==proof.string(1)||!attemptHashValid(proof.string(3))||
+                   proof.integer(4)!=d.updatedAtMs||!saveEvidenceValid(proof.string(5)))return {Status::Conflict};
+                out.saved|=bit;
+            }else if(d.status=="pending"&&d.attemptCount==0)out.ready|=bit;
+            else if(d.status=="pending"&&d.attemptCount>0){
+                // No implicit retries even after a not-delivered review. The existing explicit
+                // attempt-number recovery is still available to the owner and player.
+                Statement proof(db,"SELECT 1 FROM native_parcel_save_reviews v JOIN native_save_proof_bindings b "
+                    "ON b.deliveryId=v.deliveryId AND b.attempt=v.attempt WHERE v.deliveryId=? AND v.attempt=? "
+                    "AND v.decision='not-delivered' AND v.evidenceRef=b.evidenceRef COLLATE BINARY AND b.intakeReference IS NULL");
+                proof.number(1,d.id);proof.number(2,d.attemptCount);
+                if(!proof.row())return {Status::Conflict};
+                out.reviewedMissing|=bit;
+            }else if((d.status=="delivering"||d.status=="reconciling")&&d.attemptCount>0)out.unknown|=bit;
+            else return {Status::Conflict};
+        }
+        return out;
+    }catch(const SqlError& e){return {sqlStatus(e)};}
+}
+Status Commerce::stageStarterBatch(const std::array<StarterItemKey,4>& keys,std::uint32_t mask,
+                                  const std::array<ParcelSlotPlan,4>& plans,std::int64_t at) {
+    if(!mask||mask>15||at<=0)return Status::Invalid;
+    const auto before=detail::sha256(parcelEmptySlotCanonical);
+    std::uint64_t slots{};
+    for(std::size_t i=0;i<plans.size();++i)if(mask&(1u<<i)){
+        const auto& p=plans[i];
+        if(p.slot<0||p.slot>=36||p.beforeHash!=before||!attemptHashValid(p.afterHash)||
+           p.afterHash==before||(slots&(UINT64_C(1)<<p.slot)))return Status::Invalid;
+        slots|=UINT64_C(1)<<p.slot;
+    }
+    std::lock_guard lock(impl_->mutex);
+    try{
+        auto* db=impl_->db;
+        if(!sqlite3_get_autocommit(db))return Status::Conflict;
+        Transaction tx(db);
+        const auto state=starterBatchState(keys);
+        if(state.status!=Status::Ok)return state.status;
+        if(state.unknown||state.reviewedMissing||state.ready!=mask)return Status::Conflict;
+        if(inventoryReviewPending(db,keys[0].player))return Status::Busy;
+        // All remaining first-write plans must become visible together, before
+        // touching a single slot. Other deliveries still see the global lock.
+        for(std::size_t i=0;i<keys.size();++i)if(mask&(1u<<i)){
+            const auto id=keys[i].originalId;
+            Statement update(db,"UPDATE delivery_requests SET status='reconciling',attemptCount=1,updatedAtMs=?,"
+                "lastError='Original starter batch slot reserved; saved player data not verified' "
+                "WHERE id=? AND status='pending' AND attemptCount=0");
+            update.number(1,at);update.number(2,id);update.done();
+            if(sqlite3_changes(db)!=1)return Status::Conflict;
+            Statement plan(db,"INSERT INTO native_parcel_slot_plans(deliveryId,attempt,slot,beforeHash,afterHash) VALUES(?,1,?,?,?)");
+            plan.number(1,id);plan.number(2,plans[i].slot);plan.text(3,before);plan.text(4,plans[i].afterHash);plan.done();
+        }
+        tx.commit();
+        return Status::Ok;
+    }catch(const SqlError& e){return sqlStatus(e);}
+}
+
 DeliveryResult Commerce::pendingNativeParcel(std::string_view player,std::int64_t id) const {
     std::lock_guard lock(impl_->mutex);
     if(!textValid(player,64)||id<=0)return {Status::Invalid,{},"Invalid parcel"};

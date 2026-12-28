@@ -297,6 +297,7 @@ struct StarterItemKey {
     std::string player,claim,world;
     std::int64_t line{},originalId{};
 };
+struct StarterBatchState {Status status{Status::Invalid};std::uint32_t saved{},unknown{},ready{},reviewedMissing{};};
 struct Delivery {
     std::int64_t id{};
     std::string playerUuid;
@@ -380,6 +381,8 @@ class Commerce {
     CheckinMaterialSavedProof readCheckinMaterialSavedProof(const CheckinMaterialKey&,
                                                            std::int64_t expectedAttempt) const;
     DeliveryResult reserveStarterItem(const StarterItemKey&,std::int64_t nowMs);
+    StarterBatchState starterBatchState(const std::array<StarterItemKey,4>&) const;
+    Status stageStarterBatch(const std::array<StarterItemKey,4>&,std::uint32_t mask,const std::array<ParcelSlotPlan,4>&,std::int64_t nowMs);
     // Trusted isolated Host only; reserve has no wallet or native mutation.
     DeliveryResult reserveEncounterItem(const EncounterItemKey&,std::int64_t nowMs);
     DeliveryResult encounterItemForPickup(const EncounterItemKey&) const;

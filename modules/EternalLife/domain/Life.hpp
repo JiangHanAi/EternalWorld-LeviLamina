@@ -335,6 +335,7 @@ struct CommissionRewardStatus {
     CommissionAward award;
     RewardProofState wallet{},experience{};
     bool finalized{};
+    std::string claimId; // Private authenticated self-history selector, never payout authority.
 };
 struct CommissionRewardHistory { Status status{Status::StorageError}; std::vector<CommissionRewardStatus> rows; };
 struct CommissionCoreOriginal {
