@@ -78,8 +78,13 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         archive = work / 'artifact.zip'
-        with archive.open('wb') as stream:
-            subprocess.run(['gh', 'api', '--allow-escape-sequences', f'repos/{REPO}/actions/artifacts/{artifact["id"]}/zip'], stdout=stream, check=True)
+        download = subprocess.run(['curl', '--fail', '--silent', '--show-error', '--location',
+                                   '--proto', '=https', '--proto-redir', '=https',
+                                   '--header', 'Authorization: Bearer ' + os.environ['GH_TOKEN'],
+                                   '--output', str(archive),
+                                   f'https://api.github.com/repos/{REPO}/actions/artifacts/{artifact["id"]}/zip'],
+                                  capture_output=True)
+        require(download.returncode == 0, 'Artifact archive download failed')
         require(archive.stat().st_size == artifact['size_in_bytes'] and artifact.get('digest') == 'sha256:' + sha256(archive),
                 'GitHub artifact size or SHA-256 mismatch')
         with ZipFile(archive) as z:
